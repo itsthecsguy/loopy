@@ -11,7 +11,7 @@ use objc2_metal::{
     MTLResidencySetDescriptor, MTLResourceOptions,
 };
 
-use crate::buffer::{align_up, MetalBuffer};
+use crate::buffer::MetalBuffer;
 use crate::error::MetalError;
 
 #[derive(Clone)]
@@ -97,7 +97,7 @@ impl MetalDevice {
             .raw
             .newBufferWithLength_options(alloc_size, opts)
             .ok_or(MetalError::BufferAllocation { size: alloc_size })?;
-        let buf = Arc::new(MetalBuffer::new(raw, size, true, None));
+        let buf = Arc::new(MetalBuffer::new(raw, size, true, false, None));
         if let Some(l) = label {
             buf.set_label(l);
         }
@@ -114,7 +114,7 @@ impl MetalDevice {
         Ok(buf)
     }
 
-    pub fn alloc_shared_init<T: Copy>(
+    pub fn alloc_shared_init<T: zerocopy::IntoBytes + zerocopy::Immutable>(
         &self,
         data: &[T],
         label: Option<&str>,
@@ -127,7 +127,7 @@ impl MetalDevice {
         let ptr = NonNull::new(data.as_ptr() as *mut c_void).unwrap();
         let raw = unsafe { self.raw.newBufferWithBytes_length_options(ptr, byte_len, opts) }
             .ok_or(MetalError::BufferAllocation { size: byte_len })?;
-        let buf = Arc::new(MetalBuffer::new(raw, byte_len, true, None));
+        let buf = Arc::new(MetalBuffer::new(raw, byte_len, true, false, None));
         if let Some(l) = label {
             buf.set_label(l);
         }
@@ -141,7 +141,7 @@ impl MetalDevice {
             .raw
             .newBufferWithLength_options(alloc_size, opts)
             .ok_or(MetalError::BufferAllocation { size: alloc_size })?;
-        let buf = Arc::new(MetalBuffer::new(raw, size, false, None));
+        let buf = Arc::new(MetalBuffer::new(raw, size, false, false, None));
         if let Some(l) = label {
             buf.set_label(l);
         }
@@ -171,13 +171,14 @@ impl MetalDevice {
             addr,
             page_size: self.page_size,
         })?;
-        let mapped_len = align_up(len.max(self.page_size), self.page_size);
+        let mapped_len = len.max(self.page_size).checked_next_multiple_of(self.page_size)
+            .ok_or(MetalError::BufferAllocation { size: len })?;
         let opts = MTLResourceOptions::StorageModeShared;
         let raw = self
             .raw
             .newBufferWithBytesNoCopy_length_options_deallocator(nn, mapped_len, opts, None)
             .ok_or(MetalError::BufferAllocation { size: mapped_len })?;
-        let buf = Arc::new(MetalBuffer::new(raw, mapped_len, true, owner));
+        let buf = Arc::new(MetalBuffer::new(raw, len, true, true, owner));
         if let Some(l) = label {
             buf.set_label(l);
         }

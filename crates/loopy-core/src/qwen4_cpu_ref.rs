@@ -6,16 +6,26 @@ use crate::cpu_ref::ForwardOutput;
 use crate::error::{CoreError, Result};
 use crate::ops::{
     dot_f32_f64acc, matvec_quant, ref_f64_accum, ref_threads, rms_norm, rope_neox_inplace,
-    softmax_inplace,
+    softmax_with_exp,
 };
 use crate::qwen4_config::{PleHasher, Qwen4Config};
+use crate::qwen4_ref_math;
 
 const MOE_RENORM_EPS: f32 = 6.103_515_6e-5; // 2^-14
 const PLE_GATE_EPS: f32 = 1e-6;
 
 #[inline]
+fn exp(x: f32) -> f32 {
+    if ref_f64_accum() {
+        qwen4_ref_math::exp(x)
+    } else {
+        x.exp()
+    }
+}
+
+#[inline]
 fn sigmoid(x: f32) -> f32 {
-    1.0f32 / (1.0f32 + (-x).exp())
+    1.0f32 / (1.0f32 + exp(-x))
 }
 
 #[inline]
@@ -27,6 +37,8 @@ fn silu(x: f32) -> f32 {
 fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
+    } else if ref_f64_accum() {
+        qwen4_ref_math::ln_1p(qwen4_ref_math::exp(x))
     } else {
         x.exp().ln_1p()
     }
@@ -1194,7 +1206,7 @@ impl CpuQwen4Model {
 
         for hv in 0..h_v {
             let hk = hv % h_k;
-            let decay = g[hv].exp();
+            let decay = exp(g[hv]);
             let beta_h = beta[hv];
             let q_vec = &q_slice[hk * head_dim..(hk + 1) * head_dim];
             let k_vec = &k_slice[hk * head_dim..(hk + 1) * head_dim];
@@ -1419,7 +1431,7 @@ impl CpuQwen4Model {
                 }
                 scores[si] = dot * kq_scale;
             }
-            softmax_inplace(&mut scores);
+            softmax_with_exp(&mut scores, exp);
 
             let out_h = &mut attn_gated[h * vd..(h + 1) * vd];
             for (si, &c_idx) in selected_indices.iter().enumerate() {
@@ -1464,7 +1476,7 @@ impl CpuQwen4Model {
             cur,
             &mut router_probs,
         )?;
-        softmax_inplace(&mut router_probs);
+        softmax_with_exp(&mut router_probs, exp);
 
         let mut ranked: Vec<(usize, f32)> = router_probs.iter().copied().enumerate().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

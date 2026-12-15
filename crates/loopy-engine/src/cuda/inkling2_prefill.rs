@@ -36,6 +36,8 @@
 //!   `LOOPY_INKLING2_PREFILL_FP4=tier`    NVFP4 expert activations: `int` (default), `nvfp4` or
 //!                                        `nvfp4x2`. The FP4 tiers need an sm_120a build and
 //!                                        fall back to `int` elsewhere.
+//!   LOOPY_INKLING2_PREFILL_FA_SPLIT      use hi/lo query and relative-bias planes in flash
+//!                                        attention (default on for int, off for FP4 tiers)
 //!   `LOOPY_INKLING2_FP4_SF_SWAP=1`       swap the two lanes that feed the FP4 MMA weight scales
 //!                                        (a switch for the first box run, see the .cu)
 //!   `LOOPY_INKLING2_PREFILL_PROFILE=1`   sync after every stage and keep per-stage times
@@ -53,7 +55,7 @@ use loopy_cuda::inkling2_attn::{
 use loopy_cuda::inkling2_prefill::{
     self as pf, Ink2PfAct, Ink2PfAttnArgs, Ink2PfBgemmArgs, Ink2PfCombineArgs, Ink2PfCombineConvArgs,
     Ink2PfConvArgs, Ink2PfCtrlBatchArgs, Ink2PfEmbedArgs, Ink2PfHistArgs, Ink2PfMixArgs,
-    Ink2PfMixCol, Ink2PfMmArgs, Ink2PfPlan, Ink2PfPrepArgs, Ink2PfRouteArgs, Ink2PfSeg,
+    Ink2PfMixCol, Ink2PfMmArgs, Ink2PfPrepArgs, Ink2PfRouteArgs, Ink2PfSeg,
     INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT, INK2PF_ACT_FP4, INK2PF_ACT_FP4X2, INK2PF_ACT_INT16,
     INK2PF_ACT_INT8, INK2PF_BEPI_CTRL, INK2PF_BEPI_SPLIT, INK2PF_BEPI_STORE, INK2PF_EPI_SITU,
     INK2PF_EPI_STORE, INK2PF_FMT_BF16,
@@ -223,11 +225,13 @@ struct PfProfile {
     count: [u64; STAGE_NAMES.len()],
 }
 
+fn env_override(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    (!v.trim().is_empty()).then(|| v.trim() != "0")
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
-    match std::env::var(name) {
-        Ok(v) if !v.trim().is_empty() => v.trim() != "0",
-        _ => default,
-    }
+    env_override(name).unwrap_or(default)
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -437,7 +441,7 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
     let cfg = weights.config();
     let no = |msg: String| Err(EngineError::Unsupported(format!("inkling2 fast prefill: {msg}")));
     let d = cfg.hidden_size;
-    if d % 32 != 0 || cfg.q_dim() % 32 != 0 || cfg.expert_ff_dim % 32 != 0 {
+    if !d.is_multiple_of(32) || !cfg.q_dim().is_multiple_of(32) || !cfg.expert_ff_dim.is_multiple_of(32) {
         return no(format!(
             "hidden {d}, query width {} and expert width {} must be multiples of 32",
             cfg.q_dim(),
@@ -448,10 +452,13 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
     if 2 * d + 8 > 12 * 1024 || cfg.q_dim() + 8 > 12 * 1024 {
         return no(format!("hidden {d} or query width {} too wide for the prep kernel", cfg.q_dim()));
     }
-    if cfg.kv_dim() % 8 != 0 || cfg.head_dim > 256 {
+    if !cfg.kv_dim().is_multiple_of(8) || cfg.head_dim > 256 {
         return no(format!("KV width {} or head dim {} out of range", cfg.kv_dim(), cfg.head_dim));
     }
-    if cfg.n_heads % cfg.n_kv_heads != 0 || cfg.gqa_group() > INK2PF_MAX_GQA {
+    if cfg.n_kv_heads == 0
+        || !cfg.n_heads.is_multiple_of(cfg.n_kv_heads)
+        || cfg.gqa_group() > INK2PF_MAX_GQA
+    {
         return no(format!("{} query heads per KV head", cfg.gqa_group()));
     }
     if cfg.rel_dim == 0 || cfg.rel_dim > 32 {
@@ -467,7 +474,7 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
     {
         return no(format!("{} experts with top {}", cfg.n_experts, cfg.n_experts_used));
     }
-    if cfg.has_loop() && (cfg.loop_gate_rank == 0 || cfg.loop_gate_rank > 2048 || d % 8 != 0) {
+    if cfg.has_loop() && (cfg.loop_gate_rank == 0 || cfg.loop_gate_rank > 2048 || !d.is_multiple_of(8)) {
         return no(format!("controller rank {}", cfg.loop_gate_rank));
     }
     if cfg.situ_beta == 0.0 {
@@ -513,7 +520,7 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
         {
             return no(format!("layer {il}: unexpected expert stack shape"));
         }
-        if (2 * cfg.expert_ff_dim) % (2 * INK2PF_SITU_ROWS) != 0 {
+        if !(2 * cfg.expert_ff_dim).is_multiple_of(2 * INK2PF_SITU_ROWS) {
             return no(format!("expert width {} is not a multiple of {INK2PF_SITU_ROWS}", cfg.expert_ff_dim));
         }
         if let Some(lp) = lw.loop_w {
@@ -651,10 +658,7 @@ fn alloc_bufs(
     let sel = alloc(pairs * 4, "ink2pf.sel", false)?.dev_ptr();
     let pair_tok = alloc(pairs * 4, "ink2pf.pair_tok", false)?.dev_ptr();
     let slot_pos = alloc(pairs * 4, "ink2pf.slot_pos", false)?.dev_ptr();
-    let slots_legacy = pf::plan_slots(pairs as u32, cfg.n_experts as u32).0;
-    let slots_persist = pf::plan_slots_ex(pairs as u32, cfg.n_experts as u32, 32).0;
-    let slots = slots_legacy.max(slots_persist);
-    let plan = alloc(std::mem::size_of::<Ink2PfPlan>() + 3 * slots as usize * 4, "ink2pf.plan", false)?.dev_ptr();
+    let plan = alloc(host::moe_plan_bytes(pairs, cfg.n_experts), "ink2pf.plan", false)?.dev_ptr();
 
     let mut int16 = |rows: usize, k: usize, label: &str| -> Result<Ink2PfAct> {
         Ok(Ink2PfAct {
@@ -958,7 +962,7 @@ pub struct Inkling2FastPrefill {
     ctrl_batch: bool,
     moe_persist: bool,
     fuse_combine: bool,
-    fa_split: bool,
+    fa_split_override: Option<bool>,
     fa_gqa3: bool,
     fa_fuse_quant: bool,
     use_graph: bool,
@@ -1031,10 +1035,6 @@ impl Inkling2FastPrefill {
             Ok(ref v) if v == "int8" || v == "1" => Some(true),
             _ => None,
         };
-        let bf16_split_override = match std::env::var("LOOPY_INKLING2_PREFILL_BF16_SPLIT") {
-            Ok(v) if !v.trim().is_empty() => Some(v.trim() != "0"),
-            _ => None,
-        };
         let chunk = match env_usize("LOOPY_INKLING2_PREFILL_CHUNK") {
             Some(c) => c.clamp(1, MAX_CHUNK),
             None => Self::default_chunk(&cfg, needs, tier),
@@ -1049,12 +1049,12 @@ impl Inkling2FastPrefill {
             tier,
             fp4_flags: u32::from(env_flag("LOOPY_INKLING2_FP4_SF_SWAP", false)),
             q8_int8_override,
-            bf16_split_override,
+            bf16_split_override: env_override("LOOPY_INKLING2_PREFILL_BF16_SPLIT"),
             dense_fp4: env_flag("LOOPY_INKLING2_DENSE_FP4", true),
             ctrl_batch: env_flag("LOOPY_INKLING2_PREFILL_CTRL_BATCH", true),
             moe_persist: env_flag("LOOPY_INKLING2_PREFILL_MOE_PERSIST", true),
             fuse_combine: env_flag("LOOPY_INKLING2_PREFILL_FUSE_COMBINE", true),
-            fa_split: env_flag("LOOPY_INKLING2_PREFILL_FA_SPLIT", false),
+            fa_split_override: env_override("LOOPY_INKLING2_PREFILL_FA_SPLIT"),
             fa_gqa3: env_flag("LOOPY_INKLING2_PREFILL_FA_GQA3", true),
             fa_fuse_quant: env_flag("LOOPY_INKLING2_PREFILL_FA_FUSE_QUANT", true),
             use_graph: env_flag("LOOPY_INKLING2_PREFILL_GRAPH", true),
@@ -1350,7 +1350,7 @@ impl Inkling2FastPrefill {
             self.ctrl_batch.hash(&mut h);
             self.moe_persist.hash(&mut h);
             self.fuse_combine.hash(&mut h);
-            self.fa_split.hash(&mut h);
+            self.fa_split_override.unwrap_or(self.tier == Fp4Tier::Int).hash(&mut h);
             env_flag("LOOPY_INKLING2_PREFILL_FA", true).hash(&mut h);
             self.fa_gqa3.hash(&mut h);
             self.fa_fuse_quant.hash(&mut h);
@@ -1408,7 +1408,7 @@ impl Inkling2FastPrefill {
             ctrl_batch,
             moe_persist,
             fuse_combine,
-            fa_split,
+            fa_split_override,
             fa_gqa3,
             fa_fuse_quant,
             ..
@@ -1428,7 +1428,9 @@ impl Inkling2FastPrefill {
         let ctrl_batch = *ctrl_batch;
         let moe_persist = *moe_persist;
         let fuse_combine = *fuse_combine;
-        let fa_split = *fa_split;
+        // Match the activation precision of the selected tier, even if set_tier
+        // changes after construction. A single f16 plane can change MoE routing.
+        let fa_split = fa_split_override.unwrap_or(tier == Fp4Tier::Int);
         let fa_gqa3 = *fa_gqa3;
         let fa_fuse_quant = *fa_fuse_quant;
         let n = n_tokens as u32;

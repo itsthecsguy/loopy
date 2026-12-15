@@ -26,4 +26,5 @@ memmap2.workspace = true
 loopy-cuda = { workspace = true, features = ["cuda"] }
 
 [dev-dependencies]
+zerocopy.workspace = true
 loopy-gguf = { path = "../loopy-gguf", features = ["test-utils"] }

@@ -205,7 +205,7 @@ typedef struct {
     uint32_t topk;
     uint32_t max_tiles; // tile slots in the plan buffer, at least loopy_cuda_ink2pf_plan_slots
     float w_scale;      // expert_weights_scale (0 or 1 = none)
-    uint32_t bn_uniform;// 0 = legacy 4 classes, 32 or 64 = flat uniform-BN tiles in class 0
+    uint32_t bn_uniform;// 0 = legacy 4 classes, 16/32/64/128 = uniform tiles in class 0
 } Ink2PfRouteArgs;
 
 // BF16 tensor-core GEMM for the router and the loop controllers. Activations come as two bf16

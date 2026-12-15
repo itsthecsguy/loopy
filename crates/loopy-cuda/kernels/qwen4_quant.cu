@@ -10402,7 +10402,7 @@ __global__ void qwen4_router_gemv_topk_f32_kernel(
         const float ev = active ? expf(lv - max_v) : 0.0f;
         const float sum_e = block_reduce_sum(ev, s_warp);
         const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-        float p = active ? (ev * inv_sum) : -INFINITY;
+        float p = active ? loopy_router_prob(ev, inv_sum) : -INFINITY;
         if constexpr (WARP_TOPK) {
             if (n_experts == 256u && top_k == 8u && blockDim.x == 256u) {
                 float my_v = p;
@@ -10501,7 +10501,7 @@ __global__ void qwen4_router_gemv_topk_f32_kernel(
     sum_e = block_reduce_sum(sum_e, s_warp);
     const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
     for (uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
-        smem_p[e] *= inv_sum;
+        smem_p[e] = loopy_router_prob(smem_p[e], inv_sum);
     }
     __syncthreads();
 
@@ -10691,14 +10691,14 @@ __global__ void __launch_bounds__(32) qwen4_router_softmax_topk_warp_kernel(
         sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, 16);
         sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, 8);
         const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-        v0 *= inv_sum;
-        v1 *= inv_sum;
-        v2 *= inv_sum;
-        v3 *= inv_sum;
-        v4 *= inv_sum;
-        v5 *= inv_sum;
-        v6 *= inv_sum;
-        v7 *= inv_sum;
+        v0 = loopy_router_prob(v0, inv_sum);
+        v1 = loopy_router_prob(v1, inv_sum);
+        v2 = loopy_router_prob(v2, inv_sum);
+        v3 = loopy_router_prob(v3, inv_sum);
+        v4 = loopy_router_prob(v4, inv_sum);
+        v5 = loopy_router_prob(v5, inv_sum);
+        v6 = loopy_router_prob(v6, inv_sum);
+        v7 = loopy_router_prob(v7, inv_sum);
     }
 
     float my_sel_v = 0.0f;
@@ -10892,14 +10892,14 @@ __global__ void __launch_bounds__(256) qwen4_router_gemv_topk_atomic_f32_kernel(
             sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, 16);
             sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, 8);
             const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-            v0 *= inv_sum;
-            v1 *= inv_sum;
-            v2 *= inv_sum;
-            v3 *= inv_sum;
-            v4 *= inv_sum;
-            v5 *= inv_sum;
-            v6 *= inv_sum;
-            v7 *= inv_sum;
+            v0 = loopy_router_prob(v0, inv_sum);
+            v1 = loopy_router_prob(v1, inv_sum);
+            v2 = loopy_router_prob(v2, inv_sum);
+            v3 = loopy_router_prob(v3, inv_sum);
+            v4 = loopy_router_prob(v4, inv_sum);
+            v5 = loopy_router_prob(v5, inv_sum);
+            v6 = loopy_router_prob(v6, inv_sum);
+            v7 = loopy_router_prob(v7, inv_sum);
         }
 
         float my_sel_v = 0.0f;
@@ -10978,7 +10978,7 @@ __global__ void __launch_bounds__(256) qwen4_router_softmax_topk_fast_kernel(
     const float ev = expf(lv - max_v);
     const float sum_e = block_reduce_sum(ev, s_warp);
     const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-    float my_v = ev * inv_sum;
+    float my_v = loopy_router_prob(ev, inv_sum);
     const uint32_t my_i = tid;
 
     for (uint32_t k = 0u; k < 8u; ++k) {
@@ -11174,13 +11174,13 @@ __global__ void qwen4_router_gemv_topk_f32_ntok_kernel(
         const float ev0 = active ? expf(lv0 - max_v0) : 0.0f;
         const float sum_e0 = block_reduce_sum(ev0, s_warp);
         const float inv_sum0 = (sum_e0 > 0.0f) ? (1.0f / sum_e0) : 0.0f;
-        if (active) smem_p[threadIdx.x] = ev0 * inv_sum0;
+        if (active) smem_p[threadIdx.x] = loopy_router_prob(ev0, inv_sum0);
 
         const float max_v1 = block_reduce_max(lv1, s_warp);
         const float ev1 = active ? expf(lv1 - max_v1) : 0.0f;
         const float sum_e1 = block_reduce_sum(ev1, s_warp);
         const float inv_sum1 = (sum_e1 > 0.0f) ? (1.0f / sum_e1) : 0.0f;
-        if (active) smem_p[256u + threadIdx.x] = ev1 * inv_sum1;
+        if (active) smem_p[256u + threadIdx.x] = loopy_router_prob(ev1, inv_sum1);
         __syncthreads();
 
         const uint32_t tw = warp >> 2;
@@ -11281,19 +11281,19 @@ __global__ void qwen4_router_gemv_topk_f32_ntok_kernel(
             const float ev0 = expf(lv0 - max_v0);
             const float sum_e0 = block_reduce_sum(ev0, s_warp);
             const float inv_sum0 = (sum_e0 > 0.0f) ? (1.0f / sum_e0) : 0.0f;
-            smem_p[threadIdx.x] = ev0 * inv_sum0;
+            smem_p[threadIdx.x] = loopy_router_prob(ev0, inv_sum0);
 
             const float max_v1 = block_reduce_max(lv1, s_warp);
             const float ev1 = expf(lv1 - max_v1);
             const float sum_e1 = block_reduce_sum(ev1, s_warp);
             const float inv_sum1 = (sum_e1 > 0.0f) ? (1.0f / sum_e1) : 0.0f;
-            smem_p[256u + threadIdx.x] = ev1 * inv_sum1;
+            smem_p[256u + threadIdx.x] = loopy_router_prob(ev1, inv_sum1);
 
             const float max_v2 = block_reduce_max(lv2, s_warp);
             const float ev2 = expf(lv2 - max_v2);
             const float sum_e2 = block_reduce_sum(ev2, s_warp);
             const float inv_sum2 = (sum_e2 > 0.0f) ? (1.0f / sum_e2) : 0.0f;
-            smem_p[512u + threadIdx.x] = ev2 * inv_sum2;
+            smem_p[512u + threadIdx.x] = loopy_router_prob(ev2, inv_sum2);
             __syncthreads();
 
             const uint32_t tw = warp >> 1;
@@ -11379,7 +11379,7 @@ __global__ void qwen4_router_gemv_topk_f32_ntok_kernel(
         sum_e = block_reduce_sum(sum_e, s_warp);
         const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
         for (uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
-            smem_p[e] *= inv_sum;
+            smem_p[e] = loopy_router_prob(smem_p[e], inv_sum);
         }
         __syncthreads();
 
@@ -11619,12 +11619,12 @@ __global__ void __launch_bounds__(256, 2) qwen4_router_gemv_topk_f32_1wave_kerne
         const float max_v0 = block_reduce_max(lv0, s_warp);
         const float ev0 = expf(lv0 - max_v0);
         const float sum_e0 = block_reduce_sum(ev0, s_warp);
-        smem_p[threadIdx.x] = ev0 * ((sum_e0 > 0.0f) ? (1.0f / sum_e0) : 0.0f);
+        smem_p[threadIdx.x] = loopy_router_prob(ev0, (sum_e0 > 0.0f) ? (1.0f / sum_e0) : 0.0f);
 
         const float max_v1 = block_reduce_max(lv1, s_warp);
         const float ev1 = expf(lv1 - max_v1);
         const float sum_e1 = block_reduce_sum(ev1, s_warp);
-        smem_p[256u + threadIdx.x] = ev1 * ((sum_e1 > 0.0f) ? (1.0f / sum_e1) : 0.0f);
+        smem_p[256u + threadIdx.x] = loopy_router_prob(ev1, (sum_e1 > 0.0f) ? (1.0f / sum_e1) : 0.0f);
         __syncthreads();
 
         const uint32_t tw = warp >> 2;
@@ -11680,17 +11680,17 @@ __global__ void __launch_bounds__(256, 2) qwen4_router_gemv_topk_f32_1wave_kerne
     const float max_v0 = block_reduce_max(lv0, s_warp);
     const float ev0 = expf(lv0 - max_v0);
     const float sum_e0 = block_reduce_sum(ev0, s_warp);
-    smem_p[threadIdx.x] = ev0 * ((sum_e0 > 0.0f) ? (1.0f / sum_e0) : 0.0f);
+    smem_p[threadIdx.x] = loopy_router_prob(ev0, (sum_e0 > 0.0f) ? (1.0f / sum_e0) : 0.0f);
 
     const float max_v1 = block_reduce_max(lv1, s_warp);
     const float ev1 = expf(lv1 - max_v1);
     const float sum_e1 = block_reduce_sum(ev1, s_warp);
-    smem_p[256u + threadIdx.x] = ev1 * ((sum_e1 > 0.0f) ? (1.0f / sum_e1) : 0.0f);
+    smem_p[256u + threadIdx.x] = loopy_router_prob(ev1, (sum_e1 > 0.0f) ? (1.0f / sum_e1) : 0.0f);
 
     const float max_v2 = block_reduce_max(lv2, s_warp);
     const float ev2 = expf(lv2 - max_v2);
     const float sum_e2 = block_reduce_sum(ev2, s_warp);
-    smem_p[512u + threadIdx.x] = ev2 * ((sum_e2 > 0.0f) ? (1.0f / sum_e2) : 0.0f);
+    smem_p[512u + threadIdx.x] = loopy_router_prob(ev2, (sum_e2 > 0.0f) ? (1.0f / sum_e2) : 0.0f);
     __syncthreads();
 
     const uint32_t tw = warp >> 1;
@@ -20312,7 +20312,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_hc_mega_q8_0_kernel(
             const float ev = expf(lv - max_v);
             const float sum_e = block_reduce_sum(ev, s_warp);
             const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-            float my_v = ev * inv_sum;
+            float my_v = loopy_router_prob(ev, inv_sum);
             const uint32_t my_i = tid;
             for (uint32_t k = 0u; k < 8u; ++k) {
                 float bv = my_v;

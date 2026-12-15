@@ -624,7 +624,13 @@ const INKLING2_MODEL_HEADER: &str = "<|message_model|>";
 const INKLING2_CONTENT_THINKING: &str = "<|content_thinking|>";
 const INKLING2_CONTENT_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 /// Block kinds whose body counts as visible assistant content.
-const INKLING2_CONTENT_KINDS: [&str; 3] = [
+/// Control tokens required to distinguish Inkling blocks during incremental decoding.
+pub const INKLING2_RESPONSE_TAGS: &[&str] = &[
+    INKLING2_END_MESSAGE,
+    INKLING2_END_SAMPLING,
+    INKLING2_MODEL_HEADER,
+    INKLING2_CONTENT_THINKING,
+    INKLING2_CONTENT_TOOL_JSON,
     "<|content_text|>",
     "<|content_tool_error|>",
     "<|content_invoke_tool_text|>",
@@ -644,7 +650,7 @@ impl ChatRole {
 /// Maps the template's named effort levels to their numeric value.
 pub fn inkling2_effort_from_name(name: &str) -> Option<f32> {
     match name.trim() {
-        "none" => Some(0.0),
+        "off" | "none" => Some(0.0),
         "minimal" => Some(0.1),
         "low" => Some(0.2),
         "medium" => Some(0.7),
@@ -720,6 +726,84 @@ pub fn format_inkling2_chat_with_effort(messages: &[ChatMessage], effort: f32) -
     out
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum InklingBlock {
+    #[default]
+    Outside,
+    Header,
+    Thinking,
+    Text,
+    ToolJson,
+}
+
+/// A borrowed fragment of a decoded Inkling 2 response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inkling2Fragment<'a> {
+    Reasoning(&'a str),
+    Content(&'a str),
+}
+
+/// Incremental block parser. Only a possible control-token prefix is held between pushes.
+#[derive(Debug, Default, Clone)]
+pub struct Inkling2ResponseParser {
+    block: InklingBlock,
+    pending: String,
+}
+
+impl Inkling2ResponseParser {
+    fn emit(&self, body: &str, emit: &mut impl FnMut(Inkling2Fragment<'_>)) {
+        if body.is_empty() {
+            return;
+        }
+        match self.block {
+            InklingBlock::Thinking => emit(Inkling2Fragment::Reasoning(body)),
+            InklingBlock::Outside | InklingBlock::Text => emit(Inkling2Fragment::Content(body)),
+            InklingBlock::Header | InklingBlock::ToolJson => {}
+        }
+    }
+
+    pub fn push(&mut self, piece: &str, mut emit: impl FnMut(Inkling2Fragment<'_>)) {
+        self.pending.push_str(piece);
+        let mut start = 0;
+        let mut cursor = 0;
+        while let Some(offset) = self.pending[cursor..].find('<') {
+            let at = cursor + offset;
+            let rest = &self.pending[at..];
+            let tags = match self.block {
+                InklingBlock::Outside | InklingBlock::Header => INKLING2_RESPONSE_TAGS,
+                // Body text can itself contain a literal start tag.
+                _ => &[INKLING2_END_MESSAGE, INKLING2_END_SAMPLING],
+            };
+            if let Some(&tag) = tags.iter().find(|&&tag| rest.starts_with(tag)) {
+                self.emit(&self.pending[start..at], &mut emit);
+                self.block = match tag {
+                    INKLING2_END_MESSAGE | INKLING2_END_SAMPLING => InklingBlock::Outside,
+                    INKLING2_MODEL_HEADER => InklingBlock::Header,
+                    INKLING2_CONTENT_THINKING => InklingBlock::Thinking,
+                    INKLING2_CONTENT_TOOL_JSON => InklingBlock::ToolJson,
+                    _ => InklingBlock::Text,
+                };
+                start = at + tag.len();
+                cursor = start;
+            } else if tags.iter().any(|tag| tag.starts_with(rest)) {
+                self.emit(&self.pending[start..at], &mut emit);
+                self.pending.drain(..at);
+                return;
+            } else {
+                cursor = at + 1;
+            }
+        }
+        self.emit(&self.pending[start..], &mut emit);
+        self.pending.clear();
+    }
+
+    pub fn finish(&mut self, mut emit: impl FnMut(Inkling2Fragment<'_>)) {
+        self.emit(&self.pending, &mut emit);
+        self.pending.clear();
+        self.block = InklingBlock::Outside;
+    }
+}
+
 /// Splits raw Inkling 2 assistant output into `(reasoning, content)`.
 ///
 /// The model writes a list of blocks, each `<|message_model|>NAME?<|content_KIND|>body<|end_message|>`,
@@ -731,53 +815,14 @@ pub fn format_inkling2_chat_with_effort(messages: &[ChatMessage], effort: f32) -
 pub fn split_inkling2_response(raw: &str) -> (String, String) {
     let mut reasoning = String::new();
     let mut content = String::new();
-    let mut rest = raw;
-    loop {
-        let mut next: Option<(usize, &str)> = None;
-        for marker in INKLING2_CONTENT_KINDS
-            .iter()
-            .copied()
-            .chain([INKLING2_CONTENT_THINKING, INKLING2_CONTENT_TOOL_JSON])
-        {
-            if let Some(pos) = rest.find(marker) {
-                if next.is_none_or(|(best, _)| pos < best) {
-                    next = Some((pos, marker));
-                }
-            }
-        }
-        let Some((pos, marker)) = next else {
-            push_inkling2_outside_text(&mut content, rest);
-            break;
-        };
-        push_inkling2_outside_text(&mut content, &rest[..pos]);
-        let after = &rest[pos + marker.len()..];
-        let (body, tail) = match (after.find(INKLING2_END_MESSAGE), after.find(INKLING2_END_SAMPLING)) {
-            (Some(e), Some(s)) if s < e => (&after[..s], &after[s..]),
-            (Some(e), _) => (&after[..e], &after[e + INKLING2_END_MESSAGE.len()..]),
-            (None, Some(s)) => (&after[..s], &after[s..]),
-            (None, None) => (after, ""),
-        };
-        if marker == INKLING2_CONTENT_THINKING {
-            reasoning.push_str(body);
-        } else if marker != INKLING2_CONTENT_TOOL_JSON {
-            content.push_str(body);
-        }
-        rest = tail;
-    }
-    (reasoning, content)
-}
-
-/// Text between blocks is only block headers and end markers. Anything else is kept.
-fn push_inkling2_outside_text(content: &mut String, outside: &str) {
-    let visible = match outside.find(INKLING2_MODEL_HEADER) {
-        Some(pos) => &outside[..pos],
-        None => outside,
+    let mut parser = Inkling2ResponseParser::default();
+    let mut collect = |fragment: Inkling2Fragment<'_>| match fragment {
+        Inkling2Fragment::Reasoning(text) => reasoning.push_str(text),
+        Inkling2Fragment::Content(text) => content.push_str(text),
     };
-    for part in visible.split(INKLING2_END_SAMPLING) {
-        for piece in part.split(INKLING2_END_MESSAGE) {
-            content.push_str(piece);
-        }
-    }
+    parser.push(raw, &mut collect);
+    parser.finish(collect);
+    (reasoning, content)
 }
 
 /// Removes thinking blocks and block markers from raw Inkling 2 assistant output and returns

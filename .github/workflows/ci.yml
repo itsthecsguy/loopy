@@ -28,13 +28,17 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      # loopy-cuda without the cuda feature includes only host code.
       - name: Run platform-independent crate tests
-        run: cargo test --locked -p loopy-core -p loopy-gguf
-      - name: Run clippy on core crates
-        run: cargo clippy --locked -p loopy-core -p loopy-gguf --all-targets -- -D warnings
+        run: cargo test --locked -p loopy-core -p loopy-gguf -p loopy-cuda
+      - name: Run clippy on host crates
+        run: cargo clippy --locked -p loopy-core -p loopy-gguf -p loopy-cuda --all-targets -- -D warnings
+      - name: Test build scripts, cache indexing and benchmark comparisons
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
       - name: Check and test embedded Web UI scripts
         run: |
-          node --check crates/loopy-cli/web/markdown.js crates/loopy-cli/web/app.js
+          node --check crates/loopy-cli/web/markdown.js
+          node --check crates/loopy-cli/web/app.js
           node --test scripts/test_web_ui.mjs
 
   macos-workspace:

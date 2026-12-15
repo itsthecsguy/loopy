@@ -39,6 +39,7 @@ pub const INK2_POST_TOPK: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Ink2Step {
     pub pos0: u32,
     pub n_tok: u32,
@@ -49,6 +50,7 @@ pub struct Ink2Step {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Ink2Mat {
     pub qs: u64,
     pub scales: u64,
@@ -451,6 +453,7 @@ pub struct Ink2Stager {
     pinned: [crate::buffer::PinnedHostBuffer; 2],
     events: [crate::device::CudaEvent; 2],
     pending: [bool; 2],
+    stream: Option<u64>,
     cur: usize,
     off: usize,
 }
@@ -466,6 +469,7 @@ impl Ink2Stager {
             ],
             events: [crate::device::CudaEvent::new()?, crate::device::CudaEvent::new()?],
             pending: [false; 2],
+            stream: None,
             cur: 0,
             off: 0,
         })
@@ -483,10 +487,24 @@ impl Ink2Stager {
         Ok(())
     }
 
-    /// Queues a copy of `data` to device address `dst`. `data` may be dropped on return.
-    pub fn put(&mut self, stream: &CudaStream, dst: u64, data: &[u8]) -> Result<()> {
+    /// Queue a bounded upload. The caller may drop the source on return.
+    pub fn put(
+        &mut self,
+        stream: &CudaStream,
+        dst: &crate::buffer::CudaBuffer,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.len() > dst.len() {
+            return Err(crate::error::CudaError::OutOfBounds(
+                "Inkling weight exceeds the destination buffer".into(),
+            ));
+        }
+        if self.stream.is_some_and(|s| s != stream.raw()) {
+            self.drain()?;
+        }
+        self.stream = Some(stream.raw());
         let mut src = data;
-        let mut dst = dst;
+        let mut dst = dst.dev_ptr();
         while !src.is_empty() {
             let cap = self.pinned[self.cur].len();
             // Keep 256-byte alignment for each copy source.
@@ -497,9 +515,16 @@ impl Ink2Stager {
             let take = (cap - self.off).min(src.len());
             let off = self.off;
             let pinned = &mut self.pinned[self.cur];
-            pinned.as_mut_slice()[off..off + take].copy_from_slice(&src[..take]);
-            let host = unsafe { (pinned.raw_ptr() as *const u8).add(off) } as *const libc::c_void;
-            check_cuda(unsafe { crate::ffi::loopy_cuda_memcpy_h2d(dst, host, take as u64, stream.raw()) })?;
+            // SAFETY: this range is unused until flip waits for its previous
+            // event. Never create an exclusive slice over earlier, in-flight
+            // ranges. Retain the stream even if a later upload fails.
+            let host = unsafe { pinned.raw_mut_ptr().cast::<u8>().add(off) };
+            pinned.enqueue(stream, || unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), host, take);
+                check_cuda(crate::ffi::loopy_cuda_memcpy_h2d(
+                    dst, host.cast(), take as u64, stream.raw(),
+                ))
+            })?;
             self.off += take;
             src = &src[take..];
             dst += take as u64;
@@ -510,6 +535,14 @@ impl Ink2Stager {
     /// Waits for every queued copy and for the work queued after them on `stream`.
     pub fn finish(&mut self, stream: &CudaStream) -> Result<()> {
         stream.synchronize()?;
+        self.drain()
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        for pinned in &self.pinned {
+            pinned.wait()?;
+        }
+        self.stream = None;
         self.pending = [false; 2];
         self.off = 0;
         Ok(())

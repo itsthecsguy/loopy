@@ -160,7 +160,7 @@ pub struct GraphCapture;
 
 impl GraphCapture {
     pub fn begin(stream: &CudaStream) -> Result<()> {
-        ffi::check_cuda(unsafe { ffi::loopy_cuda_graph_begin_capture(stream.raw()) })
+        stream.begin_capture()
     }
 
     pub fn end_instantiate(stream: &CudaStream) -> Result<CudaGraphExec> {

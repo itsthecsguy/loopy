@@ -1132,9 +1132,9 @@ mod tests {
         assert!(health.contains("\"max_batch\":4"), "{health}");
 
         let body1 = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"alpha"}],"max_tokens":5,"temperature":0.0,"stream":false}"#;
-        let body2 = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"beta"}],"max_tokens":5,"temperature":0.0,"stream":true}"#;
+        let body2 = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"beta"}],"max_tokens":5,"temperature":0.0,"presence_penalty":1.0,"stream":true}"#;
         let body3 = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"gamma"}],"max_tokens":5,"temperature":0.0,"stream":false}"#;
-        let body4 = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"delta"}],"max_tokens":5,"temperature":0.0,"stream":false}"#;
+        let body4 = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"delta"}],"max_tokens":5,"temperature":0.8,"seed":42,"top_k":10,"stream":false}"#;
 
         let (r1, r2, r3, r4) = tokio::join!(
             send_http(addr, "POST", "/v1/chat/completions", Some(body1)),
@@ -1147,7 +1147,7 @@ mod tests {
         assert!(r3.contains("200 OK") && r3.contains("\"type\":\"message\""), "{r3}");
         assert!(r4.contains("200 OK") && r4.contains("chat.completion"), "{r4}");
 
-        let followup = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"alpha"},{"role":"assistant","content":"hi"},{"role":"user","content":"again"}],"max_tokens":4,"temperature":0.0,"stream":false}"#;
+        let followup = r#"{"model":"gemma-4-mini-batch","messages":[{"role":"user","content":"alpha"},{"role":"assistant","content":"hi"},{"role":"user","content":"again"}],"max_tokens":4,"temperature":0.0,"frequency_penalty":1.0,"stream":false}"#;
         let rf = send_http(addr, "POST", "/v1/chat/completions", Some(followup)).await;
         assert!(rf.contains("200 OK") && rf.contains("chat.completion"), "{rf}");
 

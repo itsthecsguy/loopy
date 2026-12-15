@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use loopy_core::ModelArch;
+use loopy_gguf::{Inkling2Fragment, Inkling2ResponseParser};
 use serde_json::Value;
 
 static NEXT_TOOL_CALL_ID: AtomicU64 = AtomicU64::new(1);
@@ -140,7 +142,7 @@ enum ParserMode {
     ToolCall,
 }
 
-/// Incremental state-machine parser for Qwen4 and Gemma 4 thinking + tool calls.
+/// Incremental response parser for Inkling 2, Qwen4 and Gemma 4.
 ///
 /// Handles:
 /// - Qwen4 `<think>...</think>` (including when `<think>` was already part of the prompt)
@@ -149,6 +151,7 @@ enum ParserMode {
 /// - JSON `<tool_call>{"name": "...", "arguments": {...}}</tool_call>`
 #[derive(Debug, Clone)]
 pub struct AssistantOutputParser {
+    inkling: Option<Inkling2ResponseParser>,
     mode: ParserMode,
     buf: String,
     tool_schemas: HashMap<String, Value>,
@@ -158,8 +161,21 @@ pub struct AssistantOutputParser {
 }
 
 impl AssistantOutputParser {
+    pub fn for_arch(
+        arch: ModelArch,
+        initially_thinking: bool,
+        tool_schemas: HashMap<String, Value>,
+    ) -> Self {
+        let mut parser = Self::new(initially_thinking, tool_schemas);
+        if arch == ModelArch::Inkling2 {
+            parser.inkling = Some(Inkling2ResponseParser::default());
+        }
+        parser
+    }
+
     pub fn new(initially_thinking: bool, tool_schemas: HashMap<String, Value>) -> Self {
         Self {
+            inkling: None,
             mode: if initially_thinking {
                 ParserMode::Thinking
             } else {
@@ -177,14 +193,22 @@ impl AssistantOutputParser {
         if piece.is_empty() {
             return Vec::new();
         }
-        self.buf.push_str(piece);
         let mut events = Vec::new();
-        self.drain(&mut events);
+        if let Some(parser) = &mut self.inkling {
+            parser.push(piece, |fragment| push_inkling(&mut events, fragment));
+        } else {
+            self.buf.push_str(piece);
+            self.drain(&mut events);
+        }
         events
     }
 
     pub fn finish(&mut self) -> Vec<ParsedEvent> {
         let mut events = Vec::new();
+        if let Some(parser) = &mut self.inkling {
+            parser.finish(|fragment| push_inkling(&mut events, fragment));
+            return events;
+        }
         self.drain(&mut events);
 
         let rem = std::mem::take(&mut self.buf);
@@ -393,6 +417,13 @@ impl AssistantOutputParser {
         }
 
         None
+    }
+}
+
+fn push_inkling(events: &mut Vec<ParsedEvent>, fragment: Inkling2Fragment<'_>) {
+    match fragment {
+        Inkling2Fragment::Reasoning(text) => push_reasoning(events, text),
+        Inkling2Fragment::Content(text) => push_content(events, text),
     }
 }
 

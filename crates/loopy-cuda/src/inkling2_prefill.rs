@@ -171,6 +171,10 @@ pub struct Ink2PfPlan {
     pub cursor: [u32; 2],
 }
 
+const _: () = assert!(
+    size_of::<Ink2PfPlan>() == crate::inkling2_prefill_host::MOE_PLAN_HEADER_BYTES
+);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ink2PfRouteArgs {

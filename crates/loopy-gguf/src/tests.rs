@@ -1631,6 +1631,39 @@ fn test_inkling2_tokenizer_pretype() {
 }
 
 #[test]
+fn inkling_blocks_survive_every_chunk_boundary_and_truncation() {
+    use crate::{Inkling2Fragment, Inkling2ResponseParser};
+    let raw = concat!(
+        "<|message_model|><|content_thinking|>private < 2<|end_message|>",
+        "<|message_model|>name<|content_invoke_tool_json|>{}<|end_message|>",
+        "<|message_model|><|content_text|>hello \u{1f30e}<|end_message|>",
+        "<|message_model|><|content_text|> world<|content_model_end_sampling|>",
+    );
+    let parse = |chunks: &[&str]| {
+        let mut parser = Inkling2ResponseParser::default();
+        let mut thinking = String::new();
+        let mut content = String::new();
+        let mut collect = |event: Inkling2Fragment<'_>| match event {
+            Inkling2Fragment::Reasoning(text) => thinking.push_str(text),
+            Inkling2Fragment::Content(text) => content.push_str(text),
+        };
+        for chunk in chunks {
+            parser.push(chunk, &mut collect);
+        }
+        parser.finish(collect);
+        (thinking, content)
+    };
+    let expected = ("private < 2".to_owned(), "hello \u{1f30e} world".to_owned());
+    for (i, _) in raw.char_indices() {
+        assert_eq!(parse(&[&raw[..i], &raw[i..]]), expected, "split at {i}");
+        assert!(!parse(&[&raw[..i]]).1.contains("private"));
+    }
+    let chars: Vec<_> = raw.char_indices().map(|(i, c)| &raw[i..i + c.len_utf8()]).collect();
+    assert_eq!(parse(&chars), expected);
+    assert_eq!(parse(&["plain <", " 2", "<"]), (String::new(), "plain < 2<".into()));
+}
+
+#[test]
 fn test_inkling2_chat_template_and_strip_thinking() {
     let thinking = ChatFormatOptions {
         add_generation_prompt: true,

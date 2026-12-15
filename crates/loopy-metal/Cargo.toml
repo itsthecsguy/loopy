@@ -16,6 +16,7 @@ loopy-core.workspace = true
 half.workspace = true
 thiserror.workspace = true
 libc = "0.2"
+zerocopy.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

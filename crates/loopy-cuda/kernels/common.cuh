@@ -1026,6 +1026,13 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
     return v;
 }
 
+// Invalid softmax rows have inv_sum == 0, but NaN * 0 is still NaN.
+// Map them to a zero-weight tie so argmax picks real expert indices
+// instead of leaving its UINT32_MAX sentinel as a shared-memory offset.
+__device__ __forceinline__ float loopy_router_prob(float ev, float inv_sum) {
+    return fmaxf(ev * inv_sum, 0.0f);
+}
+
 __device__ __forceinline__ void warp_argmax(float& val, uint32_t& idx) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {

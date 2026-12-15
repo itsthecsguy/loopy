@@ -314,6 +314,17 @@ pub fn moe_plan_uniform_caps(n: usize, n_exp: usize, bn: usize) -> usize {
     active_max + (n - active_max) / bn
 }
 
+pub const MOE_PLAN_HEADER_BYTES: usize = 64;
+
+/// The plan is reused across chunks. The three arrays after the header are
+/// spaced by the selected capacity, even if routing creates very few tiles.
+pub fn moe_plan_bytes(pairs: usize, experts: usize) -> usize {
+    let legacy: usize = moe_plan_caps(pairs, experts).iter().sum();
+    // The smallest supported uniform tile width requires the most slots.
+    let uniform = moe_plan_uniform_caps(pairs, experts, 16);
+    MOE_PLAN_HEADER_BYTES + 3 * legacy.max(uniform) * size_of::<u32>()
+}
+
 /// One tile of the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeTile {
@@ -422,8 +433,7 @@ pub fn scratch_buffers(m: &PfDims, cap: usize, tier: Fp4Tier) -> Vec<(&'static s
     v.push(("ink2pf.sel", pairs * 4));
     v.push(("ink2pf.pair_tok", pairs * 4));
     v.push(("ink2pf.slot_pos", pairs * 4));
-    let slots: usize = moe_plan_caps(pairs, m.n_exp).iter().sum();
-    v.push(("ink2pf.plan", 64 + 3 * slots * 4));
+    v.push(("ink2pf.plan", moe_plan_bytes(pairs, m.n_exp)));
     for _ in 0..3 {
         v.push(("ink2pf.act_in", int16_act_bytes(cap, m.d)));
     }
@@ -892,8 +902,28 @@ mod tests {
     }
 
     #[test]
+    fn plan_allocation_covers_all_chunk_sizes_and_widths() {
+        let m = mini_dims();
+        let mut previous = 0;
+        for tokens in 1..=8192 {
+            let pairs = tokens * m.topk;
+            let bytes = moe_plan_bytes(pairs, m.n_exp);
+            assert!(bytes >= previous);
+            previous = bytes;
+            let legacy = moe_plan_caps(pairs, m.n_exp).iter().sum::<usize>();
+            assert!(bytes >= 64 + 12 * legacy);
+            for bn in [16, 32, 64, 128] {
+                let tiles = moe_plan_uniform_caps(pairs, m.n_exp, bn);
+                assert!(bytes >= 64 + 12 * tiles, "tokens={tokens}, bn={bn}");
+            }
+        }
+        assert_eq!(moe_plan_bytes(2048 * m.topk, m.n_exp), 13_792);
+        assert!(scratch_buffers(&m, 2048, Fp4Tier::Int).contains(&("ink2pf.plan", 13_792)));
+    }
+
+    #[test]
     fn uniform_moe_plan_cap_covers_skewed_counts() {
-        for bn in [32usize, 64] {
+        for bn in [16usize, 32, 64, 128] {
             for (n_pairs, n_exp) in [(64usize, 4usize), (66, 2), (1024, 128), (4096, 128), (16384, 128)] {
                 let cap = moe_plan_uniform_caps(n_pairs, n_exp, bn);
                 let mut counts = vec![0usize; n_exp];

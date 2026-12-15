@@ -2902,7 +2902,7 @@ impl MetalInkling2Engine {
                 let tok = if greedy {
                     out.token_ids[0]
                 } else {
-                    sampler.sample(out.logits.as_deref().unwrap_or(&[]))
+                    sampler.sample_with_history(out.logits.as_deref().expect("logits requested"), &generated)
                 };
                 if let Some(r) = is_stop(tok) {
                     stop_reason = r;

@@ -337,13 +337,26 @@ int32_t loopy_cuda_free_host(uint64_t ptr) {
     return static_cast<int32_t>(cudaFreeHost(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr))));
 }
 
+// Host pointers live through a stream synchronization, never through an
+// arbitrary future graph replay. This also covers capture joined via events.
+static inline cudaError_t check_host_copy_stream(uint64_t stream) {
+    cudaStreamCaptureStatus status;
+    cudaError_t err = cudaStreamIsCapturing(st_from_u64(stream), &status);
+    if (err != cudaSuccess) return err;
+    return status == cudaStreamCaptureStatusNone ? cudaSuccess : cudaErrorStreamCaptureUnsupported;
+}
+
 int32_t loopy_cuda_memcpy_h2d(uint64_t dst, const void* src, uint64_t bytes, uint64_t stream) {
+    cudaError_t err = check_host_copy_stream(stream);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
     return static_cast<int32_t>(cudaMemcpyAsync(
         ptr_from_u64<void>(dst), src, static_cast<size_t>(bytes), cudaMemcpyHostToDevice, st_from_u64(stream)
     ));
 }
 
 int32_t loopy_cuda_memcpy_d2h(void* dst, uint64_t src, uint64_t bytes, uint64_t stream) {
+    cudaError_t err = check_host_copy_stream(stream);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
     return static_cast<int32_t>(cudaMemcpyAsync(
         dst, ptr_from_u64<const void>(src), static_cast<size_t>(bytes), cudaMemcpyDeviceToHost, st_from_u64(stream)
     ));

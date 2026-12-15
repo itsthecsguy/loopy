@@ -893,8 +893,11 @@ static __device__ __forceinline__ void mega_attn_merge(MegaAttnState& lo, const 
     lo.m = m;
 }
 
-static __device__ __forceinline__ uint32_t mega_block_size(uint32_t n_keys, uint32_t n_splits) {
-    if (n_splits <= 1u || n_keys < 256u) return n_keys > INK2A_MIN_BLOCK ? n_keys : INK2A_MIN_BLOCK;
+static __device__ __forceinline__ uint32_t mega_block_size(uint32_t n_keys, uint32_t n_splits, uint32_t pos) {
+    // With just one CTA per KV head, both ends of a sliding window must
+    // fall in block zero. Absolute block boundaries can cut through it.
+    if (n_splits <= 1u) return pos + 1u;
+    if (n_keys < 256u) return n_keys > INK2A_MIN_BLOCK ? n_keys : INK2A_MIN_BLOCK;
     const uint32_t per = (n_keys + n_splits - 2u) / (n_splits - 1u);
     const uint32_t b = ((per + INK2A_MIN_BLOCK - 1u) / INK2A_MIN_BLOCK) * INK2A_MIN_BLOCK;
     return b > INK2A_MIN_BLOCK ? b : INK2A_MIN_BLOCK;
@@ -1456,7 +1459,7 @@ __global__ void __launch_bounds__(INK2M_THREADS, 2) ink2_mega_decode_kernel(cons
             const uint32_t n_keys = win_sz != 0u ? min(pos0 + 1u, win_sz) : (pos0 + 1u);
             const uint32_t lo = pos0 + 1u - n_keys;
             const uint32_t S_cap = min(INK2A_MAX_SPLITS, max(1u, n_cta / a.n_kv_heads));
-            const uint32_t B = mega_block_size(n_keys, S_cap);
+            const uint32_t B = mega_block_size(n_keys, S_cap, pos0);
             const uint32_t b_first = lo / B;
             const uint32_t b_last = pos0 / B;
             const uint32_t n_act = b_last - b_first + 1u;

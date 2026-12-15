@@ -4,6 +4,29 @@ All notable changes to loopy live in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Prevent out-of-bounds Inkling 2 expert routing at tile width 16 and stale logits after fused prefill. Count the bytes actually used by converted expert weights in bandwidth reports.
+- Keep all live keys in Inkling 2 CUDA batch and persistent decode when one attention block crosses a sliding window boundary.
+- Wait for Qwen4 expert tiles before reading them during long CUDA prefill. Handle invalid router scores, in-place grouped RMS normalization and interrupted cache growth.
+- Keep the full sliding attention window across chunked MLX prefill and rejected speculative drafts.
+- Apply the requested sampling seed and history penalties consistently in Gemma batches, speculative decoding and Metal generation. Stop generation when the client disconnects or a stop sequence matches.
+- Separate Inkling 2 reasoning from visible replies. Support raw completions for Base models without a chat template and reject unsupported tools and multi-prompt completion requests.
+- Return empty completions for zero token budgets, include input usage in Anthropic streams and report interrupted responses as errors. Keep the previous Web UI reply when a retry fails.
+- Verify cached downloads, prevent simultaneous writes to the same partial file and invalidate packed weights after any change to the source GGUF.
+- Keep pinned CUDA host memory alive through asynchronous transfers, enforce buffer bounds and reject stale CUDA builds.
+- Use model metadata for benchmark defaults and actual prompt lengths for batch storage. Compare input and output tokens across rounds and report missing references.
+
+### Changed
+
+- The first packed-weight lookup reads the full GGUF once per open model. Older packs are rebuilt on demand.
+- Typed CUDA and Metal transfers require byte-safe types. CUDA host transfers during graph capture return an error.
+- Integer Inkling 2 prefill uses split attention inputs by default. Set `LOOPY_INKLING2_PREFILL_FA_SPLIT=0` for the previous precision and latency tradeoff.
+
+### Added
+
+- Windows CUDA builds with MSVC, plus host, GPU, protocol, Web UI and benchmark regression tests.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

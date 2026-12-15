@@ -32,7 +32,7 @@ fn ctx() -> Ctx {
 }
 
 impl Ctx {
-    fn upload<T: Copy>(&self, data: &[T]) -> BufferView {
+    fn upload<T: zerocopy::IntoBytes + zerocopy::Immutable>(&self, data: &[T]) -> BufferView {
         if data.is_empty() {
             self.dev.alloc_shared_zeroed(16, None).unwrap().full_view()
         } else {
@@ -56,7 +56,7 @@ fn read<T: Copy>(v: &BufferView, n: usize) -> Vec<T> {
     unsafe { std::slice::from_raw_parts(v.buffer.contents_ptr().add(v.offset).cast::<T>(), n).to_vec() }
 }
 
-fn write<T: Copy>(v: &BufferView, data: &[T]) {
+fn write<T: zerocopy::IntoBytes + zerocopy::Immutable>(v: &BufferView, data: &[T]) {
     v.buffer.write_slice(v.offset, data);
 }
 

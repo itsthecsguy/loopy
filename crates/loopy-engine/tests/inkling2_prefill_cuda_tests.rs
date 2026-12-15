@@ -159,7 +159,7 @@ impl Gpu {
         p
     }
 
-    fn up<T: Copy>(&mut self, data: &[T]) -> u64 {
+    fn up<T: zerocopy::IntoBytes + zerocopy::Immutable>(&mut self, data: &[T]) -> u64 {
         let p = self.zeros(std::mem::size_of_val(data));
         let b = self.bufs.last().unwrap();
         b.upload_pod_async(&self.stream, data).expect("upload");
@@ -340,7 +340,7 @@ fn make_act(gpu: &mut Gpu, x: &[f32], n: usize, k: usize, kind: u32) -> HostAct 
                 .map(|&v| host::bf16_val(host::bf16_rn(v)) as f64)
                 .collect()
         }
-        INK2PF_ACT_BF16_SPLIT | _ => {
+        INK2PF_ACT_BF16_SPLIT => {
             // bf16 pair for the BF16 tensor-core GEMM.
             bf = (gpu.zeros(n * k * 2), gpu.zeros(n * k * 2));
             act.q = bf.0;
@@ -355,6 +355,7 @@ fn make_act(gpu: &mut Gpu, x: &[f32], n: usize, k: usize, kind: u32) -> HostAct 
                 })
                 .collect()
         }
+        _ => panic!("unsupported prefill activation kind {kind}"),
     };
     pf::prep(&gpu.stream, &prep).expect("prep");
     // The device encoding must equal the host mirror bit for bit.
@@ -642,7 +643,7 @@ fn test_kernel_bf16_gemms_against_host() {
         let router = make_mat(&mut gpu, &mut rng, fmt, 128, d, false);
         for &n in &[1usize, 40, 300] {
             let x = rand_x(&mut rng, n, d, 1.0);
-            let a = make_act(&mut gpu, &x, n, d, u32::MAX);
+            let a = make_act(&mut gpu, &x, n, d, INK2PF_ACT_BF16_SPLIT);
             let out = gpu.zeros(n * 128 * 4);
             let args = Ink2PfBgemmArgs {
                 w: router.mat,
@@ -774,7 +775,7 @@ fn route_counts_bn(gpu: &mut Gpu, counts: &[usize], bn_uniform: u32) -> Routed {
     let n_exp = counts.len();
     let topk = 2usize;
     let n_pairs: usize = counts.iter().sum();
-    assert!(n_pairs % 2 == 0);
+    assert!(n_pairs.is_multiple_of(2));
     let n_tok = n_pairs / 2;
     assert!(counts.iter().all(|&c| c <= n_tok), "an expert cannot take a token twice");
     // Expert list sorted by expert. Token t takes entries t and t + n_tok, which differ because
@@ -825,6 +826,79 @@ fn situ_f64(g: f64, u: f64, beta: f64, lb: f64) -> f64 {
     let a = (g / beta).tanh() * beta / (1.0 + (-g).exp());
     let u = if lb > 0.0 { (u / lb).tanh() * lb } else { u };
     a * u
+}
+
+#[test]
+fn plan_size_matches_native_layout() {
+    for tokens in 1..=8192 {
+        let pairs = tokens * 8;
+        let bytes = host::moe_plan_bytes(pairs, 128);
+        for bn in [0, 16, 32, 64, 128] {
+            let slots = pf::plan_slots_ex(pairs as u32, 128, bn).0 as usize;
+            assert!(size_of::<Ink2PfPlan>() + 12 * slots <= bytes, "tokens={tokens}, bn={bn}");
+        }
+    }
+}
+
+#[test]
+fn test_route_bn16_fills_the_last_slot_of_a_mini_prefill_plan() {
+    // Mini's 2048 tokens pick eight of 128 experts. Give every expert one
+    // partial tile to attain the capacity bound, including the final slot.
+    let mut gpu = Gpu::new();
+    let (tokens, experts, topk) = (2048usize, 128usize, 8usize);
+    let pairs = tokens * topk;
+    let counts: Vec<usize> = (0..experts)
+        .map(|e| if e < 120 { 129 } else { 113 })
+        .collect();
+    let mut logits = vec![0.0f32; tokens * experts];
+    let mut pair = 0;
+    for (expert, &count) in counts.iter().enumerate() {
+        for _ in 0..count {
+            logits[(pair % tokens) * experts + expert] = 4.0;
+            pair += 1;
+        }
+    }
+    assert_eq!(pair, pairs);
+    let slots = pf::plan_slots_ex(pairs as u32, experts as u32, 16).0 as usize;
+    let words = host::moe_plan_bytes(pairs, experts) / size_of::<u32>();
+    let header = size_of::<Ink2PfPlan>() / size_of::<u32>();
+    assert_eq!(slots, 1144);
+    assert_eq!(words, header + 3 * slots);
+    let guard = 0x5a5a_a5a5u32;
+    let args = Ink2PfRouteArgs {
+        logits: gpu.up(&logits),
+        sel: gpu.zeros(pairs * 4),
+        weight: gpu.zeros(pairs * 4),
+        plan: gpu.up(&vec![guard; words + 16]),
+        pair_tok: gpu.zeros(pairs * 4),
+        slot_pos: gpu.zeros(pairs * 4),
+        n_tok: tokens as u32,
+        n_exp: experts as u32,
+        topk: topk as u32,
+        max_tiles: slots as u32,
+        w_scale: 1.0,
+        bn_uniform: 16,
+        ..Default::default()
+    };
+    pf::route(&gpu.stream, &args).unwrap();
+    let plan = gpu.get_u32(args.plan, words + 16);
+    assert_eq!(plan[0] as usize, slots);
+    assert_eq!(&plan[words..], &[guard; 16]);
+    let mut tile = 0;
+    let mut start = 0;
+    for (expert, &count) in counts.iter().enumerate() {
+        for offset in (0..count).step_by(16) {
+            assert_eq!(plan[header + tile] as usize, expert);
+            assert_eq!(plan[header + slots + tile] as usize, start + offset);
+            assert_eq!(
+                plan[header + 2 * slots + tile] as usize,
+                (count - offset).min(16)
+            );
+            tile += 1;
+        }
+        start += count;
+    }
+    assert_eq!(tile, slots);
 }
 
 /// MoE GEMMs over every tile class: gate/up with the STORE epilogue, then gate/up with SiTU and
@@ -1652,14 +1726,19 @@ fn test_kernel_track1_persistent_ctrl_batch_combine_conv_and_fa_v2() {
         assert!(err < 1e-2, "ctrl_batch[{c}] rel err {err}");
     }
 
-    // 2. Persistent uniform-BN MoE (`bn_uniform = 32` and `64`) + fused combine_conv.
+    // 2. Every persistent uniform-BN MoE width + fused combine_conv.
     let n_exp = 8usize;
     let topk = 2usize;
     let ff = 128usize;
     let n_pairs = n * topk;
     let conv_k = 4usize;
     let hist_rows = 4usize;
-    for bn in [32u32, 64u32] {
+    for (bn, width_flag) in [
+        (16, pf::INK2PF_MM_BN16),
+        (32, 0),
+        (64, INK2PF_MM_BN64),
+        (128, INK2PF_MM_BN128),
+    ] {
         let logits = gpu.up(&rand_x(&mut rng, n, n_exp, 1.0));
         let sel = gpu.zeros(n_pairs * 4);
         let weight = gpu.zeros(n_pairs * 4);
@@ -1692,7 +1771,7 @@ fn test_kernel_track1_persistent_ctrl_batch_combine_conv_and_fa_v2() {
             kind: INK2PF_ACT_INT8,
             ..Ink2PfAct::default()
         };
-        let pflag = INK2PF_MM_PERSIST | if bn == 64 { INK2PF_MM_BN64 } else { 0 };
+        let pflag = INK2PF_MM_PERSIST | width_flag;
         let mut gu_args = Ink2PfMmArgs {
             act: ha.act,
             act_out: mid,

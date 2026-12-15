@@ -243,3 +243,52 @@ fn test_prefill_fa_matches_old_kernel() {
         }
     }
 }
+
+/// Compare the speed override to the default on identical synthetic weights.
+/// Run alone in release mode with --ignored --nocapture. Reading logits waits
+/// for the device, so these are complete prefill times including the transfer.
+#[test]
+#[ignore = "manual timing on CUDA, use --release"]
+fn bench_integer_prefill_attention_precision() {
+    use std::time::Instant;
+
+    let _g = lock();
+    let spec = wide_spec();
+    let split_key = "LOOPY_INKLING2_PREFILL_FA_SPLIT";
+    let original = std::env::var(split_key).ok();
+    let mut engines = [Some("0"), None].map(|split| {
+        set_env(split_key, split);
+        let mut e = engine(&spec, true, EngineConfig::default());
+        e.fast_prefill.set_enabled(true);
+        assert!(e.fast_prefill.set_tier(loopy_cuda::inkling2_prefill_host::Fp4Tier::Int));
+        e.fast_prefill.set_chunk(512);
+        e
+    });
+    set_env(split_key, original.as_deref());
+    let flash_key = "LOOPY_INKLING2_PREFILL_FA";
+    let original = std::env::var(flash_key).ok();
+    set_env(flash_key, Some("1"));
+    for len in [300, 1024, 2048] {
+        let prompt = test_tokens(len, 7 + len, spec.vocab_size_unpadded);
+        let mut times = [Vec::new(), Vec::new()];
+        // Alternate the order to balance clock changes after two warmup rounds.
+        for round in 0..17 {
+            for i in [round % 2, 1 - round % 2] {
+                let t = Instant::now();
+                let out = engines[i].prefill(&prompt, SamplingMode::Logits).unwrap();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(engines[i].fast_prefill.last_fast_tokens(), len);
+                assert!(out.logits.unwrap().iter().all(|v| v.is_finite()));
+                if round >= 2 {
+                    times[i].push(ms);
+                }
+            }
+        }
+        let [single, split] = times.map(|mut samples| {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        });
+        println!("tokens={len} median_ms single={single:.3} split={split:.3}");
+    }
+    set_env(flash_key, original.as_deref());
+}

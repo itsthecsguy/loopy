@@ -32,6 +32,7 @@ pub struct DsMat {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct DsStep {
     pub n_ctx: u32,
     pub anchor: u32,

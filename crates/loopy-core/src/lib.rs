@@ -9,6 +9,8 @@ pub mod kv_cache;
 pub mod ops;
 pub mod qwen4_config;
 pub mod qwen4_cpu_ref;
+#[doc(hidden)]
+pub mod qwen4_ref_math;
 pub mod sampling;
 pub mod shortlist;
 pub mod suffix;

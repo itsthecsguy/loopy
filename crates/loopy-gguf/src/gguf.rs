@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use memmap2::Mmap;
 
@@ -250,6 +251,7 @@ pub struct GgufFile {
     metadata: HashMap<String, GgufValue>,
     tensors: Vec<TensorInfo>,
     tensor_index: HashMap<String, usize>,
+    source_digest: OnceLock<[u8; 32]>,
 }
 
 impl GgufFile {
@@ -403,6 +405,7 @@ impl GgufFile {
             metadata,
             tensors,
             tensor_index,
+            source_digest: OnceLock::new(),
         })
     }
 
@@ -420,6 +423,13 @@ impl GgufFile {
 
     pub fn file_len(&self) -> usize {
         self.backing.as_slice().len()
+    }
+
+    /// The backing mapping is immutable. Cache one full read across path lookup,
+    /// validation and pack construction, without hashing during ordinary inspection.
+    pub(crate) fn source_digest(&self) -> &[u8; 32] {
+        use sha2::{Digest, Sha256};
+        self.source_digest.get_or_init(|| Sha256::digest(self.raw_bytes()).into())
     }
 
     pub fn raw_bytes(&self) -> &[u8] {
@@ -445,6 +455,11 @@ impl GgufFile {
 
     pub fn get_metadata(&self, key: &str) -> Option<&GgufValue> {
         self.metadata.get(key)
+    }
+
+    /// True if the GGUF declares a non-empty chat template.
+    pub fn has_chat_template(&self) -> bool {
+        self.get_str("tokenizer.chat_template").is_some_and(|s| !s.trim().is_empty())
     }
 
     pub fn get_str(&self, key: &str) -> Option<&str> {

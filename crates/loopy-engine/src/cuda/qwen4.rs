@@ -650,6 +650,18 @@ impl GdnDeviceState {
     }
 }
 
+pub(super) fn qsa_capacity(requested: usize, current: usize, ratio: usize) -> Result<usize> {
+    let aligned = current.checked_mul(2)
+        .and_then(|n| n.max(requested).max(64).checked_next_multiple_of(ratio.max(1)));
+    aligned.filter(|&n| u32::try_from(n).is_ok())
+        .ok_or_else(|| EngineError::InvalidArgument("QSA capacity exceeds the device index range".into()))
+}
+
+pub(super) fn cache_size(dims: &[usize]) -> Result<usize> {
+    dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| EngineError::InvalidArgument("Qwen4 cache size overflow".into()))
+}
+
 struct QsaDeviceCache {
     k_buf: Arc<CudaBuffer>,
     v_buf: Arc<CudaBuffer>,
@@ -665,16 +677,15 @@ struct QsaDeviceCache {
 
 impl QsaDeviceCache {
     fn alloc(device: &CudaDevice, cfg: &Qwen4Config, compress_ratio: usize, cap: usize) -> Result<Self> {
-        let align = compress_ratio.max(1);
-        let cap = cap.max(64).div_ceil(align) * align;
-        let k_bytes = cap * cfg.n_kv_heads * cfg.head_dim * 2;
-        let v_bytes = cap * cfg.n_kv_heads * cfg.value_dim * 2;
+        let cap = qsa_capacity(cap, 0, compress_ratio)?;
+        let k_bytes = cache_size(&[cap, cfg.n_kv_heads, cfg.head_dim, 2])?;
+        let v_bytes = cache_size(&[cap, cfg.n_kv_heads, cfg.value_dim, 2])?;
         let k_buf = device.alloc_zeroed(k_bytes.max(16), Some("qwen4_qsa_k"))?;
         let v_buf = device.alloc_zeroed(v_bytes.max(16), Some("qwen4_qsa_v"))?;
-        let (k_raw_buf, k_pool_buf) = if compress_ratio > 0 {
-            let max_blocks = (cap / compress_ratio).max(1);
-            let raw_bytes = cap * cfg.indexer_head_dim * 4;
-            let pool_bytes = max_blocks * cfg.indexer_head_dim * 4;
+        let (k_raw_buf, k_pool_buf) = if let Some(blocks) = cap.checked_div(compress_ratio) {
+            let max_blocks = blocks.max(1);
+            let raw_bytes = cache_size(&[cap, cfg.indexer_head_dim, 4])?;
+            let pool_bytes = cache_size(&[max_blocks, cfg.indexer_head_dim, 4])?;
             (
                 Some(device.alloc_zeroed(raw_bytes.max(16), Some("qwen4_idx_kraw"))?),
                 Some(device.alloc_zeroed(pool_bytes.max(16), Some("qwen4_idx_kpool"))?),
@@ -697,11 +708,7 @@ impl QsaDeviceCache {
     }
 
     fn max_blocks(&self) -> usize {
-        if self.compress_ratio > 0 {
-            (self.capacity / self.compress_ratio).max(1)
-        } else {
-            1
-        }
+        self.capacity.checked_div(self.compress_ratio).unwrap_or(1).max(1)
     }
 
     fn grow(
@@ -711,10 +718,9 @@ impl QsaDeviceCache {
         new_cap: usize,
         valid_len: usize,
     ) -> Result<()> {
-        let align = self.compress_ratio.max(1);
-        let next_cap = new_cap.max(self.capacity * 2).div_ceil(align) * align;
-        let k_bytes = next_cap * self.n_kv_heads * self.head_dim * 2;
-        let v_bytes = next_cap * self.n_kv_heads * self.value_dim * 2;
+        let next_cap = qsa_capacity(new_cap, self.capacity, self.compress_ratio)?;
+        let k_bytes = cache_size(&[next_cap, self.n_kv_heads, self.head_dim, 2])?;
+        let v_bytes = cache_size(&[next_cap, self.n_kv_heads, self.value_dim, 2])?;
         let next_k = device.alloc_zeroed(k_bytes.max(16), Some("qwen4_qsa_k"))?;
         let next_v = device.alloc_zeroed(v_bytes.max(16), Some("qwen4_qsa_v"))?;
         let copy_len = valid_len.min(self.capacity);
@@ -732,17 +738,15 @@ impl QsaDeviceCache {
                 stream,
             )?;
         }
-        self.k_buf = next_k;
-        self.v_buf = next_v;
 
-        if self.compress_ratio > 0 {
-            let max_blocks = (next_cap / self.compress_ratio).max(1);
+        if let Some(blocks) = next_cap.checked_div(self.compress_ratio) {
+            let max_blocks = blocks.max(1);
             let next_raw = device.alloc_zeroed(
-                (next_cap * self.indexer_head_dim * 4).max(16),
+                cache_size(&[next_cap, self.indexer_head_dim, 4])?.max(16),
                 Some("qwen4_idx_kraw"),
             )?;
             let next_pool = device.alloc_zeroed(
-                (max_blocks * self.indexer_head_dim * 4).max(16),
+                cache_size(&[max_blocks, self.indexer_head_dim, 4])?.max(16),
                 Some("qwen4_idx_kpool"),
             )?;
             if copy_len > 0 {
@@ -770,6 +774,10 @@ impl QsaDeviceCache {
             self.k_pool_buf = Some(next_pool);
         }
 
+        // Publish the buffers and their stride together, after every fallible
+        // allocation and enqueue. A failed resize leaves the old layout usable.
+        self.k_buf = next_k;
+        self.v_buf = next_v;
         self.capacity = next_cap;
         Ok(())
     }
@@ -1918,7 +1926,7 @@ impl CudaQwen4Engine {
             || cfg.n_heads > 16
             || cfg.ssm_state_size != 128
             || cfg.hidden_size < 512
-            || cfg.hidden_size % 32 != 0
+            || !cfg.hidden_size.is_multiple_of(32)
         {
             return false;
         }
@@ -2164,35 +2172,39 @@ impl CudaQwen4Engine {
     }
 
     fn ensure_kv_capacity(&mut self, needed: usize) -> Result<()> {
-        let mut grew = false;
+        let growing = self.qsa_caches.iter().flatten().any(|c| c.capacity < needed)
+            || self.mtp_qsa_cache.as_ref().is_some_and(|c| c.capacity < needed)
+            || self.ple_hist.as_ref().is_some_and(|h| h.len() / 4 < needed);
+        if !growing {
+            return Ok(());
+        }
+        // A later layer can run out of memory after a previous layer was
+        // replaced. Retire graphs before replacing their first address.
+        self.stream.synchronize()?;
+        self.invalidate_graphs();
         let cur_len = self.seq_len;
         for cache in self.qsa_caches.iter_mut().flatten() {
             if cache.capacity < needed {
                 cache.grow(&self.device, &self.stream, needed, cur_len)?;
-                grew = true;
             }
         }
         if let Some(mtp_cache) = self.mtp_qsa_cache.as_mut() {
             if mtp_cache.capacity < needed {
                 mtp_cache.grow(&self.device, &self.stream, needed, self.mtp_kv_len)?;
-                grew = true;
             }
         }
         if let Some(hist) = self.ple_hist.as_ref() {
-            if hist.len() < needed * 4 {
-                self.stream.synchronize()?;
-                let cap = needed.next_power_of_two().max(4096);
-                let new_hist = self.device.alloc_zeroed(cap * 4, Some("qwen4_ple_hist"))?;
+            if hist.len() / 4 < needed {
+                let cap = needed.checked_next_power_of_two().ok_or_else(|| {
+                    EngineError::InvalidArgument("Qwen4 history capacity overflow".into())
+                })?.max(4096);
+                let new_hist = self.device.alloc_zeroed(cache_size(&[cap, 4])?, Some("qwen4_ple_hist"))?;
                 new_hist.copy_d2d_async(0, hist.dev_ptr(), hist.len(), &self.stream)?;
                 self.stream.synchronize()?;
                 self.ple_hist = Some(new_hist);
-                grew = true;
             }
         }
-        if grew {
-            self.stream.synchronize()?;
-            self.invalidate_graphs();
-        }
+        self.stream.synchronize()?;
         Ok(())
     }
 
@@ -8786,7 +8798,7 @@ impl CudaQwen4Engine {
         } else if was_k1_pp {
             debug_assert_eq!(n_verify, 2);
             if n_keep < n_verify {
-                let new_bank = if self.k1_state_parity % 3 == 0 { 1 } else { 0 };
+                let new_bank = if self.k1_state_parity.is_multiple_of(3) { 1 } else { 0 };
                 self.k1_state_parity = new_bank;
                 self.bank_triplet = if new_bank == 0 {
                     BankTriplet { active: 0, mid: 1, alt: 2 }
@@ -10634,8 +10646,8 @@ impl CudaQwen4Engine {
                 next_change = next_change.min(cutoff);
             }
         }
-        if kpool > 0 {
-            let sparse_start = (indexer_top_k / kpool + 1) * kpool - 1;
+        if let Some(blocks) = indexer_top_k.checked_div(kpool) {
+            let sparse_start = (blocks + 1) * kpool - 1;
             if sparse_start > start_pos {
                 next_change = next_change.min(sparse_start);
             }

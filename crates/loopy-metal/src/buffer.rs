@@ -1,6 +1,8 @@
 use std::any::Any;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -13,7 +15,7 @@ use crate::error::MetalError;
 #[inline]
 pub fn align_up(val: usize, align: usize) -> usize {
     debug_assert!(align.is_power_of_two());
-    (val + align - 1) & !(align - 1)
+    val.checked_next_multiple_of(align).expect("alignment overflow")
 }
 
 #[inline]
@@ -28,6 +30,8 @@ pub struct MetalBuffer {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     len: usize,
     is_shared: bool,
+    read_only: bool,
+    cpu_access: Mutex<()>,
     _owner: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -48,12 +52,15 @@ impl MetalBuffer {
         raw: Retained<ProtocolObject<dyn MTLBuffer>>,
         len: usize,
         is_shared: bool,
+        read_only: bool,
         owner: Option<Arc<dyn Any + Send + Sync>>,
     ) -> Self {
         Self {
             raw,
             len,
             is_shared,
+            read_only,
+            cpu_access: Mutex::new(()),
             _owner: owner,
         }
     }
@@ -98,53 +105,61 @@ impl MetalBuffer {
         self.raw.contents().as_ptr().cast::<u8>()
     }
 
-    /// View contents as `&[T]`.
+    /// View contents as a typed slice.
     ///
     /// # Safety
-    /// Caller must ensure no GPU work is concurrently writing this buffer and `T` is valid for all bit patterns.
-    pub unsafe fn as_slice<T: Copy>(&self) -> &[T] {
-        assert!(self.is_shared, "cannot read CPU slice from private MTLBuffer");
-        let count = self.len / std::mem::size_of::<T>();
-        std::slice::from_raw_parts(self.raw.contents().as_ptr().cast::<T>(), count)
+    /// The caller must prevent all CPU and GPU writes for the lifetime of the slice.
+    pub unsafe fn as_slice<T: Copy + FromBytes>(&self) -> &[T] {
+        let ptr = self.contents_ptr().cast::<T>();
+        assert!(ptr.is_aligned());
+        std::slice::from_raw_parts(ptr, self.len / std::mem::size_of::<T>())
     }
 
-    /// View contents as `&mut [T]`.
+    /// View contents as a mutable typed slice.
     ///
     /// # Safety
-    /// Caller must ensure no GPU work is concurrently reading/writing this buffer.
-    pub unsafe fn as_mut_slice<T: Copy>(&mut self) -> &mut [T] {
-        assert!(self.is_shared, "cannot write CPU slice on private MTLBuffer");
-        let count = self.len / std::mem::size_of::<T>();
-        std::slice::from_raw_parts_mut(self.raw.contents().as_ptr().cast::<T>(), count)
+    /// The caller must ensure exclusive CPU and GPU access for the lifetime of the slice.
+    pub unsafe fn as_mut_slice<T: Copy + FromBytes + IntoBytes>(&mut self) -> &mut [T] {
+        assert!(!self.read_only, "cannot modify a read-only mapping");
+        let ptr = self.contents_ptr().cast::<T>();
+        assert!(ptr.is_aligned());
+        std::slice::from_raw_parts_mut(ptr, self.len / std::mem::size_of::<T>())
     }
 
-    pub fn read_vec<T: Copy>(&self, count: usize) -> Vec<T> {
-        assert!(self.is_shared, "cannot read_vec from private MTLBuffer");
-        assert!(count * std::mem::size_of::<T>() <= self.len);
-        let ptr = self.raw.contents().as_ptr().cast::<T>();
-        unsafe { std::slice::from_raw_parts(ptr, count) }.to_vec()
+    /// Finish GPU writes before reading shared storage.
+    pub fn read_vec<T: Copy + FromBytes + IntoBytes>(&self, count: usize) -> Vec<T> {
+        let bytes = count.checked_mul(std::mem::size_of::<T>()).expect("read size overflow");
+        assert!(bytes <= self.len);
+        let mut out = T::new_vec_zeroed(count).expect("checked POD allocation");
+        let _access = self.cpu_access.lock().unwrap();
+        // Copy bytes into aligned storage even when the source has lesser alignment.
+        let src = unsafe { std::slice::from_raw_parts(self.contents_ptr(), bytes) };
+        out.as_mut_bytes().copy_from_slice(src);
+        out
     }
 
-    pub fn write_slice<T: Copy>(&self, offset_bytes: usize, data: &[T]) {
-        assert!(self.is_shared, "cannot write_slice to private MTLBuffer");
-        let byte_len = std::mem::size_of_val(data);
-        assert!(offset_bytes + byte_len <= self.len);
+    /// Finish GPU accesses before writing shared storage.
+    pub fn write_slice<T: IntoBytes + Immutable>(&self, offset_bytes: usize, data: &[T]) {
+        assert!(!self.read_only, "cannot modify a read-only mapping");
+        let bytes = data.as_bytes();
+        assert!(offset_bytes.checked_add(bytes.len()).is_some_and(|end| end <= self.len));
+        let _access = self.cpu_access.lock().unwrap();
         unsafe {
             let dst = self.contents_ptr().add(offset_bytes);
-            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dst, byte_len);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
         }
     }
 
     pub fn zero(&self) {
         if self.is_shared && self.len > 0 {
-            unsafe {
-                std::ptr::write_bytes(self.contents_ptr(), 0, self.len);
-            }
+            assert!(!self.read_only, "cannot modify a read-only mapping");
+            let _access = self.cpu_access.lock().unwrap();
+            unsafe { std::ptr::write_bytes(self.contents_ptr(), 0, self.len) };
         }
     }
 
     pub fn view(self: &Arc<Self>, offset: usize, len: usize) -> BufferView {
-        assert!(offset + len <= self.len);
+        assert!(offset.checked_add(len).is_some_and(|end| end <= self.len));
         BufferView {
             buffer: Arc::clone(self),
             offset,
@@ -171,12 +186,9 @@ pub struct BufferView {
 
 impl BufferView {
     pub fn slice(&self, rel_offset: usize, len: usize) -> Self {
-        assert!(rel_offset + len <= self.len);
-        Self {
-            buffer: Arc::clone(&self.buffer),
-            offset: self.offset + rel_offset,
-            len,
-        }
+        assert!(rel_offset.checked_add(len).is_some_and(|end| end <= self.len));
+        let start = self.offset.checked_add(rel_offset).expect("view offset overflow");
+        self.buffer.view(start, len)
     }
 }
 
@@ -235,8 +247,11 @@ const MAX_NOCOPY_CHUNK: usize = 8 << 30;
 impl MmapWeightBacking {
     /// Wrap a page-aligned `mmap` region starting at `base_ptr` (`total_len` bytes).
     /// If `total_len` fits `max_buffer_length` and `MAX_NOCOPY_CHUNK`, maps the entire region as one `MetalBuffer`.
-    /// Otherwise, maps page-aligned windows on demand via `view_range`.
-    pub fn new(
+    /// Otherwise, maps page-aligned windows on demand via view_range.
+    ///
+    /// # Safety
+    /// The owner must keep this immutable, page-backed range mapped for its entire lifetime.
+    pub unsafe fn new(
         device: MetalDevice,
         base_ptr: *const u8,
         total_len: usize,
@@ -249,7 +264,9 @@ impl MmapWeightBacking {
     }
 
     #[doc(hidden)]
-    pub fn new_with_max_buf(
+    /// # Safety
+    /// The same mapping and ownership requirements as in Self::new apply.
+    pub unsafe fn new_with_max_buf(
         device: MetalDevice,
         base_ptr: *const u8,
         total_len: usize,
@@ -275,18 +292,17 @@ impl MmapWeightBacking {
         };
 
         if total_len > 0 && total_len <= max_buf_len {
-            let aligned_len = align_up(total_len, page_size);
             let buf = unsafe {
                 backing.device.wrap_bytes_nocopy_raw(
                     non_null.as_ptr(),
-                    aligned_len,
+                    total_len,
                     Some(Arc::clone(&backing.owner)),
                     label,
                 )?
             };
             backing.chunks.push(MappedChunk {
                 start_offset: 0,
-                byte_len: aligned_len,
+                byte_len: total_len,
                 buffer: buf,
             });
         }
@@ -322,7 +338,7 @@ impl MmapWeightBacking {
         }
         for (i, (s, e)) in ranges.into_iter().enumerate() {
             let start = align_down(s, page);
-            let len = align_up(e, page).min(align_up(self.total_len, page)) - start;
+            let len = align_up(e, page).min(self.total_len) - start;
             let label = format!("loopy_mmap_span_{i}");
             // Safety: the mapping is read-only and lives as long as `owner`.
             let buffer = unsafe {
@@ -377,8 +393,7 @@ impl MmapWeightBacking {
             });
         }
 
-        let remaining_aligned = align_up(self.total_len - start_page, self.page_size);
-        let chunk_len = remaining_aligned.min(self.max_buf_len);
+        let chunk_len = (self.total_len - start_page).min(self.max_buf_len);
         let ptr = unsafe { self.base_ptr.as_ptr().add(start_page) };
         let label = format!("loopy_mmap_chunk_{start_page}");
         let buf = unsafe {

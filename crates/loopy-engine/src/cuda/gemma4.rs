@@ -1732,8 +1732,7 @@ pub(crate) fn encode_embed_and_layers(
                     n_tok as u32,
                     scratch.mlp_inter.dev_ptr(),
                 )?;
-            } else if n_tok > 16 && lw.shared_gate_up_packed.is_some() {
-                let sgu = lw.shared_gate_up_packed.as_ref().unwrap();
+            } else if let Some(sgu) = lw.shared_gate_up_packed.as_ref().filter(|_| n_tok > 16) {
                 kernels.gemm_q4(
                     stream,
                     sgu.as_view(),

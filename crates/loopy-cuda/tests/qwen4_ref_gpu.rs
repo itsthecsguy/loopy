@@ -7,7 +7,8 @@
 //!   mini Qwen4 (dense and Lightning Indexer QSA, GDN, PLE, MoE), plus snapshot and restore.
 //! - `gpu_ref_dequant_matches_cpu_real_model` (ignored, needs `LOOPY_QWEN4_MODEL`): dequant and
 //!   matvec on real tensors of every type in the GGUF.
-//! - `gpu_ref_math_matches_libm_exhaustive` (ignored): expf and log1pf on every relevant f32.
+//! - The ignored exhaustive math tests check every relevant f32 against the CPU reference
+//!   and, on Linux with glibc, against the original system math implementation.
 //!
 //! Run the ignored ones with
 //! `cargo test --release -p loopy-cuda --features cuda --test qwen4_ref_gpu -- --ignored --nocapture`.
@@ -15,7 +16,7 @@
 
 use std::sync::Arc;
 
-use loopy_core::{matvec_quant, set_ref_compute, CpuQwen4Model, CpuQwen4State};
+use loopy_core::{matvec_quant, qwen4_ref_math, set_ref_compute, CpuQwen4Model, CpuQwen4State};
 use loopy_cuda::{gpu_ref_dequant, gpu_ref_math, gpu_ref_matvec, GpuQwen4Ref};
 use loopy_gguf::{
     build_mini_qwen4_gguf, dequantize_row, quantize_row, GgmlType, GgufFile, MiniQwen4Spec,
@@ -250,11 +251,37 @@ fn gpu_ref_dequant_matches_cpu_real_model() {
 }
 
 #[test]
-#[ignore = "exhaustive over 2^32 inputs; needs a CUDA GPU (about a minute in release)"]
+fn gpu_ref_math_matches_cpu_sampled() {
+    for base in [0x3d80_0000, 0x3efd_8000, 0x4107_8000, 0xbe00_0000] {
+        let exp = gpu_ref_math(0, base, 65536).expect("gpu expf");
+        let log = gpu_ref_math(1, base, 65536).expect("gpu log1pf");
+        for (i, (e, l)) in exp.into_iter().zip(log).enumerate() {
+            let x = f32::from_bits(base + i as u32);
+            assert_eq!(e.to_bits(), qwen4_ref_math::exp(x).to_bits(), "exp({x})");
+            assert_eq!(l.to_bits(), qwen4_ref_math::ln_1p(x).to_bits(), "ln_1p({x})");
+        }
+    }
+}
+
+#[test]
+#[ignore = "exhaustive over 2^32 inputs, needs a CUDA GPU"]
+fn gpu_ref_math_matches_cpu_exhaustive() {
+    check_math(qwen4_ref_math::exp, qwen4_ref_math::ln_1p);
+}
+
+// The GPU polynomial targets the glibc FMA implementation specifically. Keep
+// this independent comparison where glibc is the native C library.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+#[ignore = "exhaustive over 2^32 inputs, needs a CUDA GPU and glibc with FMA"]
 fn gpu_ref_math_matches_libm_exhaustive() {
+    check_math(f32::exp, f32::ln_1p);
+}
+
+fn check_math(exp: impl Fn(f32) -> f32, ln_1p: impl Fn(f32) -> f32) {
     let chunk = 1usize << 24;
-    let mut exp_bad = Vec::new();
-    let mut log_bad = Vec::new();
+    let mut exp_bad = 0u64;
+    let mut log_bad = 0u64;
     let mut start: u64 = 0;
     while start < 1u64 << 32 {
         let s = start as u32;
@@ -264,9 +291,12 @@ fn gpu_ref_math_matches_libm_exhaustive() {
             if x.is_nan() {
                 continue;
             }
-            let c = x.exp();
+            let c = exp(x);
             if gv.to_bits() != c.to_bits() {
-                exp_bad.push((x, *gv, c));
+                if exp_bad < 10 {
+                    println!("expf mismatch x={x:e} ({:#010x}) gpu={gv:e} cpu={c:e}", x.to_bits());
+                }
+                exp_bad += 1;
             }
         }
         // log1pf is only used on exp() outputs (softplus with x <= 20): check (-1, 5e8].
@@ -280,21 +310,18 @@ fn gpu_ref_math_matches_libm_exhaustive() {
                 if !relevant(x) {
                     continue;
                 }
-                let c = x.ln_1p();
+                let c = ln_1p(x);
                 if gv.to_bits() != c.to_bits() {
-                    log_bad.push((x, *gv, c));
+                    if log_bad < 50 {
+                        println!("log1pf mismatch x={x:e} ({:#010x}) gpu={gv:e} cpu={c:e}", x.to_bits());
+                    }
+                    log_bad += 1;
                 }
             }
         }
         start += chunk as u64;
     }
-    for (x, g, c) in exp_bad.iter().take(10) {
-        println!("expf mismatch x={x:e} ({:#010x}) gpu={g:e} cpu={c:e}", x.to_bits());
-    }
-    for (x, g, c) in log_bad.iter().take(50) {
-        println!("log1pf mismatch x={x:e} ({:#010x}) gpu={g:e} cpu={c:e}", x.to_bits());
-    }
-    println!("expf mismatches: {}, log1pf mismatches: {}", exp_bad.len(), log_bad.len());
-    assert!(exp_bad.is_empty(), "expf differs from the CPU's f32::exp");
-    assert!(log_bad.is_empty(), "log1pf differs from the CPU's f32::ln_1p");
+    println!("expf mismatches: {exp_bad}, log1pf mismatches: {log_bad}");
+    assert_eq!(exp_bad, 0, "expf differs from the CPU reference");
+    assert_eq!(log_bad, 0, "log1pf differs from the CPU reference");
 }

@@ -27,6 +27,8 @@ from mlx_lm.layers.moe import _gather_sort, _scatter_unsort
 from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
 from mlx_lm.models.inkling2.layers import unweighted_rms_norm
 
+from sliding_cache import MAX_BLOCK, prefill_keys, ring_capacity
+
 from fast_kernels import (
     dyn_short_conv_step,
     fused_attn_prep,
@@ -221,7 +223,7 @@ class FastInkling2Cache:
         self.v_conv: list[mx.array] = []
         self.pa_conv: list[mx.array] = []
         self.pm_conv: list[mx.array] = []
-        self.swa_cap = min(swa_window, max_ctx)
+        self.swa_cap = ring_capacity(swa_window, max_ctx)
         for is_swa in visits_is_swa:
             cap = self.swa_cap if is_swa else max_ctx
             self.k_caches.append(mx.zeros((batch_size, 8, cap, 128), dtype=mx.bfloat16))
@@ -240,6 +242,12 @@ class FastInkling2Cache:
             self.v_conv[i] = mx.zeros((B, 3, 1024), dtype=mx.bfloat16)
             self.pa_conv[i] = mx.zeros((B, 3, 2304), dtype=mx.bfloat16)
             self.pm_conv[i] = mx.zeros((B, 3, 2304), dtype=mx.bfloat16)
+
+    def check_append(self, batch_size: int, length: int) -> None:
+        if batch_size != self.batch_size or length <= 0:
+            raise ValueError("expected a non-empty sequence for each cache slot")
+        if self.offset + length > self.max_ctx:
+            raise ValueError("input would exceed max_ctx")
 
     def snapshot_conv(self) -> tuple[int, list[mx.array], list[mx.array], list[mx.array], list[mx.array]]:
         return (
@@ -379,6 +387,7 @@ class FastInkling2Model:
         pos0: mx.array,
         is_prefill: bool,
         kv_write_indices: mx.array | None,
+        prefill_indices: slice | mx.array | None,
         record_conv_hist: bool = False,
     ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, tuple | None]:
         B, L, D = h.shape
@@ -468,20 +477,11 @@ class FastInkling2Model:
             v_cache[:, :, kv_write_indices, :] = vt
 
         if is_prefill:
-            # Prefill uses mlx-lm's tiled simdgroup MMA relative_attention kernel!
-            # Note: for SWA prefill, if pos0 + L <= window (first chunk), slice [:end];
-            # otherwise gather ring in chronological order.
-            end = int(pos0.item()) + L
-            if l.is_swa and end > l.window:
-                start = end - l.window
-                idx_r = mx.array([p % l.window for p in range(start, end)], dtype=mx.int32)
-                k_view = k_cache[:, :, idx_r, :]
-                v_view = v_cache[:, :, idx_r, :]
-                key_start = mx.broadcast_to(mx.array(0, dtype=mx.int32), (B,))
-            else:
-                k_view = k_cache[:, :, :end, :]
-                v_view = v_cache[:, :, :end, :]
-                key_start = mx.broadcast_to(mx.array(0, dtype=mx.int32), (B,))
+            # The tiled kernel applies the causal/window mask to this ordered
+            # union of the keys needed by every query, including the first.
+            k_view = k_cache[:, :, prefill_indices, :]
+            v_view = v_cache[:, :, prefill_indices, :]
+            key_start = mx.broadcast_to(mx.array(0, dtype=mx.int32), (B,))
             attn_out = relative_attention(
                 qt, k_view, v_view, pos_bias, sinks,
                 scale=l.scaling, window=l.window, key_start=key_start,
@@ -586,9 +586,19 @@ class FastInkling2Model:
 
         # Only materialize index array when SWA ring wraps across a multi-token write.
         pos_swa = None
+        swa_read = full_read = None
+        if swa_wraps or is_prefill:
+            # Full-attention caches are always at least as large as the ring.
+            cap = min(c.shape[2] for c in k_caches)
         if swa_wraps:
             pos_lin = pos0 + mx.arange(L, dtype=mx.int32)
-            pos_swa = pos_lin % k_caches[0].shape[2]
+            pos_swa = pos_lin % cap
+        if is_prefill:
+            offset = int(pos0.item())
+            full_read = slice(0, offset + L)
+            swa_read = prefill_keys(offset, L, self.tc.sliding_window_size, cap)
+            if isinstance(swa_read, range):
+                swa_read = mx.arange(swa_read.start, swa_read.stop, dtype=mx.int32) % cap
 
         new_kc = list(k_caches)
         new_vc = list(v_caches)
@@ -615,7 +625,8 @@ class FastInkling2Model:
                 cur_h, cur_bs, kc, vc, kcs, vcs, pacs, pmcs, chist = self._run_layer(
                     layer, vi, cur_h, cur_bs, msgs,
                     new_kc[vi], new_vc[vi], new_kcv[vi], new_vcv[vi], new_pac[vi], new_pmc[vi],
-                    pos0, is_prefill, kv_idx, record_conv_hist=record_conv_hist,
+                    pos0, is_prefill, kv_idx, swa_read if layer.is_swa else full_read,
+                    record_conv_hist=record_conv_hist,
                 )
                 new_kc[vi] = kc
                 new_vc[vi] = vc
@@ -671,6 +682,11 @@ class FastInkling2Model:
         if toks.ndim == 1:
             toks = toks[None, :]
         B, P = toks.shape
+        cache.check_append(B, P)
+        if step_size <= 0:
+            raise ValueError("step_size must be positive")
+        if cache.max_ctx > cache.swa_cap:
+            step_size = min(step_size, MAX_BLOCK)
         taps_parts = [] if return_taps else None
         h_parts = [] if return_all_hidden else None
         last_logits = None
@@ -773,6 +789,9 @@ class FastInkling2Model:
         if tok_ids.ndim == 1:
             tok_ids = tok_ids[:, None]
         B, L = tok_ids.shape
+        cache.check_append(B, L)
+        if L > MAX_BLOCK and cache.max_ctx > cache.swa_cap:
+            raise ValueError("verify block exceeds the sliding cache capacity")
         pos0 = mx.array([cache.offset], dtype=mx.int32)
         swa_wraps = (L > 1) and ((cache.offset % cache.swa_cap) + L > cache.swa_cap)
 

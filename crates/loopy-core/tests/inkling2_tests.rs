@@ -702,6 +702,36 @@ fn config_rejects_bad_loop_and_pattern() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn active_bytes_use_runtime_storage_per_visit_and_selected_expert() {
+    let g = open(&MiniInkling2Spec::default());
+    let cfg = Inkling2Config::from_gguf(&g).unwrap();
+    let source = cfg.estimate_params(&g);
+    let measure = |tensor: &str, bytes: usize| {
+        let stats = cfg.estimate_params_with_storage(&g, |name| {
+            Some(if name == tensor { bytes } else { 0 })
+        });
+        assert_eq!(stats.total_tensor_bytes, source.total_tensor_bytes);
+        assert_eq!(stats.active_params, source.active_params);
+        stats.active_bytes_per_token
+    };
+    let expert = "blk.2.ffn_gate_up_exps.weight";
+    let visits = cfg.visit_schedule().iter().filter(|v| v.phys == 2).count();
+    assert_eq!(visits, 3);
+    let active = cfg.n_experts_used * visits;
+    // 256 weights per expert: Q4_K and NVFP4 occupy the same space. Q8_0
+    // expands either one, and converting Q8_0 back saves the same difference.
+    let q4k = measure(expert, 144 * cfg.n_experts);
+    let nvfp4 = measure(expert, 4 * 36 * cfg.n_experts);
+    let q8 = measure(expert, 8 * 34 * cfg.n_experts);
+    assert_eq!(q4k, 144 * active);
+    assert_eq!(nvfp4, q4k);
+    assert_eq!(q8 - nvfp4, 128 * active);
+    assert_eq!(measure("blk.2.ffn_gate_up_exps.scale", 4 * cfg.n_experts), 4 * active);
+    assert_eq!(measure("token_embd.weight", cfg.vocab_size * 64), 64);
+    assert_eq!(measure("output.weight", 4096), 4096);
+}
+
+#[test]
 fn mini_gguf_has_expected_layout() {
     let spec = MiniInkling2Spec::default();
     let g = open(&spec);

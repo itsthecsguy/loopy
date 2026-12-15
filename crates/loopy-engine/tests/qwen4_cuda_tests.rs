@@ -199,6 +199,57 @@ fn test_cuda_synthetic_qwen4_cpu_ref_parity_and_spec_modes() {
 }
 
 #[test]
+fn test_cuda_synthetic_qwen4_long_prefill_and_drafting() {
+    // At 512 tokens, the default chunk reaches the prefetching MMQ expert kernels.
+    // Small chunks use the independent decode path and catch stale shared tiles.
+    let spec = MiniQwen4Spec::default();
+    let gguf = Arc::new(GgufFile::from_bytes(build_mini_qwen4_gguf(&spec)).unwrap());
+    let device = Device::system_default().unwrap();
+    let weights = Arc::new(Qwen4Weights::load_from_gguf_file(device, gguf).unwrap());
+    let prompt: Vec<u32> = (0..512)
+        .map(|i| ((i * 7 + 3) % (spec.vocab_size - 8)) as u32)
+        .collect();
+    let reference = {
+        let config = EngineConfig {
+            default_chunk_size: 16,
+            ..Default::default()
+        };
+        let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), config).unwrap();
+        engine
+            .prefill_with_mtp(&prompt, SamplingMode::Logits, true)
+            .unwrap()
+    };
+    let mut engine = CudaQwen4Engine::new(weights, EngineConfig::default()).unwrap();
+    let fast = engine
+        .prefill_with_mtp(&prompt, SamplingMode::Logits, true)
+        .unwrap();
+    let expected = reference.logits.unwrap();
+    let actual = fast.logits.unwrap();
+    assert_eq!(actual.len(), spec.vocab_size);
+    assert!(expected.iter().chain(&actual).all(|v| v.is_finite()));
+    assert_eq!(fast.next_token_id, reference.next_token_id);
+    let diff = max_abs_diff(&expected, &actual);
+    assert!(diff < 0.01, "long prefill max logit error={diff}");
+
+    let mut generate = |spec_mode| {
+        let config = GenerateConfig {
+            max_tokens: 16,
+            spec_mode,
+            auto_mtp_draft_len: 3,
+            ..Default::default()
+        };
+        engine
+            .generate_with_callback(&prompt, &config, |_| true)
+            .unwrap()
+    };
+    let greedy = generate(SpecMode::Off);
+    let drafted = generate(SpecMode::Mtp { draft_len: 3 });
+    assert!(drafted.spec_stats.drafted > 0);
+    assert_eq!(greedy.token_ids.len(), 16);
+    assert_eq!(drafted.token_ids, greedy.token_ids);
+}
+
+#[test]
 fn test_cuda_synthetic_qwen4_wide_verify_ntok_and_rollback() {
     // Wide synthetic model with `hc_dim = 4096` (`4 * 4096 = 16384 > QWEN4_SMEM_MAX_FLOATS`)
     // and `ssm_state_size = 128` (`qwen4_gdn_recurrence_k128_kernel`) to catch tail-tile SMEM
@@ -763,6 +814,107 @@ fn test_cuda_gdn_prefill_recurrence_matches_1tok() {
         let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
         assert_eq!(diff(&got_out, &ref_out), 0, "n_tok={n_tok}: GDN outputs differ from the 1-token kernel");
         assert_eq!(diff(&got_state, &ref_state), 0, "n_tok={n_tok}: GDN state differs from the 1-token kernel");
+    }
+}
+
+#[test]
+fn test_cuda_router_handles_nonfinite_scores_and_rejects_bad_shapes() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+
+    let device = CudaDevice::new(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = CudaKernels::new();
+    let neg = f32::NEG_INFINITY;
+    let rows = [
+        [f32::NAN; 4],
+        [neg; 4],
+        [0., f32::INFINITY, 2., 1.],
+        [0., 1., f32::NAN, 1.],
+        [neg, 2., neg, 2.],
+    ];
+    let logits = device.alloc_f32_init(&rows.concat(), None).unwrap();
+    let count = rows.len() * 2;
+    let ids = device.alloc_uninit(count * 4, None).unwrap();
+    let weights = device.alloc_uninit(count * 4, None).unwrap();
+    let run = |n_tok, n_experts, top_k| {
+        kernels.qwen4_router_softmax_topk(
+            &stream,
+            logits.dev_ptr(),
+            n_tok,
+            n_experts,
+            top_k,
+            ids.dev_ptr(),
+            weights.dev_ptr(),
+        )
+    };
+    for (n_experts, top_k) in [(0, 1), (1025, 1), (4, 0), (4, 5), (64, 33)] {
+        assert!(run(0, n_experts, top_k).is_err());
+    }
+    run(rows.len() as u32, 4, 2).unwrap();
+    let selected = ids.read_u32(&stream, count).unwrap();
+    assert_eq!(selected, [0, 1, 0, 1, 0, 1, 0, 1, 1, 3]);
+    assert_eq!(
+        weights.read_f32(&stream, count).unwrap(),
+        [0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5]
+    );
+}
+
+#[test]
+fn test_cuda_fused_router_never_indexes_with_an_invalid_expert() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+
+    let device = CudaDevice::new(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = CudaKernels::new();
+    let done = device.alloc_zeroed(16, None).unwrap();
+    let d = 512;
+    let k = 3;
+    // Cover both sides of the one-entry-per-thread cutoff and the two-row specialization.
+    for n in [128, 257] {
+        let w = device.alloc_f32_init(&vec![1.; n * d], None).unwrap();
+        for t in [1, 2, 4] {
+            let x = device.alloc_f32_init(&vec![f32::NAN; t * d], None).unwrap();
+            let logits = device.alloc_uninit(t * n * 4, None).unwrap();
+            let ids = device.alloc_uninit(t * k * 4, None).unwrap();
+            let weights = device.alloc_uninit(t * k * 4, None).unwrap();
+            let ran = if t == 1 {
+                kernels.qwen4_router_gemv_topk_f32(
+                    &stream,
+                    w.dev_ptr(),
+                    n as u32,
+                    d as u32,
+                    x.dev_ptr(),
+                    logits.dev_ptr(),
+                    k as u32,
+                    ids.dev_ptr(),
+                    weights.dev_ptr(),
+                    done.dev_ptr(),
+                )
+            } else {
+                kernels.qwen4_router_gemv_topk_f32_ntok(
+                    &stream,
+                    w.dev_ptr(),
+                    n as u32,
+                    d as u32,
+                    x.dev_ptr(),
+                    t as u32,
+                    logits.dev_ptr(),
+                    k as u32,
+                    ids.dev_ptr(),
+                    weights.dev_ptr(),
+                    done.dev_ptr(),
+                )
+            }
+            .unwrap();
+            assert!(ran, "n={n} t={t}");
+            let selected = ids.read_u32(&stream, t * k).unwrap();
+            assert_eq!(selected, [0, 1, 2].repeat(t), "n={n} t={t}");
+            assert_eq!(
+                weights.read_f32(&stream, t * k).unwrap(),
+                vec![0.; t * k],
+                "n={n} t={t}"
+            );
+        }
     }
 }
 
@@ -3685,6 +3837,55 @@ fn test_cuda_qwen4_moe_d4_parity() {
                         max_abs < tol,
                         "moe_d4 abs mismatch for {label} {scale_label} t={n_tok}: max_abs={max_abs}"
                     );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_grouped_rmsnorm_in_place() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+
+    let device = CudaDevice::new(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = CudaKernels::new();
+    let eps = 1e-6f32;
+    // Scalar, two float4s per thread, and the wide two-pass float4 path.
+    for d in [259usize, 2048, 2052] {
+        let hc = 2;
+        let x: Vec<_> = (0..hc * d).map(|i| (i % 79) as f32 * 0.02 - 0.75).collect();
+        let w: Vec<_> = (0..hc * d).map(|i| 0.5 + (i % 47) as f32 * 0.02).collect();
+        let weight = device.alloc_f32_init(&w, None).unwrap();
+        let out = device.alloc_uninit(x.len() * 4, None).unwrap();
+        for w_ptr in [0, weight.dev_ptr()] {
+            let input = device.alloc_f32_init(&x, None).unwrap();
+            let run = |dst| {
+                kernels
+                    .qwen4_grouped_rmsnorm(
+                        &stream,
+                        input.dev_ptr(),
+                        w_ptr,
+                        1,
+                        hc as u32,
+                        d as u32,
+                        eps,
+                        dst,
+                    )
+                    .unwrap();
+            };
+            run(out.dev_ptr());
+            run(input.dev_ptr());
+            let got = input.read_f32(&stream, x.len()).unwrap();
+            let separate = out.read_f32(&stream, x.len()).unwrap();
+            assert_eq!(got, separate, "in-place output for d={d}");
+            for (g, row) in x.chunks_exact(d).enumerate() {
+                let ms = row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / d as f64;
+                let inv = (ms + eps as f64).sqrt().recip() as f32;
+                for (i, &v) in row.iter().enumerate() {
+                    let j = g * d + i;
+                    let want = v * inv * if w_ptr == 0 { 1.0 } else { w[j] };
+                    assert!((got[j] - want).abs() < 1e-5, "d={d} index={j}");
                 }
             }
         }

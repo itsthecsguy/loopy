@@ -29,7 +29,7 @@ fn ctx() -> Ctx {
 }
 
 impl Ctx {
-    fn up<T: Copy>(&self, data: &[T]) -> BufferView {
+    fn up<T: zerocopy::IntoBytes + zerocopy::Immutable>(&self, data: &[T]) -> BufferView {
         let b = if data.is_empty() {
             self.dev.alloc_shared_zeroed(16, None).unwrap()
         } else {
@@ -56,7 +56,7 @@ fn read<T: Copy>(v: &BufferView, n: usize) -> Vec<T> {
     }
 }
 
-fn write<T: Copy>(v: &BufferView, data: &[T]) {
+fn write<T: zerocopy::IntoBytes + zerocopy::Immutable>(v: &BufferView, data: &[T]) {
     v.buffer.write_slice(v.offset, data);
 }
 

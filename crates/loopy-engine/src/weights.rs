@@ -26,13 +26,16 @@ impl WeightBacking {
         let page_size = device.page_size();
         if addr.is_multiple_of(page_size) && !raw.is_empty() {
             let owner: Arc<dyn Any + Send + Sync> = gguf.clone();
-            let mut mmap = MmapWeightBacking::new(
-                device.clone(),
-                raw.as_ptr(),
-                raw.len(),
-                owner,
-                Some(label),
-            )?;
+            // SAFETY: the retained owner holds this page-aligned read-only mapping.
+            let mut mmap = unsafe {
+                MmapWeightBacking::new(
+                    device.clone(),
+                    raw.as_ptr(),
+                    raw.len(),
+                    owner,
+                    Some(label),
+                )
+            }?;
             // A file larger than one buffer: map the tensor data as chunks that do not overlap,
             // instead of one window per out-of-range tensor.
             let data_off = gguf.data_offset();
@@ -58,13 +61,16 @@ impl WeightBacking {
         let page_size = device.page_size();
         if addr.is_multiple_of(page_size) && !slice.is_empty() {
             let owner: Arc<dyn Any + Send + Sync> = pack.clone();
-            let mmap = MmapWeightBacking::new(
-                device.clone(),
-                slice.as_ptr(),
-                slice.len(),
-                owner,
-                Some(label),
-            )?;
+            // SAFETY: the retained owner holds this page-aligned read-only mapping.
+            let mmap = unsafe {
+                MmapWeightBacking::new(
+                    device.clone(),
+                    slice.as_ptr(),
+                    slice.len(),
+                    owner,
+                    Some(label),
+                )
+            }?;
             Ok(Self::Mmap(mmap))
         } else {
             let buf = device.alloc_shared_init(slice, Some(label))?;
@@ -96,13 +102,16 @@ impl WeightBacking {
             let aligned_end = end.next_multiple_of(page_size).min(raw.len());
             let slice_len = aligned_end - aligned_start;
             let owner: Arc<dyn Any + Send + Sync> = gguf.clone();
-            let mut mmap = MmapWeightBacking::new(
-                device.clone(),
-                unsafe { raw.as_ptr().add(aligned_start) },
-                slice_len,
-                owner,
-                Some(label),
-            )?;
+            // SAFETY: the retained owner holds this page-aligned read-only mapping.
+            let mut mmap = unsafe {
+                MmapWeightBacking::new(
+                    device.clone(),
+                    raw.as_ptr().add(aligned_start),
+                    slice_len,
+                    owner,
+                    Some(label),
+                )
+            }?;
             let rel_off = abs_offset - aligned_start;
             let view = mmap.view_range(rel_off, byte_size)?;
             Ok((Self::Mmap(mmap), view))

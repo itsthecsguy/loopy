@@ -7,6 +7,7 @@ use crate::inkling2::{Ink2Mat, INK2_MAX_CTRL, INK2_MAX_STATES};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Ink2MegaVisit {
     pub x_in: u64,
     pub x_out: u64,

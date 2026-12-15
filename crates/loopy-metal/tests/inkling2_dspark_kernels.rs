@@ -25,7 +25,7 @@ fn ctx() -> Ctx {
 }
 
 impl Ctx {
-    fn upload<T: Copy>(&self, data: &[T]) -> BufferView {
+    fn upload<T: zerocopy::IntoBytes + zerocopy::Immutable>(&self, data: &[T]) -> BufferView {
         if data.is_empty() {
             self.dev.alloc_shared_zeroed(16, None).unwrap().full_view()
         } else {

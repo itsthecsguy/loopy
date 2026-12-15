@@ -3549,7 +3549,11 @@ impl MetalQwen4Engine {
         while stop_reason == StopReason::Length && generated.len() < cfg.max_tokens {
             let cur = *generated.last().unwrap();
             let out = self.forward_window(&[cur], mode)?;
-            let tok = if greedy { out.token_ids[0] } else { sampler.sample(out.logits.as_deref().unwrap_or(&[])) };
+            let tok = if greedy {
+                out.token_ids[0]
+            } else {
+                sampler.sample_with_history(out.logits.as_deref().expect("logits requested"), &generated)
+            };
             if let Some(r) = is_stop(tok) {
                 stop_reason = r;
                 break;

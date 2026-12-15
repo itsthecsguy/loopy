@@ -30,6 +30,8 @@ half = "2.7"
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10.9"
+zerocopy = { version = "0.8.26", features = ["alloc", "derive"] }
 
 [profile.release]
 opt-level = 3

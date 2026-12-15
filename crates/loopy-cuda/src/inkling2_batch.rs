@@ -10,6 +10,7 @@ pub const INK2B_MAX_SPLITS: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Ink2BatchState {
     pub n_active: u32,
     pub pad: u32,

@@ -67,7 +67,7 @@
                     </select>
                     <button type="button" id="export-md-btn" class="icon-btn">Export .md</button>
                   </div>
-                  <span>OpenAI-compatible SSE stream</span>
+                  <span id="prompt-mode">OpenAI-compatible SSE stream</span>
                 </div>
               </div>
             </div>
@@ -126,7 +126,7 @@
         <div class="page-scroll">
           <div class="page-container">
             <div class="card">
-              <h2>Connect any OpenAI or Anthropic client</h2>
+              <h2 id="connect-title">Connect an OpenAI or Anthropic client</h2>
               <p class="muted">
                 Point your SDK or IDE at base URL <code id="connect-base-url">/v1</code> with model
                 <code id="connect-model-id">loopy-model</code>.
@@ -151,7 +151,7 @@
               <div class="row-between">
                 <div>
                   <h3>Quick live API check</h3>
-                  <p class="muted" style="margin:0;">Sends a single greedy completion to <code>/v1/chat/completions</code>.</p>
+                  <p class="muted" style="margin:0;">Sends a single greedy completion to <code id="test-api-endpoint">/v1/chat/completions</code>.</p>
                 </div>
                 <button type="button" id="test-api-btn" class="btn-primary">Test API</button>
               </div>

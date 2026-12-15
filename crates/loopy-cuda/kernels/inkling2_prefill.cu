@@ -817,8 +817,11 @@ __device__ __forceinline__ uint32_t pf_scan256_excl(uint32_t* arr, uint32_t* wsu
         wsums[tid] = ws;
     }
     __syncthreads();
-    const uint32_t base = (warp > 0u) ? wsums[warp - 1u] : 0u;
-    if (tid < INK2PF_MAX_EXPERTS) arr[tid] = base + sum - x;
+    // The CTA has 32 warps, but wsums covers only the eight participating ones.
+    if (tid < INK2PF_MAX_EXPERTS) {
+        const uint32_t base = (warp > 0u) ? wsums[warp - 1u] : 0u;
+        arr[tid] = base + sum - x;
+    }
     return wsums[7];
 }
 

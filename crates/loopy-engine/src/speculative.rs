@@ -310,7 +310,6 @@ pub struct SpeculativeSession {
     draft_buf: Vec<u32>,
     decode_bytes: u64,
     decode_gpu_ms: f64,
-    rng_state: u64,
     mtp_gate: AutoMtpGate,
     suffix_trials: usize,
     suffix_probe_cooldown: usize,
@@ -368,7 +367,6 @@ impl SpeculativeSession {
                 draft_buf: vec![0; MAX_ASSISTANT_DRAFT_LEN],
                 decode_bytes: 0,
                 decode_gpu_ms: 0.0,
-                rng_state: 0x9E37_79B9_7F4A_7C15,
                 mtp_gate,
                 suffix_trials: 0,
                 suffix_probe_cooldown: 0,
@@ -392,7 +390,7 @@ impl SpeculativeSession {
             suffix.push_token(first_tok);
         }
 
-        let mut generated_tokens = Vec::with_capacity(cfg.max_tokens);
+        let mut generated_tokens = Vec::with_capacity(cfg.max_tokens.min(4096));
         generated_tokens.push(first_tok);
         let session = Self {
             cfg,
@@ -407,7 +405,6 @@ impl SpeculativeSession {
             draft_buf: vec![0; MAX_ASSISTANT_DRAFT_LEN],
             decode_bytes: 0,
             decode_gpu_ms: 0.0,
-            rng_state: 0x9E37_79B9_7F4A_7C15 ^ 0xBF58_476D_1CE4_E5B9,
             mtp_gate,
             suffix_trials: 0,
             suffix_probe_cooldown: 0,
@@ -440,16 +437,6 @@ impl SpeculativeSession {
         } else {
             0.0
         }
-    }
-
-    #[inline]
-    fn next_rand_f32(&mut self) -> f32 {
-        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        ((z >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
     fn propose_suffix(&mut self, max_draft: usize) -> Vec<u32> {
@@ -565,6 +552,9 @@ impl SpeculativeSession {
         let t_step = Instant::now();
         let max_draft = remaining.saturating_sub(1).min(MAX_ASSISTANT_DRAFT_LEN);
 
+        if matches!(self.cfg.spec_mode, SpecMode::Off | SpecMode::Suffix) || max_draft == 0 {
+            assistant = None;
+        }
         if let Some(asst) = assistant.as_deref_mut() {
             let cached = engine.cached_tokens();
             if self.shortlist_synced_len == 0 {
@@ -648,7 +638,6 @@ impl SpeculativeSession {
         verify_tokens.push(self.pending_tok);
         verify_tokens.extend_from_slice(&draft);
 
-        let is_greedy = self.cfg.sampling.is_greedy();
         let sampling_mode = if is_greedy {
             SamplingMode::Greedy
         } else {
@@ -660,65 +649,22 @@ impl SpeculativeSession {
         self.decode_bytes = self.decode_bytes.saturating_add(step_bytes);
         self.decode_gpu_ms += out.gpu_ms;
 
-        let mut emitted = Vec::with_capacity(1 + draft.len());
-        let mut accepted = 0usize;
-        let mut hit_stop = None;
-        let mut bonus_or_correction: Option<u32> = None;
-
-        if is_greedy {
-            while accepted < draft.len() && out.token_ids[accepted] == draft[accepted] {
-                let d_tok = draft[accepted];
-                emitted.push(d_tok);
-                accepted += 1;
-                if let Some(sr) = check_stop(d_tok, &self.cfg) {
-                    hit_stop = Some(sr);
-                    break;
-                }
-            }
-            if hit_stop.is_none() {
-                let next_tok = out.token_ids[accepted];
-                emitted.push(next_tok);
-                bonus_or_correction = Some(next_tok);
-                if let Some(sr) = check_stop(next_tok, &self.cfg) {
-                    hit_stop = Some(sr);
-                }
-            }
-        } else {
-            let vocab = engine.model_config().vocab_size;
-            let logits_all = out.logits.as_deref().expect("logits present");
-            for (i, &d_tok) in draft.iter().enumerate() {
-                let logits_i = &logits_all[i * vocab..(i + 1) * vocab];
-                let probs = filtered_probs(logits_i, &self.cfg.sampling);
-                let p_draft = probs.get(d_tok as usize).copied().unwrap_or(0.0);
-                if self.next_rand_f32() < p_draft {
-                    emitted.push(d_tok);
-                    accepted += 1;
-                    if let Some(sr) = check_stop(d_tok, &self.cfg) {
-                        hit_stop = Some(sr);
-                        break;
-                    }
+        let vocab = engine.model_config().vocab_size;
+        let start = self.generated_tokens.len();
+        let (accepted, hit_stop) = verify_draft(
+            &draft,
+            &mut self.generated_tokens,
+            &self.cfg,
+            |i, history| {
+                if is_greedy {
+                    out.token_ids[i]
                 } else {
-                    let corr = sample_residual(&probs, d_tok, self.next_rand_f32());
-                    emitted.push(corr);
-                    bonus_or_correction = Some(corr);
-                    if let Some(sr) = check_stop(corr, &self.cfg) {
-                        hit_stop = Some(sr);
-                    }
-                    break;
+                    let logits = out.logits.as_deref().expect("logits requested");
+                    self.sampler.sample_with_history(&logits[i * vocab..(i + 1) * vocab], history)
                 }
-            }
-            if hit_stop.is_none() && bonus_or_correction.is_none() {
-                let logits_last = &logits_all[accepted * vocab..(accepted + 1) * vocab];
-                let bonus = self
-                    .sampler
-                    .sample_with_history(logits_last, &self.generated_tokens);
-                emitted.push(bonus);
-                bonus_or_correction = Some(bonus);
-                if let Some(sr) = check_stop(bonus, &self.cfg) {
-                    hit_stop = Some(sr);
-                }
-            }
-        }
+            },
+        );
+        let emitted = self.generated_tokens[start..].to_vec();
 
         // Roll back KV cache to committed prefix and align h_nextn to the last accepted position.
         let committed_kv_len = self.cur_pos + 1 + accepted;
@@ -762,14 +708,13 @@ impl SpeculativeSession {
         }
 
         self.emitted_count += emitted.len();
-        self.generated_tokens.extend_from_slice(&emitted);
         if let Some(sr) = hit_stop {
             self.finished = true;
             self.stop_reason = sr;
         } else if self.emitted_count >= self.cfg.max_tokens {
             self.finished = true;
             self.stop_reason = StopReason::Length;
-        } else if let Some(next_tok) = bonus_or_correction {
+        } else if let Some(&next_tok) = emitted.last() {
             self.pending_tok = next_tok;
             self.cur_pos = committed_kv_len;
             for &t in &emitted {
@@ -791,30 +736,38 @@ impl SpeculativeSession {
 
 pub fn generate_with_callback(
     engine: &mut Gemma4Engine,
-    mut assistant: Option<&mut Gemma4Assistant>,
+    assistant: Option<&mut Gemma4Assistant>,
     prompt: &[u32],
     cfg: GenerateConfig,
     mut on_tokens: impl FnMut(&[u32]),
 ) -> Result<GenerationOutput> {
+    generate_with_control(engine, assistant, prompt, cfg, |tokens| {
+        on_tokens(tokens);
+        true
+    })
+}
+
+/// The callback receives the initial token and each committed group. Returning
+/// false stops before the next forward pass. The result includes the last group.
+pub fn generate_with_control(
+    engine: &mut Gemma4Engine,
+    mut assistant: Option<&mut Gemma4Assistant>,
+    prompt: &[u32],
+    cfg: GenerateConfig,
+    mut on_tokens: impl FnMut(&[u32]) -> bool,
+) -> Result<GenerationOutput> {
     let t_start = Instant::now();
     let (mut session, prefill_out, reused, initial) =
-        SpeculativeSession::start(engine, prompt, cfg.clone())?;
+        SpeculativeSession::start(engine, prompt, cfg)?;
     let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
-    let mut all_tokens = Vec::with_capacity(cfg.max_tokens);
-    if !initial.tokens.is_empty() {
-        on_tokens(&initial.tokens);
-        all_tokens.extend_from_slice(&initial.tokens);
-    }
-
+    let mut keep_going = initial.tokens.is_empty() || on_tokens(&initial.tokens);
     let t_decode = Instant::now();
-    while !session.is_finished() {
+    while keep_going && !session.is_finished() {
         let step = session.next_step(engine, assistant.as_deref_mut())?;
-        if !step.tokens.is_empty() {
-            on_tokens(&step.tokens);
-            all_tokens.extend_from_slice(&step.tokens);
-        }
+        keep_going = step.tokens.is_empty() || on_tokens(&step.tokens);
     }
+    let all_tokens = std::mem::take(&mut session.generated_tokens);
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
     let prefill_ms = prefill_out.wall_ms;
     let prefill_tok_s = if prefill_ms > 0.0 {
@@ -844,7 +797,7 @@ pub fn generate_with_callback(
         prefill_tok_s,
         decode_eff_gb_s: session.decode_eff_gb_s(),
         spec_stats: session.stats().clone(),
-        stop_reason: session.stop_reason(),
+        stop_reason: if keep_going { session.stop_reason() } else { StopReason::Stop },
     })
 }
 
@@ -868,98 +821,75 @@ fn check_stop(tok: u32, cfg: &GenerateConfig) -> Option<StopReason> {
     None
 }
 
-fn filtered_probs(logits: &[f32], params: &SamplingParams) -> Vec<f32> {
-    let inv_temp = if params.temperature > 0.0 {
-        1.0f32 / params.temperature
-    } else {
-        1.0
-    };
-    let mut items: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (i, v * inv_temp))
-        .collect();
-    if params.top_k > 0 && params.top_k < items.len() {
-        items.select_nth_unstable_by(params.top_k, |a, b| b.1.total_cmp(&a.1));
-        items.truncate(params.top_k);
-    }
-    items.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    let max_l = items[0].1;
-    let mut sum = 0.0f32;
-    for (_, v) in &mut items {
-        let p = (*v - max_l).exp();
-        *v = p;
-        sum += p;
-    }
-    if sum > 0.0 {
-        let inv = 1.0 / sum;
-        for (_, v) in &mut items {
-            *v *= inv;
+/// Draw from the target sampler once per emitted token. A matching draft lets us
+/// reuse the next verified row. A mismatch already gives us the correction token.
+/// Append each draw before sampling the next row so penalties include accepted drafts.
+fn verify_draft(
+    draft: &[u32],
+    history: &mut Vec<u32>,
+    cfg: &GenerateConfig,
+    mut sample: impl FnMut(usize, &[u32]) -> u32,
+) -> (usize, Option<StopReason>) {
+    let mut accepted = 0;
+    loop {
+        let token = sample(accepted, history);
+        history.push(token);
+        let matched = draft.get(accepted) == Some(&token);
+        accepted += usize::from(matched);
+        let stop = check_stop(token, cfg);
+        if !matched || stop.is_some() {
+            return (accepted, stop);
         }
     }
-
-    if params.min_p > 0.0 && params.min_p < 1.0 {
-        let cutoff = params.min_p * items[0].1;
-        let keep = items
-            .iter()
-            .position(|&(_, p)| p < cutoff)
-            .unwrap_or(items.len())
-            .max(1);
-        items.truncate(keep);
-    }
-    if params.top_p > 0.0 && params.top_p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut keep = items.len();
-        for (idx, &(_, p)) in items.iter().enumerate() {
-            cum += p;
-            if cum >= params.top_p {
-                keep = idx + 1;
-                break;
-            }
-        }
-        items.truncate(keep.max(1));
-    }
-
-    let kept_sum: f32 = items.iter().map(|&(_, p)| p).sum();
-    let mut probs = vec![0.0f32; logits.len()];
-    if kept_sum > 0.0 {
-        let inv = 1.0 / kept_sum;
-        for (idx, p) in items {
-            probs[idx] = p * inv;
-        }
-    }
-    probs
-}
-
-fn sample_residual(probs: &[f32], rejected_tok: u32, rand_u: f32) -> u32 {
-    let rej_p = probs.get(rejected_tok as usize).copied().unwrap_or(0.0);
-    let rem_sum = (1.0f32 - rej_p).max(0.0);
-    if rem_sum <= 1e-12 {
-        return rejected_tok;
-    }
-    let target = rand_u * rem_sum;
-    let mut acc = 0.0f32;
-    for (idx, &p) in probs.iter().enumerate() {
-        if idx as u32 == rejected_tok || p <= 0.0 {
-            continue;
-        }
-        acc += p;
-        if acc >= target {
-            return idx as u32;
-        }
-    }
-    probs
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i as u32 != rejected_tok)
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(rejected_tok, |(i, _)| i as u32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_draws_follow_the_same_seed_and_history_as_plain_sampling() {
+        let logits = [3.0, 2.5];
+        for sampling in [
+            SamplingParams { presence_penalty: 1.0, ..Default::default() },
+            SamplingParams { frequency_penalty: 1.0, ..Default::default() },
+            SamplingParams { repetition_penalty: 2.0, ..Default::default() },
+            SamplingParams { temperature: 1.0, seed: 42, ..Default::default() },
+        ] {
+            let cfg = GenerateConfig { sampling, ..Default::default() };
+            let mut plain = Sampler::new(sampling);
+            let mut expected = Vec::new();
+            for _ in 0..24 {
+                expected.push(plain.sample_with_history(&logits, &expected));
+            }
+            if sampling.has_penalties() {
+                assert_eq!(&expected[..3], &[0, 1, 0]);
+            }
+            let mut sampler = Sampler::new(sampling);
+            let mut actual = vec![sampler.sample(&logits)];
+            while actual.len() < expected.len() {
+                let i = actual.len();
+                // Alternate a correct proposal (including its bonus row) and a rejection.
+                let draft = [expected[i] ^ u32::from(i % 3 == 0)];
+                let proposal = if i + 1 < expected.len() { &draft[..] } else { &[] };
+                let (accepted, stop) = verify_draft(proposal, &mut actual, &cfg, |_, history| {
+                    sampler.sample_with_history(&logits, history)
+                });
+                assert_eq!(accepted, usize::from(proposal.first() == Some(&expected[i])));
+                assert_eq!(stop, None);
+                assert_eq!(&actual[..], &expected[..actual.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn stop_inside_a_draft_does_not_consume_a_bonus_draw() {
+        let cfg = GenerateConfig { eos_token_id: Some(5), ..Default::default() };
+        let mut history = vec![3];
+        let result = verify_draft(&[4, 5, 6], &mut history, &cfg, |i, _| [4, 5][i]);
+        assert_eq!(result, (2, Some(StopReason::Eos)));
+        assert_eq!(history, [3, 4, 5]);
+    }
 
     #[test]
     fn test_verbatim_ngram_repeat_and_auto_pause_logic() {

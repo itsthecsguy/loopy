@@ -451,6 +451,18 @@ impl Inkling2Config {
     /// tensor once per visit of its layer, `n_experts_used` experts per visit, one embedding
     /// row and the whole LM head.
     pub fn estimate_params(&self, gguf: &GgufFile) -> ParamStats {
+        self.estimate_params_with_storage(gguf, |_| None)
+    }
+
+    /// Estimate active bytes using each tensor's runtime payload, excluding allocation padding.
+    /// Return None to use the GGUF representation, or Some(0) for an unused tensor. Runtime
+    /// expert scales are expanded to one value per row. Parameter counts and total file tensor
+    /// bytes always refer to the source model.
+    pub fn estimate_params_with_storage(
+        &self,
+        gguf: &GgufFile,
+        mut stored_bytes: impl FnMut(&str) -> Option<usize>,
+    ) -> ParamStats {
         let mut visits_per_layer = vec![0u64; self.n_phys_layers];
         let mut ctrl_visits_per_layer = vec![0u64; self.n_phys_layers];
         for v in self.visit_schedule() {
@@ -464,7 +476,8 @@ impl Inkling2Config {
         let mut active_bytes = 0u64;
         for t in gguf.tensors() {
             let n = t.n_elements() as u64;
-            let bytes = gguf.tensor_data(t).len() as u64;
+            let storage = stored_bytes(&t.name);
+            let bytes = storage.unwrap_or_else(|| gguf.tensor_data(t).len()) as u64;
             total_params += n;
             let name = t.name.as_str();
             let layer = name
@@ -481,14 +494,15 @@ impl Inkling2Config {
                     } else {
                         visits_per_layer[l]
                     };
-                    let (p, b) = if is_expert && !name.ends_with(".scale") {
-                        let frac = |x: u64| x * self.n_experts_used as u64 / self.n_experts as u64;
-                        (frac(n), frac(bytes))
-                    } else {
-                        (n, bytes)
+                    let active = |x: u64, expanded: bool| {
+                        if is_expert && (expanded || !name.ends_with(".scale")) {
+                            x * self.n_experts_used as u64 / self.n_experts as u64
+                        } else {
+                            x
+                        }
                     };
-                    active_params += p * visits;
-                    active_bytes += b * visits;
+                    active_params += active(n, false) * visits;
+                    active_bytes += active(bytes, storage.is_some()) * visits;
                 }
                 None => {
                     if name == "token_embd.weight" {

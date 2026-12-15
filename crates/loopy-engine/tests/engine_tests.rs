@@ -254,6 +254,20 @@ fn test_e2e_synthetic_moe_cpu_ref_and_all_spec_modes() {
     .unwrap();
     assert_eq!(off_out.token_ids, cpu_tokens, "SpecMode::Off mismatch");
 
+    // A stop on the first token must not issue even one decode pass.
+    let stopped = loopy_engine::generate_with_control(
+        &mut engine,
+        None,
+        &prompt,
+        GenerateConfig { max_tokens: gen_len, spec_mode: SpecMode::Off, ..Default::default() },
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(stopped.stop_reason, loopy_engine::StopReason::Stop);
+    assert_eq!(stopped.token_ids, &cpu_tokens[..1]);
+    assert_eq!(stopped.spec_stats.verify_steps, 0);
+    assert_eq!(engine.kv_len(), prompt.len());
+
     // 4. SpecMode::Suffix
     let suffix_out = generate_with_callback(
         &mut engine,

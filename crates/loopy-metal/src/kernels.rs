@@ -16,6 +16,7 @@ pub const LM_ARGMAX_ROWS_PER_TG: u32 = 16;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct IndirectDispatchArgs {
     pub threadgroups_x: u32,
     pub threadgroups_y: u32,
@@ -25,6 +26,7 @@ pub struct IndirectDispatchArgs {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct MoePlan {
     pub gu_dispatch: IndirectDispatchArgs,
     pub down_dispatch: IndirectDispatchArgs,
@@ -41,6 +43,7 @@ pub struct MoePlan {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct MoePrefillTile {
     pub expert_id: u32,
     pub bucket_offset: u32,
@@ -50,6 +53,7 @@ pub struct MoePrefillTile {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct MoePrefillPlan {
     pub gu_dispatch: IndirectDispatchArgs,
     pub down_dispatch: IndirectDispatchArgs,

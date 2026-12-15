@@ -96,6 +96,9 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
         "assistant": state.assistant_id,
         "backend": backend_name(),
         "arch": arch_name(state.arch),
+        "supports_chat": crate::common::check_chat_support(
+            state.arch, state.tokenizer.has_chat_template()
+        ).is_ok(),
         "spec_mode": state.spec_name,
         "max_batch": state.max_batch,
         "ctx_size": state.ctx_size,
@@ -234,11 +237,15 @@ fn prompt_bytes_error_message(state: &AppState, text: &str) -> String {
     )
 }
 
-/// What a streaming response does next.
+/// A successful generation must end with an explicit completion event.
+async fn engine_event(rx: &mut UnboundedReceiver<StreamEvent>) -> StreamEvent {
+    rx.recv().await.unwrap_or_else(|| {
+        StreamEvent::Error("Inference worker stopped before completing the request.".into())
+    })
+}
+
 enum StreamStep {
     Event(StreamEvent),
-    /// The worker dropped its sender without a `Done` event.
-    Finished,
     TimedOut,
     /// The SSE receiver is gone, which is how a client disconnect shows up here.
     ClientGone,
@@ -256,9 +263,8 @@ async fn next_stream_step(
     tokio::select! {
         biased;
         _ = sse_tx.closed() => StreamStep::ClientGone,
-        next = tokio::time::timeout_at(deadline, rx.recv()) => match next {
-            Ok(Some(ev)) => StreamStep::Event(ev),
-            Ok(None) => StreamStep::Finished,
+        next = tokio::time::timeout_at(deadline, engine_event(rx)) => match next {
+            Ok(ev) => StreamStep::Event(ev),
             Err(_) => StreamStep::TimedOut,
         },
     }
@@ -468,25 +474,36 @@ fn build_sampling(
 }
 
 fn format_for_arch(
-    arch: ModelArch,
+    state: &AppState,
     messages: &[RichChatMessage],
     opts: &OpenAiChatFormatOptions,
-) -> String {
-    match arch {
-        ModelArch::Qwen4 => format_qwen4_openai_chat(messages, opts),
-        ModelArch::Gemma4 => format_gemma4_openai_chat(messages, opts),
+    tool_choice: Option<&Value>,
+    effort_name: Option<&str>,
+) -> Result<String, &'static str> {
+    crate::common::check_chat_support(state.arch, state.tokenizer.has_chat_template())?;
+    match state.arch {
+        ModelArch::Qwen4 => Ok(format_qwen4_openai_chat(messages, opts)),
+        ModelArch::Gemma4 => Ok(format_gemma4_openai_chat(messages, opts)),
         ModelArch::Inkling2 => {
-            let simple: Vec<ChatMessage> = messages
-                .iter()
-                .map(|m| ChatMessage::new(m.role, m.content.clone()))
-                .collect();
-            let effort = match opts.reasoning_effort {
-                ReasoningEffort::Off => 0.0,
-                ReasoningEffort::Low => 0.3,
-                ReasoningEffort::High => 0.7,
-                ReasoningEffort::XHigh => 1.0,
-            };
-            format_inkling2_chat_with_effort(&simple, effort)
+            let wants_tool = tool_choice.is_some_and(|choice| {
+                let kind = choice.as_str().or_else(|| choice.get("type")?.as_str());
+                !matches!(kind, Some("none" | "auto"))
+            });
+            if wants_tool || !opts.tools.is_empty() || messages.iter().any(|m| {
+                m.role == ChatRole::Tool || !m.tool_calls.is_empty() || m.tool_call_id.is_some()
+            }) {
+                return Err("Inkling 2 chat does not support tools or tool-call history.");
+            }
+            let mut simple = Vec::with_capacity(messages.len() + 1);
+            // As with the other templates, JSON mode is a prompt instruction.
+            if let Some(instruction) = &opts.json_instruction {
+                simple.push(ChatMessage::system(instruction.clone()));
+            }
+            simple.extend(messages.iter().map(|m| ChatMessage::new(m.role, m.content.clone())));
+            let name = effort_name.unwrap_or(opts.reasoning_effort.as_str());
+            let effort = loopy_gguf::inkling2_effort_from_name(&name.to_ascii_lowercase())
+                .ok_or("Unsupported Inkling 2 reasoning_effort.")?;
+            Ok(format_inkling2_chat_with_effort(&simple, effort))
         }
     }
 }
@@ -745,7 +762,18 @@ pub async fn chat_completions(
         tool_choice_instruction,
         json_instruction,
     };
-    let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
+    let prompt_text = match format_for_arch(
+        &state,
+        &rich_messages,
+        &opts,
+        req.tool_choice.as_ref(),
+        req.reasoning_effort.as_deref(),
+    ) {
+        Ok(prompt) => prompt,
+        Err(msg) => {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "unsupported_chat", msg);
+        }
+    };
     if prompt_cannot_fit(&state, &prompt_text) {
         return openai_error(
             StatusCode::BAD_REQUEST,
@@ -841,7 +869,7 @@ pub async fn chat_completions(
     }
 
     let timeout = Duration::from_secs(state.timeout_secs);
-    let parser = AssistantOutputParser::new(initially_thinking, tool_schemas);
+    let parser = AssistantOutputParser::for_arch(state.arch, initially_thinking, tool_schemas);
 
     if stream {
         let sse = stream_openai_chat_sse(
@@ -870,18 +898,12 @@ async fn collect_openai_chat_json(
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<OpenAiToolCallOut> = Vec::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
 
     let deadline = tokio::time::Instant::now() + timeout;
 
-    loop {
-        let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ev)) => ev,
-            Ok(None) => break,
+    let (finish_reason, prompt_tokens, completion_tokens, ttft_ms, decode_tok_s) = loop {
+        let ev = match tokio::time::timeout_at(deadline, engine_event(&mut rx)).await {
+            Ok(ev) => ev,
             Err(_) => {
                 return openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -917,12 +939,7 @@ async fn collect_openai_chat_json(
                         ParsedEvent::ToolCall(tc) => tool_calls.push(to_openai_tool_call(tc)),
                     }
                 }
-                finish_reason = fr;
-                prompt_tokens = pt;
-                completion_tokens = ct;
-                ttft_ms = t;
-                decode_tok_s = d;
-                break;
+                break (fr, pt, ct, t, d);
             }
             StreamEvent::Error(e) => {
                 return openai_error(
@@ -933,7 +950,7 @@ async fn collect_openai_chat_json(
                 );
             }
         }
-    }
+    };
 
     let reason_str = openai_finish_reason(finish_reason, !tool_calls.is_empty());
     let content_val: Value = if content.is_empty() && !tool_calls.is_empty() {
@@ -1039,16 +1056,11 @@ fn stream_openai_chat_sse(
             }
         };
 
-        let mut finish_reason = StopReason::Stop;
-        let mut prompt_tokens = 0usize;
-        let mut completion_tokens = 0usize;
-        let mut saw_done = false;
         let deadline = tokio::time::Instant::now() + timeout;
 
-        loop {
+        let (finish_reason, prompt_tokens, completion_tokens) = loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
                     send_json(json!({
@@ -1058,7 +1070,6 @@ fn stream_openai_chat_sse(
                             "code": "request_timeout",
                         }
                     }));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
             };
@@ -1076,11 +1087,7 @@ fn stream_openai_chat_sse(
                     stop_sequence: _,
                 } => {
                     emit_events(parser.finish(), &mut tool_idx);
-                    finish_reason = fr;
-                    prompt_tokens = pt;
-                    completion_tokens = ct;
-                    saw_done = true;
-                    break;
+                    break (fr, pt, ct);
                 }
                 StreamEvent::Error(e) => {
                     send_json(json!({
@@ -1090,15 +1097,10 @@ fn stream_openai_chat_sse(
                             "code": "engine_error",
                         }
                     }));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
             }
-        }
-
-        if !saw_done {
-            emit_events(parser.finish(), &mut tool_idx);
-        }
+        };
 
         let reason_str = openai_finish_reason(finish_reason, tool_idx > 0);
         send_json(json!({
@@ -1154,18 +1156,13 @@ fn stream_completions_sse(
             let _ = sse_tx.send(Ok(Event::default().data(v.to_string())));
         };
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut prompt_tokens = 0usize;
-        let mut completion_tokens = 0usize;
-        let mut finish_reason = StopReason::Stop;
 
-        loop {
+        let (finish_reason, prompt_tokens, completion_tokens) = loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
                     send_json(json!({ "error": { "message": "Request timed out.", "type": "timeout_error" } }));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
             };
@@ -1185,18 +1182,14 @@ fn stream_completions_sse(
                     completion_tokens: ct,
                     ..
                 } => {
-                    finish_reason = fr;
-                    prompt_tokens = pt;
-                    completion_tokens = ct;
-                    break;
+                    break (fr, pt, ct);
                 }
                 StreamEvent::Error(e) => {
                     send_json(json!({ "error": { "message": e, "type": "server_error" } }));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
             }
-        }
+        };
 
         let reason_str = openai_finish_reason(finish_reason, false);
         let mut final_chunk = json!({
@@ -1236,7 +1229,15 @@ pub async fn completions(
 
     let raw_prompt = match req.prompt {
         Some(PromptParam::Single(s)) => s,
-        Some(PromptParam::Many(mut v)) if !v.is_empty() => v.remove(0),
+        Some(PromptParam::Many(mut v)) if v.len() == 1 => v.pop().unwrap(),
+        Some(PromptParam::Many(v)) if v.len() > 1 => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unsupported_multiple_prompts",
+                "Send one prompt per completion request.",
+            );
+        }
         _ => {
             return openai_error(
                 StatusCode::BAD_REQUEST,
@@ -1327,7 +1328,7 @@ pub async fn completions(
     let id = format!("cmpl-loopy-{req_seq}");
     let created = unix_timestamp();
 
-    let (tx, mut rx) = unbounded_channel::<StreamEvent>();
+    let (tx, rx) = unbounded_channel::<StreamEvent>();
     if let Err(err_msg) = dispatch_job(
         &state.backend,
         &state.metrics,
@@ -1355,19 +1356,22 @@ pub async fn completions(
     if stream {
         return stream_completions_sse(rx, id, created, req_model, include_usage, timeout);
     }
+    collect_completions_json(rx, id, created, req_model, timeout).await
+}
 
+async fn collect_completions_json(
+    mut rx: UnboundedReceiver<StreamEvent>,
+    id: String,
+    created: u64,
+    req_model: String,
+    timeout: Duration,
+) -> Response {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut text = String::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
 
-    loop {
-        let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ev)) => ev,
-            Ok(None) => break,
+    let (finish_reason, prompt_tokens, completion_tokens, ttft_ms, decode_tok_s) = loop {
+        let ev = match tokio::time::timeout_at(deadline, engine_event(&mut rx)).await {
+            Ok(ev) => ev,
             Err(_) => {
                 return openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -1387,12 +1391,7 @@ pub async fn completions(
                 decode_tok_s: d,
                 ..
             } => {
-                finish_reason = fr;
-                prompt_tokens = pt;
-                completion_tokens = ct;
-                ttft_ms = t;
-                decode_tok_s = d;
-                break;
+                break (fr, pt, ct, t, d);
             }
             StreamEvent::Error(e) => {
                 return openai_error(
@@ -1403,7 +1402,7 @@ pub async fn completions(
                 );
             }
         }
-    }
+    };
 
     let payload = json!({
         "id": id,
@@ -1602,7 +1601,10 @@ pub async fn anthropic_messages(
         tool_choice_instruction,
         json_instruction: None,
     };
-    let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
+    let prompt_text = match format_for_arch(&state, &rich_messages, &opts, req.tool_choice.as_ref(), None) {
+        Ok(prompt) => prompt,
+        Err(msg) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
     if prompt_cannot_fit(&state, &prompt_text) {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
@@ -1659,6 +1661,7 @@ pub async fn anthropic_messages(
 
     let req_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
     let msg_id = format!("msg_loopy_{req_seq}");
+    let input_tokens = prompt_tokens.len();
 
     let (tx, rx) = unbounded_channel::<StreamEvent>();
     if let Err(err_msg) = dispatch_job(
@@ -1679,10 +1682,10 @@ pub async fn anthropic_messages(
     }
 
     let timeout = Duration::from_secs(state.timeout_secs);
-    let parser = AssistantOutputParser::new(initially_thinking, tool_schemas);
+    let parser = AssistantOutputParser::for_arch(state.arch, initially_thinking, tool_schemas);
 
     if stream {
-        return stream_anthropic_sse(rx, msg_id, req_model, timeout, parser).into_response();
+        return stream_anthropic_sse(rx, msg_id, req_model, input_tokens, timeout, parser).into_response();
     }
 
     collect_anthropic_json(rx, msg_id, req_model, timeout, parser).await
@@ -1698,19 +1701,12 @@ async fn collect_anthropic_json(
     let mut reasoning = String::new();
     let mut content = String::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut stop_sequence = None;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
 
     let deadline = tokio::time::Instant::now() + timeout;
 
-    loop {
-        let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ev)) => ev,
-            Ok(None) => break,
+    let (finish_reason, prompt_tokens, completion_tokens, ttft_ms, decode_tok_s, stop_sequence) = loop {
+        let ev = match tokio::time::timeout_at(deadline, engine_event(&mut rx)).await {
+            Ok(ev) => ev,
             Err(_) => {
                 return anthropic_error(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -1744,19 +1740,13 @@ async fn collect_anthropic_json(
                         ParsedEvent::ToolCall(tc) => tool_calls.push(tc),
                     }
                 }
-                finish_reason = fr;
-                prompt_tokens = pt;
-                completion_tokens = ct;
-                ttft_ms = t;
-                decode_tok_s = d;
-                stop_sequence = ss;
-                break;
+                break (fr, pt, ct, t, d, ss);
             }
             StreamEvent::Error(e) => {
                 return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e);
             }
         }
-    }
+    };
 
     let mut blocks = Vec::new();
     if !reasoning.is_empty() {
@@ -1803,6 +1793,7 @@ fn stream_anthropic_sse(
     mut rx: UnboundedReceiver<StreamEvent>,
     id: String,
     model: String,
+    input_tokens: usize,
     timeout: Duration,
     mut parser: AssistantOutputParser,
 ) -> Response {
@@ -1825,7 +1816,7 @@ fn stream_anthropic_sse(
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": { "input_tokens": 0, "output_tokens": 0 }
+                    "usage": { "input_tokens": input_tokens, "output_tokens": 0 }
                 }
             }),
         );
@@ -1934,16 +1925,11 @@ fn stream_anthropic_sse(
             }
         };
 
-        let mut finish_reason = StopReason::Stop;
-        let mut completion_tokens = 0usize;
-        let mut stop_sequence = None;
-        let mut saw_done = false;
         let deadline = tokio::time::Instant::now() + timeout;
 
-        loop {
+        let (finish_reason, completion_tokens, stop_sequence) = loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
                     close_open(&mut open_block);
@@ -1966,11 +1952,7 @@ fn stream_anthropic_sse(
                     ..
                 } => {
                     emit_parsed(parser.finish());
-                    finish_reason = fr;
-                    completion_tokens = ct;
-                    stop_sequence = ss;
-                    saw_done = true;
-                    break;
+                    break (fr, ct, ss);
                 }
                 StreamEvent::Error(e) => {
                     close_open(&mut open_block);
@@ -1984,11 +1966,8 @@ fn stream_anthropic_sse(
                     return;
                 }
             }
-        }
+        };
 
-        if !saw_done {
-            emit_parsed(parser.finish());
-        }
         close_open(&mut open_block);
 
         if next_index == 0 {
@@ -2035,6 +2014,180 @@ mod tests {
 
     type Job = (UnboundedSender<StreamEvent>, Response);
 
+    fn inkling_state(template: &str) -> (AppState, std::sync::mpsc::Receiver<InferenceJob>) {
+        use super::super::engine_pool::{ServeBackend, ServerMetrics};
+        use loopy_gguf::{GgufArray, GgufBuilder, GgufFile, Tokenizer};
+        use std::sync::{atomic::AtomicU64, Arc};
+
+        let mut tokens: Vec<String> = (0..=255)
+            .map(|b| loopy_gguf::tokenizer::gpt2_byte_to_char(b).to_string())
+            .collect();
+        let mut kinds = vec![1; tokens.len()];
+        for tag in [
+            "<|message_model|>", "<|message_system|>", "<|message_user|>",
+            "<|content_text|>", "<|content_thinking|>", "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ] {
+            tokens.push(tag.to_string());
+            kinds.push(3);
+        }
+        let mut builder = GgufBuilder::new()
+            .kv_str("general.architecture", "inkling2_loop")
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_str("tokenizer.chat_template", template)
+            .kv_u32("tokenizer.ggml.eos_token_id", tokens.len() as u32 - 1)
+            .kv_array("tokenizer.ggml.tokens", GgufArray::String(tokens))
+            .kv_array("tokenizer.ggml.token_type", GgufArray::I32(kinds));
+        builder.add_f32_tensor("output.weight", &[1], &[1.0]);
+        let gguf = GgufFile::from_bytes(builder.build()).unwrap();
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = AppState {
+            model_id: "inkling".into(),
+            model_aliases: vec![],
+            assistant_id: None,
+            arch: ModelArch::Inkling2,
+            spec_name: "off".into(),
+            max_batch: 1,
+            default_max_tokens: 8,
+            ctx_size: 4096,
+            max_queue: 16,
+            timeout_secs: 2,
+            default_reasoning_effort: ReasoningEffort::Off,
+            api_key: None,
+            cors_origin: None,
+            max_token_bytes: max_token_bytes(&tokenizer),
+            no_ui: true,
+            created_unix: 0,
+            req_counter: Arc::new(AtomicU64::new(1)),
+            metrics: Arc::new(ServerMetrics::new()),
+            tokenizer,
+            backend: ServeBackend::Batch { tx },
+        };
+        (state, rx)
+    }
+
+    fn chat_request(mut options: Value) -> ChatCompletionRequest {
+        options["messages"] = json!([{"role": "user", "content": "Hello"}]);
+        serde_json::from_value(options).unwrap()
+    }
+
+    #[tokio::test]
+    async fn base_inkling_accepts_raw_completions_only_and_never_drops_prompts() {
+        let (state, jobs) = inkling_state(" ");
+        assert_eq!(health(State(state.clone())).await.0["supports_chat"], false);
+        let chat = chat_completions(State(state.clone()), Json(chat_request(json!({})))).await;
+        assert_eq!(chat.status(), StatusCode::BAD_REQUEST);
+        let ant = serde_json::from_value(json!({"messages":[{"role":"user","content":"Hi"}]})).unwrap();
+        let resp = anthropic_messages(State(state.clone()), HeaderMap::new(), Json(ant)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let req = serde_json::from_value(json!({"prompt":["one","two"]})).unwrap();
+        let resp = completions(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(jobs.try_recv().is_err());
+
+        let worker = tokio::task::spawn_blocking(move || {
+            let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!job.preserve_special_tags);
+            job.tx.send(done_event()).unwrap();
+            job.prompt_tokens
+        });
+        let req = serde_json::from_value(json!({"prompt":["Hello"]})).unwrap();
+        let resp = completions(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.tokenizer.decode(&worker.await.unwrap(), false).unwrap(), "Hello");
+    }
+
+    #[tokio::test]
+    async fn inkling_rejects_tools_before_dispatch() {
+        let (state, jobs) = inkling_state("template");
+        for options in [
+            json!({"tools": [{"type":"function","function":{"name":"get_time"}}]}),
+            json!({"tool_choice":"required"}),
+            json!({"tool_choice":{"type":"function","function":{"name":"get_time"}}}),
+        ] {
+            let resp = chat_completions(State(state.clone()), Json(chat_request(options))).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        let req = serde_json::from_value(json!({"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"1","content":"time"}
+        ]}]})).unwrap();
+        let resp = anthropic_messages(State(state), HeaderMap::new(), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn inkling_json_instructions_and_effort_reach_the_worker() {
+        for (effort, expected) in [
+            ("off", "0"), ("minimal", "0.1"), ("low", "0.2"),
+            ("medium", "0.7"), ("high", "0.9"), ("xhigh", "0.99"),
+        ] {
+            let (state, jobs) = inkling_state("template");
+            let worker = tokio::task::spawn_blocking(move || {
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(job.preserve_special_tags);
+                job.tx.send(done_event()).unwrap();
+                job.prompt_tokens
+            });
+            let req = chat_request(json!({
+                "reasoning_effort": effort,
+                "response_format": { "type":"json_object" }
+            }));
+            let resp = chat_completions(State(state.clone()), Json(req)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let prompt = state.tokenizer.decode(&worker.await.unwrap(), false).unwrap();
+            assert!(prompt.contains("Respond with valid JSON"), "{prompt}");
+            assert!(prompt.contains(&format!("Thinking effort level: {expected}<|end_message|>")), "{prompt}");
+            assert!(prompt.contains("<|content_text|>Hello<|end_message|>"), "{prompt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inkling_control_tokens_separate_reasoning_from_answers_in_both_protocols() {
+        let (state, jobs) = inkling_state("template");
+        let tokenizer = state.tokenizer.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let raw = concat!(
+                "<|message_model|><|content_thinking|>draft<|end_message|>",
+                "<|message_model|><|content_text|>answer<|end_message|>",
+            );
+            let tokens = tokenizer.encode(raw, false).unwrap();
+            assert!(tokens.contains(&tokenizer.token_to_id("<|content_thinking|>").unwrap()));
+            for _ in 0..2 {
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                let mut decoder = crate::common::inkling2_decoder(&tokenizer, job.preserve_special_tags);
+                for &id in &tokens {
+                    job.tx.send(StreamEvent::Delta(decoder.push(id))).unwrap();
+                }
+                job.tx.send(done_event()).unwrap();
+            }
+        });
+        let chat = chat_completions(State(state.clone()), Json(chat_request(json!({})))).await;
+        let body = axum::body::to_bytes(chat.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let message = &json["choices"][0]["message"];
+        assert_eq!(message["content"], "answer", "{json}");
+        assert_eq!(message["reasoning_content"], "draft", "{json}");
+
+        let req = serde_json::from_value(json!({
+            "messages": [{"role":"user","content":"Hello"}], "stream": true
+        })).unwrap();
+        let ant = anthropic_messages(State(state), HeaderMap::new(), Json(req)).await;
+        let body = axum::body::to_bytes(ant.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        let mut thinking = String::new();
+        let mut answer = String::new();
+        for line in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            let event: Value = serde_json::from_str(line).unwrap();
+            thinking.push_str(event["delta"]["thinking"].as_str().unwrap_or_default());
+            answer.push_str(event["delta"]["text"].as_str().unwrap_or_default());
+        }
+        assert_eq!(thinking, "draft", "{text}");
+        assert_eq!(answer, "answer", "{text}");
+        worker.await.unwrap();
+    }
+
     fn parser() -> AssistantOutputParser {
         AssistantOutputParser::new(false, HashMap::new())
     }
@@ -2054,7 +2207,7 @@ mod tests {
         let (cmpl_tx, cmpl_rx) = unbounded_channel();
         let cmpl = stream_completions_sse(cmpl_rx, "cmpl-1".into(), 0, "m".into(), true, timeout);
         let (ant_tx, ant_rx) = unbounded_channel();
-        let ant = stream_anthropic_sse(ant_rx, "msg_1".into(), "m".into(), timeout, parser());
+        let ant = stream_anthropic_sse(ant_rx, "msg_1".into(), "m".into(), 3, timeout, parser());
         vec![
             ("chat", (chat_tx, chat)),
             ("completions", (cmpl_tx, cmpl)),
@@ -2117,6 +2270,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_streams_report_an_error_without_a_success_marker() {
+        for (name, (tx, resp)) in streaming_responses(Duration::from_secs(5)) {
+            tx.send(StreamEvent::Delta("partial".into())).unwrap();
+            drop(tx);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("Inference worker stopped"), "{name}: {text}");
+            assert!(!text.contains("[DONE]") && !text.contains("message_stop"), "{name}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_json_responses_never_return_partial_success() {
+        let timeout = Duration::from_secs(5);
+        let interrupted = || {
+            let (tx, rx) = unbounded_channel();
+            tx.send(StreamEvent::Delta("partial answer".into())).unwrap();
+            rx
+        };
+        let id = || "test".to_string();
+        let responses = [
+            collect_openai_chat_json(interrupted(), id(), 0, id(), timeout, parser()).await,
+            collect_completions_json(interrupted(), id(), 0, id(), timeout).await,
+            collect_anthropic_json(interrupted(), id(), id(), timeout, parser()).await,
+        ];
+        for resp in responses {
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("Inference worker stopped"));
+            assert!(!text.contains("partial answer"));
+        }
+    }
+
+    #[tokio::test]
     async fn stream_with_a_live_client_runs_to_the_end() {
         for (name, (tx, resp)) in streaming_responses(Duration::from_secs(3600)) {
             tx.send(StreamEvent::Delta("hello".into())).unwrap();
@@ -2125,6 +2313,10 @@ mod tests {
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let text = String::from_utf8_lossy(&body);
             assert!(text.contains("hello") && text.contains(" world"), "{name}: {text}");
+            if name == "anthropic" {
+                assert!(text.contains(r#""input_tokens":3"#), "{text}");
+                assert!(text.contains(r#""output_tokens":2"#), "{text}");
+            }
             let end = if name == "anthropic" { "message_stop" } else { "[DONE]" };
             assert!(text.contains(end), "{name}: {text}");
         }

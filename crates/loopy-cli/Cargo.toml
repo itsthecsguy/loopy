@@ -20,6 +20,7 @@ loopy-core.workspace = true
 loopy-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -33,6 +34,9 @@ loopy-metal.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 loopy-cuda = { workspace = true, features = ["cuda"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [dev-dependencies]
 loopy-gguf = { path = "../loopy-gguf", features = ["test-utils"] }

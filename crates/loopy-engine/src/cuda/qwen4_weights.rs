@@ -603,7 +603,7 @@ impl Qwen4Uploader {
         label: &str,
     ) -> Result<Qwen4MatrixWeight> {
         match ggml_type {
-            GgmlType::Q8_0 if n_cols % 32 == 0 => {
+            GgmlType::Q8_0 if n_cols.is_multiple_of(32) => {
                 let n_blocks = n_cols / 32;
                 let row_bytes = n_blocks * 34;
                 let qs_bytes = n_rows * n_blocks * 32;
@@ -619,7 +619,7 @@ impl Qwen4Uploader {
                     byte_size: qs_bytes + sc_bytes,
                 }))
             }
-            GgmlType::Q4_K if n_cols % 256 == 0 => {
+            GgmlType::Q4_K if n_cols.is_multiple_of(256) => {
                 let n_blocks = n_cols / 256;
                 let row_bytes = n_blocks * 144;
                 let qs_bytes = n_rows * n_blocks * 128;
@@ -638,7 +638,7 @@ impl Qwen4Uploader {
                     byte_size: qs_bytes + sc_dm_bytes,
                 }))
             }
-            GgmlType::Q6_K if n_cols % CUDA_Q6K_BLOCK_SIZE == 0 => {
+            GgmlType::Q6_K if n_cols.is_multiple_of(CUDA_Q6K_BLOCK_SIZE) => {
                 let n_blocks = n_cols / CUDA_Q6K_BLOCK_SIZE;
                 let row_bytes = n_blocks * 210;
                 let ql_bytes = n_rows * n_blocks * CUDA_Q6K_QL_BYTES;
@@ -662,7 +662,7 @@ impl Qwen4Uploader {
                     byte_size: ql_bytes + qh_bytes + sc_bytes + d_bytes,
                 }))
             }
-            GgmlType::Q4_0 if n_cols % 32 == 0 => {
+            GgmlType::Q4_0 if n_cols.is_multiple_of(32) => {
                 let n_blocks = n_cols / 32;
                 let row_bytes = n_blocks * 18;
                 let qs_bytes = n_rows * n_blocks * 16;
@@ -1011,7 +1011,7 @@ impl Qwen4Uploader {
                     v_info.dims
                 )));
             }
-            let (ple_kv, ple_key, ple_value) = if ple_dim % 32 == 0
+            let (ple_kv, ple_key, ple_value) = if ple_dim.is_multiple_of(32)
                 && k_info.ggml_type == GgmlType::Q8_0
                 && v_info.ggml_type == GgmlType::Q8_0
             {
@@ -1053,7 +1053,7 @@ impl Qwen4Uploader {
                     mk(0, hc_dim)?,
                     mk(hc_dim, d)?,
                 )
-            } else if ple_dim % 32 == 0
+            } else if ple_dim.is_multiple_of(32)
                 && k_info.ggml_type == GgmlType::Q4_0
                 && v_info.ggml_type == GgmlType::Q4_0
             {
@@ -1258,7 +1258,7 @@ impl Qwen4Uploader {
                 }
             }
             let (attn_qkv, attn_q, attn_k, attn_v) = if hd == vd
-                && d % 32 == 0
+                && d.is_multiple_of(32)
                 && q_info.ggml_type == GgmlType::Q8_0
                 && k_info.ggml_type == GgmlType::Q8_0
                 && v_info.ggml_type == GgmlType::Q8_0
@@ -1305,7 +1305,7 @@ impl Qwen4Uploader {
                 let v = mk(q_rows + k_rows, v_rows)?;
                 (Some(qkv), q, k, v)
             } else if hd == vd
-                && d % 32 == 0
+                && d.is_multiple_of(32)
                 && q_info.ggml_type == GgmlType::Q4_0
                 && k_info.ggml_type == GgmlType::Q4_0
                 && v_info.ggml_type == GgmlType::Q4_0

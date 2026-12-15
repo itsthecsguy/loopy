@@ -10,11 +10,12 @@ use loopy_cuda::{
 };
 
 use crate::cuda::gemma4::{
-    encode_embed_and_layers, encode_lm_head_greedy, estimate_model_step_bytes, run_prefill,
+    encode_embed_and_layers, encode_lm_head_greedy, encode_lm_head_logits, estimate_model_step_bytes, run_prefill,
     AttentionKvMode, KvTargetMut, PrefillOutput, SamplingMode, ScratchBuffers,
 };
 use crate::cuda::kv_cache::{BatchedKvCache, DEFAULT_SWA_SLACK};
 use crate::cuda::weights::ModelWeights;
+use crate::batch_sampling::{sample_rows, validate_slots, BatchSampler};
 use crate::error::{EngineError, Result};
 use crate::profiler::EngineProfile;
 use crate::speculative::StopReason;
@@ -91,7 +92,7 @@ pub struct BatchGemma4Engine {
     host_full_vo: PinnedHostBuffer,
     first_swa_layer: Option<usize>,
     first_full_layer: Option<usize>,
-    batch_graphs: HashMap<(usize, usize), (u64, CudaGraphExec)>,
+    batch_graphs: HashMap<(usize, usize, bool), (u64, CudaGraphExec)>,
     config: BatchEngineConfig,
     profile: EngineProfile,
 }
@@ -190,15 +191,32 @@ impl BatchGemma4Engine {
         };
         if !engine.profile.enabled && max_batch <= MAX_VERIFY_TOKENS {
             for split_bucket in [256usize, 1024, 8192] {
-                engine.ensure_batch_graph(max_batch, split_bucket)?;
+                engine.ensure_batch_graph(max_batch, split_bucket, None)?;
             }
         }
         Ok(engine)
     }
 
-    fn ensure_batch_graph(&mut self, n_active: usize, split_bucket: usize) -> Result<()> {
+    fn encode_batch_head(&self, n_active: usize, logits: Option<u64>) -> Result<()> {
+        let hidden = self.scratch.h_final.dev_ptr();
+        if let Some(ptr) = logits {
+            encode_lm_head_logits(&self.device, &self.kernels, &self.weights, hidden, n_active, ptr)
+        } else {
+            encode_lm_head_greedy(
+                &self.device,
+                &self.kernels,
+                &self.weights,
+                &self.scratch,
+                n_active,
+                hidden,
+                false,
+            )
+        }
+    }
+
+    fn ensure_batch_graph(&mut self, n_active: usize, split_bucket: usize, logits: Option<u64>) -> Result<()> {
         let kv_gen = self.kv.generation();
-        let graph_key = (n_active, split_bucket);
+        let graph_key = (n_active, split_bucket, logits.is_some());
         if self
             .batch_graphs
             .get(&graph_key)
@@ -228,15 +246,7 @@ impl BatchGemma4Engine {
                 false,
                 0,
             )?;
-            encode_lm_head_greedy(
-                &self.device,
-                &self.kernels,
-                &self.weights,
-                &self.scratch,
-                n_active,
-                self.scratch.h_final.dev_ptr(),
-                false,
-            )
+            self.encode_batch_head(n_active, logits)
         })();
         if let Err(e) = cap_res {
             let _ = GraphCapture::end_instantiate(stream);
@@ -344,7 +354,11 @@ impl BatchGemma4Engine {
         )
     }
 
-    pub fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<BatchStepOutput> {
+    pub(crate) fn step_batch_inner(
+        &mut self,
+        active: &[(usize, u32)],
+        sample: Option<&mut BatchSampler<'_>>,
+    ) -> Result<BatchStepOutput> {
         let n_active = active.len();
         if n_active == 0 {
             return Ok(BatchStepOutput {
@@ -354,11 +368,15 @@ impl BatchGemma4Engine {
             });
         }
         let max_batch = self.kv.max_batch();
-        if n_active > MAX_BATCH_SEQS {
-            return Err(EngineError::InvalidArgument(format!(
-                "active batch {n_active} exceeds MAX_BATCH_SEQS={MAX_BATCH_SEQS}"
-            )));
-        }
+        let vocab = self.weights.config().vocab_size;
+        validate_slots(active, max_batch, vocab)?;
+        // Graphs capture this pointer. Allocate the full batch capacity once,
+        // on the first sampled step, so later prefills and steps cannot move it.
+        let logits = if sample.is_some() {
+            Some(self.scratch.ensure_logits(&self.device, max_batch, vocab)?)
+        } else {
+            None
+        };
         let mut max_needed = 0usize;
         let mut max_pos = 0usize;
         let mut tok_ids = [0u32; MAX_BATCH_SEQS];
@@ -369,11 +387,6 @@ impl BatchGemma4Engine {
         let mut full_vo = [0u64; MAX_BATCH_SEQS];
 
         for (idx, &(slot, tok)) in active.iter().enumerate() {
-            if slot >= max_batch {
-                return Err(EngineError::InvalidArgument(format!(
-                    "slot {slot} out of range (max_batch={max_batch})"
-                )));
-            }
             let pos = self.kv.slot_len(slot);
             max_pos = max_pos.max(pos);
             max_needed = max_needed.max(pos + 1);
@@ -402,11 +415,11 @@ impl BatchGemma4Engine {
         } else {
             8192
         };
-        let graph_key = (n_active, split_bucket);
+        let graph_key = (n_active, split_bucket, logits.is_some());
         let use_graph = !self.profile.enabled && n_active <= MAX_VERIFY_TOKENS;
 
         if use_graph {
-            self.ensure_batch_graph(n_active, split_bucket)?;
+            self.ensure_batch_graph(n_active, split_bucket, logits)?;
         }
 
         let stream = self.device.default_stream();
@@ -462,28 +475,24 @@ impl BatchGemma4Engine {
                 false,
                 tok_ids[0],
             )?;
-            encode_lm_head_greedy(
-                &self.device,
-                &self.kernels,
-                &self.weights,
-                &self.scratch,
-                n_active,
-                self.scratch.h_final.dev_ptr(),
-                false,
-            )?;
+            self.encode_batch_head(n_active, logits)?;
             self.scratch.ev_end.record(stream)?;
         }
 
-        self.scratch.out_tokens.download_to_pinned_async(
-            stream,
-            &mut self.scratch.host_out_tokens,
-            u32_bytes,
-        )?;
-        stream.synchronize()?;
+        let out_ids = if let Some(select) = sample {
+            let rows = self.scratch.logits.as_ref().unwrap().read_f32(stream, n_active * vocab)?;
+            sample_rows(active, &rows, vocab, select)
+        } else {
+            self.scratch.out_tokens.download_to_pinned_async(
+                stream,
+                &mut self.scratch.host_out_tokens,
+                u32_bytes,
+            )?;
+            stream.synchronize()?;
+            self.scratch.host_out_tokens.read_pod_vec::<u32>(n_active)?
+        };
         let gpu_ms = CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let out_ids = self.scratch.host_out_tokens.read_pod_vec::<u32>(n_active)?;
         let mut slot_tokens = Vec::with_capacity(n_active);
         for (i, &(slot, _)) in active.iter().enumerate() {
             let cur = self.kv.slot_len(slot);

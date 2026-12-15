@@ -23,8 +23,7 @@
     settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_SETTINGS, {}) },
     serverInfo: { model: 'loopy-model', backend: 'cuda', spec_mode: 'auto', max_batch: 1 },
     statusSnapshot: null,
-    streaming: false,
-    abortCtrl: null,
+    pending: null,
     activeSnippet: 'curl',
   };
 
@@ -65,6 +64,14 @@
 
   function currentThread() {
     return state.threads.find((t) => t.id === state.activeThreadId) || state.threads[0];
+  }
+
+  function supportsChat() {
+    return state.serverInfo.supports_chat !== false;
+  }
+
+  function completionEndpoint() {
+    return supportsChat() ? '/v1/chat/completions' : '/v1/completions';
   }
 
   function authHeaders(extra = {}) {
@@ -128,7 +135,7 @@
   });
 
   document.getElementById('new-chat-btn').addEventListener('click', () => {
-    if (state.streaming) stopGeneration();
+    if (state.pending) stopGeneration();
     const t = newThread();
     state.threads.unshift(t);
     state.activeThreadId = t.id;
@@ -213,7 +220,7 @@
       del.title = 'Delete chat';
       del.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (state.streaming && t.id === state.activeThreadId) stopGeneration();
+        if (state.pending && t.id === state.activeThreadId) stopGeneration();
         state.threads = state.threads.filter((x) => x.id !== t.id);
         if (state.threads.length === 0) state.threads.push(newThread());
         if (!state.threads.some((x) => x.id === state.activeThreadId)) {
@@ -226,7 +233,7 @@
       btn.appendChild(del);
 
       btn.addEventListener('click', () => {
-        if (state.streaming) stopGeneration();
+        if (state.pending) stopGeneration();
         state.activeThreadId = t.id;
         renderThreads();
         renderMessages();
@@ -235,15 +242,24 @@
     }
   }
 
-  function renderMessages() {
+  function renderMessages(onlyPending = false) {
     const t = currentThread();
-    messagesEl.innerHTML = '';
+    const pending = state.pending?.thread === t ? state.pending : null;
+    // Keep saved replies intact while rendering an in-progress replacement.
+    let messages = t.messages;
+    if (pending && onlyPending && messagesEl.lastElementChild) {
+      messagesEl.lastElementChild.remove();
+      messages = [pending.reply];
+    } else {
+      messagesEl.innerHTML = '';
+      if (pending) messages = [...messages.slice(0, pending.index), pending.reply];
+    }
     if (t.messages.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.innerHTML =
-        `<h2>Start a conversation</h2>` +
-        `<div class="muted">Running against <code>${escapeHtml(state.serverInfo.model)}</code> over <code>/v1/chat/completions</code></div>` +
+        `<h2>${supportsChat() ? 'Start a conversation' : 'Continue a text prompt'}</h2>` +
+        `<div class="muted">Running against <code>${escapeHtml(state.serverInfo.model)}</code> over <code>${completionEndpoint()}</code></div>` +
         `<div class="prompt-chips"></div>`;
       const chips = empty.querySelector('.prompt-chips');
       const samples = [
@@ -266,7 +282,7 @@
       return;
     }
 
-    t.messages.forEach((m, idx) => {
+    messages.forEach((m, idx) => {
       const row = document.createElement('div');
       row.className = 'msg-row ' + m.role;
 
@@ -276,6 +292,12 @@
       who.textContent = m.role === 'user' ? 'You' : state.serverInfo.model;
       meta.appendChild(who);
 
+      if (m.incomplete) {
+        const badge = document.createElement('span');
+        badge.className = 'stats-badge';
+        badge.textContent = 'Incomplete';
+        meta.appendChild(badge);
+      }
       if (m.stats) {
         const badge = document.createElement('span');
         badge.className = 'stats-badge';
@@ -300,11 +322,11 @@
       });
       actions.appendChild(copyBtn);
 
-      if (m.role === 'assistant' && !state.streaming && idx === t.messages.length - 1) {
+      if (!state.pending && idx === t.messages.length - 1) {
         const regen = document.createElement('button');
         regen.type = 'button';
         regen.className = 'msg-action-btn';
-        regen.textContent = 'Regenerate';
+        regen.textContent = m.role === 'assistant' ? 'Regenerate' : 'Retry';
         regen.addEventListener('click', () => regenerateLast());
         actions.appendChild(regen);
       }
@@ -374,35 +396,43 @@
     }
   }
 
-  function stopGeneration() {
-    if (state.abortCtrl) {
-      state.abortCtrl.abort();
-      state.abortCtrl = null;
+  function finishGeneration(request, complete) {
+    if (state.pending !== request) return;
+    state.pending = null;
+    const { thread, reply, index } = request;
+    const partial = reply.content || reply.reasoning || reply.toolCalls.length;
+    // Keep partial output from a new reply, but never replace an existing
+    // answer with a partial retry. An empty cancellation leaves no placeholder.
+    if (complete || (partial && index === thread.messages.length)) {
+      reply.streaming = false;
+      reply.incomplete = !complete;
+      thread.messages[index] = reply;
     }
-    state.streaming = false;
     sendBtn.style.display = '';
     stopBtn.style.display = 'none';
-    const t = currentThread();
-    const last = t.messages[t.messages.length - 1];
-    if (last && last.streaming) last.streaming = false;
     saveThreads();
     renderMessages();
+  }
+
+  function stopGeneration() {
+    const request = state.pending;
+    if (!request) return;
+    request.controller.abort();
+    finishGeneration(request, false);
   }
 
   stopBtn.addEventListener('click', stopGeneration);
 
   function regenerateLast() {
     const t = currentThread();
-    if (t.messages.length === 0) return;
-    if (t.messages[t.messages.length - 1].role === 'assistant') {
-      t.messages.pop();
-    }
-    streamAssistantReply(t);
+    if (state.pending || !t.messages.length) return;
+    const replace = t.messages[t.messages.length - 1].role === 'assistant';
+    return streamAssistantReply(t, replace);
   }
 
   function sendMessage() {
-    const text = chatInputEl.value.trim();
-    if (!text || state.streaming) return;
+    const text = supportsChat() ? chatInputEl.value.trim() : chatInputEl.value;
+    if (!text.trim() || state.pending) return;
     const t = currentThread();
     t.messages.push({ role: 'user', content: text });
     if (t.title === 'New chat') {
@@ -410,18 +440,26 @@
     }
     chatInputEl.value = '';
     chatInputEl.style.height = 'auto';
+    saveThreads();
     renderThreads();
-    streamAssistantReply(t);
+    return streamAssistantReply(t);
   }
 
-  async function streamAssistantReply(thread) {
+  async function streamAssistantReply(thread, replace = false) {
+    if (state.pending) return;
+    const index = thread.messages.length - (replace ? 1 : 0);
     setError('');
-    const apiMessages = [];
-    if (state.settings.systemPrompt.trim()) {
-      apiMessages.push({ role: 'system', content: state.settings.systemPrompt.trim() });
-    }
-    for (const m of thread.messages) {
-      apiMessages.push({ role: m.role, content: m.content });
+    const chat = supportsChat();
+    const input = chat
+      ? { messages: [], reasoning_effort: state.settings.reasoningEffort }
+      : { prompt: thread.messages[index - 1].content };
+    if (chat) {
+      if (state.settings.systemPrompt.trim()) {
+        input.messages.push({ role: 'system', content: state.settings.systemPrompt.trim() });
+      }
+      for (const m of thread.messages.slice(0, index)) {
+        input.messages.push({ role: m.role, content: m.content });
+      }
     }
 
     const assistantMsg = {
@@ -432,9 +470,9 @@
       streaming: true,
       stats: null,
     };
-    thread.messages.push(assistantMsg);
-    state.streaming = true;
-    state.abortCtrl = new AbortController();
+    const controller = new AbortController();
+    const request = { controller, thread, index, reply: assistantMsg };
+    state.pending = request;
     sendBtn.style.display = 'none';
     stopBtn.style.display = '';
     renderMessages();
@@ -442,15 +480,17 @@
     const tStart = performance.now();
     let firstTokenAt = null;
     let completionTokens = 0;
+    let complete = false;
+    let reader;
 
     try {
-      const resp = await fetch('/v1/chat/completions', {
+      const resp = await fetch(completionEndpoint(), {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        signal: state.abortCtrl.signal,
+        signal: controller.signal,
         body: JSON.stringify({
           model: state.serverInfo.model,
-          messages: apiMessages,
+          ...input,
           stream: true,
           stream_options: { include_usage: true },
           temperature: state.settings.temperature,
@@ -459,16 +499,17 @@
           max_tokens: state.settings.maxTokens,
           presence_penalty: state.settings.presencePenalty,
           frequency_penalty: state.settings.frequencyPenalty,
-          reasoning_effort: state.settings.reasoningEffort,
         }),
       });
 
+      if (state.pending !== request) return;
       if (!resp.ok) {
         let errMsg = `HTTP ${resp.status}`;
         try {
           const j = await resp.json();
           if (j?.error?.message) errMsg = `${resp.status}: ${j.error.message}`;
         } catch {}
+        if (state.pending !== request) return;
         if (resp.status === 401) {
           chatLayout.classList.remove('hide-params');
           errMsg += ' (Enter your API key in the right Parameters panel.)';
@@ -476,24 +517,25 @@
         throw new Error(errMsg);
       }
 
-      const reader = resp.body.getReader();
+      reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let sseBuf = '';
 
-      while (true) {
+      stream: while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (state.pending !== request) return;
+        if (done) throw new Error('The reply stream ended before completion.');
         sseBuf += decoder.decode(value, { stream: true });
         const { events, rest } = parseSseFrames(sseBuf);
         sseBuf = rest;
 
         for (const ev of events) {
-          if (ev.data === '[DONE]') continue;
+          if (ev.data === '[DONE]') break stream;
           let chunk;
           try {
             chunk = JSON.parse(ev.data);
           } catch {
-            continue;
+            throw new Error('The server sent an invalid reply frame.');
           }
           if (chunk.error) {
             throw new Error(chunk.error.message || 'Server error');
@@ -501,7 +543,8 @@
           if (chunk.usage && typeof chunk.usage.completion_tokens === 'number') {
             completionTokens = chunk.usage.completion_tokens;
           }
-          const delta = chunk.choices?.[0]?.delta;
+          const choice = chunk.choices?.[0];
+          const delta = chat ? choice?.delta : { content: choice?.text };
           if (!delta) continue;
 
           if (delta.reasoning_content) {
@@ -522,8 +565,8 @@
               });
             }
           }
-          renderMessages();
         }
+        if (events.length) renderMessages(true);
       }
 
       const tEnd = performance.now();
@@ -531,21 +574,14 @@
       const decodeMs = firstTokenAt ? Math.max(1, tEnd - firstTokenAt) : Math.max(1, tEnd - tStart);
       const tps = completionTokens > 1 ? ((completionTokens - 1) / (decodeMs / 1000)) : 0;
       assistantMsg.stats = { ttftMs, tps, tokens: completionTokens };
+      complete = true;
     } catch (err) {
-      if (err.name !== 'AbortError') {
+      if (state.pending === request && !controller.signal.aborted) {
         setError(err.message || String(err));
-        if (!assistantMsg.content && !assistantMsg.reasoning && assistantMsg.toolCalls.length === 0) {
-          thread.messages.pop();
-        }
       }
     } finally {
-      assistantMsg.streaming = false;
-      state.streaming = false;
-      state.abortCtrl = null;
-      sendBtn.style.display = '';
-      stopBtn.style.display = 'none';
-      saveThreads();
-      renderMessages();
+      if (reader) reader.cancel().catch(() => {});
+      finishGeneration(request, complete);
     }
   }
 
@@ -567,13 +603,25 @@
     const v1 = base + '/v1';
     const model = state.serverInfo.model;
     const apiKey = state.settings.apiKey.trim() || 'not-needed';
+    const chat = supportsChat();
+    const prompt = chat ? 'Explain speculative decoding briefly.' : 'The first thing I noticed was';
+    const input = chat ? { messages: [{ role: 'user', content: prompt }] } : { prompt };
+    const [field, value] = Object.entries(input)[0];
+    const resource = chat ? 'chat.completions' : 'completions';
+    const body = JSON.stringify({ model, ...input, temperature: 0.6, stream: true }, null, 2);
+    const quote = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
     const snippets = {
-      curl: `curl ${v1}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${apiKey}" \\\n  -d '{\n    "model": "${model}",\n    "messages": [{"role": "user", "content": "Explain speculative decoding briefly."}],\n    "temperature": 0.6,\n    "stream": true\n  }'`,
-      python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${v1}", api_key="${apiKey}")\n\nstream = client.chat.completions.create(\n    model="${model}",\n    messages=[{"role": "user", "content": "Explain speculative decoding briefly."}],\n    temperature=0.6,\n    stream=True,\n)\nfor chunk in stream:\n    delta = chunk.choices[0].delta.content\n    if delta:\n        print(delta, end="", flush=True)`,
-      typescript: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: "${v1}", apiKey: "${apiKey}" });\n\nconst res = await client.chat.completions.create({\n  model: "${model}",\n  messages: [{ role: "user", content: "Explain speculative decoding briefly." }],\n  temperature: 0.6,\n});\nconsole.log(res.choices[0].message.content);`,
-      anthropic: `import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({ baseURL: "${base}", apiKey: "${apiKey}" });\n\nconst msg = await client.messages.create({\n  model: "${model}",\n  max_tokens: 512,\n  messages: [{ role: "user", content: "Hello from Anthropic SDK!" }],\n});\nconsole.log(msg.content);`,
-      cursor: `// OpenAI-compatible client settings (Cursor, Continue, OpenWebUI)\n{\n  "baseURL": "${v1}",\n  "apiKey": "${apiKey}",\n  "model": "${model}"\n}`,
+      curl: `curl ${base}${completionEndpoint()} \\\n  -H "Content-Type: application/json" \\\n  -H ${quote('Authorization: Bearer ' + apiKey)} \\\n  -d ${quote(body)}`,
+      python: `from openai import OpenAI\n\nclient = OpenAI(base_url=${JSON.stringify(v1)}, api_key=${JSON.stringify(apiKey)})\n\nstream = client.${resource}.create(\n    model=${JSON.stringify(model)},\n    ${field}=${JSON.stringify(value)},\n    temperature=0.6,\n    stream=True,\n)\nfor chunk in stream:\n    if not chunk.choices:\n        continue\n    delta = chunk.choices[0].${chat ? 'delta.content' : 'text'}\n    if delta:\n        print(delta, end="", flush=True)`,
+      typescript: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: ${JSON.stringify(v1)}, apiKey: ${JSON.stringify(apiKey)} });\n\nconst res = await client.${resource}.create({\n  model: ${JSON.stringify(model)},\n  ${field}: ${JSON.stringify(value)},\n  temperature: 0.6,\n});\nconsole.log(res.choices[0].${chat ? 'message.content' : 'text'});`,
+      anthropic: `import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({ baseURL: ${JSON.stringify(base)}, apiKey: ${JSON.stringify(apiKey)} });\n\nconst msg = await client.messages.create({\n  model: ${JSON.stringify(model)},\n  max_tokens: 512,\n  messages: [{ role: "user", content: "Hello from Anthropic SDK!" }],\n});\nconsole.log(msg.content);`,
+      cursor: '// OpenAI-compatible client settings (Cursor, Continue, OpenWebUI)\n' +
+        JSON.stringify({ baseURL: v1, apiKey, model }, null, 2),
     };
+    if (!chat) {
+      snippets.anthropic = snippets.cursor =
+        'This base model supports /v1/completions only. Use the curl, Python or TypeScript tab.';
+    }
     const codeEl = document.getElementById('connect-code');
     if (codeEl) codeEl.textContent = snippets[state.activeSnippet] || snippets.curl;
     const baseEl = document.getElementById('connect-base-url');
@@ -602,12 +650,14 @@
     outEl.textContent = 'Sending test request...';
     const t0 = performance.now();
     try {
-      const resp = await fetch('/v1/chat/completions', {
+      const resp = await fetch(completionEndpoint(), {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           model: state.serverInfo.model,
-          messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
+          ...(supportsChat()
+            ? { messages: [{ role: 'user', content: 'Reply with exactly: OK' }] }
+            : { prompt: 'The answer is' }),
           max_tokens: 16,
           temperature: 0.0,
           stream: false,
@@ -626,7 +676,24 @@
     try {
       const r = await fetch('/health');
       const j = await r.json();
+      const changed = supportsChat() !== (j.supports_chat !== false);
       state.serverInfo = j;
+      if (changed) {
+        const chat = supportsChat();
+        effortSelect.disabled = !chat;
+        sysPromptEl.disabled = !chat;
+        chatInputEl.placeholder = chat
+          ? 'Send a message... (Shift+Enter for newline)'
+          : 'Enter a text prompt to continue...';
+        document.getElementById('prompt-mode').textContent = chat
+          ? 'OpenAI-compatible SSE stream'
+          : 'Base model. Only the latest prompt is sent.';
+        document.getElementById('test-api-endpoint').textContent = completionEndpoint();
+        document.getElementById('connect-title').textContent = chat
+          ? 'Connect an OpenAI or Anthropic client' : 'Connect an OpenAI text completion client';
+        renderMessages();
+        renderConnectSnippets();
+      }
       modelPill.textContent = j.model || 'loopy';
       statusDot.className = 'status-dot online';
     } catch {

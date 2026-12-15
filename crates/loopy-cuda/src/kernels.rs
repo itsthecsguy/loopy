@@ -4510,6 +4510,11 @@ impl CudaKernels {
         topk_experts: u64,
         topk_weights: u64,
     ) -> Result<()> {
+        if !(1..=1024).contains(&n_experts) || !(1..=n_experts.min(32)).contains(&top_k) {
+            return Err(CudaError::InvalidArgument(format!(
+                "Qwen4 router requires 1..=1024 experts and 1..=min(experts, 32) selections, got {n_experts} and {top_k}"
+            )));
+        }
         ffi::check_cuda(unsafe {
             ffi::loopy_cuda_qwen4_router_softmax_topk(
                 stream.raw(),

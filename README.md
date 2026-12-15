@@ -48,9 +48,35 @@ cargo build --release -p loopy-cli
 ./target/release/loopy serve qwen4-35b
 ```
 
-Set `LOOPY_MODELS_DIR` for a custom cache path and `HF_TOKEN` for gated Hugging Face repos. Built-in `loopy pull` aliases resolve to pinned Hugging Face commit revisions and verify byte counts, the 4-byte `GGUF` header, and SHA-256 digests after download, with `--sha256` for custom URLs and `--no-verify` to opt out. `loopy serve` binds `127.0.0.1` by default. If you bind any other address with `--host`, set `--api-key` or `LOOPY_API_KEY`. Without a key the server prints a warning at startup and still starts. It sends no CORS headers unless you pass `--cors-origin`. For Qwen4 and Inkling 2 Mini on CUDA, `loopy serve` uses the single-user speculative engine at concurrency 1 and switches to continuous batching via `--parallel N` at concurrency 2+.
+Set `LOOPY_MODELS_DIR` for a custom cache path and `HF_TOKEN` for gated Hugging Face repos.
+
+- `loopy pull` checks both cached files and new downloads. Built-in aliases pin a revision, byte count and SHA-256 digest. Use `--sha256` with a custom URL. `--no-verify` skips only the digest check. If a cached file fails validation, `--force` downloads a replacement and verifies it before replacing the old file.
+- Only one download can write to a destination at a time. The operating system releases the lock when the pull exits. The empty `.<filename>.part.lock` file can stay in the model directory.
+- Packed weights use a fingerprint calculated over the entire GGUF. The first pack lookup for an open model reads the full file, even on a cache hit. Packs built with the previous sampled fingerprint are rebuilt on demand.
+
+`loopy serve` binds `127.0.0.1` by default. If you bind any other address with `--host`, set `--api-key` or `LOOPY_API_KEY`. Without a key the server prints a warning at startup and still starts. It sends no CORS headers unless you pass `--cors-origin`. For Qwen4 and Inkling 2 Mini on CUDA, `loopy serve` uses the single-user speculative engine at concurrency 1 and switches to continuous batching via `--parallel N` at concurrency 2+.
+
+### Inkling 2 prompts
+
+For a Base checkpoint without a chat template, use `loopy run -m model.gguf --prompt "Once upon a time"`, the Web UI's completion mode, or `POST /v1/completions`. Pass one prompt per request. Chat and system prompts require a chat template. The `supports_chat` field in `/health` tells clients which mode to use.
+
+Inkling 2 chat separates reasoning from the answer. JSON requests add formatting instructions to the prompt. Validate the returned JSON in the client. The server rejects unsupported tool requests and tool-call history with HTTP 400.
 
 ![loopy embedded Web UI](docs/web_ui.png)
+
+### Inkling 2 CUDA prefill
+
+The integer prefill path stores the high and low parts of the attention query and relative bias separately to reduce rounding error. Set `LOOPY_INKLING2_PREFILL_FA_SPLIT=0` to benchmark the single-plane path if prefill latency matters more than precision. FP4 prefill still uses a single plane by default.
+
+### Windows CUDA builds
+
+Use the x64 Developer PowerShell for Visual Studio 2022 with the C++ build tools, the MSVC Rust toolchain, and CUDA Toolkit 12.9. Set `CUDA_PATH` to the toolkit directory and put its `bin` on `PATH` for the CUDA runtime and cuBLAS. Select your GPU architecture explicitly. This example targets an RTX 3050.
+
+```powershell
+$env:LOOPY_CUDA_ARCHS = "86"
+cargo build --locked --release -p loopy-cli
+.\target\release\loopy.exe --help
+```
 
 ## Docker
 
@@ -245,13 +271,20 @@ Workspace crates: `loopy-gguf`, `loopy-core`, `loopy-metal`, `loopy-cuda`, `loop
 ```sh
 cargo test --workspace -- --test-threads=1
 cargo clippy --workspace --all-targets -- -D warnings
-node --check crates/loopy-cli/web/markdown.js crates/loopy-cli/web/app.js && node --test scripts/test_web_ui.mjs
+python3 -B -m unittest discover -s scripts -p 'test_*.py'
+node --check crates/loopy-cli/web/markdown.js
+node --check crates/loopy-cli/web/app.js
+node --test scripts/test_web_ui.mjs
 
 # NVIDIA CUDA hosts
 python3 scripts/pdl_sass_scan.py target/release/build/loopy-cuda-*/out --arch sm_120 --suspects
 cargo test --release -p loopy-engine --test qwen4_cuda_tests -- --test-threads=1
 cargo test --release -p loopy-engine --test inkling2_cuda_tests --test inkling2_attn_cuda_tests --test inkling2_prefill_cuda_tests --test inkling2_dspark_cuda_tests --test inkling2_batch_cuda_tests -- --test-threads=1
 ```
+
+For a local token parity check, use `bench/compare.py --loopy-only` with `--specs off,mtp` on a model with a draft head. The `off` run supplies the greedy reference. The runner reads the architecture, built-in draft support and chat template from `loopy inspect --json` to choose defaults. Use `--prompts-json` for a custom suite with unique prompt IDs.
+
+The script writes both reports and exits with status 2 if a checked prompt or output differs, a greedy reference is missing, or a run is incomplete. To check a saved report again, use `python3 bench/compare.py --rescore PATH.json`. Supply `--baseline-json` again if the reference came from another file. Older reports without batch input IDs can only verify input counts. The optional precision reference is scored separately.
 
 ## Models and licences
 

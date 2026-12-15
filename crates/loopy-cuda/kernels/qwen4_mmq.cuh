@@ -436,21 +436,24 @@ __global__ void __launch_bounds__(THREADS) qwen4_mmq_kernel(
                     *reinterpret_cast<uint4*>(dst + l16 * 16u + 8u) = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
-        } else
+        } else {
 #pragma unroll 1
-        for (uint32_t task = threadIdx.x; task < BM * LPR; task += THREADS) {
-            const uint32_t lr = task / LPR;
-            const uint32_t l16 = h * LPR + task % LPR;
-            __half* dst = Ws + lr * LDSE - h * BKE;
-            const WDesc& wd = (MODE == MODE_MOE_GU && lr >= BM / 2u) ? w1 : w0;
-            const uint32_t r = (MODE == MODE_MOE_GU) ? (r0 + (lr & (BM / 2u - 1u))) : (r0 + lr);
-            if (r < n_rows) {
-                dequant_chunk_lane(wd, expert_row_base + r, n_cols, kb, l16, dst);
-            } else {
-                *reinterpret_cast<uint4*>(dst + l16 * 16u) = make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(dst + l16 * 16u + 8u) = make_uint4(0u, 0u, 0u, 0u);
+            for (uint32_t task = threadIdx.x; task < BM * LPR; task += THREADS) {
+                const uint32_t lr = task / LPR;
+                const uint32_t l16 = h * LPR + task % LPR;
+                __half* dst = Ws + lr * LDSE - h * BKE;
+                const WDesc& wd = (MODE == MODE_MOE_GU && lr >= BM / 2u) ? w1 : w0;
+                const uint32_t r = (MODE == MODE_MOE_GU) ? (r0 + (lr & (BM / 2u - 1u))) : (r0 + lr);
+                if (r < n_rows) {
+                    dequant_chunk_lane(wd, expert_row_base + r, n_cols, kb, l16, dst);
+                } else {
+                    *reinterpret_cast<uint4*>(dst + l16 * 16u) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(dst + l16 * 16u + 8u) = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
+        // Keep the unroll pragma and fallback loop inside the braced else.
+        // Otherwise nvcc 12.9 can omit the wait in the prefetched specialization.
         cp_async_wait_all();
         __syncthreads();
         if constexpr (pipe) { if (step + 1u < n_kb * KH) load_raw((step + 1u) / KH, (step + 1u) % KH); }

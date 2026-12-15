@@ -8,6 +8,7 @@ use loopy_metal::{
     MOE_MAX_EXPERTS, MOE_MAX_TOP_K, MOE_MAX_VERIFY_TOKENS, MOE_PREFILL_MAX_PAIRS,
 };
 
+use crate::batch_sampling::{sample_rows, validate_slots, BatchSampler};
 use crate::error::{EngineError, Result};
 use crate::gemma4::{
     add_stage_bytes, encode_embed_and_layers, encode_lm_head_greedy, estimate_model_step_bytes,
@@ -289,9 +290,11 @@ impl BatchGemma4Engine {
         )
     }
 
-    /// Runs ONE synchronous batched greedy decode step across all `(slot, input_token)` entries
-    /// in `active` (`1 <= active.len() <= max_batch`).
-    pub fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<BatchStepOutput> {
+    pub(crate) fn step_batch_inner(
+        &mut self,
+        active: &[(usize, u32)],
+        sample: Option<&mut BatchSampler<'_>>,
+    ) -> Result<BatchStepOutput> {
         let n_tok = active.len();
         let max_batch = self.kv.max_batch();
         if n_tok == 0 || n_tok > max_batch {
@@ -301,29 +304,15 @@ impl BatchGemma4Engine {
         }
 
         let vocab = self.weights.config().vocab_size;
-        let mut seen_mask = 0u32;
+        validate_slots(active, max_batch, vocab)?;
+        if sample.is_some() {
+            self.scratch.ensure_logits(&self.device, vocab, n_tok)?;
+        }
         let mut tokens = Vec::with_capacity(n_tok);
         let mut positions = Vec::with_capacity(n_tok);
         let mut max_pos = 0usize;
 
         for &(slot, tok) in active {
-            if slot >= max_batch {
-                return Err(EngineError::InvalidArgument(format!(
-                    "slot {slot} out of range (max_batch={max_batch})"
-                )));
-            }
-            let bit = 1u32 << slot;
-            if (seen_mask & bit) != 0 {
-                return Err(EngineError::InvalidArgument(format!(
-                    "duplicate slot {slot} in step_batch"
-                )));
-            }
-            seen_mask |= bit;
-            if (tok as usize) >= vocab {
-                return Err(EngineError::InvalidArgument(format!(
-                    "token id {tok} out of vocab range ({vocab})"
-                )));
-            }
             let pos = self.kv.slot_len(slot);
             max_pos = max_pos.max(pos);
             positions.push(pos);
@@ -405,15 +394,33 @@ impl BatchGemma4Engine {
             cmd.memory_barrier_buffers();
         }
 
-        let lm_bytes = encode_lm_head_greedy(
-            &self.device,
-            &self.kernels,
-            &self.weights,
-            &mut self.scratch,
-            &cmd,
-            &h_final_view,
-            n_tok,
-        )?;
+        let lm_bytes = if sample.is_some() {
+            let lm_w = self.weights.lm_head();
+            let softcap = gcfg.final_logit_softcap.unwrap_or(0.0);
+            self.kernels.lm_head_logits(
+                &cmd,
+                lm_w.qtype,
+                softcap > 0.0,
+                &lm_w.view,
+                &h_final_view,
+                self.scratch.logits.as_ref().unwrap(),
+                vocab as u32,
+                d as u32,
+                n_tok as u32,
+                softcap,
+            )?;
+            lm_w.byte_size as u64
+        } else {
+            encode_lm_head_greedy(
+                &self.device,
+                &self.kernels,
+                &self.weights,
+                &mut self.scratch,
+                &cmd,
+                &h_final_view,
+                n_tok,
+            )?
+        };
         add_stage_bytes(&mut stage_bytes, &mut total_bytes, "LM Head", lm_bytes, profiling);
         if profiling {
             cmd.end_stage("LM Head")?;
@@ -428,7 +435,12 @@ impl BatchGemma4Engine {
         self.profile
             .record_batch(timing, &report, &stage_bytes, total_bytes, n_tok);
 
-        let next_toks = self.scratch.out_tokens.read_vec::<u32>(n_tok);
+        let next_toks = if let Some(select) = sample {
+            let rows = self.scratch.logits.as_ref().unwrap().read_vec::<f32>(n_tok * vocab);
+            sample_rows(active, &rows, vocab, select)
+        } else {
+            self.scratch.out_tokens.read_vec::<u32>(n_tok)
+        };
         let slot_tokens = active
             .iter()
             .zip(next_toks)

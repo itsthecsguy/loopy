@@ -807,13 +807,13 @@ impl GpuQwen4Ref {
                 let nkv = cfg.n_kv_heads;
                 let hd = cfg.head_dim;
                 let vd = cfg.value_dim;
-                if vd != hd || nh % nkv != 0 {
+                if vd != hd || nkv == 0 || !nh.is_multiple_of(nkv) {
                     return Err(CudaError::Unsupported(
                         "gpu reference needs value_dim == head_dim and n_heads % n_kv == 0".into(),
                     ));
                 }
                 let kpool = lc.compress_ratio;
-                let indexer = if kpool > 0 {
+                let indexer = if let Some(blocks) = max_ctx.checked_div(kpool) {
                     let ih = cfg.indexer_n_heads;
                     let ihd = cfg.indexer_head_dim;
                     if cfg.rope_dim > ihd {
@@ -825,7 +825,7 @@ impl GpuQwen4Ref {
                         q_norm: ld.f32v(&p("indexer.q_norm.weight"), ihd)?,
                         k_norm: ld.f32v(&p("indexer.k_norm.weight"), ihd)?,
                         kraw_off: take(max_ctx * ihd),
-                        kpool_off: take((max_ctx / kpool + 1) * ihd),
+                        kpool_off: take((blocks + 1) * ihd),
                     })
                 } else {
                     None
@@ -1404,7 +1404,7 @@ impl GpuQwen4Ref {
             let kraw = self.st(ix.kraw_off);
             let pool = self.st(ix.kpool_off);
             self.mv(&ix.k, 0, ihd, s.cur.ptr, kraw + (pos * ihd * 4) as u64)?;
-            if kpool > 0 && l_causal % kpool == 0 {
+            if kpool > 0 && l_causal.is_multiple_of(kpool) {
                 let b = l_causal / kpool - 1;
                 let start = b * kpool;
                 let inv = 1.0f32 / (kpool as f32);
@@ -1428,8 +1428,7 @@ impl GpuQwen4Ref {
                     "rope pool",
                 )?;
             }
-            if kpool > 0 {
-                let n_complete = l_causal / kpool;
+            if let Some(n_complete) = l_causal.checked_div(kpool) {
                 let n_top_pool = c.indexer_top_k / kpool;
                 let dense = l_causal < c.indexer_top_k + kpool || n_complete <= n_top_pool;
                 if !dense {

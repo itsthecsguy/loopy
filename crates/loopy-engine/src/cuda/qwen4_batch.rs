@@ -12,7 +12,7 @@ use loopy_cuda::{
 use crate::cuda::batch::{BatchEngineConfig, BatchRunStats, BatchStepOutput, BatchStreamOutput};
 use crate::cuda::gemma4::{PrefillOutput, SamplingMode};
 use crate::cuda::qwen4::{
-    exact_prefill_max_tokens, gather_ple_rows_parallel, qwen4_dense_gqa8_enabled,
+    cache_size, exact_prefill_max_tokens, gather_ple_rows_parallel, qsa_capacity, qwen4_dense_gqa8_enabled,
     qwen4_fuse_gdn_ba_enabled, qwen4_fuse_gdn_conv_enabled, qwen4_fuse_gdn_norm_enabled,
     qwen4_fuse_hcup_enabled, qwen4_fuse_postnorm_enabled, qwen4_fuse_router_enabled,
     qwen4_hc_postnorm_down_mode, qwen4_merge_ple_kv_enabled, qwen4_merge_qkv_enabled,
@@ -119,22 +119,21 @@ impl BatchedQsaCache {
         max_batch: usize,
         cap: usize,
     ) -> Result<Self> {
-        let align = compress_ratio.max(1);
-        let cap = cap.max(64).div_ceil(align) * align;
-        let kv_slot_elems = cap * cfg.n_kv_heads * cfg.head_dim;
-        let k_buf = device.alloc_zeroed((max_batch * kv_slot_elems * 2).max(16), Some("q4b_kv_k"))?;
-        let v_buf = device.alloc_zeroed((max_batch * kv_slot_elems * 2).max(16), Some("q4b_kv_v"))?;
-        let (k_raw_buf, k_pool_buf) = if compress_ratio > 0 {
-            let max_blocks = (cap / compress_ratio).max(1);
-            let raw_slot_elems = cap * cfg.indexer_head_dim;
-            let pool_slot_elems = max_blocks * cfg.indexer_head_dim;
+        let cap = qsa_capacity(cap, 0, compress_ratio)?;
+        let kv_bytes = cache_size(&[max_batch, cap, cfg.n_kv_heads, cfg.head_dim, 2])?;
+        let k_buf = device.alloc_zeroed(kv_bytes.max(16), Some("q4b_kv_k"))?;
+        let v_buf = device.alloc_zeroed(kv_bytes.max(16), Some("q4b_kv_v"))?;
+        let (k_raw_buf, k_pool_buf) = if let Some(blocks) = cap.checked_div(compress_ratio) {
+            let max_blocks = blocks.max(1);
+            let raw_bytes = cache_size(&[max_batch, cap, cfg.indexer_head_dim, 4])?;
+            let pool_bytes = cache_size(&[max_batch, max_blocks, cfg.indexer_head_dim, 4])?;
             (
                 Some(device.alloc_zeroed(
-                    (max_batch * raw_slot_elems * 4).max(16),
+                    raw_bytes.max(16),
                     Some("q4b_idx_kraw"),
                 )?),
                 Some(device.alloc_zeroed(
-                    (max_batch * pool_slot_elems * 4).max(16),
+                    pool_bytes.max(16),
                     Some("q4b_idx_kpool"),
                 )?),
             )
@@ -163,11 +162,7 @@ impl BatchedQsaCache {
 
     #[inline]
     fn max_blocks(&self) -> usize {
-        if self.compress_ratio > 0 {
-            (self.capacity / self.compress_ratio).max(1)
-        } else {
-            1
-        }
+        self.capacity.checked_div(self.compress_ratio).unwrap_or(1).max(1)
     }
 
     #[inline]
@@ -187,14 +182,14 @@ impl BatchedQsaCache {
         new_cap: usize,
         slot_lens: &[usize],
     ) -> Result<()> {
-        let align = self.compress_ratio.max(1);
-        let next_cap = new_cap.max(self.capacity * 2).div_ceil(align) * align;
+        let next_cap = qsa_capacity(new_cap, self.capacity, self.compress_ratio)?;
         let old_kv_slot = self.kv_slot_elems();
-        let new_kv_slot = next_cap * self.n_kv_heads * self.head_dim;
+        let new_kv_slot = cache_size(&[next_cap, self.n_kv_heads, self.head_dim])?;
+        let kv_bytes = cache_size(&[self.max_batch, new_kv_slot, 2])?;
         let next_k =
-            device.alloc_zeroed((self.max_batch * new_kv_slot * 2).max(16), Some("q4b_kv_k"))?;
+            device.alloc_zeroed(kv_bytes.max(16), Some("q4b_kv_k"))?;
         let next_v =
-            device.alloc_zeroed((self.max_batch * new_kv_slot * 2).max(16), Some("q4b_kv_v"))?;
+            device.alloc_zeroed(kv_bytes.max(16), Some("q4b_kv_v"))?;
 
         for (s, &slen) in slot_lens.iter().enumerate().take(self.max_batch) {
             let copy_len = slen.min(self.capacity);
@@ -206,21 +201,19 @@ impl BatchedQsaCache {
                 next_v.copy_d2d_async(dst_off, self.v_buf.dev_ptr() + src_off, copy_bytes, stream)?;
             }
         }
-        self.k_buf = next_k;
-        self.v_buf = next_v;
 
-        if self.compress_ratio > 0 {
+        if let Some(blocks) = next_cap.checked_div(self.compress_ratio) {
             let old_raw_slot = self.kraw_slot_elems();
             let old_pool_slot = self.kpool_slot_elems();
-            let new_max_blocks = (next_cap / self.compress_ratio).max(1);
-            let new_raw_slot = next_cap * self.indexer_head_dim;
-            let new_pool_slot = new_max_blocks * self.indexer_head_dim;
+            let new_max_blocks = blocks.max(1);
+            let new_raw_slot = cache_size(&[next_cap, self.indexer_head_dim])?;
+            let new_pool_slot = cache_size(&[new_max_blocks, self.indexer_head_dim])?;
             let next_raw = device.alloc_zeroed(
-                (self.max_batch * new_raw_slot * 4).max(16),
+                cache_size(&[self.max_batch, new_raw_slot, 4])?.max(16),
                 Some("q4b_idx_kraw"),
             )?;
             let next_pool = device.alloc_zeroed(
-                (self.max_batch * new_pool_slot * 4).max(16),
+                cache_size(&[self.max_batch, new_pool_slot, 4])?.max(16),
                 Some("q4b_idx_kpool"),
             )?;
             for (s, &slen) in slot_lens.iter().enumerate().take(self.max_batch) {
@@ -251,6 +244,10 @@ impl BatchedQsaCache {
             self.k_pool_buf = Some(next_pool);
         }
 
+        // Publish the buffers and their stride together, after every fallible
+        // allocation and enqueue. A failed resize leaves the old layout usable.
+        self.k_buf = next_k;
+        self.v_buf = next_v;
         self.capacity = next_cap;
         Ok(())
     }
@@ -706,18 +703,25 @@ impl BatchQwen4Engine {
     }
 
     fn ensure_kv_capacity(&mut self, needed: usize) -> Result<()> {
-        let mut grew = false;
+        let growing = self.qsa_caches.iter().flatten().any(|c| c.capacity < needed)
+            || (self.ple_hist.is_some() && self.ple_hist_slot_elems < needed);
+        if !growing {
+            return Ok(());
+        }
+        // A later layer can run out of memory after a previous layer was
+        // replaced. Retire graphs before replacing their first address.
+        self.stream.synchronize()?;
+        self.batch_graphs.clear();
         for cache in self.qsa_caches.iter_mut().flatten() {
             if cache.capacity < needed {
                 cache.grow(&self.device, &self.stream, needed, &self.slot_lens)?;
-                grew = true;
             }
         }
         if let Some(old_hist) = self.ple_hist.as_ref() {
             if self.ple_hist_slot_elems < needed {
-                let next_cap = needed.max(self.ple_hist_slot_elems * 2);
+                let next_cap = qsa_capacity(needed, self.ple_hist_slot_elems, 1)?;
                 let next_hist = self.device.alloc_zeroed(
-                    (self.max_batch * next_cap * 4).max(16),
+                    cache_size(&[self.max_batch, next_cap, 4])?.max(16),
                     Some("q4b_ple_hist"),
                 )?;
                 for (s, &slen) in self.slot_lens.iter().enumerate().take(self.max_batch) {
@@ -733,13 +737,9 @@ impl BatchQwen4Engine {
                 }
                 self.ple_hist = Some(next_hist);
                 self.ple_hist_slot_elems = next_cap;
-                grew = true;
             }
         }
-        if grew {
-            self.stream.synchronize()?;
-            self.batch_graphs.clear();
-        }
+        self.stream.synchronize()?;
         Ok(())
     }
 
@@ -3341,5 +3341,49 @@ impl BatchQwen4Engine {
             decode_tokens,
             agg_decode_tok_per_sec,
         })
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn growth_checks_overflow_and_keeps_the_old_layout_on_error() {
+        assert_eq!(qsa_capacity(65, 0, 4).unwrap(), 68);
+        assert!(qsa_capacity(usize::MAX, 0, 4).is_err());
+        assert!(qsa_capacity(1, usize::MAX, 1).is_err());
+        assert!(cache_size(&[2, usize::MAX]).is_err());
+
+        let dev = CudaDevice::system_default().unwrap();
+        let stream = dev.default_stream();
+        let mut data = [0u8; 256];
+        data[0] = 42;
+        data[128] = 23;
+        let mut cache = BatchedQsaCache {
+            k_buf: dev.alloc_shared_init(&data, None).unwrap(),
+            v_buf: dev.alloc_shared_init(&data, None).unwrap(),
+            k_raw_buf: Some(dev.alloc_zeroed(512, None).unwrap()),
+            k_pool_buf: Some(dev.alloc_zeroed(128, None).unwrap()),
+            max_batch: 2,
+            n_kv_heads: 1,
+            head_dim: 1,
+            value_dim: 1,
+            // Force a checked error after allocating the next K/V pair.
+            indexer_head_dim: usize::MAX / 64,
+            compress_ratio: 4,
+            capacity: 64,
+        };
+        let old = (cache.k_buf.dev_ptr(), cache.v_buf.dev_ptr());
+        assert!(cache.grow(&dev, stream, 128, &[1, 1]).is_err());
+        assert_eq!(cache.capacity, 64);
+        assert_eq!((cache.k_buf.dev_ptr(), cache.v_buf.dev_ptr()), old);
+
+        cache.indexer_head_dim = 1;
+        cache.grow(&dev, stream, 128, &[1, 1]).unwrap();
+        for buf in [&cache.k_buf, &cache.v_buf] {
+            let bytes = buf.read_pod::<[u8; 512]>(stream).unwrap();
+            assert_eq!((bytes[0], bytes[128], bytes[256]), (42, 0, 23));
+        }
     }
 }

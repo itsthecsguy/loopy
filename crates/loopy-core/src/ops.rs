@@ -87,13 +87,18 @@ pub fn gelu_tanh(x: f32) -> f32 {
 
 #[inline]
 pub fn softmax_inplace(logits: &mut [f32]) {
+    softmax_with_exp(logits, f32::exp);
+}
+
+#[inline]
+pub(crate) fn softmax_with_exp(logits: &mut [f32], exp: impl Fn(f32) -> f32) {
     if logits.is_empty() {
         return;
     }
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for v in logits.iter_mut() {
-        let e = (*v - max_v).exp();
+        let e = exp(*v - max_v);
         *v = e;
         sum += e;
     }

@@ -405,10 +405,10 @@ impl CudaInkling2Engine {
         let bad = |msg: String| Err(EngineError::InvalidConfig(msg));
 
         // Limits of the kernels in inkling2.cu.
-        if d % 8 != 0 || d > 5888 {
+        if !d.is_multiple_of(8) || d > 5888 {
             return bad(format!("inkling2: hidden size {d} must be a multiple of 8 and at most 5888"));
         }
-        if cfg.head_dim % 8 != 0 || cfg.head_dim > 256 {
+        if !cfg.head_dim.is_multiple_of(8) || cfg.head_dim > 256 {
             return bad(format!("inkling2: head dim {} must be a multiple of 8 and at most 256", cfg.head_dim));
         }
         if cfg.gqa_group() > INK2_MAX_GQA {
@@ -423,7 +423,7 @@ impl CudaInkling2Engine {
                 cfg.n_experts, cfg.n_experts_used
             ));
         }
-        if cfg.expert_ff_dim % 32 != 0 {
+        if !cfg.expert_ff_dim.is_multiple_of(32) {
             return bad(format!("inkling2: expert width {} must be a multiple of 32", cfg.expert_ff_dim));
         }
         if cfg.rel_dim > 64 || cfg.loop_gate_rank > 8192 {
@@ -651,7 +651,7 @@ impl CudaInkling2Engine {
             _owned: owned,
         };
         let cfg_ref = engine.weights.config();
-        if cfg_ref.head_dim <= 128 && cfg_ref.rel_dim <= 16 && cfg_ref.hidden_size % 32 == 0 {
+        if cfg_ref.head_dim <= 128 && cfg_ref.rel_dim <= 16 && cfg_ref.hidden_size.is_multiple_of(32) {
             let probe = engine.build_mega_args(true);
             if let Ok(cap) = km::max_ctas(&probe) {
                 let req = env_usize("LOOPY_INKLING2_MEGA_CTAS").unwrap_or(0) as u32;
@@ -2414,5 +2414,70 @@ impl CudaInkling2Engine {
 
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
         Ok(finish(generated, decode_ms, spec_stats, stop_reason))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BatchEngineConfig, BatchInkling2Engine, Device};
+    use loopy_gguf::{build_mini_inkling2_gguf, GgufFile, MiniInkling2Spec, Tokenizer};
+
+    #[test]
+    fn one_attention_split_keeps_the_whole_sliding_window_at_block_boundaries() {
+        let bytes = build_mini_inkling2_gguf(&MiniInkling2Spec::default());
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        let prompt = tokenizer
+            .encode(&"The moon and stars ".repeat(7), tokenizer.add_bos_token())
+            .unwrap();
+        assert_eq!(prompt.len(), 126);
+        let device = Device::system_default().unwrap();
+        let weights = Arc::new(Inkling2Weights::load_from_gguf_file(device, gguf).unwrap());
+        let mut single = CudaInkling2Engine::new(weights.clone(), EngineConfig::default()).unwrap();
+        let mut batch = BatchInkling2Engine::with_fp8_kv(
+            weights,
+            BatchEngineConfig {
+                max_batch: 2,
+                initial_full_kv_capacity: 256,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+
+        // Restrict the persistent grid without changing other tests' environment.
+        assert!(single.mega_max_ctas > 0);
+        single.mega_max_ctas = 1;
+        let cfg = GenerateConfig {
+            max_tokens: 16,
+            spec_mode: SpecMode::Off,
+            ..Default::default()
+        };
+        for len in [62, 126] {
+            let input = &prompt[..len];
+            single.set_mega_enabled(false);
+            let expected = single
+                .generate_with_callback(input, &cfg, |_| true)
+                .unwrap()
+                .token_ids;
+            assert_eq!(expected.len(), cfg.max_tokens);
+            single.set_mega_enabled(true);
+            let mega = single
+                .generate_with_callback(input, &cfg, |_| true)
+                .unwrap()
+                .token_ids;
+            assert_eq!(mega, expected, "persistent grid at {len}");
+            for graph in [false, true] {
+                batch.set_graph_enabled(graph);
+                let out = batch
+                    .generate_batch_greedy(&[&prompt[..16], input], cfg.max_tokens, None, &[], 0)
+                    .unwrap();
+                assert_eq!(
+                    out.streams[1].generated, expected,
+                    "batch at {len}, graph={graph}"
+                );
+            }
+        }
     }
 }

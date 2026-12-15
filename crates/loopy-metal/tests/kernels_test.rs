@@ -74,6 +74,17 @@ fn setup() -> (MetalDevice, Arc<PipelineCache>, LoopyKernels) {
 }
 
 #[test]
+fn shared_buffer_bounds_are_checked_before_access() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let dev = MetalDevice::system_default().unwrap();
+    let buf = dev.alloc_shared_init(&[1u32, 2], None).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| buf.read_vec::<u32>(usize::MAX))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| buf.write_slice(usize::MAX, &[0u8]))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| buf.view(usize::MAX, 1))).is_err());
+    assert_eq!(buf.read_vec::<u32>(2), [1, 2]);
+}
+
+#[test]
 fn test_mmap_nocopy_and_residency_set() {
     let (dev, _cache, kernels) = setup();
     let mmap = memmap2::MmapOptions::new()
@@ -88,17 +99,22 @@ fn test_mmap_nocopy_and_residency_set() {
     mmap_mut[offset..offset + byte_slice.len()].copy_from_slice(byte_slice);
     let ro_mmap = Arc::new(mmap_mut.make_read_only().expect("make_read_only"));
 
-    let mut backing = MmapWeightBacking::new(
-        dev.clone(),
-        ro_mmap.as_ptr(),
-        ro_mmap.len(),
-        Arc::clone(&ro_mmap) as Arc<dyn std::any::Any + Send + Sync>,
-        Some("test_weights"),
-    )
+    // SAFETY: the retained owner holds this page-aligned read-only mapping.
+    let mut backing = unsafe {
+        MmapWeightBacking::new(
+            dev.clone(),
+            ro_mmap.as_ptr(),
+            ro_mmap.len(),
+            Arc::clone(&ro_mmap) as Arc<dyn std::any::Any + Send + Sync>,
+            Some("test_weights"),
+        )
+    }
     .expect("MmapWeightBacking::new");
     let view = backing
         .view_range(offset, byte_slice.len())
         .expect("view_range");
+    let write = std::panic::AssertUnwindSafe(|| view.buffer.write_slice(offset, &[0u8]));
+    assert!(std::panic::catch_unwind(write).is_err());
 
     let rs = dev.new_residency_set_or_null(8, Some("test_rs"));
     for buf in backing.buffers() {
@@ -1632,14 +1648,17 @@ fn test_odd_rows_barrier_safety_and_chunked_mmap() {
     mmap_mut[off0..off0 + b0.len()].copy_from_slice(b0);
     mmap_mut[off1..off1 + b1.len()].copy_from_slice(b1);
     let ro = Arc::new(mmap_mut.make_read_only().unwrap());
-    let mut backing = MmapWeightBacking::new_with_max_buf(
-        dev.clone(),
-        ro.as_ptr(),
-        ro.len(),
-        32 * 1024,
-        Arc::clone(&ro) as Arc<dyn std::any::Any + Send + Sync>,
-        Some("chunked"),
-    )
+    // SAFETY: the retained owner holds this page-aligned read-only mapping.
+    let mut backing = unsafe {
+        MmapWeightBacking::new_with_max_buf(
+            dev.clone(),
+            ro.as_ptr(),
+            ro.len(),
+            32 * 1024,
+            Arc::clone(&ro) as Arc<dyn std::any::Any + Send + Sync>,
+            Some("chunked"),
+        )
+    }
     .unwrap();
     let v0 = backing.view_range(off0, b0.len()).unwrap();
     let v1 = backing.view_range(off1, b1.len()).unwrap();

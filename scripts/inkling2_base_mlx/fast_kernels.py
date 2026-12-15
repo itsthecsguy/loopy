@@ -1761,7 +1761,7 @@ def self_test() -> None:
     print("fused_attn_prep: PASS")
 
     # 5. Relative decode/verify attention (linear full AND wrapped SWA ring!)
-    for window, max_s, qpos0, L in [(0, 256, 70, 4), (1024, 1024, 1030, 4), (1024, 1024, 25, 1)]:
+    for window, max_s, qpos0, L in [(0, 256, 70, 4), (1024, 1279, 1277, 4), (1024, 1024, 25, 1)]:
         B = 2
         q_a = mx.random.normal((B, 24, L, 128)).astype(mx.bfloat16) * 0.2
         k_full = mx.random.normal((B, 8, qpos0 + L, 128)).astype(mx.bfloat16) * 0.2

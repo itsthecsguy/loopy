@@ -35,6 +35,7 @@ pub struct LoopyCudaPackedQ4View {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Qwen4DraftTop2 {
     pub tok0: u32,
     pub tok1: u32,
@@ -56,6 +57,7 @@ pub const QWEN4_DRAFT_TOP2_PARTIAL_BYTES: usize = 2048 * 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Qwen4CondLoopState {
     pub cur_tok: u32,
     pub cur_pos: u32,
@@ -86,6 +88,7 @@ impl Default for Qwen4CondLoopState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Qwen4CondAdaptiveState {
     pub cur_tok: u32,
     pub cur_pos: u32,
@@ -130,6 +133,7 @@ impl Default for Qwen4CondAdaptiveState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Qwen4CondK2State {
     pub cur_tok: u32,
     pub start_pos: u32,
@@ -167,6 +171,7 @@ pub struct LoopyCudaPackedQ6KView {
 /// Persistent device-side step state matching `struct DeviceStepState` in `kernels/common.cuh`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct DeviceStepState {
     pub cur_tok: u32,
     pub cur_pos: u32,

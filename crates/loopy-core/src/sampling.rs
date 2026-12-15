@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
 fn default_rep_penalty() -> f32 {
@@ -69,6 +67,8 @@ pub struct Sampler {
     params: SamplingParams,
     rng_state: u64,
     scratch: Vec<(u32, f32)>,
+    // Allocated lazily, only for requests that use penalties.
+    counts: Vec<u32>,
 }
 
 impl Sampler {
@@ -77,6 +77,7 @@ impl Sampler {
             params,
             rng_state: params.seed.max(1),
             scratch: Vec::new(),
+            counts: Vec::new(),
         }
     }
 
@@ -198,16 +199,21 @@ impl Sampler {
             return self.sample(logits);
         }
 
-        let mut counts: HashMap<u32, u32> = HashMap::with_capacity(history.len().min(512));
+        // Every logit is visited below. A dense reusable array avoids a hash
+        // lookup per vocabulary entry and a new allocation on every draw.
+        self.counts.clear();
+        self.counts.resize(logits.len(), 0);
         for &tok in history {
-            *counts.entry(tok).or_insert(0) += 1;
+            if let Some(count) = self.counts.get_mut(tok as usize) {
+                *count += 1;
+            }
         }
 
         if self.params.temperature <= 0.0 || self.params.top_k == 1 {
             let mut best_id = 0usize;
             let mut best_val = f32::NEG_INFINITY;
             for (idx, &raw_l) in logits.iter().enumerate() {
-                let count = counts.get(&(idx as u32)).copied().unwrap_or(0);
+                let count = self.counts[idx];
                 let l = self.adjusted_logit(raw_l, count);
                 if l > best_val {
                     best_val = l;
@@ -221,7 +227,7 @@ impl Sampler {
         self.scratch.clear();
         self.scratch.reserve(logits.len());
         for (idx, &raw_l) in logits.iter().enumerate() {
-            let count = counts.get(&(idx as u32)).copied().unwrap_or(0);
+            let count = self.counts[idx];
             let l = self.adjusted_logit(raw_l, count);
             self.scratch.push((idx as u32, l * inv_temp));
         }
@@ -232,6 +238,19 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn penalty_counts_follow_the_current_history_and_vocabulary() {
+        let mut sampler = Sampler::new(SamplingParams {
+            presence_penalty: 1.0,
+            ..Default::default()
+        });
+        let logits = [3.0, 2.5, 2.0];
+        assert_eq!(sampler.sample_with_history(&logits, &[0]), 1);
+        assert_eq!(sampler.sample_with_history(&logits[..2], &[u32::MAX]), 0);
+        assert_eq!(sampler.sample_with_history(&logits, &[0, 1, 2]), 0);
+        assert_eq!(sampler.sample_with_history(&logits, &[]), 0);
+    }
 
     #[test]
     fn sample_with_history_applies_presence_frequency_and_repetition_penalties() {

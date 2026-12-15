@@ -108,6 +108,19 @@ fn test_inkling2_batch_matches_single_f16_kv() {
             gen.push(cur);
         }
         assert_eq!(gen, expected_tokens[0], "b1 greedy mismatch (graph={graph_on})");
+
+        // Also run with LOOPY_INKLING2_BATCH_GEMM_MIN=1 to cover the fused
+        // single-row head. Distinct prompts catch reuse of stale logits.
+        let other = batch.prefill_slot(1, &prompts[1], 0, SamplingMode::Logits).unwrap();
+        let second = batch.prefill_slot(0, &prompts[0], 0, SamplingMode::Logits).unwrap();
+        assert!(max_abs_diff(&expected_logits[1], other.logits.as_ref().unwrap()) < LOGIT_TOL);
+        assert!(max_abs_diff(&expected_logits[0], second.logits.as_ref().unwrap()) < LOGIT_TOL);
+        assert!(batch.step_batch_with_slot0_logits(&[(1, other.next_token_id)]).is_err());
+        let (step, logits) = batch.step_batch_with_slot0_logits(&[
+            (1, other.next_token_id),
+            (0, second.next_token_id),
+        ]).unwrap();
+        assert_eq!(step.slot_tokens[1], (0, loopy_core::greedy_argmax(&logits)));
     }
 
     // 2. Check B=4 heterogeneous lengths (mix of <= 16 and > 16 fast prefill) with graph enabled.

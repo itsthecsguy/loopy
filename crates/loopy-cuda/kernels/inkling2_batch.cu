@@ -125,7 +125,7 @@ static __device__ __forceinline__ float ink2b_conv_read(
 }
 
 static __device__ __forceinline__ uint32_t ink2b_block_size(uint32_t n_keys, uint32_t n_splits) {
-    if (n_splits <= 1u) return n_keys > INK2B_MIN_BLOCK ? n_keys : INK2B_MIN_BLOCK;
+    // Only multi-CTA launches need aligned blocks and a partial reduction.
     const uint32_t per = (n_keys + n_splits - 2u) / (n_splits - 1u);
     const uint32_t b = ((per + INK2B_MIN_BLOCK - 1u) / INK2B_MIN_BLOCK) * INK2B_MIN_BLOCK;
     return b > INK2B_MIN_BLOCK ? b : INK2B_MIN_BLOCK;
@@ -429,18 +429,22 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
     const uint32_t pos = loopy_ld_act(&st->pos[b]);
     const uint32_t n_keys = a.window != 0u ? min(pos + 1u, a.window) : (pos + 1u);
     const uint32_t lo = pos + 1u - n_keys;
-    const uint32_t B = ink2b_block_size(n_keys, a.n_splits);
-    const uint32_t b_first = lo / B;
-    const uint32_t b_last = pos / B;
-    const uint32_t n_act = b_last - b_first + 1u;
-    if (s >= n_act) return;
+    // A single CTA owns the entire live window, even when it straddles
+    // aligned blocks. There is no second CTA or reduction launch in that case.
+    uint32_t n_act = 1u, blk0 = 0u, k_lo = lo, k_hi = pos;
+    if (a.n_splits > 1u) {
+        const uint32_t B = ink2b_block_size(n_keys, a.n_splits);
+        const uint32_t b_first = lo / B;
+        n_act = pos / B - b_first + 1u;
+        if (s >= n_act) return;
+        blk0 = (b_first + s) * B;
+        k_lo = max(lo, blk0);
+        k_hi = min(pos, blk0 + B - 1u);
+    }
 
     const uint32_t hd = a.head_dim;
     const uint32_t kv_dim = a.n_kv_heads * hd;
     const uint32_t rel_dim = a.rel_dim;
-    const uint32_t blk = b_first + s;
-    const uint32_t k_lo = max(lo, blk * B);
-    const uint32_t k_hi = min(pos, blk * B + B - 1u);
     const float tau_s = a.is_full != 0u
         ? __fadd_rn(1.0f, __fmul_rn(a.log_alpha, logf(fmaxf(1.0f, __fmul_rn(static_cast<float>(pos + 1u), a.inv_log_floor)))))
         : 1.0f;
@@ -617,7 +621,6 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
     const float* kv_ksc = a.fp8_kv != 0u ? (ink2b_p<const float>(a.kv_k_scale) + sc_slot_off) : nullptr;
     const float* kv_vsc = a.fp8_kv != 0u ? (ink2b_p<const float>(a.kv_v_scale) + sc_slot_off) : nullptr;
     const float* rel_bias = ink2b_p<const float>(a.rel_bias);
-    const uint32_t blk0 = blk * B;
     const uint32_t lo_r = k_lo - blk0;
     const uint32_t hi_r = k_hi - blk0;
     const uint32_t ws_stride = hd + 2u;

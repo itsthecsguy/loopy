@@ -1,4 +1,4 @@
-//! System and hardware measurement helpers for macOS and Apple Silicon.
+//! System and hardware measurement helpers.
 
 /// M1 Max theoretical peak unified memory bandwidth in GB/s.
 pub const M1_MAX_BANDWIDTH_GB_S: f64 = 400.0;
@@ -29,7 +29,22 @@ pub fn peak_rss_bytes() -> u64 {
         }
         0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS { cb: size, ..Default::default() };
+        // SAFETY: the pseudo-handle refers to this process and counters is writable
+        // for its full declared size for the duration of this synchronous call.
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0 {
+            return counters.PeakWorkingSetSize as u64;
+        }
+        0
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }

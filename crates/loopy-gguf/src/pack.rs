@@ -17,10 +17,6 @@ pub const LOOPY_PACK_VERSION: u32 = 1;
 pub const LOOPY_PACK_PAGE_ALIGN: usize = 16_384;
 pub const LOOPY_PACK_TENSOR_ALIGN: usize = 64;
 const HEADER_FIXED_BYTES: usize = 64;
-/// Tensor data samples mixed into the source fingerprint, spread evenly over the data.
-const FINGERPRINT_SAMPLES: usize = 64;
-/// Bytes per fingerprint sample.
-const FINGERPRINT_SAMPLE_BYTES: usize = 4096;
 
 #[inline]
 const fn align_up(val: usize, align: usize) -> usize {
@@ -216,24 +212,53 @@ pub enum PackedLayout {
 
 impl PackedLayout {
     pub fn total_bytes(&self) -> usize {
+        self.checked_bytes().expect("invalid packed tensor dimensions")
+    }
+
+    fn fits_in(&self, len: usize) -> bool {
+        let Some(end) = self.checked_bytes().and_then(|n| self.base_offset().checked_add(n)) else {
+            return false;
+        };
+        if end > len {
+            return false;
+        }
+        let before = |start: usize, bytes: usize, next: usize| {
+            start.checked_add(bytes).is_some_and(|stop| stop <= next)
+        };
+        match *self {
+            Self::LoopyQ4_0 { qs_offset, qs_bytes, scales_offset, .. } => {
+                before(qs_offset, qs_bytes, scales_offset)
+            }
+            Self::LoopyQ6_K {
+                ql_offset, ql_bytes, qh_offset, qh_bytes, scales_offset, scales_bytes, d_offset, ..
+            } => {
+                before(ql_offset, ql_bytes, qh_offset)
+                    && before(qh_offset, qh_bytes, scales_offset)
+                    && before(scales_offset, scales_bytes, d_offset)
+            }
+            _ => true,
+        }
+    }
+
+    fn checked_bytes(&self) -> Option<usize> {
         match *self {
             Self::LoopyQ4_0 {
                 qs_offset,
                 scales_offset,
                 scales_bytes,
                 ..
-            } => (scales_offset - qs_offset) + scales_bytes,
+            } => scales_offset.checked_sub(qs_offset)?.checked_add(scales_bytes),
             Self::LoopyMoeQ4_0 {
                 n_experts,
                 expert_slab_stride,
                 ..
-            } => n_experts * expert_slab_stride,
+            } => n_experts.checked_mul(expert_slab_stride),
             Self::LoopyQ6_K {
                 ql_offset,
                 d_offset,
                 d_bytes,
                 ..
-            } => (d_offset - ql_offset) + d_bytes,
+            } => d_offset.checked_sub(ql_offset)?.checked_add(d_bytes),
             Self::Qwen4MoeGateUpPair {
                 n_experts,
                 expert_stride,
@@ -258,12 +283,12 @@ impl PackedLayout {
                 n_experts,
                 expert_stride,
                 ..
-            } => n_experts * expert_stride,
+            } => n_experts.checked_mul(expert_stride),
             Self::Qwen4HcDownStream { byte_size, .. }
             | Self::Qwen4HcUpColMajor { byte_size, .. }
             | Self::RouterF16 { byte_size, .. }
             | Self::Inkling2Bf16Mat { byte_size, .. }
-            | Self::Raw { byte_size, .. } => byte_size,
+            | Self::Raw { byte_size, .. } => Some(byte_size),
         }
     }
 
@@ -357,71 +382,10 @@ pub struct LoopyPack {
 }
 
 impl LoopyPack {
-    /// Computes a deterministic 128-bit fingerprint from the GGUF header, the tensor table,
-    /// the file length and `FINGERPRINT_SAMPLES` samples of `FINGERPRINT_SAMPLE_BYTES` spread
-    /// evenly over the tensor data. It reads at most 256 KiB of the body, so a file with the
-    /// same layout but different weights gets a different fingerprint without a full read.
+    /// Use the first 128 bits of the full GGUF SHA-256 digest. The packed
+    /// header stays the same size, and old sampled fingerprints become cache misses.
     pub fn fingerprint_gguf(gguf: &GgufFile) -> [u8; 16] {
-        let mut h0: u64 = 0xCBF2_9CE4_8422_2325;
-        let mut h1: u64 = 0x9E37_79B9_7F4A_7C15;
-
-        let mix_bytes = |h0: &mut u64, h1: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h0 ^= b as u64;
-                *h0 = h0.wrapping_mul(0x0000_0100_0000_01B3);
-                *h1 = h1.rotate_left(7) ^ (b as u64);
-                *h1 = h1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            }
-        };
-        let mix_u64 = |h0: &mut u64, h1: &mut u64, v: u64| {
-            mix_bytes(h0, h1, &v.to_le_bytes());
-        };
-
-        // V2 added the data samples. Packs built with a V1 fingerprint no longer match
-        // and are rebuilt.
-        mix_bytes(&mut h0, &mut h1, b"LPK1_FINGERPRINT_V2");
-        mix_u64(&mut h0, &mut h1, gguf.file_len() as u64);
-        mix_u64(&mut h0, &mut h1, gguf.version() as u64);
-        mix_u64(&mut h0, &mut h1, gguf.alignment() as u64);
-        mix_u64(&mut h0, &mut h1, gguf.data_offset() as u64);
-        mix_u64(&mut h0, &mut h1, gguf.tensors().len() as u64);
-
-        for key in ["general.architecture", "general.name", "general.size_label"] {
-            if let Some(s) = gguf.get_str(key) {
-                mix_bytes(&mut h0, &mut h1, key.as_bytes());
-                mix_bytes(&mut h0, &mut h1, s.as_bytes());
-            }
-        }
-
-        for t in gguf.tensors() {
-            mix_bytes(&mut h0, &mut h1, t.name.as_bytes());
-            mix_u64(&mut h0, &mut h1, t.ndims as u64);
-            for d in t.dims {
-                mix_u64(&mut h0, &mut h1, d);
-            }
-            mix_u64(&mut h0, &mut h1, t.ggml_type as u32 as u64);
-            mix_u64(&mut h0, &mut h1, t.byte_offset);
-            mix_u64(&mut h0, &mut h1, t.byte_size as u64);
-        }
-
-        let data = gguf.gguf_data_slice();
-        if data.len() <= FINGERPRINT_SAMPLES * FINGERPRINT_SAMPLE_BYTES {
-            mix_bytes(&mut h0, &mut h1, data);
-        } else {
-            // The first sample starts at the first data byte and the last one ends at the
-            // last data byte.
-            let span = (data.len() - FINGERPRINT_SAMPLE_BYTES) as u128;
-            for i in 0..FINGERPRINT_SAMPLES {
-                let off = (span * i as u128 / (FINGERPRINT_SAMPLES - 1) as u128) as usize;
-                mix_u64(&mut h0, &mut h1, off as u64);
-                mix_bytes(&mut h0, &mut h1, &data[off..off + FINGERPRINT_SAMPLE_BYTES]);
-            }
-        }
-
-        let mut out = [0u8; 16];
-        out[0..8].copy_from_slice(&h0.to_le_bytes());
-        out[8..16].copy_from_slice(&h1.to_le_bytes());
-        out
+        gguf.source_digest()[..16].try_into().unwrap()
     }
 
     pub fn fingerprint_hex(fp: &[u8; 16]) -> String {
@@ -497,6 +461,11 @@ impl LoopyPack {
 
         Self::build_to_path(gguf, &path)?;
         let pack = Self::open(&path)?;
+        if pack.source_fingerprint != expected_fp {
+            return Err(GgufError::BufferSizeMismatch(
+                "the pack was replaced by a different model during the build".into(),
+            ));
+        }
         Ok((pack, path, true))
     }
 
@@ -584,9 +553,21 @@ impl LoopyPack {
         let manifest: PackManifest = serde_json::from_str(manifest_json)
             .map_err(|e| GgufError::BufferSizeMismatch(format!("invalid lpack manifest: {e}")))?;
 
+        if manifest.version != LOOPY_PACK_VERSION
+            || manifest.source_fingerprint != Self::fingerprint_hex(&source_fingerprint)
+        {
+            return Err(GgufError::BufferSizeMismatch(
+                "lpack manifest disagrees with its header".into(),
+            ));
+        }
         let mut entry_index = HashMap::with_capacity(manifest.entries.len());
         for (idx, e) in manifest.entries.iter().enumerate() {
-            entry_index.insert(e.name.clone(), idx);
+            if entry_index.insert(e.name.clone(), idx).is_some() {
+                return Err(GgufError::BufferSizeMismatch(format!("duplicate lpack entry {}", e.name)));
+            }
+            if !e.layout.fits_in(data_len) {
+                return Err(GgufError::BufferSizeMismatch(format!("invalid lpack range for {}", e.name)));
+            }
         }
 
         Ok(Self {
@@ -3500,10 +3481,8 @@ mod cache_tests {
 
     #[test]
     fn fingerprint_sees_weights_past_the_first_4k() {
-        // 1 MiB of tensor data, so the sampled path runs.
         let n = 262_144;
         let base = one_tensor_gguf(n, |i| i as f32);
-        assert!(base.gguf_data_slice().len() > FINGERPRINT_SAMPLES * FINGERPRINT_SAMPLE_BYTES);
         let same = one_tensor_gguf(n, |i| i as f32);
         assert_eq!(LoopyPack::fingerprint_gguf(&base), LoopyPack::fingerprint_gguf(&same));
 
@@ -3515,16 +3494,39 @@ mod cache_tests {
         assert_eq!(base.gguf_data_slice()[..8192], other.gguf_data_slice()[..8192]);
         assert_ne!(LoopyPack::fingerprint_gguf(&base), LoopyPack::fingerprint_gguf(&other));
 
-        // A change in only the last value is covered by the last sample.
+        // The last value is covered as well.
         let tail = one_tensor_gguf(n, |i| if i == n - 1 { 0.5 } else { i as f32 });
         assert_ne!(LoopyPack::fingerprint_gguf(&base), LoopyPack::fingerprint_gguf(&tail));
+    }
+
+    #[test]
+    fn cache_rebuilds_for_one_weight_between_old_sample_windows() {
+        let dir = unique_dir("one_weight");
+        let path = dir.join("router.lpack");
+        let model = |value| {
+            let mut values = vec![0.0; 2048 * 128];
+            values[2048] = value; // Byte 8192 in 1 MiB, between the first two old samples.
+            let mut builder = GgufBuilder::new().kv_str("general.architecture", "test");
+            builder.add_f32_tensor("blk.0.ffn_gate_inp.weight", &[2048, 128], &values);
+            GgufFile::from_bytes(builder.build()).unwrap()
+        };
+        let base = model(1.0);
+        let edited = model(2.0);
+        assert_eq!(base.file_len(), edited.file_len());
+        assert_eq!(base.tensors(), edited.tensors());
+        assert!(LoopyPack::open_or_build(&base, Some(&path)).unwrap().2);
+        assert!(!LoopyPack::open_or_build(&base, Some(&path)).unwrap().2);
+        let (pack, _, built) = LoopyPack::open_or_build(&edited, Some(&path)).unwrap();
+        assert!(built);
+        assert_eq!(pack.raw_bytes(), LoopyPack::build_to_bytes(&edited).unwrap());
+        drop(pack);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn fingerprint_reads_all_of_a_small_file() {
         let n = 4096;
         let base = one_tensor_gguf(n, |i| i as f32);
-        assert!(base.gguf_data_slice().len() <= FINGERPRINT_SAMPLES * FINGERPRINT_SAMPLE_BYTES);
         for changed in [0, 1500, n / 2, n - 1] {
             let other = one_tensor_gguf(n, |i| if i == changed { -1.0 } else { i as f32 });
             assert_ne!(
@@ -3533,6 +3535,31 @@ mod cache_tests {
                 "value {changed}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_pack_ranges_and_mismatched_fingerprints_are_rejected() {
+        let layout = PackedLayout::RouterF16 {
+            n_cols: 1,
+            n_rows: 1,
+            offset: usize::MAX,
+            byte_size: 2,
+        };
+        assert!(!layout.fits_in(usize::MAX));
+        let layout = PackedLayout::LoopyQ4_0 {
+            n_rows: 1,
+            n_cols: 32,
+            row_tiles: 1,
+            n_blocks: 1,
+            qs_offset: 64,
+            qs_bytes: 64,
+            scales_offset: 0,
+            scales_bytes: 4,
+        };
+        assert!(!layout.fits_in(256));
+        let mut packed = LoopyPack::build_to_bytes(&one_tensor_gguf(64, |_| 1.0)).unwrap();
+        packed[16] ^= 1;
+        assert!(LoopyPack::from_bytes(packed).is_err());
     }
 
     #[test]

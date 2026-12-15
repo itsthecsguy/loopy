@@ -17,7 +17,7 @@ use crate::common::{
     format_chat_for_arch, resolve_spec_mode_for_arch, LoadedQwen4Runtime,
 };
 use crate::common::{
-    detect_model_arch, prepare_prefix_cache_safe, LoadedRuntime, RuntimeOpts,
+    detect_prompt_arch, prepare_prefix_cache_safe, LoadedRuntime, RuntimeOpts,
 };
 use crate::sys::{format_bytes, peak_rss_bytes};
 use crate::SpecArg;
@@ -445,6 +445,56 @@ fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()
     Ok(())
 }
 
+/// Keep the same visible text for the terminal and subsequent assistant history.
+fn stream_inkling2_reply(
+    tokenizer: &loopy_gguf::Tokenizer,
+    chat: bool,
+    generate: impl FnOnce(&mut dyn FnMut(&[u32]) -> bool) -> anyhow::Result<loopy_engine::GenerationOutput>,
+) -> anyhow::Result<(loopy_engine::GenerationOutput, String)> {
+    let mut decoder = crate::common::inkling2_decoder(tokenizer, chat);
+    let mut parser = loopy_gguf::Inkling2ResponseParser::default();
+    let mut text = String::new();
+    let mut stdout = io::stdout().lock();
+    let mut write_error = None;
+    let mut emit = |piece: &str, last: bool| -> io::Result<()> {
+        let start = text.len();
+        if chat {
+            let mut visible = |part: loopy_gguf::Inkling2Fragment<'_>| {
+                if let loopy_gguf::Inkling2Fragment::Content(s) = part {
+                    text.push_str(s);
+                }
+            };
+            parser.push(piece, &mut visible);
+            if last {
+                parser.finish(visible);
+            }
+        } else {
+            text.push_str(piece);
+        }
+        if text.len() != start {
+            stdout.write_all(&text.as_bytes()[start..])?;
+            stdout.flush()?;
+        }
+        Ok(())
+    };
+    let out = generate(&mut |tokens| {
+        for &id in tokens {
+            if let Err(err) = emit(&decoder.push(id), false) {
+                write_error = Some(err);
+                return false;
+            }
+        }
+        true
+    })?;
+    if let Some(err) = write_error {
+        return Err(err.into());
+    }
+    emit(&decoder.finish(), true)?;
+    writeln!(stdout)?;
+    stdout.flush()?;
+    Ok((out, text))
+}
+
 #[cfg(target_os = "macos")]
 fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()> {
     let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
@@ -470,28 +520,9 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                     prompt_tokens: &[u32],
                     cfg: &loopy_engine::GenerateConfig|
      -> anyhow::Result<(loopy_engine::GenerationOutput, String)> {
-        let mut stdout = io::stdout();
-        let mut decoder = rt.tokenizer.stream_decoder(true);
-        let mut full_text = String::new();
-        let out = rt.engine.generate_with_callback(prompt_tokens, cfg, |toks| {
-            for &t in toks {
-                let piece = decoder.push(t);
-                if !piece.is_empty() {
-                    full_text.push_str(&piece);
-                    let _ = stdout.write_all(piece.as_bytes());
-                    let _ = stdout.flush();
-                }
-            }
-            true
-        })?;
-        let tail = decoder.finish();
-        if !tail.is_empty() {
-            full_text.push_str(&tail);
-            stdout.write_all(tail.as_bytes())?;
-        }
-        writeln!(stdout)?;
-        stdout.flush()?;
-        Ok((out, full_text))
+        stream_inkling2_reply(&rt.tokenizer, args.chat || args.chat_template, |emit| {
+            Ok(rt.engine.generate_with_callback(prompt_tokens, cfg, emit)?)
+        })
     };
 
     if args.chat {
@@ -539,15 +570,11 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                 continue;
             }
             messages.push(ChatMessage::user(trimmed.to_string()));
-            let formatted = if rt.tokenizer.has_chat_template() {
-                format_chat_for_arch(
-                    ModelArch::Inkling2,
-                    &messages,
-                    ChatFormatOptions::default(),
-                )
-            } else {
-                trimmed.to_string()
-            };
+            let formatted = format_chat_for_arch(
+                ModelArch::Inkling2,
+                &messages,
+                ChatFormatOptions::default(),
+            );
             let prompt_tokens = rt
                 .tokenizer
                 .encode(&formatted, rt.tokenizer.add_bos_token())?;
@@ -560,7 +587,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
     }
 
     let raw_prompt = raw_prompt.unwrap_or_default();
-    let formatted = if args.chat_template && rt.tokenizer.has_chat_template() {
+    let formatted = if args.chat_template {
         let mut msgs = Vec::new();
         if let Some(ref sys) = args.system {
             if !sys.is_empty() {
@@ -636,7 +663,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                     prompt_tokens: &[u32],
                     cfg: &loopy_engine::GenerateConfig|
      -> anyhow::Result<(loopy_engine::GenerationOutput, String)> {
-        if prompt_tokens.len() + cfg.max_tokens > rt.engine.max_context() {
+        if prompt_tokens.len().saturating_add(cfg.max_tokens) > rt.engine.max_context() {
             anyhow::bail!(
                 "prompt ({} tokens) plus --max-tokens ({}) exceeds the engine context of {} tokens; raise LOOPY_INKLING2_CTX",
                 prompt_tokens.len(),
@@ -644,34 +671,16 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                 rt.engine.max_context()
             );
         }
-        let mut stdout = io::stdout();
-        let mut decoder = rt.tokenizer.stream_decoder(true);
-        let mut full_text = String::new();
-        let out = inkling2_generate(&mut rt.engine, &mut rt.dspark, &mut rt.last_dspark, prompt_tokens, cfg, |toks| {
-            for &t in toks {
-                let piece = decoder.push(t);
-                if !piece.is_empty() {
-                    full_text.push_str(&piece);
-                    let _ = stdout.write_all(piece.as_bytes());
-                    let _ = stdout.flush();
-                }
-            }
-            true
+        let reply = stream_inkling2_reply(&rt.tokenizer, args.chat || args.chat_template, |emit| {
+            inkling2_generate(&mut rt.engine, &mut rt.dspark, &mut rt.last_dspark, prompt_tokens, cfg, emit)
         })?;
-        let tail = decoder.finish();
-        if !tail.is_empty() {
-            full_text.push_str(&tail);
-            stdout.write_all(tail.as_bytes())?;
-        }
-        writeln!(stdout)?;
-        stdout.flush()?;
         if let Some(ds) = rt.last_dspark.as_ref() {
             eprintln!(
                 "[dspark] accept hist {:?}, gated {}, plain steps {}, draft {:.1} ms, verify {:.1} ms, inject {:.1} ms",
                 ds.hist, ds.gated, ds.plain_steps, ds.draft_ms, ds.verify_ms, ds.inject_ms
             );
         }
-        Ok((out, full_text))
+        Ok(reply)
     };
 
     if args.chat {
@@ -716,15 +725,11 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                 continue;
             }
             messages.push(ChatMessage::user(trimmed.to_string()));
-            let formatted = if rt.tokenizer.has_chat_template() {
-                format_chat_for_arch(
-                    ModelArch::Inkling2,
-                    &messages,
-                    ChatFormatOptions::default(),
-                )
-            } else {
-                trimmed.to_string()
-            };
+            let formatted = format_chat_for_arch(
+                ModelArch::Inkling2,
+                &messages,
+                ChatFormatOptions::default(),
+            );
             let prompt_tokens = rt
                 .tokenizer
                 .encode(&formatted, rt.tokenizer.add_bos_token())?;
@@ -737,7 +742,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
     }
 
     let raw_prompt = raw_prompt.unwrap_or_default();
-    let formatted = if args.chat_template && rt.tokenizer.has_chat_template() {
+    let formatted = if args.chat_template {
         let mut msgs = Vec::new();
         if let Some(ref sys) = args.system {
             if !sys.is_empty() {
@@ -807,7 +812,10 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
         Some(read_one_shot_prompt(&args)?)
     };
 
-    match detect_model_arch(&args.model)? {
+    if !args.chat && !args.chat_template && args.system.as_ref().is_some_and(|s| !s.is_empty()) {
+        anyhow::bail!("--system requires --chat or --chat-template");
+    }
+    match detect_prompt_arch(&args.model, args.chat || args.chat_template)? {
         ModelArch::Qwen4 => return execute_qwen4(args, raw_prompt),
         ModelArch::Inkling2 => return execute_inkling2(args, raw_prompt),
         ModelArch::Gemma4 => {}

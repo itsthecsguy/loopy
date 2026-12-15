@@ -8,10 +8,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(not(target_os = "macos"))]
-use loopy_core::{greedy_argmax, Sampler, DEFAULT_SHORTLIST_SIZE};
-use loopy_core::SamplingParams;
+use loopy_core::{greedy_argmax, DEFAULT_SHORTLIST_SIZE};
+use loopy_core::{Sampler, SamplingParams};
 use loopy_engine::{
-    generate_with_callback, BatchGemma4Engine, SamplingMode, SpecMode, StopReason,
+    generate_with_control, BatchGemma4Engine, SamplingMode, SpecMode, StopReason,
 };
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
@@ -256,6 +256,20 @@ pub async fn dispatch_job(
     job: InferenceJob,
 ) -> Result<(), String> {
     metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+    // A zero budget is a valid, empty completion regardless of the scheduler.
+    if job.max_tokens == 0 {
+        let prompt_tokens = job.prompt_tokens.len();
+        metrics.record_completion(prompt_tokens, 0, 0.0, 0.0);
+        let _ = job.tx.send(StreamEvent::Done {
+            finish_reason: StopReason::Length,
+            prompt_tokens,
+            completion_tokens: 0,
+            ttft_ms: 0.0,
+            decode_tok_s: 0.0,
+            stop_sequence: None,
+        });
+        return Ok(());
+    }
     metrics.queued_requests.fetch_add(1, Ordering::AcqRel);
 
     match backend {
@@ -297,11 +311,17 @@ pub async fn dispatch_job(
             tokio::spawn(async move {
                 let guard_rt = runtime.lock_owned().await;
                 let _active = ActiveMetricGuard::acquire_from_queue(&metrics);
-                let _ = tokio::task::spawn_blocking(move || {
+                let tx = job.tx.clone();
+                let worker_metrics = Arc::clone(&metrics);
+                let result = tokio::task::spawn_blocking(move || {
                     let mut rt = guard_rt;
-                    run_gemma_single_job(&mut rt, spec_mode, draft_len, &metrics, job);
+                    run_gemma_single_job(&mut rt, spec_mode, draft_len, &worker_metrics, job);
                 })
                 .await;
+                if result.is_err() {
+                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = tx.send(StreamEvent::Error("Inference worker failed.".into()));
+                }
             });
             Ok(())
         }
@@ -321,7 +341,7 @@ fn run_gemma_single_job(
 
     prepare_prefix_cache_safe(&mut rt.engine, &job.prompt_tokens);
     let cfg = rt.generate_config(
-        job.max_tokens.max(1),
+        job.max_tokens,
         job.sampling,
         spec_mode,
         draft_len,
@@ -334,14 +354,14 @@ fn run_gemma_single_job(
     let mut stopped_early: Option<String> = None;
     let mut emitted_tokens = 0usize;
 
-    let res = generate_with_callback(
+    let res = generate_with_control(
         &mut rt.engine,
         rt.assistant.as_mut(),
         &job.prompt_tokens,
         cfg,
         |toks| {
-            if stopped_early.is_some() || job.tx.is_closed() {
-                return;
+            if job.tx.is_closed() {
+                return false;
             }
             for &tok in toks {
                 if eog_ids.contains(&tok) {
@@ -351,15 +371,16 @@ fn run_gemma_single_job(
                 let piece = decoder.push(tok);
                 if !piece.is_empty() {
                     let (emit, hit) = stop_buf.push(&piece);
-                    if !emit.is_empty() {
-                        let _ = job.tx.send(StreamEvent::Delta(emit));
+                    if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
+                        return false;
                     }
                     if let Some(matched) = hit {
                         stopped_early = Some(matched);
-                        break;
+                        return false;
                     }
                 }
             }
+            !job.tx.is_closed()
         },
     );
 
@@ -415,6 +436,7 @@ fn run_gemma_single_job(
 // ---------------------------------------------------------------------------
 
 struct ActiveGemmaSlot<'a> {
+    sampler: Sampler,
     tx: UnboundedSender<StreamEvent>,
     prompt_tokens: usize,
     max_tokens: usize,
@@ -480,34 +502,46 @@ pub fn spawn_gemma_batch_worker(
                 let can_reuse =
                     lcp > 0 && lcp <= cur_len && cur_len.saturating_sub(lcp) <= (swa_window / 2).max(16);
 
-                let prefill_res = if can_reuse {
-                    engine.prefill_slot_at(
-                        slot_idx,
-                        &job.prompt_tokens[lcp..],
-                        lcp,
-                        512,
-                        SamplingMode::Greedy,
-                    )
+                let mode = if job.sampling.is_greedy() {
+                    SamplingMode::Greedy
+                } else {
+                    SamplingMode::Logits
+                };
+                let start = if can_reuse {
+                    lcp
                 } else {
                     if let Err(err) = engine.reset_slot(slot_idx) {
                         metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                         let _ = job.tx.send(StreamEvent::Error(err.to_string()));
                         continue;
                     }
-                    engine.prefill_slot_at(
-                        slot_idx,
-                        &job.prompt_tokens,
-                        0,
-                        512,
-                        SamplingMode::Greedy,
-                    )
+                    0
                 };
+                let prefill_res = engine.prefill_slot_at(
+                    slot_idx,
+                    &job.prompt_tokens[start..],
+                    start,
+                    512,
+                    mode,
+                );
 
                 match prefill_res {
                     Ok(out) => {
-                        slot_histories[slot_idx] = job.prompt_tokens.clone();
+                        let mut sampler = Sampler::new(job.sampling);
+                        let first_tok = match mode {
+                            SamplingMode::Greedy => out.next_token_id,
+                            SamplingMode::Logits => {
+                                let Some(logits) = out.logits.as_deref() else {
+                                    slot_histories[slot_idx].clear();
+                                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                                    let _ = job.tx.send(StreamEvent::Error("missing Gemma prefill logits".into()));
+                                    continue;
+                                };
+                                sampler.sample(logits)
+                            }
+                        };
+                        slot_histories[slot_idx].clone_from(&job.prompt_tokens);
                         let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
-                        let first_tok = out.next_token_id;
                         let mut decoder = make_decoder(&tokenizer, job.preserve_special_tags);
                         let mut stop_buf = StopBuffer::new(job.stop_sequences);
 
@@ -575,6 +609,7 @@ pub fn spawn_gemma_batch_worker(
                         }
 
                         slots[slot_idx] = Some(ActiveGemmaSlot {
+                            sampler,
                             tx: job.tx,
                             prompt_tokens: job.prompt_tokens.len(),
                             max_tokens: job.max_tokens,
@@ -588,6 +623,8 @@ pub fn spawn_gemma_batch_worker(
                         });
                     }
                     Err(err) => {
+                        // A failed prefill may already have overwritten the slot's KV.
+                        slot_histories[slot_idx].clear();
                         metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                         let _ = job.tx.send(StreamEvent::Error(err.to_string()));
                     }
@@ -595,12 +632,14 @@ pub fn spawn_gemma_batch_worker(
             }
 
             let mut active_pairs = Vec::with_capacity(max_batch);
+            let mut all_greedy = true;
             for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
                 if let Some(s) = slot_opt {
                     if s.tx.is_closed() {
                         *slot_opt = None;
                         continue;
                     }
+                    all_greedy &= s.sampler.params().is_greedy();
                     active_pairs.push((slot_idx, s.next_tok));
                 }
             }
@@ -609,7 +648,16 @@ pub fn spawn_gemma_batch_worker(
                 continue;
             }
 
-            match engine.step_batch(&active_pairs) {
+            let step = if all_greedy {
+                engine.step_batch(&active_pairs)
+            } else {
+                engine.step_batch_with_sampler(&active_pairs, |slot_idx, logits| {
+                    let s = slots[slot_idx].as_mut().expect("active Gemma slot");
+                    let generated = &slot_histories[slot_idx][s.prompt_tokens..];
+                    s.sampler.sample_with_history(logits, generated)
+                })
+            };
+            match step {
                 Ok(step) => {
                     for (slot_idx, tok) in step.slot_tokens {
                         let Some(mut s) = slots[slot_idx].take() else {
@@ -717,8 +765,9 @@ pub fn spawn_gemma_batch_worker(
                     }
                 }
                 Err(err) => {
-                    for slot_opt in &mut slots {
+                    for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
                         if let Some(s) = slot_opt.take() {
+                            slot_histories[slot_idx].clear();
                             metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                             let _ = s.tx.send(StreamEvent::Error(err.to_string()));
                         }
@@ -847,7 +896,7 @@ fn run_qwen4_single_job(
     };
 
     let cfg = GenerateConfig {
-        max_tokens: job.max_tokens.max(1),
+        max_tokens: job.max_tokens,
         sampling: job.sampling,
         spec_mode: eff_spec,
         auto_mtp_draft_len: eff_draft,
@@ -1381,7 +1430,7 @@ fn run_inkling2_single_job(
         )));
         return;
     }
-    let eff_max_tokens = job.max_tokens.max(1).min(max_context - prompt_len);
+    let eff_max_tokens = job.max_tokens.min(max_context - prompt_len);
 
     let (eff_spec, eff_draft) = if job.sampling.is_greedy() {
         (spec_mode, draft_len)
@@ -1403,7 +1452,7 @@ fn run_inkling2_single_job(
         prefix_cache: false,
     };
 
-    let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+    let mut decoder = crate::common::inkling2_decoder(tokenizer, job.preserve_special_tags);
     let mut stop_buf = StopBuffer::new(job.stop_sequences.clone());
     let mut stopped_early: Option<String> = None;
     let mut emitted_tokens = 0usize;
@@ -1521,7 +1570,7 @@ fn run_inkling2_batch_drain(
                 )));
                 continue;
             }
-            let eff_max_tokens = job.max_tokens.max(1).min(max_context - prompt_len);
+            let eff_max_tokens = job.max_tokens.min(max_context - prompt_len);
 
             let t_req = Instant::now();
             match engine.prefill_slot(slot_idx, &job.prompt_tokens, 1024, SamplingMode::Greedy) {
@@ -1542,7 +1591,7 @@ fn run_inkling2_batch_drain(
                         continue;
                     }
 
-                    let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+                    let mut decoder = crate::common::inkling2_decoder(tokenizer, job.preserve_special_tags);
                     let mut stop_buf = StopBuffer::new(job.stop_sequences);
                     let piece = decoder.push(first_tok);
                     let mut stopped: Option<String> = None;
@@ -1712,5 +1761,38 @@ fn run_inkling2_batch_drain(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn zero_budget_finishes_without_queueing_or_inference() {
+        let (jobs, worker) = mpsc::channel();
+        let backend = ServeBackend::Batch { tx: jobs };
+        let metrics = Arc::new(ServerMetrics::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = InferenceJob {
+            prompt_tokens: vec![1, 2, 3],
+            max_tokens: 0,
+            sampling: SamplingParams::greedy(),
+            stop_sequences: Vec::new(),
+            preserve_special_tags: false,
+            tx,
+        };
+        dispatch_job(&backend, &metrics, job).await.unwrap();
+        assert!(matches!(worker.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::Done {
+            finish_reason: StopReason::Length,
+            prompt_tokens: 3,
+            completion_tokens: 0,
+            ..
+        })));
+        assert!(rx.recv().await.is_none());
+        assert_eq!(metrics.total_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.queued_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.total_completion_tokens.load(Ordering::Relaxed), 0);
     }
 }

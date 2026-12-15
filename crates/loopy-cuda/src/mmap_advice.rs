@@ -191,6 +191,7 @@ fn evict_aligned_file_range(_start_addr: usize, _end_addr: usize) -> usize {
 
 /// Sequentially faults in every page of `slice` across up to 4 threads so NVMe reads run at
 /// full sequential bandwidth once during load instead of stalling on random 4 KiB page faults.
+#[cfg(unix)]
 fn warm_pages_sequential(slice: &[u8]) {
     if slice.is_empty() {
         return;

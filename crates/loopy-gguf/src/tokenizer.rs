@@ -215,9 +215,7 @@ impl Tokenizer {
             } else {
                 3
             });
-        let has_chat_template = gguf
-            .get_str("tokenizer.chat_template")
-            .is_some_and(|s| !s.trim().is_empty());
+        let has_chat_template = gguf.has_chat_template();
         let default_add_bos = !matches!(kind, TokenizerKind::Gpt2Bpe);
         let add_bos_token = gguf
             .get_bool("tokenizer.ggml.add_bos_token")

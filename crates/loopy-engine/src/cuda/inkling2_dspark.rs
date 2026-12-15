@@ -182,7 +182,7 @@ impl Uploader<'_> {
                 format!("expected [{cols}, {rows}], found {:?}", info.dims),
             ));
         }
-        if cols % 8 != 0 {
+        if !cols.is_multiple_of(8) {
             return Err(tensor_err(
                 name,
                 format!("row length {cols} is not a multiple of 8"),
@@ -196,7 +196,7 @@ impl Uploader<'_> {
         };
         match info.ggml_type {
             GgmlType::Q8_0 => {
-                if cols % 32 != 0 {
+                if !cols.is_multiple_of(32) {
                     return Err(tensor_err(
                         name,
                         format!("Q8_0 row length {cols} is not a multiple of 32"),
@@ -211,7 +211,7 @@ impl Uploader<'_> {
                     .alloc_uninit(raw.len() + 64, Some("dspark.repack"))?;
                 self.device.ensure_staging_upload(&tmp, raw)?;
                 let stream = self.device.default_stream();
-                if as_nvfp4 && cols % 64 == 0 {
+                if as_nvfp4 && cols.is_multiple_of(64) {
                     let n_pairs = n_blocks / 2;
                     let qs = self.alloc(n_pairs * 32, name)?;
                     let scales = self.alloc(n_pairs * 4, name)?;
@@ -269,7 +269,7 @@ impl Uploader<'_> {
     }
 
     fn convert_to_nvfp4(&mut self, src: DsMat, label: &str) -> Result<DsMat> {
-        if src.fmt == DS_FMT_NVFP4 || (src.n_cols as usize) % 64 != 0 {
+        if src.fmt == DS_FMT_NVFP4 || !(src.n_cols as usize).is_multiple_of(64) {
             return Ok(src);
         }
         let n_blocks = (src.n_rows as usize) * (src.n_cols as usize) / 64;
@@ -303,8 +303,8 @@ impl Uploader<'_> {
             ));
         }
         let target_fmt = match fmt_pref {
-            Some("nvfp4") if cols % 64 == 0 => DS_FMT_NVFP4,
-            Some("q8") | Some("q8_0") if cols % 32 == 0 => DS_FMT_Q8_0,
+            Some("nvfp4") if cols.is_multiple_of(64) => DS_FMT_NVFP4,
+            Some("q8") | Some("q8_0") if cols.is_multiple_of(32) => DS_FMT_Q8_0,
             _ => return self.mat(name, cols, rows),
         };
         let raw = self.gguf.tensor_data(info);
