@@ -17,7 +17,7 @@ half.workspace = true
 thiserror.workspace = true
 libc = "0.2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL"] }
 objc2-metal = { version = "0.3", features = [
@@ -32,8 +32,11 @@ objc2-metal = { version = "0.3", features = [
     "MTLCounters",
     "MTLDataType",
     "MTLDevice",
+    "MTLEvent",
     "MTLFunctionConstantValues",
     "MTLFunctionDescriptor",
+    "MTLIOCommandBuffer",
+    "MTLIOCommandQueue",
     "MTLLibrary",
     "MTLResidencySet",
     "MTLResource",

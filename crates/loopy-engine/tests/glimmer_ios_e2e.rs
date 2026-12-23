@@ -1,0 +1,167 @@
+#![cfg(any(target_os = "macos", target_os = "ios"))]
+//! End-to-end Metal verification of iPhone 17/18 Pro features on a disk-backed Muse Glimmer 1.5
+//! GGUF (+ DFlash-2 drafter):
+//! - Disk-backed Stage-2 LM head refine (`head_disk_refine = true`) -> exact parity vs in-RAM 2-stage
+//! - Adaptive `MTLIOCommandQueue` double-buffered layer streaming -> exact parity vs all-resident
+//! - Per-head INT8 KV cache (`kv_q8 = true`) -> exact parity + half KV RAM
+//! - Combined iOS mode + DFlash-2 speculative decoding + memory warning + thermal state hooks
+
+use std::io::Write;
+use std::sync::Arc;
+
+use loopy_engine::{GlimmerMetalOptions, MetalGlimmerEngine};
+use loopy_gguf::synthetic::{
+    build_mini_dflash2_gguf, build_mini_glimmer_gguf, MiniDFlash2Spec, MiniGlimmerSpec,
+    MINI_GLIMMER_BOS,
+};
+use loopy_gguf::GgufFile;
+use loopy_metal::MetalDevice;
+
+fn write_temp_gguf(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("loopy_ios_e2e_{tag}_{}.gguf", std::process::id()));
+    let mut f = std::fs::File::create(&p).unwrap();
+    f.write_all(bytes).unwrap();
+    f.sync_all().unwrap();
+    p
+}
+
+#[test]
+fn glimmer_ios_disk_head_mtlio_streaming_and_kv_q8_parity() {
+    let dev = MetalDevice::system_default().expect("Metal device");
+
+    let spec = MiniGlimmerSpec {
+        n_layers: 8,
+        layer_is_swa: vec![true, true, true, false, true, true, true, false],
+        ..MiniGlimmerSpec::default()
+    };
+    let dspec = MiniDFlash2Spec::default();
+    let model_path = write_temp_gguf("target", &build_mini_glimmer_gguf(&spec));
+    let draft_path = write_temp_gguf("drafter", &build_mini_dflash2_gguf(&dspec));
+
+    let gguf = Arc::new(GgufFile::open(&model_path).unwrap());
+    let dgguf = Arc::new(GgufFile::open(&draft_path).unwrap());
+    let prompt = vec![MINI_GLIMMER_BOS, 65, 66, 67, 68, 69, 70, 71];
+    let n_gen = 16usize;
+
+    // 1. Baseline (full LM head): all 8 layers resident, FP16 KV
+    let base_opts = GlimmerMetalOptions {
+        ctx_len: 128,
+        max_tok: 64,
+        head_disk_refine: false,
+        kv_q8: false,
+        max_resident_bytes: None,
+        resident_layers_override: None,
+        ..GlimmerMetalOptions::default()
+    };
+    let mut base = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), base_opts.clone(), &[]).unwrap();
+    let base_bytes = base.device_bytes().unwrap();
+    let (base_toks, _) = base.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+    assert_eq!(base_toks.len(), n_gen);
+    assert_eq!(base.n_resident_layers(), 8);
+    assert_eq!(base.n_streamed_layers(), 0);
+
+    // 2. Hybrid Resident (4 layers) + real MTLIOCommandQueue Async Streaming (4 layers)
+    let mut stream_opts = base_opts.clone();
+    stream_opts.resident_layers_override = Some(4);
+    let mut eng_st = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), stream_opts, &[]).unwrap();
+    assert_eq!(eng_st.n_resident_layers(), 4);
+    assert_eq!(eng_st.n_streamed_layers(), 4);
+    let (st_toks, _) = eng_st.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+    assert_eq!(st_toks, base_toks, "MTLIO streamed layers diverged from baseline!");
+
+    // 3. INT8 KV Cache (`kv_q8 = true`) vs FP16 KV
+    let mut q8_opts = base_opts.clone();
+    q8_opts.kv_q8 = true;
+    let mut eng_q8 = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), q8_opts, &[]).unwrap();
+    assert!(eng_q8.kv_q8_enabled());
+    assert!(eng_q8.device_bytes().unwrap() < base_bytes, "INT8 KV should reduce GPU bytes");
+    let (q8_toks, _) = eng_q8.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+    assert_eq!(q8_toks, base_toks, "INT8 KV diverged from baseline!");
+
+    // 4. Disk-backed Stage-2 LM head (`head_disk_refine = true`) vs in-RAM 2-stage 1-bit head:
+    //    must match 100% bit-for-bit!
+    std::env::set_var("LOOPY_GLIMMER_HEAD_2STAGE", "1");
+    let mut eng_2s_ram = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), base_opts.clone(), &[]).unwrap();
+    let (ram_2s_toks, _) = eng_2s_ram.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+    std::env::remove_var("LOOPY_GLIMMER_HEAD_2STAGE");
+
+    let mut disk_head_opts = base_opts.clone();
+    disk_head_opts.head_disk_refine = true;
+    let mut eng_dh = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), disk_head_opts, &[]).unwrap();
+    assert!(eng_dh.head_disk_refine_enabled());
+    let (dh_toks, _) = eng_dh.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+    assert_eq!(dh_toks, ram_2s_toks, "disk-backed Stage-2 LM head diverged from in-RAM 2-stage!");
+
+    // 5a. Check BIT-EXACT tree-verify + tree_commit_q8 + MTLIO streaming parity (using FP32 GEMV
+    //     + full exact head so any bug in kv_q8 tree mode or MTLIO streaming is immediately caught!):
+    let exact_ios_opts = GlimmerMetalOptions {
+        ctx_len: 128,
+        max_tok: 64,
+        head_disk_refine: false,
+        kv_q8: true,
+        max_resident_bytes: None,
+        resident_layers_override: Some(4),
+        ..GlimmerMetalOptions::default()
+    };
+    let mut eng_q8_stream_plain =
+        MetalGlimmerEngine::load(dev.clone(), gguf.clone(), exact_ios_opts.clone(), &[]).unwrap();
+    eng_q8_stream_plain.set_mat_mode("gemv");
+    let (q8_stream_plain_toks, _) = eng_q8_stream_plain.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+
+    let mut eng_q8_stream_dfl =
+        MetalGlimmerEngine::load_with_drafter(dev.clone(), gguf.clone(), dgguf.clone(), exact_ios_opts).unwrap();
+    eng_q8_stream_dfl.set_mat_mode("gemv");
+    let max_d = eng_q8_stream_dfl.max_draft();
+    let (q8_stream_dfl_toks, _) = eng_q8_stream_dfl.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(
+        q8_stream_dfl_toks, q8_stream_plain_toks,
+        "kv_q8 + MTLIO streaming DFlash-2 tree verify diverged from plain greedy!"
+    );
+
+    // 5b. Full combined iPhone 17/18 Pro mode:
+    //     disk-backed head + INT8 KV + 4/4 MTLIO streaming + DFlash-2 speculative drafter!
+    //     Verify exact parity against in-RAM 2-stage + INT8 KV + DFlash-2 (same coarse shortlist).
+    let ios_opts = GlimmerMetalOptions {
+        ctx_len: 128,
+        max_tok: 64,
+        head_disk_refine: true,
+        kv_q8: true,
+        max_resident_bytes: None,
+        resident_layers_override: Some(4),
+        ..GlimmerMetalOptions::default()
+    };
+    let mut ram_dfl_opts = ios_opts.clone();
+    ram_dfl_opts.head_disk_refine = false;
+    ram_dfl_opts.resident_layers_override = None;
+    std::env::set_var("LOOPY_GLIMMER_HEAD_2STAGE", "1");
+    let mut eng_ram_dfl =
+        MetalGlimmerEngine::load_with_drafter(dev.clone(), gguf.clone(), dgguf.clone(), ram_dfl_opts).unwrap();
+    let (ram_dfl_toks, _) = eng_ram_dfl.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    std::env::remove_var("LOOPY_GLIMMER_HEAD_2STAGE");
+
+    let mut eng_ios =
+        MetalGlimmerEngine::load_with_drafter(dev, gguf, dgguf, ios_opts).unwrap();
+    assert!(eng_ios.head_disk_refine_enabled());
+    assert!(eng_ios.kv_q8_enabled());
+    assert_eq!(eng_ios.n_resident_layers(), 4);
+    assert_eq!(eng_ios.n_streamed_layers(), 4);
+    let (ios_toks, stats) = eng_ios.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(ios_toks, ram_dfl_toks, "Full iOS mode + DFlash-2 diverged from in-RAM 2-stage + DFlash-2!");
+    eprintln!(
+        "[glimmer_ios_e2e] PASS! res={} stream={} device_bytes={} decode={:.1} tok/s",
+        eng_ios.n_resident_layers(),
+        eng_ios.n_streamed_layers(),
+        eng_ios.device_bytes().unwrap(),
+        stats.decode_tok_per_sec()
+    );
+
+    // 6. Exercise iOS memory warning & thermal hooks cleanly
+    eng_ios.handle_memory_warning();
+    eng_ios.set_thermal_level(2);
+    eng_ios.reset().unwrap();
+    let (ios_toks2, _) = eng_ios.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(ios_toks2, ram_dfl_toks, "Post-memory-warning + thermal-throttle run diverged!");
+
+    let _ = std::fs::remove_file(&model_path);
+    let _ = std::fs::remove_file(&draft_path);
+}

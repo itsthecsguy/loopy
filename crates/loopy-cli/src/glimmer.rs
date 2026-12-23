@@ -60,29 +60,7 @@ pub fn reasoning_strength_from_env() -> u32 {
     }
 }
 
-/// Today's UTC date as `YYYY-MM-DD` (the template's `Current date` line).
-pub fn utc_date_today() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    civil_date(secs.div_euclid(86_400))
-}
-
-/// Proleptic Gregorian date of a day count since 1970-01-01.
-fn civil_date(days: i64) -> String {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
+pub use loopy_gguf::utc_date_today;
 pub use backend::{execute_bench, execute_run};
 
 pub(crate) mod backend {
@@ -167,6 +145,30 @@ pub(crate) mod backend {
         };
         let stop_ids = stop_ids(engine.config(), &tokenizer);
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+        #[cfg(target_os = "macos")]
+        eprintln!(
+            "[glimmer] loaded in {:.1} s: {} layers ({} RAM / {} streamed), {:.2} GiB on device, kv {}, head {}, activations {}{}, context {}",
+            load_ms / 1e3,
+            engine.config().n_layers,
+            engine.n_resident_layers(),
+            engine.n_streamed_layers(),
+            engine.device_bytes()? as f64 / (1u64 << 30) as f64,
+            if !engine.kv_q8_enabled() {
+                "f16"
+            } else if engine.options().kv_q8_hybrid {
+                "q8-hybrid"
+            } else {
+                "q8-all"
+            },
+            if engine.head_disk_refine_enabled() { "1b+disk" } else { "gpu" },
+            engine.options().act.name(),
+            match drafter {
+                Some(p) => format!(", drafter {} ({})", p.display(), engine.options().drafter_act.name()),
+                None => String::new(),
+            },
+            ctx
+        );
+        #[cfg(not(target_os = "macos"))]
         eprintln!(
             "[glimmer] loaded in {:.1} s: {} layers, {:.2} GiB on device, activations {}{}, context {}",
             load_ms / 1e3,
@@ -612,7 +614,7 @@ pub(crate) mod backend {
                 let mut nll = 0f64;
                 let mut correct = 0usize;
                 let mut count = 0usize;
-                for block in ids.chunks_exact(512).take(64) {
+                for block in ids.as_chunks::<512>().0.iter().take(64) {
                     rt.engine.reset()?;
                     let mut pos = 0;
                     for chunk in block[..511].chunks(rt.engine.options().max_tok) {
@@ -929,14 +931,6 @@ mod tests {
         assert_eq!(resolve_glimmer_spec(SpecArg::Mtp, Some(0), true).unwrap(), (true, 1));
         assert!(resolve_glimmer_spec(SpecArg::Mtp, None, false).is_err());
         assert!(resolve_glimmer_spec(SpecArg::Suffix, None, true).is_err());
-    }
-
-    #[test]
-    fn civil_dates() {
-        assert_eq!(civil_date(0), "1970-01-01");
-        assert_eq!(civil_date(19_782), "2024-02-29");
-        assert_eq!(civil_date(20_805), "2026-12-18");
-        assert_eq!(civil_date(-1), "1969-12-31");
     }
 
     #[test]

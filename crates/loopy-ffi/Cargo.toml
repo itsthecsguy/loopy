@@ -1,0 +1,23 @@
+[package]
+name = "loopy-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "C-ABI staticlib / XCFramework bindings for running Loopy (Muse Glimmer 1.5) natively on iOS and macOS."
+
+[lib]
+name = "loopy_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+loopy-gguf.workspace = true
+loopy-core.workspace = true
+loopy-engine.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+loopy-metal.workspace = true
+
+[dev-dependencies]
+loopy-gguf = { path = "../loopy-gguf", features = ["test-utils"] }

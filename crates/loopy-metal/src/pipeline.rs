@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSString, NSURL};
 use objc2_metal::{
     MTLCompileOptions, MTLComputePipelineState, MTLDataType, MTLDevice, MTLFunctionConstantValues,
     MTLLanguageVersion, MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode,
@@ -29,6 +30,7 @@ pub enum QuantType {
     IQ2XXS = 16,
     IQ2XS = 17,
     IQ3XXS = 18,
+    IQ1S = 19,
     IQ4NL = 20,
     IQ3S = 21,
     IQ2S = 22,
@@ -52,6 +54,7 @@ impl QuantType {
             16 => Ok(Self::IQ2XXS),
             17 => Ok(Self::IQ2XS),
             18 => Ok(Self::IQ3XXS),
+            19 => Ok(Self::IQ1S),
             20 => Ok(Self::IQ4NL),
             21 => Ok(Self::IQ3S),
             22 => Ok(Self::IQ2S),
@@ -72,6 +75,7 @@ impl QuantType {
             | Self::Q4K
             | Self::Q5K
             | Self::Q6K
+            | Self::IQ1S
             | Self::IQ2XXS
             | Self::IQ2XS
             | Self::IQ3XXS
@@ -92,6 +96,7 @@ impl QuantType {
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::IQ1S => 50,
             Self::IQ2XXS => 66,
             Self::IQ2XS => 74,
             Self::IQ3XXS => 98,
@@ -220,6 +225,7 @@ const N_SUITES: usize = 15;
 
 pub struct PipelineCache {
     device: MetalDevice,
+    metallib_dir: Option<PathBuf>,
     libs: [OnceLock<Retained<ProtocolObject<dyn MTLLibrary>>>; N_SUITES],
     pipelines: Mutex<HashMap<PipelineKey, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
 }
@@ -231,14 +237,23 @@ impl std::fmt::Debug for PipelineCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipelineCache")
             .field("device", &self.device.name())
+            .field("metallib_dir", &self.metallib_dir)
             .finish()
     }
 }
 
 impl PipelineCache {
     pub fn new(device: MetalDevice) -> Self {
+        let metallib_dir = std::env::var_os("LOOPY_METALLIB_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Self::with_metallib_dir(device, metallib_dir)
+    }
+
+    pub fn with_metallib_dir(device: MetalDevice, metallib_dir: Option<PathBuf>) -> Self {
         Self {
             device,
+            metallib_dir,
             libs: Default::default(),
             pipelines: Mutex::new(HashMap::new()),
         }
@@ -367,6 +382,20 @@ impl PipelineCache {
         let idx = Self::suite_index(suite);
         if let Some(lib) = self.libs[idx].get() {
             return Ok(lib);
+        }
+        // Prefer precompiled AOT `.metallib` when available (avoids runtime Metal compiler
+        // latency and 200-300 MiB RSS spikes on iOS).
+        if let Some(ref dir) = self.metallib_dir {
+            let stem = Self::suite_name(suite).trim_end_matches(".metal");
+            let path = dir.join(format!("{stem}.metallib"));
+            if path.is_file() {
+                let ns_path = NSString::from_str(&path.to_string_lossy());
+                let url = NSURL::fileURLWithPath(&ns_path);
+                if let Ok(lib) = self.device.raw().newLibraryWithURL_error(&url) {
+                    let _ = self.libs[idx].set(lib);
+                    return Ok(self.libs[idx].get().unwrap());
+                }
+            }
         }
         let src = Self::suite_source(suite);
         let ns_src = NSString::from_str(&src);
@@ -510,5 +539,47 @@ impl PipelineCache {
         let mut guard = self.pipelines.lock().unwrap();
         let entry = guard.entry(key).or_insert(pso);
         Ok(entry.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An app's default Metal language version follows its deployment target, so an app built for
+    /// a new OS compiles these sources with a stricter compiler than the `loopy` binary does.
+    #[test]
+    fn all_suites_compile_as_metal_4_1() {
+        let device = MetalDevice::system_default().unwrap();
+        let compile = |src: &str| {
+            let opts = MTLCompileOptions::new();
+            opts.setLanguageVersion(MTLLanguageVersion((4 << 16) + 1));
+            device.raw().newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
+        };
+        if compile("kernel void probe() {}").is_err() {
+            eprintln!("Metal 4.1 is not available on this OS, skipping");
+            return;
+        }
+        for suite in [
+            ShaderSuite::Quant,
+            ShaderSuite::GemvFused,
+            ShaderSuite::Attention,
+            ShaderSuite::Moe,
+            ShaderSuite::LmHead,
+            ShaderSuite::Prefill,
+            ShaderSuite::Assistant,
+            ShaderSuite::QuantPacked,
+            ShaderSuite::Qwen4Quant,
+            ShaderSuite::Qwen4Ops,
+            ShaderSuite::Inkling2Quant,
+            ShaderSuite::Inkling2Ops,
+            ShaderSuite::Inkling2DSpark,
+            ShaderSuite::GlimmerOps,
+            ShaderSuite::GlimmerDFlash2,
+        ] {
+            if let Err(e) = compile(&PipelineCache::suite_source(suite)) {
+                panic!("{}: {}", PipelineCache::suite_name(suite), e.localizedDescription());
+            }
+        }
     }
 }

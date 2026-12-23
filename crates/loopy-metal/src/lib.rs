@@ -1,9 +1,10 @@
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "ios"))]
 
 pub mod buffer;
 pub mod command;
 pub mod device;
 pub mod error;
+pub mod io;
 pub mod kernels;
 pub mod pipeline;
 /// Qwen4 non-weight kernels (agent OPS). See docs/qwen4_metal_port.md.
@@ -25,6 +26,7 @@ pub use buffer::{align_down, align_up, mmap_advise, BufferView, MetalBuffer, Mma
 pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, PreparedCommandBatch, ProfileReport, StageStats};
 pub use device::{MetalDevice, ResidencySet};
 pub use error::MetalError;
+pub use io::{MetalIoBatch, MetalIoFileHandle, MetalIoQueue, MetalSharedEvent};
 pub use kernels::{
     ArgmaxAppendParams, ArgmaxStage2Params, AssistantPreProjParams, AssistantQNormRopeParams,
     AssistantShortlistParams, AttnParams, BatchedAttnParams, BatchedQkNormRopeParams,

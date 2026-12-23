@@ -7,6 +7,8 @@
 //! `Inkling2Quant` (`IQ2_XXS`, `Q8_0`, `F16`, `NVFP4`) over zero-copy mmap GGUF spans,
 //! combined with Glimmer-specific Metal 2.4 shaders (`GlimmerOps`, `GlimmerDFlash2`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,7 +31,9 @@ use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice};
 
 use crate::error::{EngineError, Result};
 use crate::glimmer_spec::*;
-use crate::glimmer_weights::{DFlash2Weights, GlimmerMat, GlimmerWeights};
+use crate::glimmer_weights::{
+    DFlash2Weights, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
+};
 
 /// Load and run options of [`MetalGlimmerEngine`].
 #[derive(Clone, Debug)]
@@ -49,6 +53,20 @@ pub struct GlimmerMetalOptions {
     pub lookup_ramp: usize,
     /// Draft tree node budget (excluding root anchor). Default 15; 0 forces linear chain.
     pub tree_nodes: usize,
+    /// Keep only the 1-bit coarse `H1B2` head (~160 MiB) in GPU RAM and `pread` Stage-2 exact
+    /// shortlisted rows from disk (~2.8 MiB/step), saving ~551 MiB of GPU RAM on iOS.
+    pub head_disk_refine: bool,
+    /// Store target K/V cache in per-head symmetric INT8 (halves KV memory: ~104 MiB at 4K).
+    pub kv_q8: bool,
+    /// When `kv_q8` is true, keep the global full-attention layers (`!layer_is_swa`, 13/52) in
+    /// FP16 and quantize only the 39 local sliding-window layers to INT8 (+26 MiB at 4K for
+    /// near-FP16 long-context fidelity). Default `true` when `kv_q8` is enabled.
+    pub kv_q8_hybrid: bool,
+    /// Optional cap on GPU resident weight bytes (`None` = auto from `os_proc_available_memory`
+    /// on iOS or `LOOPY_MEM_BUDGET_MB` env). Layers beyond this cap stream via `MTLIOCommandQueue`.
+    pub max_resident_bytes: Option<usize>,
+    /// Optional explicit resident layer count (`0..=n_layers`), e.g. `LOOPY_GLIMMER_RESIDENT_LAYERS`.
+    pub resident_layers_override: Option<usize>,
 }
 
 impl Default for GlimmerMetalOptions {
@@ -64,6 +82,11 @@ impl Default for GlimmerMetalOptions {
             lookup_strong_level: 3,
             lookup_ramp: 2,
             tree_nodes: 15,
+            head_disk_refine: cfg!(target_os = "ios"),
+            kv_q8: cfg!(target_os = "ios"),
+            kv_q8_hybrid: true,
+            max_resident_bytes: None,
+            resident_layers_override: None,
         }
     }
 }
@@ -83,6 +106,25 @@ impl GlimmerMetalOptions {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(default)
         };
+        let flag = |name: &str, default: bool| match std::env::var(name).ok().as_deref().map(str::trim) {
+            Some("1" | "true" | "TRUE" | "on") => true,
+            Some("0" | "false" | "FALSE" | "off") => false,
+            _ => default,
+        };
+        let (kv_q8, kv_q8_hybrid) = match std::env::var("LOOPY_GLIMMER_KV_Q8")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("all" | "full") => (true, false),
+            Some("1" | "true" | "on" | "hybrid") => (true, true),
+            Some("0" | "false" | "off") => (false, false),
+            _ => (d.kv_q8, d.kv_q8_hybrid),
+        };
+        let resident_layers_override = std::env::var("LOOPY_GLIMMER_RESIDENT_LAYERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
         Self {
             ctx_len,
             max_tok: num("LOOPY_GLIMMER_MAX_TOK", d.max_tok).clamp(1, GLM_MAX_TOK),
@@ -95,6 +137,11 @@ impl GlimmerMetalOptions {
                 .min(LOOKUP_STEPS.len() - 1),
             lookup_ramp: num("LOOPY_GLIMMER_LOOKUP_RAMP", d.lookup_ramp).max(1),
             tree_nodes: num("LOOPY_GLIMMER_TREE", d.tree_nodes).min(GLM_MAX_TREE - 1),
+            head_disk_refine: flag("LOOPY_GLIMMER_HEAD_DISK_REFINE", d.head_disk_refine),
+            kv_q8,
+            kv_q8_hybrid,
+            max_resident_bytes: None,
+            resident_layers_override,
         }
     }
 }
@@ -135,13 +182,16 @@ struct TargetScratch {
     attn_out: Arc<MetalBuffer>,     // [max_tok][q_dim] f32
     attn_part: Arc<MetalBuffer>,    // [max_tok][n_heads][MAX_SPLITS][hd+2] f32
     y_o: Arc<MetalBuffer>,          // [max_tok][d] f32
-    ff_gate: Arc<MetalBuffer>,      // [max_tok][ff] f32
-    ff_up: Arc<MetalBuffer>,        // [max_tok][ff] f32
-    ff_mid: Arc<MetalBuffer>,       // [max_tok][ff] f32
+    ff_gate: BufferView,            // [max_tok][ff] f32 (aliased into attn_part when disjoint & large enough)
+    ff_up: BufferView,              // [max_tok][ff] f32 (aliased into attn_part when disjoint & large enough)
+    ff_mid: BufferView,             // [max_tok][ff] f32 (in-place alias of ff_gate; SwiGLU is elementwise)
+    _ff_backing: Vec<Arc<MetalBuffer>>, // fallback owned buffers when attn_part < 2 * ff_bytes
     xh: Arc<MetalBuffer>,           // f16 staged activations for q4q_mmh
     logits: Arc<MetalBuffer>,       // [1 or max_head_tok][vocab] f32 (full only when score_window is used)
-    cand_ids: Arc<MetalBuffer>,     // [max_head_tok][1024] u32 (2-stage 1-bit LM head shortlist)
+    cand_ids: Arc<MetalBuffer>,     // [max_head_tok][1024] u32 (shared when disk-backed head refine)
     cand_logits: Arc<MetalBuffer>,  // [max_head_tok][1024] f32
+    head_compact_ids: Arc<MetalBuffer>, // [max_head_tok][1024] u32 (shared compact row indices for disk refine)
+    head_stage: RefCell<Arc<MetalBuffer>>, // shared compact quantized row staging buffer for disk refine
     part_tok: Arc<MetalBuffer>,     // [max_head_tok][ARGMAX_TGS] u32
     part_val: Arc<MetalBuffer>,     // [max_head_tok][ARGMAX_TGS] f32
     out_tok: Arc<MetalBuffer>,      // [max_head_tok] u32 (shared)
@@ -150,10 +200,16 @@ struct TargetScratch {
     keep: Arc<MetalBuffer>,         // [GLM_TREE_DEPTH] u32 (shared)
     taps: Arc<MetalBuffer>,         // [max_tok][n_taps][d] f32
     rope_freq: Arc<MetalBuffer>,    // [rope_dim / 2] f32
-    kv_k: Vec<Arc<MetalBuffer>>,    // [n_layers] of [max_batch * kv_cap * kv_dim] f16
-    kv_v: Vec<Arc<MetalBuffer>>,    // [n_layers] of [max_batch * kv_cap * kv_dim] f16
-    node_k: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16
-    node_v: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16
+    kv_q8: bool,
+    kv_q8_layer: Vec<bool>,         // [n_layers] true = INT8 KV, false = FP16 KV (hybrid keeps global layers FP16!)
+    kv_k: Vec<Arc<MetalBuffer>>,    // [n_layers] of [max_batch * kv_cap * kv_dim] f16 or i8
+    kv_v: Vec<Arc<MetalBuffer>>,    // [n_layers] of [max_batch * kv_cap * kv_dim] f16 or i8
+    kv_ks: Vec<Option<Arc<MetalBuffer>>>,   // [n_layers] of [max_batch * kv_cap * n_kv_heads] f16 (INT8 layers only)
+    kv_vs: Vec<Option<Arc<MetalBuffer>>>,   // [n_layers] of [max_batch * kv_cap * n_kv_heads] f16 (INT8 layers only)
+    node_k: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16 or i8
+    node_v: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16 or i8
+    node_ks: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [GLM_MAX_TREE * n_kv_heads] f16 (INT8 layers only)
+    node_vs: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [GLM_MAX_TREE * n_kv_heads] f16 (INT8 layers only)
     kv_slot_stride: u32,
     max_head_tok: usize,
     total_bytes: usize,
@@ -184,9 +240,8 @@ struct MetalDFlash2State {
     attn_part: Arc<MetalBuffer>,    // [max_block][n_heads][MAX_SPLITS][hd+2] f32
     attn_out: Arc<MetalBuffer>,     // [max_block][q_dim] f32
     y_o: Arc<MetalBuffer>,          // [max_block][d] f32
-    ff_gate: Arc<MetalBuffer>,      // [max_block][ff] f32
+    ff_gate: Arc<MetalBuffer>,      // [max_block][ff] f32 (also reused in-place as ff_mid)
     ff_up: Arc<MetalBuffer>,        // [max_block][ff] f32
-    ff_mid: Arc<MetalBuffer>,       // [max_block][ff] f32
     hidden: Arc<MetalBuffer>,       // [max_block][d] f32
     logits: Arc<MetalBuffer>,       // [1 or (max_block - 1)][vocab] f32
     cand_ids: Arc<MetalBuffer>,     // [max_block - 1][1024] u32
@@ -269,8 +324,36 @@ impl MetalGlimmerEngine {
         tap_layers: &[usize],
         max_batch: usize,
     ) -> Result<Self> {
-        let weights = GlimmerWeights::load_from_gguf_file(device.clone(), gguf)?;
+        let weights = GlimmerWeights::load_from_gguf_file_with_options(
+            device.clone(),
+            gguf,
+            GlimmerWeightLoadOptions {
+                head_disk_refine: opts.head_disk_refine,
+                max_resident_bytes: opts.max_resident_bytes,
+                resident_layers_override: opts.resident_layers_override,
+            },
+        )?;
+        // When layers are streamed from NVMe, widen DFlash-2 verify trees (T up to 32) by default
+        // so each NVMe streaming pass amortizes across maximum accepted tokens.
+        if weights.has_streamed_layers()
+            && std::env::var("LOOPY_GLIMMER_TREE").is_err()
+            && opts.tree_nodes == GlimmerMetalOptions::default().tree_nodes
+        {
+            opts.tree_nodes = (GLM_MAX_TREE - 1).min(31);
+        }
         let cfg = weights.config().clone();
+        // Memory-diet default: cap prefill chunk at 128 on iOS or when memory-saving modes are
+        // active (unless LOOPY_GLIMMER_MAX_TOK was explicitly set). Cuts TargetScratch by ~350 MiB
+        // while keeping pp128 throughput (~93 tok/s) equal to pp512.
+        if std::env::var("LOOPY_GLIMMER_MAX_TOK").is_err()
+            && opts.max_tok == 512
+            && (cfg!(target_os = "ios")
+                || weights.output_disk_backed
+                || weights.has_streamed_layers()
+                || opts.kv_q8)
+        {
+            opts.max_tok = 128;
+        }
         opts.max_tok = opts.max_tok.clamp(1, GLM_MAX_TOK);
 
         let pipelines = weights.pipelines().clone();
@@ -312,37 +395,97 @@ impl MetalGlimmerEngine {
             "glm_attn_part",
         )?;
         let y_o = alloc_priv(mt * d, 4, "glm_y_o")?;
-        let ff_gate = alloc_priv(mt * ff, 4, "glm_ff_gate")?;
-        let ff_up = alloc_priv(mt * ff, 4, "glm_ff_up")?;
-        let ff_mid = alloc_priv(mt * ff, 4, "glm_ff_mid")?;
+        // Attention (`attn_part`) and FFN (`ff_gate`, `ff_up`, `ff_mid`) have strictly disjoint
+        // lifetimes separated by a buffer barrier, and `glm_swiglu` writes elementwise so `ff_mid`
+        // can safely alias `ff_gate` in-place. Reuse `attn_part` whenever it fits `2 * ff_bytes`.
+        let ff_bytes = (mt * ff * 4).next_multiple_of(256);
+        let mut _ff_backing = Vec::new();
+        let (ff_gate, ff_up, ff_mid) = if attn_part.len() >= 2 * ff_bytes {
+            let fg = sub_view(&attn_part, 0, ff_bytes);
+            let fu = sub_view(&attn_part, ff_bytes, ff_bytes);
+            let fm = fg.clone();
+            (fg, fu, fm)
+        } else {
+            let fg_buf = alloc_priv(mt * ff, 4, "glm_ff_gate")?;
+            let fu_buf = alloc_priv(mt * ff, 4, "glm_ff_up")?;
+            let fg = full_view(&fg_buf);
+            let fu = full_view(&fu_buf);
+            let fm = fg.clone();
+            _ff_backing.push(fg_buf);
+            _ff_backing.push(fu_buf);
+            (fg, fu, fm)
+        };
         let xh_stride = d.max(q_dim).max(ff) as u32;
         let xh = alloc_priv(Qwen4QuantKernels::mmh_halves(xh_stride, mt as u32), 2, "glm_xh")?;
         let use_2stage = weights.output_1b.is_some();
+        let disk_head = weights.output_disk_backed;
         let logits_rows = if use_2stage { 1 } else { max_head_tok };
         let logits = alloc_shared(logits_rows * vocab, 4, "glm_logits")?;
-        let cand_ids = alloc_priv(max_head_tok * 1024, 4, "glm_cand_ids")?;
+        let cand_ids = if disk_head {
+            alloc_shared(max_head_tok * 1024, 4, "glm_cand_ids")?
+        } else {
+            alloc_priv(max_head_tok * 1024, 4, "glm_cand_ids")?
+        };
         let cand_logits = alloc_priv(max_head_tok * 1024, 4, "glm_cand_logits")?;
+        let head_compact_ids = if disk_head {
+            alloc_shared(max_head_tok * 1024, 4, "glm_head_cids")?
+        } else {
+            alloc_shared(16, 4, "glm_head_cids")?
+        };
+        let head_stage_init = if disk_head {
+            let row_b = weights.output.ggml_type.row_byte_size(d as u64).unwrap_or(4096);
+            alloc_shared(1024 * row_b, 1, "glm_head_stage")?
+        } else {
+            alloc_shared(16, 1, "glm_head_stage")?
+        };
         let part_tok = alloc_priv(max_head_tok * (GLM_METAL_ARGMAX_TGS as usize), 4, "glm_ptok")?;
         let part_val = alloc_priv(max_head_tok * (GLM_METAL_ARGMAX_TGS as usize), 4, "glm_pval")?;
         let out_tok = alloc_shared(max_head_tok, 4, "glm_otok")?;
         let out_val = alloc_shared(max_head_tok, 4, "glm_oval")?;
         let meta = alloc_shared(64 + 64 * GLM_METAL_TREE_DEPTH, 4, "glm_meta")?;
         let keep = alloc_shared(GLM_METAL_TREE_DEPTH, 4, "glm_keep")?;
-        let taps = alloc_priv(mt * n_taps.max(1) * d, 4, "glm_taps")?;
+        let taps = if n_taps > 0 {
+            alloc_priv(mt * n_taps * d, 4, "glm_taps")?
+        } else {
+            alloc_priv(4, 4, "glm_taps_empty")?
+        };
         let rope_freq = make_rope_freqs(&device, cfg.rope_theta, cfg.rope_dim, "glm_rope_freq")?;
 
+        let kv_q8 = opts.kv_q8;
+        let kv_q8_layer: Vec<bool> = (0..cfg.n_layers)
+            .map(|il| kv_q8 && (!opts.kv_q8_hybrid || cfg.layer_is_swa[il]))
+            .collect();
         let kv_slot_stride = (opts.ctx_len * kv_dim) as u32;
         let kv_layer_elems = max_batch * opts.ctx_len * kv_dim;
         let node_layer_elems = if max_batch == 1 { GLM_MAX_TREE * kv_dim } else { 1 };
+        let kv_scale_elems = max_batch * opts.ctx_len * cfg.n_kv_heads;
+        let node_scale_elems = if max_batch == 1 { GLM_MAX_TREE * cfg.n_kv_heads } else { 1 };
         let mut kv_k = Vec::with_capacity(cfg.n_layers);
         let mut kv_v = Vec::with_capacity(cfg.n_layers);
+        let mut kv_ks = Vec::with_capacity(cfg.n_layers);
+        let mut kv_vs = Vec::with_capacity(cfg.n_layers);
         let mut node_k = Vec::with_capacity(cfg.n_layers);
         let mut node_v = Vec::with_capacity(cfg.n_layers);
+        let mut node_ks = Vec::with_capacity(cfg.n_layers);
+        let mut node_vs = Vec::with_capacity(cfg.n_layers);
+        #[allow(clippy::needless_range_loop)]
         for il in 0..cfg.n_layers {
-            kv_k.push(alloc_priv(kv_layer_elems, 2, &format!("glm_kv_k_{il}"))?);
-            kv_v.push(alloc_priv(kv_layer_elems, 2, &format!("glm_kv_v_{il}"))?);
-            node_k.push(alloc_priv(node_layer_elems, 2, &format!("glm_node_k_{il}"))?);
-            node_v.push(alloc_priv(node_layer_elems, 2, &format!("glm_node_v_{il}"))?);
+            let eb = if kv_q8_layer[il] { 1 } else { 2 };
+            kv_k.push(alloc_priv(kv_layer_elems, eb, &format!("glm_kv_k_{il}"))?);
+            kv_v.push(alloc_priv(kv_layer_elems, eb, &format!("glm_kv_v_{il}"))?);
+            node_k.push(alloc_priv(node_layer_elems, eb, &format!("glm_node_k_{il}"))?);
+            node_v.push(alloc_priv(node_layer_elems, eb, &format!("glm_node_v_{il}"))?);
+            if kv_q8_layer[il] {
+                kv_ks.push(Some(alloc_priv(kv_scale_elems, 2, &format!("glm_kv_ks_{il}"))?));
+                kv_vs.push(Some(alloc_priv(kv_scale_elems, 2, &format!("glm_kv_vs_{il}"))?));
+                node_ks.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_node_ks_{il}"))?));
+                node_vs.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_node_vs_{il}"))?));
+            } else {
+                kv_ks.push(None);
+                kv_vs.push(None);
+                node_ks.push(None);
+                node_vs.push(None);
+            }
         }
 
         let scratch = TargetScratch {
@@ -358,10 +501,13 @@ impl MetalGlimmerEngine {
             ff_gate,
             ff_up,
             ff_mid,
+            _ff_backing,
             xh,
             logits,
             cand_ids,
             cand_logits,
+            head_compact_ids,
+            head_stage: RefCell::new(head_stage_init),
             part_tok,
             part_val,
             out_tok,
@@ -370,10 +516,16 @@ impl MetalGlimmerEngine {
             keep,
             taps,
             rope_freq,
+            kv_q8,
+            kv_q8_layer,
             kv_k,
             kv_v,
+            kv_ks,
+            kv_vs,
             node_k,
             node_v,
+            node_ks,
+            node_vs,
             kv_slot_stride,
             max_head_tok,
             total_bytes: total_bytes.get(),
@@ -444,10 +596,13 @@ impl MetalGlimmerEngine {
                     y_o: da_priv(nb * d, 4, "dfl_yo")?,
                     ff_gate: da_priv(nb * dcfg.ff_dim, 4, "dfl_ff_gate")?,
                     ff_up: da_priv(nb * dcfg.ff_dim, 4, "dfl_ff_up")?,
-                    ff_mid: da_priv(nb * dcfg.ff_dim, 4, "dfl_ff_mid")?,
                     hidden: da_priv(nb * d, 4, "dfl_hidden")?,
                     logits: da_priv(dfl_logits_elems, 4, "dfl_logits")?,
-                    cand_ids: da_priv(n_slots * 1024, 4, "dfl_cand_ids")?,
+                    cand_ids: if disk_head {
+                        da_shared(n_slots * 1024, 4, "dfl_cand_ids")?
+                    } else {
+                        da_priv(n_slots * 1024, 4, "dfl_cand_ids")?
+                    },
                     cand_logits: da_priv(n_slots * 1024, 4, "dfl_cand_logits")?,
                     part_tok: da_priv(n_slots * (DFL_METAL_TOPK_TGS as usize) * top_k, 4, "dfl_ptok")?,
                     part_val: da_priv(n_slots * (DFL_METAL_TOPK_TGS as usize) * top_k, 4, "dfl_pval")?,
@@ -530,6 +685,48 @@ impl MetalGlimmerEngine {
             + self.drafter
                 .as_ref()
                 .map_or(0, |d| d.weights.gpu_bytes() + d.total_bytes)) as u64)
+    }
+
+    /// Whether the target weights came from a matching `.lpack` (interleaved, faster kernels).
+    pub fn packed_weights(&self) -> bool {
+        self.weights.pack().is_some()
+    }
+
+    pub fn n_resident_layers(&self) -> usize {
+        self.weights.n_resident_layers()
+    }
+
+    pub fn n_streamed_layers(&self) -> usize {
+        self.weights.n_streamed_layers()
+    }
+
+    pub fn kv_q8_enabled(&self) -> bool {
+        self.scratch.kv_q8
+    }
+
+    pub fn head_disk_refine_enabled(&self) -> bool {
+        self.weights.output_disk_backed
+    }
+
+    /// Responds to iOS `didReceiveMemoryWarning`: shrinks growable temporary staging buffers
+    /// (e.g. disk-head staging) back to minimal footprint while preserving active KV history.
+    pub fn handle_memory_warning(&mut self) {
+        if let Ok(tiny) = self.weights.device().alloc_shared(16, Some("glm_head_stage")) {
+            *self.scratch.head_stage.borrow_mut() = tiny;
+        }
+    }
+
+    /// Adjusts speculative draft width for iOS `ProcessInfo.thermalState`:
+    /// - `0` (nominal) / `1` (fair): restore full tree width
+    /// - `2` (serious): cap tree nodes at 8 to hold steady thermals
+    /// - `3` (critical): cap tree nodes at 4
+    pub fn set_thermal_level(&mut self, level: u32) {
+        let base = if self.weights.has_streamed_layers() { 31 } else { 15 };
+        self.opts.tree_nodes = match level {
+            0 | 1 => base.min(GLM_MAX_TREE - 1),
+            2 => 8.min(base),
+            _ => 4.min(base),
+        };
     }
 
     /// Runs a window of tokens on slot 0 and keeps the full logits buffer valid for `last_logits`.
@@ -655,7 +852,9 @@ impl MetalGlimmerEngine {
     /// - `q4q_gemv_multi` for `n_tok == 1` (or when `LOOPY_GLIMMER_METAL_MMA=0`)
     /// - `q4q_mma` (`simdgroup_matrix`, same bits for any `n_tok` at fixed `nsg`) for `n_tok = 2..=32`
     /// - `q4q_mmh` (half-staged `simdgroup_matrix` GEMM) for prefill `n_tok > 32` when supported
+    ///
     /// Falls back cleanly to `Inkling2Quant` (`IQ2_XXS`, `Q8_0`, `F16`, `NVFP4`).
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_mats(
         q4q: &Qwen4QuantKernels,
         ink2q: &Inkling2QuantKernels,
@@ -790,17 +989,42 @@ impl MetalGlimmerEngine {
         }
 
         if !ink_list.is_empty() {
-            if n_tok >= 16 {
-                for (m, out, stride) in &ink_list {
-                    let im = m.to_ink2_mat(out.clone(), *stride);
-                    ink2q.gemm_prefill(cmd, &im, x, x_stride, n_tok, 0.0)?;
+            let mut gen_list: Vec<(&GlimmerMat, BufferView, u32)> = Vec::new();
+            let mut ink_only: Vec<(&GlimmerMat, BufferView, u32)> = Vec::new();
+            for item in ink_list {
+                if matches!(item.0.ty, loopy_metal::QuantType::Q2K | loopy_metal::QuantType::Q3K) {
+                    gen_list.push(item);
+                } else {
+                    ink_only.push(item);
                 }
-            } else {
-                let ims: Vec<_> = ink_list
-                    .iter()
-                    .map(|(m, out, stride)| m.to_ink2_mat(out.clone(), *stride))
-                    .collect();
-                ink2q.gemv_multi(cmd, &ims, x, x_stride, n_tok)?;
+            }
+            if !gen_list.is_empty() {
+                let mk = loopy_metal::LoopyKernels::new(q4q.cache.clone(), false);
+                for (m, out, stride) in &gen_list {
+                    if x_stride == m.cols && *stride == m.rows {
+                        mk.linear_forward(cmd, m.ty, &m.view, x, out, m.rows, m.cols, n_tok)?;
+                    } else {
+                        for t in 0..n_tok {
+                            let xt = x.slice(t as usize * x_stride as usize * 4, m.cols as usize * 4);
+                            let ot = out.slice(t as usize * *stride as usize * 4, m.rows as usize * 4);
+                            mk.linear_forward(cmd, m.ty, &m.view, &xt, &ot, m.rows, m.cols, 1)?;
+                        }
+                    }
+                }
+            }
+            if !ink_only.is_empty() {
+                if n_tok >= 16 {
+                    for (m, out, stride) in &ink_only {
+                        let im = m.to_ink2_mat(out.clone(), *stride);
+                        ink2q.gemm_prefill(cmd, &im, x, x_stride, n_tok, 0.0)?;
+                    }
+                } else {
+                    let ims: Vec<_> = ink_only
+                        .iter()
+                        .map(|(m, out, stride)| m.to_ink2_mat(out.clone(), *stride))
+                        .collect();
+                    ink2q.gemv_multi(cmd, &ims, x, x_stride, n_tok)?;
+                }
             }
         }
         Ok(())
@@ -851,6 +1075,367 @@ impl MetalGlimmerEngine {
         self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false)
     }
 
+    /// Encodes a single transformer layer `il` (either resident or staged in `layer`) into `cmd`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_target_layer(
+        &self,
+        cmd: &CommandBatch<'_>,
+        il: usize,
+        layer: &GlimmerLayerWeights,
+        next_attn_norm: Option<&BufferView>,
+        cfg: &GlimmerConfig,
+        n_u32: u32,
+        pos0: u32,
+        slot: usize,
+        mode: u32,
+        n_splits: u32,
+        attn_scale: f32,
+        act_q: u32,
+        capture_taps: bool,
+        n_taps: u32,
+    ) -> Result<()> {
+        let d = cfg.hidden_size as u32;
+        let q_dim = cfg.q_dim() as u32;
+        let kv_dim = cfg.kv_dim() as u32;
+        let ff = cfg.ff_dim as u32;
+        let x_v = full_view(&self.scratch.x);
+        let h_v = full_view(&self.scratch.h);
+        let q_v = full_view(&self.scratch.q);
+        let k_v = full_view(&self.scratch.k);
+        let v_v = full_view(&self.scratch.v);
+        let gate_v = full_view(&self.scratch.gate);
+        let attn_out_v = full_view(&self.scratch.attn_out);
+        let attn_part_v = full_view(&self.scratch.attn_part);
+        let y_o_v = full_view(&self.scratch.y_o);
+        let ff_gate_v = self.scratch.ff_gate.clone();
+        let ff_up_v = self.scratch.ff_up.clone();
+        let ff_mid_v = self.scratch.ff_mid.clone();
+        let xh_v = full_view(&self.scratch.xh);
+        let meta_v = full_view(&self.scratch.meta);
+        let rope_v = full_view(&self.scratch.rope_freq);
+        let taps_v = full_view(&self.scratch.taps);
+
+        if capture_taps {
+            if let Some(ti) = self.tap_layers.iter().position(|&t| t == il) {
+                self.ops.copy_tap(
+                    cmd,
+                    &x_v,
+                    &taps_v,
+                    GlmCopyTapParams {
+                        n_tok: n_u32,
+                        d,
+                        src_stride: d,
+                        tap_idx: ti as u32,
+                        n_taps,
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
+
+        let is_swa = u32::from(cfg.layer_is_swa[il]);
+
+        // 1. Attention pre-norm (+ optional Int8/Int16 fake-quant).
+        // For il > 0 this was already fused into the previous layer's post_ffw_norm + residual!
+        if il == 0 {
+            self.ops.rms_norm(
+                cmd,
+                &x_v,
+                &layer.attn_norm,
+                &h_v,
+                GlmRmsParams {
+                    n_tok: n_u32,
+                    d,
+                    x_stride: d,
+                    out_stride: d,
+                    act_quant: act_q,
+                    eps: cfg.rms_norm_eps,
+                    ..Default::default()
+                },
+            )?;
+            cmd.memory_barrier_buffers();
+        }
+
+        // 2. Q, K, V, Gate projections
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[
+                (&layer.wq, q_v.clone(), q_dim),
+                (&layer.wk, k_v.clone(), kv_dim),
+                (&layer.wv, v_v.clone(), kv_dim),
+                (&layer.w_gate, gate_v.clone(), q_dim),
+            ],
+            &h_v,
+            Some(&xh_v),
+            d,
+            n_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        // 3. Per-head Q/K norm + interleaved RoPE (SWA only) + KV cache write
+        let kv_k_v = full_view(&self.scratch.kv_k[il]);
+        let kv_v_v = full_view(&self.scratch.kv_v[il]);
+        let node_k_v = full_view(&self.scratch.node_k[il]);
+        let node_v_v = full_view(&self.scratch.node_v[il]);
+        let qk_params = GlmQkRopeKvParams {
+            n_tok: n_u32,
+            n_heads: cfg.n_heads as u32,
+            n_kv_heads: cfg.n_kv_heads as u32,
+            hd: cfg.head_dim as u32,
+            rope_dim: cfg.rope_dim as u32,
+            q_stride: q_dim,
+            k_stride: kv_dim,
+            v_stride: kv_dim,
+            kv_dim,
+            kv_slot_stride: self.scratch.kv_slot_stride,
+            pos0,
+            slot0: slot as u32,
+            mode,
+            is_swa,
+            eps: cfg.rms_norm_eps,
+            ..Default::default()
+        };
+        let attn_params = GlmAttnParams {
+            n_tok: n_u32,
+            n_heads: cfg.n_heads as u32,
+            n_kv_heads: cfg.n_kv_heads as u32,
+            hd: cfg.head_dim as u32,
+            q_stride: q_dim,
+            gate_stride: q_dim,
+            out_stride: q_dim,
+            kv_dim,
+            kv_slot_stride: self.scratch.kv_slot_stride,
+            pos0,
+            slot0: slot as u32,
+            sliding_window: cfg.sliding_window as u32,
+            is_swa,
+            mode,
+            n_splits,
+            scale: attn_scale,
+        };
+        if self.scratch.kv_q8_layer[il] {
+            let kv_ks_v = full_view(self.scratch.kv_ks[il].as_ref().unwrap());
+            let kv_vs_v = full_view(self.scratch.kv_vs[il].as_ref().unwrap());
+            let node_ks_v = full_view(self.scratch.node_ks[il].as_ref().unwrap());
+            let node_vs_v = full_view(self.scratch.node_vs[il].as_ref().unwrap());
+            self.ops.qk_norm_rope_kv_q8(
+                cmd,
+                &q_v,
+                &k_v,
+                &v_v,
+                &layer.q_norm,
+                &layer.k_norm,
+                &rope_v,
+                &kv_k_v,
+                &kv_v_v,
+                &kv_ks_v,
+                &kv_vs_v,
+                &node_k_v,
+                &node_v_v,
+                &node_ks_v,
+                &node_vs_v,
+                &meta_v,
+                qk_params,
+            )?;
+            cmd.memory_barrier_buffers();
+
+            // 4. Causal GQA attention (INT8 KV) + fused sigmoid(gate) epilogue
+            self.ops.attn_gated_q8(
+                cmd,
+                &q_v,
+                &kv_k_v,
+                &kv_v_v,
+                &kv_ks_v,
+                &kv_vs_v,
+                &node_k_v,
+                &node_v_v,
+                &node_ks_v,
+                &node_vs_v,
+                &meta_v,
+                &attn_part_v,
+                &gate_v,
+                &attn_out_v,
+                attn_params,
+            )?;
+        } else {
+            self.ops.qk_norm_rope_kv(
+                cmd,
+                &q_v,
+                &k_v,
+                &v_v,
+                &layer.q_norm,
+                &layer.k_norm,
+                &rope_v,
+                &kv_k_v,
+                &kv_v_v,
+                &node_k_v,
+                &node_v_v,
+                &meta_v,
+                qk_params,
+            )?;
+            cmd.memory_barrier_buffers();
+
+            // 4. Causal GQA attention + fused sigmoid(gate) epilogue
+            self.ops.attn_gated(
+                cmd,
+                &q_v,
+                &kv_k_v,
+                &kv_v_v,
+                &node_k_v,
+                &node_v_v,
+                &meta_v,
+                &attn_part_v,
+                &gate_v,
+                &attn_out_v,
+                attn_params,
+            )?;
+        }
+        if act_q != 0 {
+            cmd.memory_barrier_buffers();
+            self.ops.fake_quant(
+                cmd,
+                &attn_out_v,
+                GlmRmsParams {
+                    n_tok: n_u32,
+                    d: q_dim,
+                    x_stride: q_dim,
+                    out_stride: q_dim,
+                    act_quant: act_q,
+                    ..Default::default()
+                },
+            )?;
+        }
+        cmd.memory_barrier_buffers();
+
+        // 5. Output projection + fused post-attention norm, residual add, and FFN pre-norm!
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[(&layer.wo, y_o_v.clone(), d)],
+            &attn_out_v,
+            Some(&xh_v),
+            q_dim,
+            n_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        self.ops.post_norm_res_pre_norm(
+            cmd,
+            &x_v,
+            &y_o_v,
+            &layer.post_attn_norm,
+            &layer.ffn_norm,
+            &h_v,
+            GlmPostNormResParams {
+                n_tok: n_u32,
+                d,
+                x_stride: d,
+                y_stride: d,
+                eps: GLIMMER_POST_NORM_EPS,
+                pre_eps: cfg.rms_norm_eps,
+                out_stride: d,
+                act_quant: act_q,
+            },
+        )?;
+        cmd.memory_barrier_buffers();
+
+        // 6. Fused Gate & Up projection
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[
+                (&layer.ffn_gate, ff_gate_v.clone(), ff),
+                (&layer.ffn_up, ff_up_v.clone(), ff),
+            ],
+            &h_v,
+            Some(&xh_v),
+            d,
+            n_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        // 7. SwiGLU (+ optional fake-quant) + Down projection + fused post-FFN norm & residual add
+        self.ops.swiglu(
+            cmd,
+            &ff_gate_v,
+            &ff_up_v,
+            &ff_mid_v,
+            GlmSwigluParams {
+                n_tok: n_u32,
+                ff,
+                gate_stride: ff,
+                up_stride: ff,
+                out_stride: ff,
+                act_quant: act_q,
+                ..Default::default()
+            },
+        )?;
+        cmd.memory_barrier_buffers();
+
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[(&layer.ffn_down, y_o_v.clone(), d)],
+            &ff_mid_v,
+            Some(&xh_v),
+            ff,
+            n_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        if let Some(next_norm) = next_attn_norm {
+            self.ops.post_norm_res_pre_norm(
+                cmd,
+                &x_v,
+                &y_o_v,
+                &layer.post_ffw_norm,
+                next_norm,
+                &h_v,
+                GlmPostNormResParams {
+                    n_tok: n_u32,
+                    d,
+                    x_stride: d,
+                    y_stride: d,
+                    eps: GLIMMER_POST_NORM_EPS,
+                    pre_eps: cfg.rms_norm_eps,
+                    out_stride: d,
+                    act_quant: act_q,
+                },
+            )?;
+        } else {
+            self.ops.post_norm_res(
+                cmd,
+                &x_v,
+                &y_o_v,
+                &layer.post_ffw_norm,
+                GlmPostNormResParams {
+                    n_tok: n_u32,
+                    d,
+                    x_stride: d,
+                    y_stride: d,
+                    eps: GLIMMER_POST_NORM_EPS,
+                    ..Default::default()
+                },
+            )?;
+        }
+        cmd.memory_barrier_buffers();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_target_pass_inner(
         &mut self,
         tokens: &[u32],
@@ -864,9 +1449,6 @@ impl MetalGlimmerEngine {
         let n = tokens.len();
         let cfg = self.weights.config().clone();
         let d = cfg.hidden_size as u32;
-        let q_dim = cfg.q_dim() as u32;
-        let kv_dim = cfg.kv_dim() as u32;
-        let ff = cfg.ff_dim as u32;
         let vocab = cfg.vocab_size as u32;
         let n_u32 = n as u32;
         let pos0 = self.slot_seq_len[slot] as u32;
@@ -880,22 +1462,10 @@ impl MetalGlimmerEngine {
             &self.scratch.x,
         )?;
 
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_fwd"))?;
+        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_fwd"))?;
         let x_v = full_view(&self.scratch.x);
         let h_v = full_view(&self.scratch.h);
-        let q_v = full_view(&self.scratch.q);
-        let k_v = full_view(&self.scratch.k);
-        let v_v = full_view(&self.scratch.v);
-        let gate_v = full_view(&self.scratch.gate);
-        let attn_out_v = full_view(&self.scratch.attn_out);
-        let attn_part_v = full_view(&self.scratch.attn_part);
-        let y_o_v = full_view(&self.scratch.y_o);
-        let ff_gate_v = full_view(&self.scratch.ff_gate);
-        let ff_up_v = full_view(&self.scratch.ff_up);
-        let ff_mid_v = full_view(&self.scratch.ff_mid);
         let xh_v = full_view(&self.scratch.xh);
-        let meta_v = full_view(&self.scratch.meta);
-        let rope_v = full_view(&self.scratch.rope_freq);
         let taps_v = full_view(&self.scratch.taps);
 
         let n_splits = GlimmerOps::choose_splits_gqa(
@@ -909,277 +1479,152 @@ impl MetalGlimmerEngine {
         let attn_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let n_taps = self.tap_layers.len() as u32;
 
-        for il in 0..cfg.n_layers {
-            if capture_taps {
-                if let Some(ti) = self.tap_layers.iter().position(|&t| t == il) {
-                    self.ops.copy_tap(
-                        &cmd,
-                        &x_v,
-                        &taps_v,
-                        GlmCopyTapParams {
-                            n_tok: n_u32,
-                            d,
-                            src_stride: d,
-                            tap_idx: ti as u32,
-                            n_taps,
-                            ..Default::default()
-                        },
-                    )?;
+        let n_res = self.weights.n_resident_layers();
+
+        // If hardware MTLIOCommandQueue streaming is active, kick off the first 2 streamed layers
+        // right now so NVMe DMA overlaps with all resident layers 0..n_res!
+        let mut hw_io_vals: Vec<u64> = Vec::new();
+        let mut hw_free_vals: Vec<u64> = Vec::new();
+        if let Some(st) = self.weights.streamer() {
+            if st.has_hw_io() {
+                let ns = st.layers.len();
+                hw_io_vals.reserve(ns);
+                hw_free_vals.reserve(ns);
+                for _ in 0..ns {
+                    hw_io_vals.push(st.next_event_value());
+                    hw_free_vals.push(st.next_event_value());
+                }
+                if ns > 0 {
+                    st.enqueue_hw_load(0, 0, None, hw_io_vals[0]);
+                }
+                if ns > 1 {
+                    st.enqueue_hw_load(1, 1, None, hw_io_vals[1]);
                 }
             }
+        }
 
-            let layer = &self.weights.layers[il];
-            let is_swa = u32::from(cfg.layer_is_swa[il]);
-
-            // 1. Attention pre-norm (+ optional Int8/Int16 fake-quant).
-            // For il > 0 this was already fused into the previous layer's post_ffw_norm + residual!
-            if il == 0 {
-                self.ops.rms_norm(
-                    &cmd,
-                    &x_v,
-                    &layer.attn_norm,
-                    &h_v,
-                    GlmRmsParams {
-                        n_tok: n_u32,
-                        d,
-                        x_stride: d,
-                        out_stride: d,
-                        act_quant: act_q,
-                        eps: cfg.rms_norm_eps,
-                        ..Default::default()
-                    },
-                )?;
-                cmd.memory_barrier_buffers();
-            }
-
-            // 2. Q, K, V, Gate projections
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
+        // 1. Resident layers 0 .. n_res
+        for il in 0..n_res {
+            let next_norm = (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
+            self.encode_target_layer(
                 &cmd,
-                &[
-                    (&layer.wq, q_v.clone(), q_dim),
-                    (&layer.wk, k_v.clone(), kv_dim),
-                    (&layer.wv, v_v.clone(), kv_dim),
-                    (&layer.w_gate, gate_v.clone(), q_dim),
-                ],
-                &h_v,
-                Some(&xh_v),
-                d,
+                il,
+                &self.weights.layers[il],
+                next_norm,
+                &cfg,
                 n_u32,
-                &self.mat_mode,
-                self.mma_nsg,
+                pos0,
+                slot,
+                mode,
+                n_splits,
+                attn_scale,
+                act_q,
+                capture_taps,
+                n_taps,
             )?;
-            cmd.memory_barrier_buffers();
+        }
 
-            // 3. Per-head Q/K norm + interleaved RoPE (SWA only) + KV cache write
-            let kv_k_v = full_view(&self.scratch.kv_k[il]);
-            let kv_v_v = full_view(&self.scratch.kv_v[il]);
-            let node_k_v = full_view(&self.scratch.node_k[il]);
-            let node_v_v = full_view(&self.scratch.node_v[il]);
-            self.ops.qk_norm_rope_kv(
-                &cmd,
-                &q_v,
-                &k_v,
-                &v_v,
-                &layer.q_norm,
-                &layer.k_norm,
-                &rope_v,
-                &kv_k_v,
-                &kv_v_v,
-                &node_k_v,
-                &node_v_v,
-                &meta_v,
-                GlmQkRopeKvParams {
-                    n_tok: n_u32,
-                    n_heads: cfg.n_heads as u32,
-                    n_kv_heads: cfg.n_kv_heads as u32,
-                    hd: cfg.head_dim as u32,
-                    rope_dim: cfg.rope_dim as u32,
-                    q_stride: q_dim,
-                    k_stride: kv_dim,
-                    v_stride: kv_dim,
-                    kv_dim,
-                    kv_slot_stride: self.scratch.kv_slot_stride,
-                    pos0,
-                    slot0: slot as u32,
-                    mode,
-                    is_swa,
-                    eps: cfg.rms_norm_eps,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
-            // 4. Causal GQA attention + fused sigmoid(gate) epilogue
-            self.ops.attn_gated(
-                &cmd,
-                &q_v,
-                &kv_k_v,
-                &kv_v_v,
-                &node_k_v,
-                &node_v_v,
-                &meta_v,
-                &attn_part_v,
-                &gate_v,
-                &attn_out_v,
-                GlmAttnParams {
-                    n_tok: n_u32,
-                    n_heads: cfg.n_heads as u32,
-                    n_kv_heads: cfg.n_kv_heads as u32,
-                    hd: cfg.head_dim as u32,
-                    q_stride: q_dim,
-                    gate_stride: q_dim,
-                    out_stride: q_dim,
-                    kv_dim,
-                    kv_slot_stride: self.scratch.kv_slot_stride,
-                    pos0,
-                    slot0: slot as u32,
-                    sliding_window: cfg.sliding_window as u32,
-                    is_swa,
-                    mode,
-                    n_splits,
-                    scale: attn_scale,
-                },
-            )?;
-            if act_q != 0 {
-                cmd.memory_barrier_buffers();
-                self.ops.fake_quant(
-                    &cmd,
-                    &attn_out_v,
-                    GlmRmsParams {
-                        n_tok: n_u32,
-                        d: q_dim,
-                        x_stride: q_dim,
-                        out_stride: q_dim,
-                        act_quant: act_q,
-                        ..Default::default()
-                    },
-                )?;
-            }
-            cmd.memory_barrier_buffers();
-
-            // 5. Output projection + fused post-attention norm, residual add, and FFN pre-norm!
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                &cmd,
-                &[(&layer.wo, y_o_v.clone(), d)],
-                &attn_out_v,
-                Some(&xh_v),
-                q_dim,
-                n_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            self.ops.post_norm_res_pre_norm(
-                &cmd,
-                &x_v,
-                &y_o_v,
-                &layer.post_attn_norm,
-                &layer.ffn_norm,
-                &h_v,
-                GlmPostNormResParams {
-                    n_tok: n_u32,
-                    d,
-                    x_stride: d,
-                    y_stride: d,
-                    eps: GLIMMER_POST_NORM_EPS,
-                    pre_eps: cfg.rms_norm_eps,
-                    out_stride: d,
-                    act_quant: act_q,
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
-            // 6. Fused Gate & Up projection
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                &cmd,
-                &[
-                    (&layer.ffn_gate, ff_gate_v.clone(), ff),
-                    (&layer.ffn_up, ff_up_v.clone(), ff),
-                ],
-                &h_v,
-                Some(&xh_v),
-                d,
-                n_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            // 7. SwiGLU (+ optional fake-quant) + Down projection + fused post-FFN norm & residual add
-            self.ops.swiglu(
-                &cmd,
-                &ff_gate_v,
-                &ff_up_v,
-                &ff_mid_v,
-                GlmSwigluParams {
-                    n_tok: n_u32,
-                    ff,
-                    gate_stride: ff,
-                    up_stride: ff,
-                    out_stride: ff,
-                    act_quant: act_q,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                &cmd,
-                &[(&layer.ffn_down, y_o_v.clone(), d)],
-                &ff_mid_v,
-                Some(&xh_v),
-                ff,
-                n_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            if il + 1 < cfg.n_layers {
-                self.ops.post_norm_res_pre_norm(
-                    &cmd,
-                    &x_v,
-                    &y_o_v,
-                    &layer.post_ffw_norm,
-                    &self.weights.layers[il + 1].attn_norm,
-                    &h_v,
-                    GlmPostNormResParams {
-                        n_tok: n_u32,
-                        d,
-                        x_stride: d,
-                        y_stride: d,
-                        eps: GLIMMER_POST_NORM_EPS,
-                        pre_eps: cfg.rms_norm_eps,
-                        out_stride: d,
-                        act_quant: act_q,
-                    },
-                )?;
+        // 2. Streamed layers n_res .. n_layers (double-buffered NVMe -> GPU DMA or CPU fallback)
+        if let Some(st) = self.weights.streamer() {
+            let ns = st.layers.len();
+            if st.has_hw_io() {
+                // During large prefill chunks (n_tok >= 64), resident layers alone can run for
+                // several seconds; commit them before queuing streamed CBs so no `glm_stream_next`
+                // CB sits waiting past Apple's ~5s GPU watchdog timeout (layers 0..1 DMA still
+                // overlaps with resident layers).
+                if n_u32 >= 64 {
+                    cmd.commit_and_wait()?;
+                    cmd = CommandBatch::begin(
+                        self.weights.device(),
+                        self.weights.residency(),
+                        Some("glm_stream_pf"),
+                    )?;
+                }
+                let io_ev = st.io_done_event().unwrap();
+                let free_ev = st.slot_free_event().unwrap();
+                for s in 0..ns {
+                    let il = n_res + s;
+                    let buf_slot = s & 1;
+                    cmd.encode_wait_event(io_ev, hw_io_vals[s])?;
+                    let layer_views = st.layer_views(s, buf_slot);
+                    let next_norm =
+                        (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
+                    self.encode_target_layer(
+                        &cmd,
+                        il,
+                        &layer_views,
+                        next_norm,
+                        &cfg,
+                        n_u32,
+                        pos0,
+                        slot,
+                        mode,
+                        n_splits,
+                        attn_scale,
+                        act_q,
+                        capture_taps,
+                        n_taps,
+                    )?;
+                    cmd.encode_signal_event(free_ev, hw_free_vals[s])?;
+                    if n_u32 >= 64 {
+                        cmd.commit_and_wait()?;
+                        if s + 2 < ns {
+                            st.enqueue_hw_load(s + 2, buf_slot, Some(hw_free_vals[s]), hw_io_vals[s + 2]);
+                        }
+                        cmd = CommandBatch::begin(
+                            self.weights.device(),
+                            self.weights.residency(),
+                            Some("glm_stream_pf_next"),
+                        )?;
+                    } else {
+                        // Commit this streamed layer's CB asynchronously (zero CPU wait) so
+                        // `free_ev` becomes visible to `MTLIOCommandQueue` before a later CB waits on
+                        // `io_ev` (avoids intra-CB event cycles while keeping full DMA/GPU overlap).
+                        cmd.flush_async("glm_stream_next")?;
+                        if s + 2 < ns {
+                            st.enqueue_hw_load(s + 2, buf_slot, Some(hw_free_vals[s]), hw_io_vals[s + 2]);
+                        }
+                    }
+                }
             } else {
-                self.ops.post_norm_res(
-                    &cmd,
-                    &x_v,
-                    &y_o_v,
-                    &layer.post_ffw_norm,
-                    GlmPostNormResParams {
-                        n_tok: n_u32,
-                        d,
-                        x_stride: d,
-                        y_stride: d,
-                        eps: GLIMMER_POST_NORM_EPS,
-                        ..Default::default()
-                    },
+                // CPU pread / slice-copy fallback (e.g. synthetic in-memory GGUFs or paravirtual VM).
+                cmd.commit_and_wait()?;
+                for s in 0..ns {
+                    let il = n_res + s;
+                    let buf_slot = s & 1;
+                    st.load_layer_cpu(self.weights.gguf(), self.weights.pack(), s, buf_slot)?;
+                    let layer_views = st.layer_views(s, buf_slot);
+                    let next_norm =
+                        (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
+                    let lcmd = CommandBatch::begin(
+                        self.weights.device(),
+                        self.weights.residency(),
+                        Some("glm_stream_layer"),
+                    )?;
+                    self.encode_target_layer(
+                        &lcmd,
+                        il,
+                        &layer_views,
+                        next_norm,
+                        &cfg,
+                        n_u32,
+                        pos0,
+                        slot,
+                        mode,
+                        n_splits,
+                        attn_scale,
+                        act_q,
+                        capture_taps,
+                        n_taps,
+                    )?;
+                    lcmd.commit_and_wait()?;
+                }
+                cmd = CommandBatch::begin(
+                    self.weights.device(),
+                    self.weights.residency(),
+                    Some("glm_fwd_tail"),
                 )?;
             }
-            cmd.memory_barrier_buffers();
         }
 
         // Optional post-last-layer tap (if target_layers includes n_layers).
@@ -1237,27 +1682,45 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
+            let mut pending_disk_head = false;
             if let (false, Some(h1b)) = (force_full_logits, &self.weights.output_1b) {
-                let w_exact = self.weights.output.to_q4_mat(full_view(&self.scratch.logits), vocab);
-                self.q4q.head_2stage_1b(
-                    &cmd,
-                    &w_exact,
-                    &h1b.w_bits,
-                    &h1b.rnorm,
-                    &h_v,
-                    &xh_v,
-                    &full_view(&self.scratch.cand_ids),
-                    &full_view(&self.scratch.cand_logits),
-                    &full_view(&self.scratch.out_tok),
-                    &full_view(&self.scratch.out_val),
-                    hn as u32,
-                    d,
-                    h1b.n_tg,
-                    h1b.k_tg,
-                    1,
-                    cfg.logit_scale,
-                    cfg.final_logit_softcap,
-                )?;
+                if self.weights.output_disk_backed {
+                    self.q4q.head_coarse_1b(
+                        &cmd,
+                        vocab,
+                        d,
+                        &h1b.w_bits,
+                        &h1b.rnorm,
+                        &h_v,
+                        &full_view(&self.scratch.cand_ids),
+                        hn as u32,
+                        d,
+                        h1b.n_tg,
+                        h1b.k_tg,
+                    )?;
+                    pending_disk_head = true;
+                } else {
+                    let w_exact = self.weights.output.to_q4_mat(full_view(&self.scratch.logits), vocab);
+                    self.q4q.head_2stage_1b(
+                        &cmd,
+                        &w_exact,
+                        &h1b.w_bits,
+                        &h1b.rnorm,
+                        &h_v,
+                        &xh_v,
+                        &full_view(&self.scratch.cand_ids),
+                        &full_view(&self.scratch.cand_logits),
+                        &full_view(&self.scratch.out_tok),
+                        &full_view(&self.scratch.out_val),
+                        hn as u32,
+                        d,
+                        h1b.n_tg,
+                        h1b.k_tg,
+                        1,
+                        cfg.logit_scale,
+                        cfg.final_logit_softcap,
+                    )?;
+                }
             } else {
                 let logits_v = full_view(&self.scratch.logits);
                 Self::dispatch_mats(
@@ -1292,9 +1755,24 @@ impl MetalGlimmerEngine {
                     },
                 )?;
             }
-        }
 
-        cmd.commit_and_wait()?;
+            cmd.commit_and_wait()?;
+            if pending_disk_head {
+                self.refine_head_from_disk(
+                    &h_v,
+                    &self.scratch.cand_ids,
+                    &self.scratch.cand_logits,
+                    &self.scratch.out_tok,
+                    &self.scratch.out_val,
+                    hn,
+                    1,
+                    cfg.logit_scale,
+                    cfg.final_logit_softcap,
+                )?;
+            }
+        } else {
+            cmd.commit_and_wait()?;
+        }
 
         if hn == 0 {
             return Ok((Vec::new(), Vec::new()));
@@ -1302,6 +1780,111 @@ impl MetalGlimmerEngine {
         let ot = self.scratch.out_tok.read_vec::<u32>(hn);
         let ov = self.scratch.out_val.read_vec::<f32>(hn);
         Ok((ot, ov))
+    }
+
+    /// Disk-backed Stage-2 + Stage-3 LM head refinement: deduplicates shortlisted `cand_ids`,
+    /// reads only those unique quantized rows from `output.weight` via `pread` in ascending
+    /// file-offset order into `scratch.head_stage`, and executes the bit-exact GPU refine kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn refine_head_from_disk(
+        &self,
+        x_in: &BufferView,
+        cand_ids_buf: &Arc<MetalBuffer>,
+        cand_logits_buf: &Arc<MetalBuffer>,
+        out_tok_buf: &Arc<MetalBuffer>,
+        out_val_buf: &Arc<MetalBuffer>,
+        n_tok: usize,
+        top_k: u32,
+        logit_scale: f32,
+        softcap: f32,
+    ) -> Result<()> {
+        let h1b = self
+            .weights
+            .output_1b
+            .as_ref()
+            .ok_or_else(|| EngineError::Unsupported("refine_head_from_disk without output_1b".into()))?;
+        let out_mat = &self.weights.output;
+        let vocab = out_mat.rows;
+        let d = out_mat.cols;
+        let m_cand = (h1b.n_tg * h1b.k_tg) as usize;
+        let total = n_tok * m_cand;
+        let cand_ids = cand_ids_buf.read_vec::<u32>(total);
+
+        let mut unique_rows: Vec<u32> = Vec::with_capacity(m_cand.min(vocab as usize));
+        for &r in &cand_ids {
+            if r < vocab {
+                unique_rows.push(r);
+            }
+        }
+        unique_rows.sort_unstable();
+        unique_rows.dedup();
+
+        let mut map: HashMap<u32, u32> = HashMap::with_capacity(unique_rows.len());
+        for (slot, &row) in unique_rows.iter().enumerate() {
+            map.insert(row, slot as u32);
+        }
+        let mut compact = vec![u32::MAX; total];
+        for (i, &r) in cand_ids.iter().enumerate() {
+            if let Some(&slot) = map.get(&r) {
+                compact[i] = slot;
+            }
+        }
+        self.scratch.head_compact_ids.write_slice(0, &compact);
+
+        let row_bytes = out_mat.ggml_type.row_byte_size(d as u64)?;
+        let need_bytes = (unique_rows.len().max(1) * row_bytes).next_multiple_of(16);
+        let stage_buf = {
+            let mut guard = self.scratch.head_stage.borrow_mut();
+            if guard.len() < need_bytes {
+                *guard = self
+                    .weights
+                    .device()
+                    .alloc_shared(need_bytes, Some("glm_head_stage"))?;
+            }
+            guard.clone()
+        };
+
+        // Fill `stage_buf` in ascending row (file-offset) order via `pread` so NVMe coalesces reads.
+        // Safety: no GPU command buffer is currently reading `stage_buf`.
+        let stage_slice = unsafe {
+            std::slice::from_raw_parts_mut(stage_buf.contents_ptr(), unique_rows.len() * row_bytes)
+        };
+        for (slot, &row) in unique_rows.iter().enumerate() {
+            out_mat.read_row_bytes(
+                self.weights.gguf(),
+                row as usize,
+                &mut stage_slice[slot * row_bytes..(slot + 1) * row_bytes],
+            )?;
+        }
+
+        let cmd = CommandBatch::begin(
+            self.weights.device(),
+            self.weights.residency(),
+            Some("glm_head_disk_refine"),
+        )?;
+        self.q4q.head_refine_compact_and_select(
+            &cmd,
+            out_mat.ty,
+            vocab,
+            d,
+            row_bytes as u32,
+            &full_view(&stage_buf),
+            x_in,
+            &full_view(cand_ids_buf),
+            &full_view(&self.scratch.head_compact_ids),
+            &full_view(cand_logits_buf),
+            &full_view(out_tok_buf),
+            &full_view(out_val_buf),
+            n_tok as u32,
+            d,
+            h1b.n_tg,
+            h1b.k_tg,
+            top_k,
+            logit_scale,
+            softcap,
+        )?;
+        cmd.commit_and_wait()?;
+        Ok(())
     }
 
     /// Forward `tokens` into slot `slot` (contiguous, advancing `slot_seq_len[slot]`).
@@ -1387,23 +1970,42 @@ impl MetalGlimmerEngine {
 
     /// Encodes `tree_commit` KV copies into an active `CommandBatch` (`scratch.keep` already written).
     fn encode_tree_commit(&self, cmd: &CommandBatch<'_>, n_keep: usize, pos0: u32) -> Result<()> {
-        let kv_dim = self.weights.config().kv_dim() as u32;
+        let cfg = self.weights.config();
+        let kv_dim = cfg.kv_dim() as u32;
         let keep_v = full_view(&self.scratch.keep);
-        for il in 0..self.weights.config().n_layers {
-            self.ops.tree_commit(
-                cmd,
-                &full_view(&self.scratch.node_k[il]),
-                &full_view(&self.scratch.node_v[il]),
-                &full_view(&self.scratch.kv_k[il]),
-                &full_view(&self.scratch.kv_v[il]),
-                &keep_v,
-                GlmTreeCommitParams {
-                    n_keep: n_keep as u32,
-                    kv_dim,
-                    pos0,
-                    _pad0: 0,
-                },
-            )?;
+        for il in 0..cfg.n_layers {
+            let p = GlmTreeCommitParams {
+                n_keep: n_keep as u32,
+                kv_dim,
+                pos0,
+                _pad0: 0,
+            };
+            if self.scratch.kv_q8_layer[il] {
+                self.ops.tree_commit_q8(
+                    cmd,
+                    &full_view(&self.scratch.node_k[il]),
+                    &full_view(&self.scratch.node_v[il]),
+                    &full_view(self.scratch.node_ks[il].as_ref().unwrap()),
+                    &full_view(self.scratch.node_vs[il].as_ref().unwrap()),
+                    &full_view(&self.scratch.kv_k[il]),
+                    &full_view(&self.scratch.kv_v[il]),
+                    &full_view(self.scratch.kv_ks[il].as_ref().unwrap()),
+                    &full_view(self.scratch.kv_vs[il].as_ref().unwrap()),
+                    &keep_v,
+                    cfg.n_kv_heads as u32,
+                    p,
+                )?;
+            } else {
+                self.ops.tree_commit(
+                    cmd,
+                    &full_view(&self.scratch.node_k[il]),
+                    &full_view(&self.scratch.node_v[il]),
+                    &full_view(&self.scratch.kv_k[il]),
+                    &full_view(&self.scratch.kv_v[il]),
+                    &keep_v,
+                    p,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1733,7 +2335,7 @@ impl MetalGlimmerEngine {
         let y_o_v = full_view(&dfl.y_o);
         let ff_gate_v = full_view(&dfl.ff_gate);
         let ff_up_v = full_view(&dfl.ff_up);
-        let ff_mid_v = full_view(&dfl.ff_mid);
+        let ff_mid_v = full_view(&dfl.ff_gate);
         let rope_v = full_view(&dfl.rope_freq);
         let hidden_v = full_view(&dfl.hidden);
         let xh_v = full_view(&dfl.xh);
@@ -2136,26 +2738,42 @@ impl MetalGlimmerEngine {
         };
 
         if let Some(ref h1b) = self.weights.output_1b {
-            let w_exact = self.weights.output.to_q4_mat(full_view(&dfl.logits), vocab);
-            self.q4q.head_2stage_1b(
-                cmd,
-                &w_exact,
-                &h1b.w_bits,
-                &h1b.rnorm,
-                head_in,
-                &xh_v,
-                &full_view(&dfl.cand_ids),
-                &full_view(&dfl.cand_logits),
-                &full_view(&dfl.out_cand),
-                &full_view(&dfl.out_unary),
-                n_slots as u32,
-                d,
-                h1b.n_tg,
-                h1b.k_tg,
-                top_k as u32,
-                dcfg.logit_scale,
-                softcap_pre,
-            )?;
+            if self.weights.output_disk_backed {
+                self.q4q.head_coarse_1b(
+                    cmd,
+                    vocab,
+                    d,
+                    &h1b.w_bits,
+                    &h1b.rnorm,
+                    head_in,
+                    &full_view(&dfl.cand_ids),
+                    n_slots as u32,
+                    d,
+                    h1b.n_tg,
+                    h1b.k_tg,
+                )?;
+            } else {
+                let w_exact = self.weights.output.to_q4_mat(full_view(&dfl.logits), vocab);
+                self.q4q.head_2stage_1b(
+                    cmd,
+                    &w_exact,
+                    &h1b.w_bits,
+                    &h1b.rnorm,
+                    head_in,
+                    &xh_v,
+                    &full_view(&dfl.cand_ids),
+                    &full_view(&dfl.cand_logits),
+                    &full_view(&dfl.out_cand),
+                    &full_view(&dfl.out_unary),
+                    n_slots as u32,
+                    d,
+                    h1b.n_tg,
+                    h1b.k_tg,
+                    top_k as u32,
+                    dcfg.logit_scale,
+                    softcap_pre,
+                )?;
+            }
         } else {
             let logits_v = full_view(&dfl.logits);
             Self::dispatch_mats(
@@ -2194,6 +2812,7 @@ impl MetalGlimmerEngine {
     }
 
     /// Reads back `(cand, unary, gates)` after a drafter CB completes and builds pairwise scores.
+    #[allow(clippy::type_complexity)]
     fn finish_draft_lattice(
         &self,
         anchor: u32,
@@ -2207,6 +2826,31 @@ impl MetalGlimmerEngine {
         let n_slots = n_block - 1;
         let top_k = dcfg.selector_top_k;
         let rank = dcfg.selector_rank;
+
+        if self.weights.output_disk_backed && self.weights.output_1b.is_some() {
+            let act_q = act_code(self.opts.drafter_act);
+            let head_in = if act_q != 0 {
+                full_view(&dfl.h)
+            } else {
+                full_view(&dfl.hidden)
+            };
+            let softcap_pre = if dcfg.final_logit_softcap > 0.0 && !dcfg.softcap_after_correction {
+                dcfg.final_logit_softcap
+            } else {
+                0.0
+            };
+            self.refine_head_from_disk(
+                &head_in,
+                &dfl.cand_ids,
+                &dfl.cand_logits,
+                &dfl.out_cand,
+                &dfl.out_unary,
+                n_slots,
+                top_k as u32,
+                dcfg.logit_scale,
+                softcap_pre,
+            )?;
+        }
 
         let cand = dfl.out_cand.read_vec::<u32>(n_slots * top_k);
         let unary = dfl.out_unary.read_vec::<f32>(n_slots * top_k);
@@ -2278,6 +2922,7 @@ impl MetalGlimmerEngine {
     }
 
     /// Runs one DFlash-2 draft block pass (`[anchor, <mask> * (n_block - 1)]`).
+    #[allow(clippy::type_complexity)]
     pub fn draft_lattice(
         &mut self,
         anchor: u32,
@@ -2299,6 +2944,7 @@ impl MetalGlimmerEngine {
 
     /// Runs a secondary Block-2 DFlash-2 draft pass anchored at `spine_leaf` (`pos0 = n_ctx + pos_offset`)
     /// without mutating `dfl.n_ctx` (used for 2-block speculative chaining).
+    #[allow(clippy::type_complexity)]
     fn draft_lattice_chain(
         &mut self,
         spine_leaf: u32,
@@ -2321,6 +2967,7 @@ impl MetalGlimmerEngine {
 
     /// Fused single-command-buffer commit + tap gather + drafter KV inject + next DFlash-2 draft pass!
     /// Eliminates 3 intermediate GPU-CPU synchronization round-trips per speculative step.
+    #[allow(clippy::type_complexity)]
     fn commit_inject_and_draft(
         &mut self,
         keep_tree: Option<&[u32]>,
@@ -2436,7 +3083,7 @@ impl MetalGlimmerEngine {
         }
         let td = Instant::now();
         let mut cur = first;
-        while out.len() < max_tokens && self.seq_len() + 1 <= self.opts.ctx_len {
+        while out.len() < max_tokens && self.seq_len() < self.opts.ctx_len {
             let (ot, _) = self.forward_slot(0, &[cur], HeadMode::All)?;
             cur = ot[0];
             out.push(cur);
@@ -2526,7 +3173,7 @@ impl MetalGlimmerEngine {
         let max_d = draft_len.min(self.max_draft());
 
         if !has_drafter {
-            while out.len() < max_tokens && self.seq_len() + 1 <= self.opts.ctx_len {
+            while out.len() < max_tokens && self.seq_len() < self.opts.ctx_len {
                 let tt = Instant::now();
                 let (ot, _) = self.forward_slot(0, &[anchor], HeadMode::All)?;
                 stats.target_secs += tt.elapsed().as_secs_f64();
@@ -2602,10 +3249,11 @@ impl MetalGlimmerEngine {
         stats.spec.hist = vec![0; hist_cap];
 
         // Prefetched DFlash-2 lattice from the previous step's fused `commit_inject_and_draft` CB.
+        #[allow(clippy::type_complexity)]
         let mut pending_lattice: Option<(u32, usize, Vec<u32>, Vec<f32>, Vec<f32>, usize)> = None;
         let mut window_buf: Vec<u32> = Vec::with_capacity(max_d + 2);
 
-        while out.len() < max_tokens && self.seq_len() + 1 <= self.opts.ctx_len {
+        while out.len() < max_tokens && self.seq_len() < self.opts.ctx_len {
             let room = (max_tokens - out.len()).min(self.opts.ctx_len - self.seq_len() - 1);
             if room == 0 {
                 let tt = Instant::now();
@@ -3098,7 +3746,7 @@ impl MetalGlimmerEngine {
             streams[slot].push(first);
             if !stop.contains(&first)
                 && max_tokens[slot] > 1
-                && self.seq_len_slot(slot) + 1 <= self.opts.ctx_len
+                && self.seq_len_slot(slot) < self.opts.ctx_len
             {
                 active.push((slot, first));
             }

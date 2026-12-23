@@ -1,0 +1,132 @@
+#ifndef LOOPY_IOS_H
+#define LOOPY_IOS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct LoopyGlimmerHandle LoopyGlimmerHandle;
+
+typedef struct LoopyGlimmerConfig {
+    /** Maximum context length (e.g. 2048 or 4096). 0 uses default (4096). */
+    uint32_t ctx_len;
+    /** Maximum tokens per forward chunk. 0 (default) = automatic: 128 with the memory-saving options, else 512. */
+    uint32_t max_tok;
+    /** 1 = keep only 160 MiB 1-bit coarse head in GPU RAM and pread Stage-2 refine (~551 MiB saved). */
+    uint8_t head_disk_refine;
+    /** 1 = store KV cache in per-head symmetric INT8 (halves KV RAM: ~104 MiB at 4K). */
+    uint8_t kv_q8;
+    /** Optional GPU resident weight budget in MiB. 0 = auto from os_proc_available_memory(). */
+    uint32_t max_resident_mb;
+    /** Optional explicit resident layer count (-1 = automatic). */
+    int32_t resident_layers_override;
+    /** Optional directory containing AOT-compiled *.metallib files (NULL = runtime compile). */
+    const char* metallib_dir;
+    /** Writable directory holding the model's `.lpack` files (NULL = $HOME/.cache/loopy/packs). */
+    const char* pack_dir;
+    /** Reasoning strength of the chat prompt: 8 = low, 32 = medium, 256 = high, 512 = xhigh. 0 = low. */
+    uint32_t reasoning_strength;
+    /** 1 = send the prompt as raw text instead of Muse Glimmer's chat format. */
+    uint8_t raw_prompt;
+} LoopyGlimmerConfig;
+
+typedef struct LoopyGlimmerStats {
+    uint64_t device_bytes;
+    uint32_t n_resident_layers;
+    uint32_t n_streamed_layers;
+    uint8_t kv_q8;
+    uint8_t head_disk_refine;
+    /** 1 = a matching `.lpack` was found. 0 = unpacked weights, which are slower. */
+    uint8_t packed_weights;
+    uint32_t prompt_tokens;
+    uint32_t generated_tokens;
+    double prefill_ms;
+    double decode_ms;
+    double prefill_tok_s;
+    double decode_tok_s;
+} LoopyGlimmerStats;
+
+/**
+ * Streaming text callback. `is_reasoning` is true for the model's thinking and false for the answer.
+ * Return `true` to continue generating or `false` to cancel.
+ */
+typedef bool (*LoopyTokenCallback)(const char* utf8_piece, bool is_reasoning, void* user_data);
+
+/** Returns default iOS-optimized configuration (head_disk_refine=1, kv_q8=1, ctx_len=4096). */
+LoopyGlimmerConfig loopy_glimmer_default_config(void);
+
+/** Returns live available Jetsam memory in bytes on iOS (or Metal recommended working set on macOS). */
+uint64_t loopy_ios_available_memory_bytes(void);
+
+/** Progress callback, called from several threads. Return `false` to cancel. */
+typedef bool (*LoopyProgressCallback)(uint64_t done_bytes, uint64_t total_bytes, void* user_data);
+
+/**
+ * Builds the packed copy of the model (`<fingerprint>.lpack`, about as large as the GGUF) in `pack_dir`,
+ * which must be writable. Does nothing if a matching pack is already there. Needed once per model.
+ * Returns 0 on success, non-zero on error or cancellation.
+ */
+int32_t loopy_glimmer_prepare(
+    const char* model_path,
+    const char* pack_dir,
+    LoopyProgressCallback on_progress,
+    void* user_data,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/**
+ * Loads Muse Glimmer 1.5 target GGUF (and optional DFlash-2 drafter GGUF; pass NULL for plain decode).
+ * Returns NULL on error and writes a NUL-terminated message into `err_buf`.
+ */
+LoopyGlimmerHandle* loopy_glimmer_create(
+    const char* model_path,
+    const char* drafter_path,
+    const LoopyGlimmerConfig* cfg,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/** Releases all GPU buffers, Metal IO handles, and engine state. */
+void loopy_glimmer_destroy(LoopyGlimmerHandle* handle);
+
+/** Populates `out_stats` with current memory footprint and resident/streamed layer counts. */
+void loopy_glimmer_info(const LoopyGlimmerHandle* handle, LoopyGlimmerStats* out_stats);
+
+/**
+ * Answers `prompt_utf8` as a new single-turn conversation, invoking `on_token` for each decoded UTF-8
+ * chunk. `max_new_tokens` counts thinking and answer, and is capped to the context left after the
+ * prompt. Returns 0 on success, non-zero on error.
+ */
+int32_t loopy_glimmer_generate(
+    LoopyGlimmerHandle* handle,
+    const char* prompt_utf8,
+    uint32_t max_new_tokens,
+    LoopyTokenCallback on_token,
+    void* user_data,
+    LoopyGlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/** Clears KV cache and conversation history. */
+void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
+
+/** Call from UIApplication.didReceiveMemoryWarningNotification to release temporary staging buffers. */
+void loopy_glimmer_memory_warning(LoopyGlimmerHandle* handle);
+
+/**
+ * Call when ProcessInfo.processInfo.thermalState changes:
+ * 0 = nominal, 1 = fair, 2 = serious, 3 = critical.
+ */
+void loopy_glimmer_set_thermal_state(LoopyGlimmerHandle* handle, uint32_t thermal_state);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LOOPY_IOS_H */

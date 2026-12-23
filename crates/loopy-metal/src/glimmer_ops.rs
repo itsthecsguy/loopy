@@ -443,4 +443,161 @@ impl GlimmerOps {
         cmd.dispatch_threadgroups([p.d.div_ceil(256), p.n_tok, 1], [256, 1, 1]);
         Ok(())
     }
+
+    pub fn qk_norm_rope_kv_q8(
+        &self,
+        cmd: &CommandBatch<'_>,
+        q: &BufferView,
+        k: &BufferView,
+        v: &BufferView,
+        q_norm: &BufferView,
+        k_norm: &BufferView,
+        rope_freq: &BufferView,
+        kv_k: &BufferView,
+        kv_v: &BufferView,
+        kv_ks: &BufferView,
+        kv_vs: &BufferView,
+        node_k: &BufferView,
+        node_v: &BufferView,
+        node_ks: &BufferView,
+        node_vs: &BufferView,
+        meta: &BufferView,
+        p: GlmQkRopeKvParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_qk_norm_rope_kv_q8"))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, q);
+        cmd.set_view(1, k);
+        cmd.set_view(2, v);
+        cmd.set_view(3, q_norm);
+        cmd.set_view(4, k_norm);
+        cmd.set_view(5, rope_freq);
+        cmd.set_view(6, kv_k);
+        cmd.set_view(7, kv_v);
+        cmd.set_view(8, kv_ks);
+        cmd.set_view(9, kv_vs);
+        cmd.set_view(10, node_k);
+        cmd.set_view(11, node_v);
+        cmd.set_view(12, node_ks);
+        cmd.set_view(13, node_vs);
+        cmd.set_view(14, meta);
+        cmd.set_bytes(15, &p);
+        cmd.dispatch_threadgroups([p.n_heads + p.n_kv_heads, p.n_tok, 1], [32, 1, 1]);
+        Ok(())
+    }
+
+    pub fn attn_gated_q8(
+        &self,
+        cmd: &CommandBatch<'_>,
+        q: &BufferView,
+        kv_k: &BufferView,
+        kv_v: &BufferView,
+        kv_ks: &BufferView,
+        kv_vs: &BufferView,
+        node_k: &BufferView,
+        node_v: &BufferView,
+        node_ks: &BufferView,
+        node_vs: &BufferView,
+        meta: &BufferView,
+        partials: &BufferView,
+        gate: &BufferView,
+        out: &BufferView,
+        p: GlmAttnParams,
+    ) -> Result<(), MetalError> {
+        let use_flash = p.hd == 128
+            && p.n_kv_heads > 0
+            && p.n_heads == p.n_kv_heads * 16
+            && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
+        if use_flash {
+            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_gqa16_flash_q8"))?;
+            cmd.set_pipeline(&pso_f);
+            cmd.set_view(0, q);
+            cmd.set_view(1, kv_k);
+            cmd.set_view(2, kv_v);
+            cmd.set_view(3, kv_ks);
+            cmd.set_view(4, kv_vs);
+            cmd.set_view(5, node_k);
+            cmd.set_view(6, node_v);
+            cmd.set_view(7, node_ks);
+            cmd.set_view(8, node_vs);
+            cmd.set_view(9, meta);
+            cmd.set_view(10, partials);
+            cmd.set_view(11, gate);
+            cmd.set_view(12, out);
+            cmd.set_bytes(13, &p);
+            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(4) };
+            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
+            if p.n_splits == 1 {
+                return Ok(());
+            }
+            cmd.memory_barrier_buffers();
+            let pso_m = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_merge"))?;
+            cmd.set_pipeline(&pso_m);
+            cmd.set_view(0, partials);
+            cmd.set_view(1, gate);
+            cmd.set_view(2, out);
+            cmd.set_bytes(3, &p);
+            cmd.dispatch_threadgroups([p.n_heads, p.n_tok, 1], [32, 1, 1]);
+            return Ok(());
+        }
+
+        let pso_s = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_split_q8"))?;
+        cmd.set_pipeline(&pso_s);
+        cmd.set_view(0, q);
+        cmd.set_view(1, kv_k);
+        cmd.set_view(2, kv_v);
+        cmd.set_view(3, kv_ks);
+        cmd.set_view(4, kv_vs);
+        cmd.set_view(5, node_k);
+        cmd.set_view(6, node_v);
+        cmd.set_view(7, node_ks);
+        cmd.set_view(8, node_vs);
+        cmd.set_view(9, meta);
+        cmd.set_view(10, partials);
+        cmd.set_bytes(11, &p);
+        cmd.dispatch_threadgroups([p.n_heads, p.n_tok, p.n_splits], [32, 1, 1]);
+
+        cmd.memory_barrier_buffers();
+
+        let pso_m = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_merge"))?;
+        cmd.set_pipeline(&pso_m);
+        cmd.set_view(0, partials);
+        cmd.set_view(1, gate);
+        cmd.set_view(2, out);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([p.n_heads, p.n_tok, 1], [32, 1, 1]);
+        Ok(())
+    }
+
+    pub fn tree_commit_q8(
+        &self,
+        cmd: &CommandBatch<'_>,
+        node_k: &BufferView,
+        node_v: &BufferView,
+        node_ks: &BufferView,
+        node_vs: &BufferView,
+        kv_k: &BufferView,
+        kv_v: &BufferView,
+        kv_ks: &BufferView,
+        kv_vs: &BufferView,
+        keep: &BufferView,
+        n_kv_heads: u32,
+        mut p: GlmTreeCommitParams,
+    ) -> Result<(), MetalError> {
+        p._pad0 = n_kv_heads;
+        let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_tree_commit_q8"))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, node_k);
+        cmd.set_view(1, node_v);
+        cmd.set_view(2, node_ks);
+        cmd.set_view(3, node_vs);
+        cmd.set_view(4, kv_k);
+        cmd.set_view(5, kv_v);
+        cmd.set_view(6, kv_ks);
+        cmd.set_view(7, kv_vs);
+        cmd.set_view(8, keep);
+        cmd.set_bytes(9, &p);
+        cmd.dispatch_threadgroups([p.kv_dim.div_ceil(256), p.n_keep, 1], [256, 1, 1]);
+        Ok(())
+    }
 }

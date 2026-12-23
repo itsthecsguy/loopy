@@ -196,6 +196,7 @@ fn speculative_dflash2_trees_and_lookup_match_plain_greedy() {
         lookup_strong_level: 1,
         lookup_ramp: 1,
         tree_nodes: 15,
+        ..GlimmerMetalOptions::default()
     };
     let mut eng_tree = MetalGlimmerEngine::load_with_drafter(dev, tg, dg, tree_opts).unwrap();
     let (actual_tree, st_tree) = eng_tree.generate_dflash2(&prompt, 40, &[], max_d, 0.0, |_| {}).unwrap();

@@ -1910,6 +1910,7 @@ pub fn spawn_glimmer_batch_worker(
             });
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn admit<'a>(
             job: InferenceJob,
             engine: &mut GlimmerServeEngine,
@@ -2032,7 +2033,7 @@ pub fn spawn_glimmer_batch_worker(
                 }
             };
             let mut next_active = Vec::with_capacity(active.len());
-            for (mut s, (_, tok)) in active.drain(..).zip(results.into_iter()) {
+            for (mut s, (_, tok)) in active.drain(..).zip(results) {
                 if s.job.tx.is_closed() {
                     finish_slot(s, StopReason::Length, None, &mut engine, &mut free_slots, &metrics);
                     continue;

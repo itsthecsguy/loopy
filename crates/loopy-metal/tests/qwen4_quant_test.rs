@@ -111,6 +111,7 @@ fn to_ggml(ty: QuantType) -> GgmlType {
         QuantType::NVFP4 => GgmlType::NVFP4,
         QuantType::Q2K => GgmlType::Q2_K,
         QuantType::Q3K => GgmlType::Q3_K,
+        QuantType::IQ1S => GgmlType::IQ1_S,
     }
 }
 
@@ -3444,7 +3445,7 @@ fn test_real_glimmer_head_1b_recall() {
         out_stride: vocab as u32,
         ilv: false,
     };
-    c.run(|cmd| c.k.gemv_multi(cmd, &[m.clone()], &x_v, cols as u32, n_tok as u32, &Q4Epilogue::None).unwrap());
+    c.run(|cmd| c.k.gemv_multi(cmd, std::slice::from_ref(&m), &x_v, cols as u32, n_tok as u32, &Q4Epilogue::None).unwrap());
     let full_logits = read_f32(&logits_v, vocab * n_tok);
 
     for (tag, k_tg) in [("m_cand=1024", 8u32), ("m_cand=512", 4u32)] {

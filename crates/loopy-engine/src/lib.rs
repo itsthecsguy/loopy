@@ -4,87 +4,87 @@ pub mod profiler;
 pub mod qwen4_spec_policy;
 pub mod speculative;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod assistant;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod batch;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod gemma4;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod glimmer;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod glimmer_weights;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod kv_cache;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod kv_offload;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod weights;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod inkling2;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod inkling2_batch;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod inkling2_dspark;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod inkling2_weights;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod qwen4;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod qwen4_batch;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod qwen4_weights;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub mod cuda;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub type Device = loopy_metal::MetalDevice;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub type Device = loopy_cuda::CudaDevice;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use assistant::{
     Gemma4Assistant, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX, MAX_ASSISTANT_DRAFT_LEN,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use batch::{
     BatchEngineConfig, BatchGemma4Engine, BatchRunStats, BatchStepOutput, BatchStreamOutput,
     MAX_BATCH_SEQS,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use glimmer::{GlimmerMetalOptions, HeadMode as GlimmerHeadMode, MetalGlimmerEngine};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use glimmer_weights::{DFlash2Weights, GlimmerWeights};
 pub use glimmer_spec::{GlimmerBatchRunStats, GlimmerRunStats, GLM_MAX_BATCH};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use inkling2::MetalInkling2Engine;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use inkling2_batch::BatchInkling2Engine;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use inkling2_dspark::{DSparkWeights, MetalDSparkDrafter};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use inkling2_weights::Inkling2Weights;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use kv_offload::{KvOffloadStats, KvOffloadTarget};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use qwen4::MetalQwen4Engine;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use qwen4_batch::BatchQwen4Engine;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use qwen4_weights::Qwen4Weights;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use kv_cache::{BatchedKvCache, KvCache, DEFAULT_SWA_SLACK};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use weights::{
     AssistantLayerWeights, AssistantWeights, LoadOptions, MainLayerWeights, ModelWeights,
     MoeGateUpWeight, MoeLayerWeights, PackedMoeQ4_0Parts, PackedQ4_0Parts, PackedQ6KParts,
     PleGlobalWeights, PleLayerWeights, QuantWeight,
 };
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub use cuda::{
     dspark_policy_from_env, dspark_policy_from_env_with, generate_dspark, generate_dspark_with,
     generate_qwen4_dflash2, glimmer_draft_tree, glimmer_lookup_continuation, warmup_dspark,

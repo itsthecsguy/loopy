@@ -1,8 +1,8 @@
 use loopy_core::CoreError;
 use loopy_gguf::GgufError;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use loopy_metal::MetalError;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use loopy_cuda::CudaError;
 use thiserror::Error;
 
@@ -14,11 +14,11 @@ pub enum EngineError {
     #[error("core error: {0}")]
     Core(#[from] CoreError),
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[error("metal error: {0}")]
     Metal(#[from] MetalError),
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     #[error("cuda error: {0}")]
     Cuda(#[from] CudaError),
 

@@ -1,0 +1,7 @@
+// Put your own values in ios/Local.xcconfig, which git ignores:
+//   DEVELOPMENT_TEAM = <your 10-character team ID>
+//   PRODUCT_BUNDLE_IDENTIFIER = <your bundle ID>
+PRODUCT_BUNDLE_IDENTIFIER = com.example.loopy
+MARKETING_VERSION = 0.1
+CURRENT_PROJECT_VERSION = 1
+#include? "Local.xcconfig"

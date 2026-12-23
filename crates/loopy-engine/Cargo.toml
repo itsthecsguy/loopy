@@ -18,11 +18,11 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 loopy-metal.workspace = true
 memmap2.workspace = true
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
 loopy-cuda = { workspace = true, features = ["cuda"] }
 
 [dev-dependencies]

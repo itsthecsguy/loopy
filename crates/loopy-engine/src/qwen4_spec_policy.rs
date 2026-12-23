@@ -12,7 +12,7 @@ pub struct DraftTop2 {
     pub p1: f32,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl From<loopy_cuda::Qwen4DraftTop2> for DraftTop2 {
     #[inline]
     fn from(v: loopy_cuda::Qwen4DraftTop2) -> Self {

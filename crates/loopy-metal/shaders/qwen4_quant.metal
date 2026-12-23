@@ -21,8 +21,10 @@
 #define Q4T_Q4K   12u
 #define Q4T_Q5K   13u
 #define Q4T_Q6K   14u
+#define Q4T_IQ2XXS 16u
 #define Q4T_IQ2XS 17u
 #define Q4T_IQ3XXS 18u
+#define Q4T_IQ1S  19u
 #define Q4T_IQ3S  21u
 #define Q4T_IQ2S  22u
 #define Q4T_IQ4XS 23u
@@ -51,8 +53,10 @@
         case Q4T_Q4K:    { MACRO(Q4T_Q4K); } break;     \
         case Q4T_Q5K:    { MACRO(Q4T_Q5K); } break;     \
         case Q4T_Q6K:    { MACRO(Q4T_Q6K); } break;     \
+        case Q4T_IQ2XXS: { MACRO(Q4T_IQ2XXS); } break;  \
         case Q4T_IQ2XS:  { MACRO(Q4T_IQ2XS); } break;   \
         case Q4T_IQ3XXS: { MACRO(Q4T_IQ3XXS); } break;  \
+        case Q4T_IQ1S:   { MACRO(Q4T_IQ1S); } break;    \
         case Q4T_IQ2S:   { MACRO(Q4T_IQ2S); } break;    \
         case Q4T_IQ3S:   { MACRO(Q4T_IQ3S); } break;    \
         case Q4T_IQ4XS:  { MACRO(Q4T_IQ4XS); } break;   \
@@ -68,8 +72,74 @@
         default: break;                                 \
     }
 
-// IQ2_XS, IQ2_S and IQ3_XXS grids, ported from ggml (ggml/src/ggml-common.h, MIT license).
+// IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS grids, ported from ggml (ggml/src/ggml-common.h, MIT license).
 // 64-bit grid entries are stored as (low word, high word) pairs.
+constant uint q4q_iq2xxs_grid[512] __attribute__((aligned(16))) = {
+    0x08080808u, 0x08080808u, 0x0808082bu, 0x08080808u, 0x08081919u, 0x08080808u, 0x08082b08u, 0x08080808u,
+    0x08082b2bu, 0x08080808u, 0x08190819u, 0x08080808u, 0x08191908u, 0x08080808u, 0x082b0808u, 0x08080808u,
+    0x082b082bu, 0x08080808u, 0x082b2b08u, 0x08080808u, 0x082b2b2bu, 0x08080808u, 0x19080819u, 0x08080808u,
+    0x19081908u, 0x08080808u, 0x19190808u, 0x08080808u, 0x19192b08u, 0x08080808u, 0x192b0819u, 0x08080808u,
+    0x192b1908u, 0x08080808u, 0x2b080808u, 0x08080808u, 0x2b08082bu, 0x08080808u, 0x2b082b2bu, 0x08080808u,
+    0x2b2b082bu, 0x08080808u, 0x08080819u, 0x08080819u, 0x08081908u, 0x08080819u, 0x08190808u, 0x08080819u,
+    0x08191919u, 0x08080819u, 0x19080808u, 0x08080819u, 0x2b081908u, 0x08080819u, 0x2b192b08u, 0x08080819u,
+    0x08080808u, 0x0808082bu, 0x0808082bu, 0x0808082bu, 0x082b082bu, 0x0808082bu, 0x2b08082bu, 0x0808082bu,
+    0x08080819u, 0x08081908u, 0x08081908u, 0x08081908u, 0x08190808u, 0x08081908u, 0x082b0819u, 0x08081908u,
+    0x082b1908u, 0x08081908u, 0x19080808u, 0x08081908u, 0x1908082bu, 0x08081908u, 0x19082b08u, 0x08081908u,
+    0x192b0808u, 0x08081908u, 0x2b080819u, 0x08081908u, 0x2b081908u, 0x08081908u, 0x2b190808u, 0x08081908u,
+    0x2b2b1908u, 0x08081908u, 0x08080808u, 0x08081919u, 0x0808082bu, 0x08081919u, 0x08082b08u, 0x08081919u,
+    0x082b0808u, 0x08081919u, 0x1908192bu, 0x08081919u, 0x192b2b19u, 0x08081919u, 0x2b080808u, 0x08081919u,
+    0x2b190819u, 0x08081919u, 0x08082b19u, 0x0808192bu, 0x08190808u, 0x0808192bu, 0x19080808u, 0x0808192bu,
+    0x2b081908u, 0x0808192bu, 0x2b2b1908u, 0x0808192bu, 0x08080808u, 0x08082b08u, 0x08081919u, 0x08082b08u,
+    0x08082b08u, 0x08082b08u, 0x08191908u, 0x08082b08u, 0x082b2b08u, 0x08082b08u, 0x19080819u, 0x08082b08u,
+    0x19081908u, 0x08082b08u, 0x19190808u, 0x08082b08u, 0x1919082bu, 0x08082b08u, 0x2b082b08u, 0x08082b08u,
+    0x08081908u, 0x08082b19u, 0x19080808u, 0x08082b19u, 0x0808082bu, 0x08082b2bu, 0x08191908u, 0x08082b2bu,
+    0x08080819u, 0x08190808u, 0x08081908u, 0x08190808u, 0x08190808u, 0x08190808u, 0x082b0819u, 0x08190808u,
+    0x19080808u, 0x08190808u, 0x192b0808u, 0x08190808u, 0x2b081908u, 0x08190808u, 0x2b190808u, 0x08190808u,
+    0x2b191919u, 0x08190808u, 0x08080808u, 0x08190819u, 0x08082b08u, 0x08190819u, 0x082b0808u, 0x08190819u,
+    0x19190808u, 0x08190819u, 0x19192b2bu, 0x08190819u, 0x2b080808u, 0x08190819u, 0x082b1908u, 0x0819082bu,
+    0x19081919u, 0x0819082bu, 0x08080808u, 0x08191908u, 0x08082b08u, 0x08191908u, 0x082b0808u, 0x08191908u,
+    0x082b1919u, 0x08191908u, 0x19082b19u, 0x08191908u, 0x2b080808u, 0x08191908u, 0x08192b08u, 0x08191919u,
+    0x192b082bu, 0x08191919u, 0x08080808u, 0x0819192bu, 0x0819192bu, 0x0819192bu, 0x08080819u, 0x08192b08u,
+    0x08081908u, 0x08192b08u, 0x08190808u, 0x08192b08u, 0x19080808u, 0x08192b08u, 0x2b080819u, 0x08192b08u,
+    0x08080808u, 0x08192b19u, 0x08081919u, 0x08192b19u, 0x2b2b0808u, 0x08192b19u, 0x19190819u, 0x08192b2bu,
+    0x08080808u, 0x082b0808u, 0x0808082bu, 0x082b0808u, 0x08082b2bu, 0x082b0808u, 0x19081908u, 0x082b0808u,
+    0x192b0819u, 0x082b0808u, 0x2b080808u, 0x082b0808u, 0x2b08082bu, 0x082b0808u, 0x082b2b19u, 0x082b0819u,
+    0x19082b08u, 0x082b0819u, 0x08080808u, 0x082b082bu, 0x0808082bu, 0x082b082bu, 0x08080819u, 0x082b1908u,
+    0x08081908u, 0x082b1908u, 0x08190808u, 0x082b1908u, 0x19080808u, 0x082b1908u, 0x1919192bu, 0x082b1908u,
+    0x08080808u, 0x082b1919u, 0x19080819u, 0x082b1919u, 0x192b1908u, 0x082b1919u, 0x2b190808u, 0x082b192bu,
+    0x08082b08u, 0x082b2b08u, 0x082b0808u, 0x082b2b08u, 0x2b191908u, 0x082b2b08u, 0x19081908u, 0x082b2b2bu,
+    0x08080819u, 0x19080808u, 0x08081908u, 0x19080808u, 0x08190808u, 0x19080808u, 0x08192b08u, 0x19080808u,
+    0x082b0819u, 0x19080808u, 0x082b1908u, 0x19080808u, 0x19080808u, 0x19080808u, 0x19082b08u, 0x19080808u,
+    0x1919192bu, 0x19080808u, 0x192b0808u, 0x19080808u, 0x2b080819u, 0x19080808u, 0x2b081908u, 0x19080808u,
+    0x2b190808u, 0x19080808u, 0x08080808u, 0x19080819u, 0x082b0808u, 0x19080819u, 0x192b0819u, 0x19080819u,
+    0x2b080808u, 0x19080819u, 0x2b081919u, 0x19080819u, 0x08080819u, 0x1908082bu, 0x08190808u, 0x1908082bu,
+    0x19082b08u, 0x1908082bu, 0x1919192bu, 0x1908082bu, 0x192b2b08u, 0x1908082bu, 0x08080808u, 0x19081908u,
+    0x08082b08u, 0x19081908u, 0x082b0808u, 0x19081908u, 0x2b080808u, 0x19081908u, 0x2b192b19u, 0x19081908u,
+    0x0819082bu, 0x19081919u, 0x082b1908u, 0x19081919u, 0x08080808u, 0x1908192bu, 0x08080819u, 0x19082b08u,
+    0x08081908u, 0x19082b08u, 0x08190808u, 0x19082b08u, 0x19080808u, 0x19082b08u, 0x19081919u, 0x19082b08u,
+    0x08080808u, 0x19082b19u, 0x19192b08u, 0x19082b19u, 0x192b0819u, 0x19082b19u, 0x2b08082bu, 0x19082b19u,
+    0x19081919u, 0x19082b2bu, 0x2b190808u, 0x19082b2bu, 0x08080808u, 0x19190808u, 0x08082b08u, 0x19190808u,
+    0x08190819u, 0x19190808u, 0x08192b19u, 0x19190808u, 0x082b0808u, 0x19190808u, 0x2b080808u, 0x19190808u,
+    0x2b082b08u, 0x19190808u, 0x08081908u, 0x19190819u, 0x1908082bu, 0x19190819u, 0x2b2b1908u, 0x19190819u,
+    0x2b190819u, 0x1919082bu, 0x2b190808u, 0x19191908u, 0x2b19082bu, 0x19191908u, 0x08082b2bu, 0x19191919u,
+    0x08080819u, 0x1919192bu, 0x19191908u, 0x1919192bu, 0x08080808u, 0x19192b08u, 0x08190819u, 0x19192b08u,
+    0x08192b19u, 0x19192b08u, 0x192b1908u, 0x19192b08u, 0x19080808u, 0x19192b19u, 0x08082b08u, 0x19192b2bu,
+    0x08081908u, 0x192b0808u, 0x08190808u, 0x192b0808u, 0x19080808u, 0x192b0808u, 0x192b2b08u, 0x192b0808u,
+    0x08080808u, 0x192b0819u, 0x19191919u, 0x192b0819u, 0x08192b08u, 0x192b082bu, 0x192b0808u, 0x192b082bu,
+    0x08080808u, 0x192b1908u, 0x08081919u, 0x192b1908u, 0x08190808u, 0x192b1919u, 0x0819082bu, 0x192b1919u,
+    0x2b081908u, 0x192b1919u, 0x1908082bu, 0x192b2b08u, 0x08080808u, 0x2b080808u, 0x0808082bu, 0x2b080808u,
+    0x08082b2bu, 0x2b080808u, 0x19080819u, 0x2b080808u, 0x2b08082bu, 0x2b080808u, 0x08081908u, 0x2b080819u,
+    0x08192b08u, 0x2b080819u, 0x19080808u, 0x2b080819u, 0x08190819u, 0x2b08082bu, 0x08080819u, 0x2b081908u,
+    0x08081908u, 0x2b081908u, 0x08190808u, 0x2b081908u, 0x08191919u, 0x2b081908u, 0x19080808u, 0x2b081908u,
+    0x192b0808u, 0x2b081908u, 0x08080808u, 0x2b081919u, 0x1908192bu, 0x2b081919u, 0x2b191908u, 0x2b081919u,
+    0x08082b19u, 0x2b08192bu, 0x19080808u, 0x2b08192bu, 0x192b0808u, 0x2b08192bu, 0x0808082bu, 0x2b082b08u,
+    0x08081908u, 0x2b082b19u, 0x08190819u, 0x2b082b2bu, 0x08081908u, 0x2b190808u, 0x08190808u, 0x2b190808u,
+    0x082b1908u, 0x2b190808u, 0x19080808u, 0x2b190808u, 0x2b2b0819u, 0x2b190808u, 0x0819192bu, 0x2b190819u,
+    0x2b080808u, 0x2b190819u, 0x19081919u, 0x2b19082bu, 0x08080808u, 0x2b191908u, 0x082b082bu, 0x2b191908u,
+    0x19081908u, 0x2b191908u, 0x19190819u, 0x2b191919u, 0x2b080819u, 0x2b192b08u, 0x082b0808u, 0x2b192b19u,
+    0x0808082bu, 0x2b2b0808u, 0x19190808u, 0x2b2b0808u, 0x2b081919u, 0x2b2b0808u, 0x08082b19u, 0x2b2b0819u,
+    0x08080808u, 0x2b2b082bu, 0x08192b08u, 0x2b2b1908u, 0x19190808u, 0x2b2b2b08u, 0x08081908u, 0x2b2b2b19u,
+};
 constant uint q4q_iq2xs_grid[1024] __attribute__((aligned(16))) = {
     0x08080808, 0x08080808, 0x0808082b, 0x08080808, 0x08081919, 0x08080808, 0x08082b08, 0x08080808,
     0x08082b2b, 0x08080808, 0x08190819, 0x08080808, 0x08191908, 0x08080808, 0x0819192b, 0x08080808,
@@ -561,6 +631,138 @@ constant uint q4q_iq3s_grid[512] = {
     0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u,
 };
 
+// IQ1_S 2048-entry ternary grid packed as 2 x 16-bit entries per uint (2 bits per weight: 0=-1, 1=0, 2=+1).
+constant uint q4q_iq1s_grid[1024] __attribute__((aligned(16))) = {
+    0x00020000u, 0x00080005u, 0x0011000au, 0x00200015u, 0x00280022u, 0x0045002au, 0x00540051u, 0x00650056u,
+    0x00820080u, 0x008a0088u, 0x00a00095u, 0x00a800a2u, 0x010400aau, 0x01110105u, 0x01160114u, 0x011a0119u,
+    0x01410125u, 0x01490146u, 0x01550152u, 0x0161015au, 0x01660164u, 0x01850168u, 0x01940191u, 0x01a50196u,
+    0x02020200u, 0x020a0208u, 0x02200215u, 0x02280222u, 0x0245022au, 0x02590251u, 0x02690264u, 0x02820280u,
+    0x028a0288u, 0x02950291u, 0x02a00299u, 0x02a802a2u, 0x041102aau, 0x04160414u, 0x04410425u, 0x04550449u,
+    0x0464045au, 0x04910465u, 0x04a50499u, 0x05040501u, 0x05060505u, 0x05180515u, 0x0529051au, 0x05450540u,
+    0x0550054au, 0x05540551u, 0x05560555u, 0x05600559u, 0x05650562u, 0x056a0568u, 0x05910581u, 0x05980595u,
+    0x05a1059au, 0x05a505a4u, 0x05a905a6u, 0x06190614u, 0x06440641u, 0x06520650u, 0x06580655u, 0x06610660u,
+    0x06690666u, 0x06910685u, 0x06990694u, 0x08020800u, 0x080a0808u, 0x08200815u, 0x08280822u, 0x0845082au,
+    0x08560851u, 0x08800865u, 0x08880882u, 0x0895088au, 0x08a208a0u, 0x08aa08a8u, 0x09110905u, 0x09190914u,
+    0x09250924u, 0x09500941u, 0x09550951u, 0x09640961u, 0x09910969u, 0x09960994u, 0x09a50999u, 0x0a020a00u,
+    0x0a0a0a08u, 0x0a200a15u, 0x0a280a22u, 0x0a450a2au, 0x0a590a51u, 0x0a650a61u, 0x0a820a80u, 0x0a880a85u,
+    0x0a950a8au, 0x0aa20aa0u, 0x0aaa0aa8u, 0x10111010u, 0x10191014u, 0x10251024u, 0x10441041u, 0x10551050u,
+    0x10611058u, 0x10651064u, 0x10911069u, 0x10961094u, 0x10a510a1u, 0x11041101u, 0x11091106u, 0x11121110u,
+    0x11181115u, 0x11241121u, 0x11451129u, 0x1150114au, 0x11521151u, 0x11551154u, 0x11591156u, 0x11651160u,
+    0x11921184u, 0x11a11195u, 0x121111a4u, 0x12161214u, 0x12401225u, 0x12491246u, 0x12551252u, 0x125a1258u,
+    0x12661264u, 0x12911285u, 0x12961294u, 0x140112a5u, 0x14091406u, 0x14151414u, 0x14191418u, 0x14261421u,
+    0x14451441u, 0x14481446u, 0x1451144au, 0x14551454u, 0x14591456u, 0x14651462u, 0x14841468u, 0x14901489u,
+    0x14951494u, 0x14991498u, 0x14a1149au, 0x14a514a4u, 0x150214a9u, 0x150a1505u, 0x15141511u, 0x15161515u,
+    0x15201519u, 0x15251522u, 0x152a1528u, 0x15441541u, 0x15461545u, 0x15521551u, 0x15551554u, 0x15591556u,
+    0x1561155au, 0x15651564u, 0x15691566u, 0x15821580u, 0x15851584u, 0x158a1588u, 0x15911590u, 0x15951594u,
+    0x15991596u, 0x15a0159au, 0x15a515a2u, 0x16041601u, 0x16061605u, 0x16161615u, 0x161a1618u, 0x16261621u,
+    0x16421640u, 0x16451644u, 0x164a1648u, 0x16551651u, 0x16581656u, 0x16611659u, 0x16651664u, 0x16691668u,
+    0x1686166au, 0x1692168au, 0x16a41695u, 0x181116a9u, 0x18251816u, 0x18441841u, 0x18491846u, 0x18551850u,
+    0x185a1858u, 0x18611860u, 0x18661864u, 0x18851869u, 0x18941891u, 0x191018a5u, 0x19151912u, 0x1921191au,
+    0x19421925u, 0x19451944u, 0x19511948u, 0x19551954u, 0x19591956u, 0x1960195au, 0x196a1965u, 0x19911989u,
+    0x19951992u, 0x19a11998u, 0x19a919a6u, 0x1a161a09u, 0x1a261a24u, 0x1a461a44u, 0x1a501a49u, 0x1a551a52u,
+    0x1a611a58u, 0x1a691a66u, 0x1a911a85u, 0x1a9a1a96u, 0x20022000u, 0x200a2008u, 0x20202015u, 0x20252022u,
+    0x202a2028u, 0x20512045u, 0x20612059u, 0x20802065u, 0x20882082u, 0x2095208au, 0x20a220a0u, 0x20a820a5u,
+    0x210520aau, 0x21142111u, 0x21252119u, 0x21442142u, 0x21552149u, 0x215a2158u, 0x21642161u, 0x21662165u,
+    0x21902185u, 0x21992196u, 0x220121a5u, 0x220a2208u, 0x22152211u, 0x22222220u, 0x222a2228u, 0x22512245u,
+    0x22592256u, 0x22812265u, 0x228a2288u, 0x22952291u, 0x22a222a0u, 0x22aa22a8u, 0x24142405u, 0x24192416u,
+    0x24442425u, 0x24462445u, 0x24522449u, 0x24582455u, 0x2466245au, 0x24912485u, 0x24992494u, 0x24a524a1u,
+    0x25152509u, 0x25292521u, 0x25452540u, 0x25512548u, 0x25552554u, 0x25622559u, 0x25682565u, 0x25902589u,
+    0x25952594u, 0x259a2598u, 0x25a425a1u, 0x25a925a6u, 0x26102605u, 0x26192612u, 0x26412625u, 0x26552649u,
+    0x26612660u, 0x26842669u, 0x26902686u, 0x2800269au, 0x28082802u, 0x2815280au, 0x28222820u, 0x282a2828u,
+    0x28512845u, 0x28652854u, 0x28822880u, 0x288a2888u, 0x28a228a0u, 0x28aa28a8u, 0x29112909u, 0x29192914u,
+    0x29462925u, 0x29522949u, 0x29612955u, 0x29662964u, 0x29852969u, 0x29962990u, 0x29a42999u, 0x2a0029a5u,
+    0x2a082a02u, 0x2a202a0au, 0x2a282a22u, 0x2a452a2au, 0x2a562a51u, 0x2a652a59u, 0x2a822a80u, 0x2a8a2a88u,
+    0x2aa02a95u, 0x2aa82aa2u, 0x40052aaau, 0x40164011u, 0x40494025u, 0x40554052u, 0x405a4058u, 0x40644061u,
+    0x40944066u, 0x40a14099u, 0x410040a6u, 0x41044101u, 0x41094106u, 0x41154112u, 0x41184116u, 0x4121411au,
+    0x41294126u, 0x41484145u, 0x4151414au, 0x41554154u, 0x41594156u, 0x4165415au, 0x416a4168u, 0x41844181u,
+    0x41904186u, 0x41954192u, 0x41a141a0u, 0x420541a2u, 0x42144211u, 0x42254216u, 0x42524241u, 0x425a4255u,
+    0x42694264u, 0x42944289u, 0x440142a5u, 0x44194415u, 0x44454429u, 0x444a4448u, 0x44544451u, 0x44564455u,
+    0x44624461u, 0x44684465u, 0x4481446au, 0x44894486u, 0x44924490u, 0x44a04495u, 0x44a944a1u, 0x45024501u,
+    0x450a4505u, 0x45144511u, 0x45164515u, 0x45204519u, 0x452a4525u, 0x45444541u, 0x45464545u, 0x45504549u,
+    0x45544551u, 0x45564555u, 0x45594558u, 0x45644561u, 0x45664565u, 0x45824569u, 0x45854584u, 0x45914588u,
+    0x45954594u, 0x45994596u, 0x45a5459au, 0x45aa45a8u, 0x46054601u, 0x46144609u, 0x46184615u, 0x4621461au,
+    0x46294624u, 0x46424640u, 0x46484645u, 0x46514650u, 0x46554652u, 0x46594656u, 0x46654662u, 0x46814668u,
+    0x468a4685u, 0x46954694u, 0x46a446a1u, 0x480546a6u, 0x48154811u, 0x4825481au, 0x48494842u, 0x48554850u,
+    0x48614858u, 0x48664864u, 0x48854869u, 0x48944891u, 0x48994896u, 0x490148a5u, 0x49064905u, 0x4910490au,
+    0x49154914u, 0x49214918u, 0x49264924u, 0x49454940u, 0x4951494au, 0x49544952u, 0x49564955u, 0x49604959u,
+    0x49654962u, 0x496a4966u, 0x49894986u, 0x49954992u, 0x49984996u, 0x49a449a1u, 0x49a949a6u, 0x4a444a16u,
+    0x4a494a46u, 0x4a584a55u, 0x4a644a5au, 0x4a944a69u, 0x50014aa5u, 0x50055004u, 0x50095006u, 0x50155012u,
+    0x5021501au, 0x50295024u, 0x50455040u, 0x50515048u, 0x50555054u, 0x50595056u, 0x50685065u, 0x50895086u,
+    0x50985095u, 0x50a150a0u, 0x50a950a6u, 0x51085105u, 0x510a5109u, 0x51145111u, 0x51165115u, 0x51195118u,
+    0x51255120u, 0x51285126u, 0x5141512au, 0x51455144u, 0x51495146u, 0x51515150u, 0x51545152u, 0x51565155u,
+    0x51595158u, 0x5161515au, 0x51655164u, 0x51695166u, 0x51855182u, 0x51945191u, 0x51965195u, 0x51a05199u,
+    0x51aa51a5u, 0x52065201u, 0x52155212u, 0x5221521au, 0x52425224u, 0x524a5245u, 0x52545251u, 0x52565255u,
+    0x52625259u, 0x52855265u, 0x52925290u, 0x52995295u, 0x52a4529au, 0x54055404u, 0x54145411u, 0x54165415u,
+    0x54195418u, 0x54255421u, 0x542a5428u, 0x54445441u, 0x54465445u, 0x544a5449u, 0x54515450u, 0x54555454u,
+    0x54585456u, 0x545a5459u, 0x54625461u, 0x54655464u, 0x54695466u, 0x54885480u, 0x5491548au, 0x54955494u,
+    0x54995496u, 0x54a454a1u, 0x54aa54a5u, 0x55025501u, 0x55055504u, 0x55095506u, 0x55115510u, 0x55145512u,
+    0x55165515u, 0x551a5519u, 0x55245521u, 0x55265525u, 0x55405529u, 0x55425541u, 0x55455544u, 0x55485546u,
+    0x55505549u, 0x55525551u, 0x55555554u, 0x55585556u, 0x555a5559u, 0x55615560u, 0x55655564u, 0x55685566u,
+    0x556a5569u, 0x55845581u, 0x55895585u, 0x5590558au, 0x55945591u, 0x55965595u, 0x55995598u, 0x55a455a1u,
+    0x55a655a5u, 0x560055a9u, 0x56025601u, 0x56065604u, 0x56095608u, 0x56145611u, 0x56185615u, 0x56205619u,
+    0x56225621u, 0x56255624u, 0x56285626u, 0x56415629u, 0x56465645u, 0x56495648u, 0x5650564au, 0x56525651u,
+    0x56555654u, 0x56585656u, 0x565a5659u, 0x56645661u, 0x56695665u, 0x56855682u, 0x56885686u, 0x568a5689u,
+    0x56955691u, 0x56a2569au, 0x56a656a5u, 0x56a956a8u, 0x58055804u, 0x58095806u, 0x58155810u, 0x58215818u,
+    0x5845582au, 0x584a5848u, 0x58545851u, 0x58565855u, 0x58595858u, 0x58625860u, 0x58655864u, 0x58895882u,
+    0x58925890u, 0x58985895u, 0x58a958a1u, 0x59025901u, 0x590a5905u, 0x59145911u, 0x59165915u, 0x59255919u,
+    0x59445941u, 0x59465945u, 0x59505949u, 0x59525951u, 0x59555954u, 0x59585956u, 0x595a5959u, 0x59645961u,
+    0x59665965u, 0x59815969u, 0x59895985u, 0x59945991u, 0x59965995u, 0x59995998u, 0x5a0459a5u, 0x5a155a08u,
+    0x5a205a1au, 0x5a265a25u, 0x5a455a29u, 0x5a495a48u, 0x5a555a51u, 0x5a585a56u, 0x5a625a59u, 0x5a685a65u,
+    0x5a815a6au, 0x5a925a8au, 0x5a965a95u, 0x5a9a5a98u, 0x60055aa1u, 0x60166014u, 0x60256019u, 0x60506044u,
+    0x60566055u, 0x605a6058u, 0x60646061u, 0x60696066u, 0x60966081u, 0x610160a5u, 0x61066104u, 0x61126109u,
+    0x61216115u, 0x61266122u, 0x61456129u, 0x61516149u, 0x61566155u, 0x61656159u, 0x616a6166u, 0x618a6184u,
+    0x61956192u, 0x61a661a1u, 0x621161a9u, 0x62196216u, 0x62416240u, 0x62556246u, 0x62586256u, 0x62856260u,
+    0x62966291u, 0x641162a5u, 0x64156412u, 0x641a6416u, 0x64266421u, 0x64406429u, 0x64456442u, 0x644a6448u,
+    0x64546451u, 0x64566455u, 0x645a6459u, 0x64626460u, 0x64846465u, 0x64896485u, 0x64926490u, 0x64956494u,
+    0x64986496u, 0x64a1649au, 0x64a964a4u, 0x65086505u, 0x6511650au, 0x65166515u, 0x65446519u, 0x65466545u,
+    0x65506549u, 0x65546551u, 0x65566555u, 0x65616559u, 0x65656564u, 0x65696566u, 0x65896586u, 0x6591658au,
+    0x65966595u, 0x659a6599u, 0x65a565a2u, 0x65a865a6u, 0x66096602u, 0x66206615u, 0x66286626u, 0x66406629u,
+    0x66486645u, 0x6651664au, 0x66556654u, 0x66586656u, 0x6660665au, 0x66686665u, 0x66826680u, 0x668a6685u,
+    0x66966694u, 0x66996698u, 0x66a466a0u, 0x66aa66a6u, 0x68196816u, 0x68416825u, 0x68556852u, 0x6861685au,
+    0x68856869u, 0x68986891u, 0x690168a6u, 0x69106904u, 0x69216915u, 0x69266924u, 0x69406929u, 0x69456941u,
+    0x69486946u, 0x69546951u, 0x69566955u, 0x69606959u, 0x696a6965u, 0x69846982u, 0x6995698au, 0x69a469a1u,
+    0x69a969a5u, 0x6a166a11u, 0x6a416a18u, 0x6a496a44u, 0x6a556a50u, 0x6a5a6a58u, 0x6a656a64u, 0x6a866a69u,
+    0x6a986a94u, 0x6aa66a9au, 0x80028000u, 0x800a8008u, 0x80228020u, 0x802a8028u, 0x80508045u, 0x80548051u,
+    0x80598056u, 0x80808065u, 0x80888082u, 0x8095808au, 0x80a280a0u, 0x80aa80a8u, 0x81118105u, 0x81168114u,
+    0x81258119u, 0x81448141u, 0x81508149u, 0x81558152u, 0x81588156u, 0x81648159u, 0x81698166u, 0x81898185u,
+    0x81968194u, 0x81a58199u, 0x82028200u, 0x820a8208u, 0x82208215u, 0x82288222u, 0x8251822au, 0x82598254u,
+    0x82808265u, 0x82888282u, 0x8295828au, 0x82a282a0u, 0x82aa82a8u, 0x84198414u, 0x84448441u, 0x84558451u,
+    0x8461845au, 0x84698464u, 0x84998494u, 0x85098501u, 0x85158512u, 0x8526851au, 0x85408529u, 0x85458541u,
+    0x85518548u, 0x85558554u, 0x85598556u, 0x8565855au, 0x85688566u, 0x8581856au, 0x85868584u, 0x85908589u,
+    0x85958592u, 0x85a68598u, 0x86168611u, 0x86258619u, 0x86448641u, 0x864a8649u, 0x86558650u, 0x865a8659u,
+    0x86668661u, 0x8685866au, 0x869a8691u, 0x880086a4u, 0x88088802u, 0x8815880au, 0x88228820u, 0x882a8828u,
+    0x88458841u, 0x88548851u, 0x88658859u, 0x88808869u, 0x88888882u, 0x8895888au, 0x88a288a0u, 0x88aa88a8u,
+    0x89068905u, 0x89148911u, 0x89258916u, 0x89448941u, 0x89498946u, 0x89528950u, 0x895a8955u, 0x89648961u,
+    0x89968985u, 0x89a58999u, 0x8a028a00u, 0x8a0a8a08u, 0x8a208a15u, 0x8a288a22u, 0x8a458a2au, 0x8a548a51u,
+    0x8a808a56u, 0x8a888a82u, 0x8a958a8au, 0x8aa28aa0u, 0x8aaa8aa8u, 0x90119005u, 0x90189016u, 0x90259019u,
+    0x90469041u, 0x90559049u, 0x905a9058u, 0x906a9069u, 0x90919085u, 0x90969094u, 0x90a59099u, 0x91049101u,
+    0x91099106u, 0x91159110u, 0x911a9118u, 0x91249121u, 0x91299126u, 0x91459140u, 0x91519150u, 0x91559154u,
+    0x91599156u, 0x91659162u, 0x91869184u, 0x91959192u, 0x91a19198u, 0x91a691a4u, 0x920591a9u, 0x92149211u,
+    0x92259219u, 0x92469244u, 0x92509249u, 0x92559252u, 0x92669258u, 0x92859269u, 0x92969294u, 0x940192a9u,
+    0x94069404u, 0x94159410u, 0x94269418u, 0x944a9440u, 0x94549451u, 0x94569455u, 0x94599458u, 0x94619460u,
+    0x94659462u, 0x94869484u, 0x94949492u, 0x94989495u, 0x94a994a1u, 0x95059500u, 0x950a9508u, 0x95119510u,
+    0x95159514u, 0x95199516u, 0x95259521u, 0x952a9529u, 0x95449541u, 0x95469545u, 0x95509549u, 0x95529551u,
+    0x95559554u, 0x95589556u, 0x955a9559u, 0x95649561u, 0x95669565u, 0x95819569u, 0x95889585u, 0x95929591u,
+    0x95959594u, 0x95999596u, 0x95a0959au, 0x95a595a2u, 0x95aa95a8u, 0x96049601u, 0x96159610u, 0x96209619u,
+    0x96299626u, 0x96489645u, 0x96519649u, 0x96559652u, 0x96599656u, 0x96689665u, 0x96849682u, 0x968a9689u,
+    0x96949692u, 0x96a49695u, 0x96a996a6u, 0x98169805u, 0x98259819u, 0x98469841u, 0x98529850u, 0x98569855u,
+    0x9864985au, 0x98859865u, 0x98969891u, 0x98a59899u, 0x99069904u, 0x99109909u, 0x99159912u, 0x991a9918u,
+    0x99219920u, 0x99269924u, 0x99429940u, 0x99489945u, 0x9951994au, 0x99559954u, 0x99599956u, 0x99659962u,
+    0x996a9966u, 0x99849981u, 0x99929990u, 0x999a9995u, 0x99a699a1u, 0x9a159a05u, 0x9a449a25u, 0x9a499a46u,
+    0x9a559a50u, 0x9a619a58u, 0x9a919a85u, 0x9a959a94u, 0xa0009a96u, 0xa008a002u, 0xa015a00au, 0xa022a020u,
+    0xa02aa028u, 0xa051a045u, 0xa056a054u, 0xa080a059u, 0xa088a082u, 0xa095a08au, 0xa0a2a0a0u, 0xa0aaa0a8u,
+    0xa109a105u, 0xa114a111u, 0xa119a116u, 0xa146a11au, 0xa151a149u, 0xa158a155u, 0xa161a15au, 0xa185a164u,
+    0xa192a190u, 0xa199a196u, 0xa208a202u, 0xa210a20au, 0xa222a219u, 0xa22aa228u, 0xa251a245u, 0xa259a256u,
+    0xa280a265u, 0xa288a282u, 0xa295a28au, 0xa2a2a2a0u, 0xa2aaa2a8u, 0xa425a419u, 0xa444a441u, 0xa454a450u,
+    0xa458a455u, 0xa461a45au, 0xa466a465u, 0xa469a468u, 0xa506a485u, 0xa510a509u, 0xa515a512u, 0xa526a518u,
+    0xa542a529u, 0xa551a545u, 0xa555a554u, 0xa559a556u, 0xa56aa565u, 0xa584a581u, 0xa586a585u, 0xa592a589u,
+    0xa598a595u, 0xa611a605u, 0xa61aa616u, 0xa625a621u, 0xa646a644u, 0xa652a64au, 0xa656a655u, 0xa660a658u,
+    0xa686a662u, 0xa695a690u, 0xa699a696u, 0xa6a4a6a1u, 0xa800a6a6u, 0xa808a802u, 0xa820a80au, 0xa828a822u,
+    0xa851a82au, 0xa856a854u, 0xa880a859u, 0xa888a882u, 0xa895a88au, 0xa8a2a8a0u, 0xa8aaa8a8u, 0xa914a905u,
+    0xa921a919u, 0xa941a925u, 0xa955a950u, 0xa961a95au, 0xa969a966u, 0xa996a990u, 0xaa02aa00u, 0xaa0aaa08u,
+    0xaa22aa20u, 0xaa2aaa28u, 0xaa54aa51u, 0xaa80aa56u, 0xaa88aa82u, 0xaa95aa8au, 0xaaa2aaa0u, 0xaaaaaaa8u,
+};
+
 // IQ4_NL / IQ4_XS non-linear values (ggml kvalues_iq4nl).
 constant float q4q_kv_iq4nl[16] = {
     -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
@@ -572,14 +774,20 @@ constant float q4q_kv_iq4nl[16] = {
 // ============================================================================
 
 inline uint q4q_grid_words(uint qt) {
-    return qt == Q4T_IQ2XS ? 1024u
-         : (qt == Q4T_IQ2S ? 2048u : (qt == Q4T_IQ3XXS ? 256u : (qt == Q4T_IQ3S ? 512u : 0u)));
+    return qt == Q4T_IQ1S ? 1024u
+         : (qt == Q4T_IQ2XXS ? 512u
+         : (qt == Q4T_IQ2XS ? 1024u
+         : (qt == Q4T_IQ2S ? 2048u : (qt == Q4T_IQ3XXS ? 256u : (qt == Q4T_IQ3S ? 512u : 0u)))));
 }
 
 // Copy the IQ grid of `qt` into threadgroup memory. Every thread of the threadgroup must call it
 // (it ends with a barrier when the type has a grid).
 inline void q4q_load_grid(uint qt, threadgroup uint* g, uint tid, uint nthr) {
-    if (qt == Q4T_IQ2XS) {
+    if (qt == Q4T_IQ1S) {
+        for (uint i = tid; i < 1024u; i += nthr) g[i] = q4q_iq1s_grid[i];
+    } else if (qt == Q4T_IQ2XXS) {
+        for (uint i = tid; i < 512u; i += nthr) g[i] = q4q_iq2xxs_grid[i];
+    } else if (qt == Q4T_IQ2XS) {
         for (uint i = tid; i < 1024u; i += nthr) g[i] = q4q_iq2xs_grid[i];
     } else if (qt == Q4T_IQ2S) {
         for (uint i = tid; i < 2048u; i += nthr) g[i] = q4q_iq2s_grid[i];
@@ -595,8 +803,10 @@ inline void q4q_load_grid(uint qt, threadgroup uint* g, uint tid, uint nthr) {
 
 // The IQ grid of `qt` read straight from constant memory (no threadgroup copy).
 inline constant uint* q4q_cgrid(uint qt) {
-    return qt == Q4T_IQ2S ? q4q_iq2s_grid
-         : (qt == Q4T_IQ3XXS ? q4q_iq3xxs_grid : (qt == Q4T_IQ3S ? q4q_iq3s_grid : q4q_iq2xs_grid));
+    return qt == Q4T_IQ1S ? q4q_iq1s_grid
+         : (qt == Q4T_IQ2XXS ? q4q_iq2xxs_grid
+         : (qt == Q4T_IQ2S ? q4q_iq2s_grid
+         : (qt == Q4T_IQ3XXS ? q4q_iq3xxs_grid : (qt == Q4T_IQ3S ? q4q_iq3s_grid : q4q_iq2xs_grid))));
 }
 
 // The IQ grid of `qt` from a device-memory copy (`dev_grid`: iq2xs[1024], iq2s[2048], iq3xxs[256]).
@@ -680,15 +890,24 @@ inline uint q4q_iq2_code4(uint g) {
 inline Q4qHGrid q4q_load_hgrid(uint qt, threadgroup uint* gu, uint tid, uint nthr) {
     threadgroup half4* h = (threadgroup half4*)gu;
     threadgroup ushort* c = (threadgroup ushort*)(gu + 512u);
-    if (qt == Q4T_IQ2XS || qt == Q4T_IQ2S) {
+    if (qt == Q4T_IQ1S) {
+        const half lv[4] = {-1.0h, 0.0h, 1.0h, 0.0h};
+        for (uint i = tid; i < 256u; i += nthr) {
+            h[i] = half4(lv[i & 3u], lv[(i >> 2) & 3u], lv[(i >> 4) & 3u], lv[i >> 6]);
+        }
+        threadgroup uint* cu = gu + 512u;
+        for (uint i = tid; i < 1024u; i += nthr) cu[i] = q4q_iq1s_grid[i];
+    } else if (qt == Q4T_IQ2XXS || qt == Q4T_IQ2XS || qt == Q4T_IQ2S) {
         const half lv[4] = {8.0h, 25.0h, 43.0h, 0.0h};
         for (uint i = tid; i < 256u; i += nthr) {
             h[i] = half4(lv[i & 3u], lv[(i >> 2) & 3u], lv[(i >> 4) & 3u], lv[i >> 6]);
         }
-        uint n = qt == Q4T_IQ2XS ? 512u : 1024u;
+        uint n = qt == Q4T_IQ2XXS ? 256u : (qt == Q4T_IQ2XS ? 512u : 1024u);
         for (uint i = tid; i < n; i += nthr) {
-            uint g0 = qt == Q4T_IQ2XS ? q4q_iq2xs_grid[2u * i] : q4q_iq2s_grid[2u * i];
-            uint g1 = qt == Q4T_IQ2XS ? q4q_iq2xs_grid[2u * i + 1u] : q4q_iq2s_grid[2u * i + 1u];
+            uint g0 = qt == Q4T_IQ2XXS ? q4q_iq2xxs_grid[2u * i]
+                    : (qt == Q4T_IQ2XS ? q4q_iq2xs_grid[2u * i] : q4q_iq2s_grid[2u * i]);
+            uint g1 = qt == Q4T_IQ2XXS ? q4q_iq2xxs_grid[2u * i + 1u]
+                    : (qt == Q4T_IQ2XS ? q4q_iq2xs_grid[2u * i + 1u] : q4q_iq2s_grid[2u * i + 1u]);
             c[i] = ushort(q4q_iq2_code4(g0) | (q4q_iq2_code4(g1) << 8));
         }
     } else if (qt == Q4T_IQ3XXS) {
@@ -745,6 +964,21 @@ inline void q4q_g8(Q4qHGrid grid, uint i, uint sgn, thread float4& a, thread flo
     uint code = grid.c[i];
     a = q4q_hsigned4(grid.h[code & 0xFFu], sgn);
     b = q4q_hsigned4(grid.h[code >> 8], sgn >> 4);
+}
+
+// 8 IQ1_S ternary values (+ delta): grid entry i in 0..2048.
+template <typename GP>
+inline void q4q_g8_iq1s(GP grid, uint i, float delta, thread float4& a, thread float4& b) {
+    uint w = grid[i >> 1];
+    uint c = (i & 1u) != 0u ? (w >> 16) : (w & 0xFFFFu);
+    a = float4(float(c & 3u), float((c >> 2) & 3u), float((c >> 4) & 3u), float((c >> 6) & 3u)) - 1.0f + delta;
+    b = float4(float((c >> 8) & 3u), float((c >> 10) & 3u), float((c >> 12) & 3u), float((c >> 14) & 3u)) - 1.0f + delta;
+}
+
+inline void q4q_g8_iq1s(Q4qHGrid grid, uint i, float delta, thread float4& a, thread float4& b) {
+    uint c = grid.c[i];
+    a = float4(grid.h[c & 0xFFu]) + delta;
+    b = float4(grid.h[c >> 8]) + delta;
 }
 
 // Q3_K values of a lane slice: q[j] holds the weights whose low bits sit at bit 2j of the 4 bytes
@@ -848,6 +1082,8 @@ inline uint q4q_bb() {
     return QT == Q4T_Q6K ? 210u
          : QT == Q4T_Q4K ? 144u
          : QT == Q4T_Q5K ? 176u
+         : QT == Q4T_IQ1S ? 50u
+         : QT == Q4T_IQ2XXS ? 66u
          : QT == Q4T_IQ2XS ? 74u
          : QT == Q4T_IQ2S ? 82u
          : QT == Q4T_IQ3XXS ? 98u
@@ -867,7 +1103,12 @@ inline uint q4q_bb() {
 // offset that stays inside one word, so the GGUF decoders run unchanged on remapped offsets.
 template <uint QT>
 inline uint q4q_ilv_words() {
-    return QT == Q4T_IQ2XS ? 19u : QT == Q4T_IQ2S ? 21u : QT == Q4T_IQ3XXS ? 25u : QT == Q4T_IQ3S ? 28u : 0u;
+    return QT == Q4T_IQ1S ? 13u
+         : QT == Q4T_IQ2XXS ? 17u
+         : QT == Q4T_IQ2XS ? 19u
+         : QT == Q4T_IQ2S ? 21u
+         : QT == Q4T_IQ3XXS ? 25u
+         : QT == Q4T_IQ3S ? 28u : 0u;
 }
 
 // Offset of byte `off` of a block from the row pointer (q4q_rowp) under FC_ILV.
@@ -1002,6 +1243,33 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         Q4qRawK r;
         q4q_rawk_load<QT>(blk, sub, r);
         q4q_rawk_decode<QT>(r, sub, w);
+    } else if (QT == Q4T_IQ1S) {
+        uint ib = sub >> 1, hh = sub & 1u;
+        uint l0 = 2u * hh;
+        float d = q4q_f16(blk);
+        uint qh = *(device const ushort*)(blk + q4q_io(34u + 2u * ib));
+        uint qab = *(device const ushort*)(blk + q4q_io(2u + 4u * ib + l0));
+        uint i0 = (qab & 0xFFu) | (((qh >> (3u * l0)) & 7u) << 8);
+        uint i1 = (qab >> 8) | (((qh >> (3u * l0 + 3u)) & 7u) << 8);
+        float dl = d * float(1u + 2u * ((qh >> 12) & 7u));
+        float delta = (qh & 0x8000u) != 0u ? -0.125f : 0.125f;
+        q4q_g8_iq1s(grid, i0, delta, w.q[0], w.q[1]);
+        q4q_g8_iq1s(grid, i1, delta, w.q[2], w.q[3]);
+        w.s[0] = dl;
+    } else if (QT == Q4T_IQ2XXS) {
+        uint ib = sub >> 1, hh = sub & 1u;
+        uint l0 = 2u * hh;
+        float d = q4q_f16(blk);
+        uint aux0 = q4q_ld32(blk + q4q_io(2u + 8u * ib));
+        uint aux1 = q4q_ld32(blk + q4q_io(6u + 8u * ib));
+        float s = d * (0.5f + float(aux1 >> 28)) * 0.25f;
+        uint qi0 = (aux0 >> (8u * l0)) & 0xFFu;
+        uint qi1 = (aux0 >> (8u * l0 + 8u)) & 0xFFu;
+        uint s0 = q4q_sign8((aux1 >> (7u * l0)) & 127u);
+        uint s1 = q4q_sign8((aux1 >> (7u * l0 + 7u)) & 127u);
+        q4q_g8(grid, qi0, s0, w.q[0], w.q[1]);
+        q4q_g8(grid, qi1, s1, w.q[2], w.q[3]);
+        w.s[0] = s;
     } else if (QT == Q4T_IQ2XS) {
         uint ib = sub >> 1, hh = sub & 1u;
         float d = q4q_f16(blk);
@@ -1727,14 +1995,14 @@ inline void q4q_decode_h16(device const uchar* blk, uint sub, Q4qHGrid grid, thr
 // exact as halves. IQ4_XS reaches 4064 and Q6_K 4096, and both round to even integers above 2048.
 template <uint QT>
 inline bool q4q_hq_defer() {
-    return QT == Q4T_IQ2XS || QT == Q4T_IQ2S || QT == Q4T_IQ3XXS || QT == Q4T_IQ3S || QT == Q4T_IQ4XS || QT == Q4T_Q6K;
+    return QT == Q4T_IQ1S || QT == Q4T_IQ2XXS || QT == Q4T_IQ2XS || QT == Q4T_IQ2S || QT == Q4T_IQ3XXS || QT == Q4T_IQ3S || QT == Q4T_IQ4XS || QT == Q4T_Q6K;
 }
 
 template <uint QT>
 inline float q4q_hq_scale(device const uchar* blk) {
     if (QT == Q4T_Q6K) return q4q_f16(blk + 208u);
     float d = q4q_f16(blk);
-    if (QT == Q4T_IQ2XS || QT == Q4T_IQ2S) return d * 0.125f;
+    if (QT == Q4T_IQ2XXS || QT == Q4T_IQ2XS || QT == Q4T_IQ2S) return d * 0.125f;
     if (QT == Q4T_IQ3XXS) return d * 0.25f;
     return d;
 }
@@ -1759,6 +2027,31 @@ inline void q4q_decode_hq(device const uchar* blk, uint sub, Q4qHGrid grid, thre
             uint hi = (q4q_ld32(qh + 4u * i) >> s2) & 0x03030303u;
             v[i] = half4(q4q_bytes4(lo | (hi << 4)) - 32.0f) * m;
         }
+    } else if (QT == Q4T_IQ1S) {
+        uint qh = *(device const ushort*)(blk + q4q_io(34u + 2u * ib));
+        uint qab = *(device const ushort*)(blk + q4q_io(2u + 4u * ib + l0));
+        uint i0 = (qab & 0xFFu) | (((qh >> (3u * l0)) & 7u) << 8);
+        uint i1 = (qab >> 8) | (((qh >> (3u * l0 + 3u)) & 7u) << 8);
+        half m = half(1u + 2u * ((qh >> 12) & 7u));
+        half delta = (qh & 0x8000u) != 0u ? -0.125h : 0.125h;
+        uint c0 = grid.c[i0], c1 = grid.c[i1];
+        v[0] = (grid.h[c0 & 0xFFu] + delta) * m;
+        v[1] = (grid.h[c0 >> 8] + delta) * m;
+        v[2] = (grid.h[c1 & 0xFFu] + delta) * m;
+        v[3] = (grid.h[c1 >> 8] + delta) * m;
+    } else if (QT == Q4T_IQ2XXS) {
+        uint aux0 = q4q_ld32(blk + q4q_io(2u + 8u * ib));
+        uint aux1 = q4q_ld32(blk + q4q_io(6u + 8u * ib));
+        half m = half(1u + 2u * (aux1 >> 28));
+        uint qi0 = (aux0 >> (8u * l0)) & 0xFFu;
+        uint qi1 = (aux0 >> (8u * l0 + 8u)) & 0xFFu;
+        uint s0 = q4q_sign8((aux1 >> (7u * l0)) & 127u);
+        uint s1 = q4q_sign8((aux1 >> (7u * l0 + 7u)) & 127u);
+        uint c0 = grid.c[qi0], c1 = grid.c[qi1];
+        v[0] = q4q_hsel4(grid.h[c0 & 0xFFu], s0) * m;
+        v[1] = q4q_hsel4(grid.h[c0 >> 8], s0 >> 4) * m;
+        v[2] = q4q_hsel4(grid.h[c1 & 0xFFu], s1) * m;
+        v[3] = q4q_hsel4(grid.h[c1 >> 8], s1 >> 4) * m;
     } else if (QT == Q4T_IQ2XS) {
         device const ushort* qs = (device const ushort*)(blk + q4q_io(2u + 8u * ib + 4u * hh));
         uint q0 = qs[0], q1 = qs[1];
@@ -2574,7 +2867,7 @@ inline void q4q_x_step(threadgroup const half* a, device const half* xk, bool tw
 
 // Folds the sums of a 256-column block into C with the block scale of each row (deferred types).
 template <uint QT>
-inline void q4q_x_fold(thread const device uchar** rs, uint boff, thread simdgroup_float8x8* C, thread simdgroup_float8x8* T) {
+inline void q4q_x_fold(const device uchar* thread* rs, uint boff, thread simdgroup_float8x8* C, thread simdgroup_float8x8* T) {
     Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
         float sc = q4q_hq_scale<QT>(rs[i] + boff);
         Q4Q_UNROLL for (uint j = 0u; j < 2u; ++j) {
@@ -5077,6 +5370,36 @@ inline void q4q_deq8(device const uchar* row, uint k, GP grid, thread float* y) 
         float4 v1 = q4q_bytes4(q1) * d1 - mn;
         y[0] = v0.x; y[1] = v0.y; y[2] = v0.z; y[3] = v0.w;
         y[4] = v1.x; y[5] = v1.y; y[6] = v1.z; y[7] = v1.w;
+    } else if (QT == Q4T_IQ1S) {
+        uint ib = e >> 5, l = (e >> 3) & 3u;
+        float d = q4q_f16(blk);
+        uint qh = *(device const ushort*)(blk + 34u + 2u * ib);
+        uint idx = uint(blk[2u + 4u * ib + l]) | (((qh >> (3u * l)) & 7u) << 8);
+        float dl = d * float(1u + 2u * ((qh >> 12) & 7u));
+        float delta = (qh & 0x8000u) != 0u ? -0.125f : 0.125f;
+        uint gw = grid[idx >> 1];
+        uint g = (idx & 1u) != 0u ? (gw >> 16) : (gw & 0xFFFFu);
+        y[0] = (float(g & 3u) - 1.0f + delta) * dl;
+        y[1] = (float((g >> 2) & 3u) - 1.0f + delta) * dl;
+        y[2] = (float((g >> 4) & 3u) - 1.0f + delta) * dl;
+        y[3] = (float((g >> 6) & 3u) - 1.0f + delta) * dl;
+        y[4] = (float((g >> 8) & 3u) - 1.0f + delta) * dl;
+        y[5] = (float((g >> 10) & 3u) - 1.0f + delta) * dl;
+        y[6] = (float((g >> 12) & 3u) - 1.0f + delta) * dl;
+        y[7] = (float((g >> 14) & 3u) - 1.0f + delta) * dl;
+    } else if (QT == Q4T_IQ2XXS) {
+        uint ib = e >> 5, l = (e >> 3) & 3u;
+        float d = q4q_f16(blk);
+        uint aux0 = q4q_ld32(blk + 2u + 8u * ib);
+        uint aux1 = q4q_ld32(blk + 6u + 8u * ib);
+        float db = d * (0.5f + float(aux1 >> 28)) * 0.25f;
+        uint qi = (aux0 >> (8u * l)) & 0xFFu;
+        uint sgn = q4q_sign8((aux1 >> (7u * l)) & 127u);
+        uint2 gg = q4q_grid_ld2(grid, qi);
+        float4 v0 = q4q_signed4(q4q_bytes4(gg.x) * db, sgn);
+        float4 v1 = q4q_signed4(q4q_bytes4(gg.y) * db, sgn >> 4);
+        y[0] = v0.x; y[1] = v0.y; y[2] = v0.z; y[3] = v0.w;
+        y[4] = v1.x; y[5] = v1.y; y[6] = v1.z; y[7] = v1.w;
     } else if (QT == Q4T_IQ2XS || QT == Q4T_IQ2S) {
         uint ib = e >> 5, l = (e >> 3) & 3u;
         float d = q4q_f16(blk);
@@ -7236,6 +7559,67 @@ kernel void q4q_head_refine_exact(
 #define Q4Q_REFINE_CALL(Q) q4q_head_refine_body<Q>(w, x, cand_ids, cand_logits, p, tgp, sgid, lane, hgrid);
     Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_REFINE_CALL)
 #undef Q4Q_REFINE_CALL
+}
+
+// Stage 2 (disk-backed compact variant): reads compacted unique candidate rows from `w_stage`
+// indexed by `compact_ids[tok * m_cand + cidx]` (`0xFFFFFFFFu` = invalid). Uses the exact same
+// `q4q_core<QT, 1, 1>` dot product so results are bitwise identical to `q4q_head_refine_exact`.
+template <uint QT>
+inline void q4q_head_refine_compact_body(
+    device const uchar* w_stage,
+    device const float* x,
+    device const uint* compact_ids,
+    device float* cand_logits,
+    constant Q4qHead1bParams& p,
+    uint2 tgp, uint sgid, uint lane,
+    Q4qHGrid grid)
+{
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint tok = tgp.y;
+    uint cidx = tgp.x * 8u + hid;
+    if (tok >= p.n_tok || cidx >= p.m_cand) return;
+
+    uint slot = compact_ids[tok * p.m_cand + cidx];
+    if (slot == 0xFFFFFFFFu) {
+        if (sub == 0u) cand_logits[tok * p.m_cand + cidx] = -INFINITY;
+        return;
+    }
+
+    device const uchar* rp[1];
+    rp[0] = q4q_rowp(w_stage, slot, p.row_bytes);
+    Q4qXs<1> xs;
+    xs.base = x;
+    xs.off[0] = tok * p.x_stride;
+    float acc[1];
+    acc[0] = 0.0f;
+    q4q_core<QT, 1u, 1u>(rp, 0u, 1u, p.cols >> 8, xs, 1u, sub, grid, acc);
+    float s = acc[0];
+    s += simd_shuffle_xor(s, 8u);
+    s += simd_shuffle_xor(s, 4u);
+    s += simd_shuffle_xor(s, 2u);
+    s += simd_shuffle_xor(s, 1u);
+    if (sub == 0u) {
+        cand_logits[tok * p.m_cand + cidx] = s;
+    }
+}
+
+kernel void q4q_head_refine_compact(
+    device const uchar* w_stage [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device const uint* compact_ids [[buffer(2)]],
+    device float* cand_logits [[buffer(3)]],
+    constant Q4qHead1bParams& p [[buffer(4)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    Q4qHGrid hgrid = q4q_load_hgrid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_REFINE_C_CALL(Q) q4q_head_refine_compact_body<Q>(w_stage, x, compact_ids, cand_logits, p, tgp, sgid, lane, hgrid);
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_REFINE_C_CALL)
+#undef Q4Q_REFINE_C_CALL
 }
 
 // Stage 3: Select exact top_k (top_k == 1 for target argmax, top_k <= 16 for drafter) from m_cand refined logits.

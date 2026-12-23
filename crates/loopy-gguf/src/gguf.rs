@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
 
@@ -244,6 +244,7 @@ impl Backing {
 pub struct GgufFile {
     backing: Backing,
     file: Option<File>,
+    path: Option<PathBuf>,
     version: u32,
     alignment: usize,
     data_offset: usize,
@@ -254,17 +255,18 @@ pub struct GgufFile {
 
 impl GgufFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf)?;
         // Safety: GGUF files are opened read-only and treated as immutable backing storage.
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::parse(Backing::Mmap(mmap), Some(file))
+        Self::parse(Backing::Mmap(mmap), Some(file), Some(path_buf))
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        Self::parse(Backing::Owned(bytes), None)
+        Self::parse(Backing::Owned(bytes), None, None)
     }
 
-    fn parse(backing: Backing, file: Option<File>) -> Result<Self> {
+    fn parse(backing: Backing, file: Option<File>, path: Option<PathBuf>) -> Result<Self> {
         let data = backing.as_slice();
         let mut cursor = Cursor::new(data);
 
@@ -397,6 +399,7 @@ impl GgufFile {
         Ok(Self {
             backing,
             file,
+            path,
             version,
             alignment,
             data_offset,
@@ -429,6 +432,10 @@ impl GgufFile {
     /// Underlying read-only file handle when opened from disk via `GgufFile::open`.
     pub fn backing_file(&self) -> Option<&File> {
         self.file.as_ref()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn gguf_data_slice(&self) -> &[u8] {

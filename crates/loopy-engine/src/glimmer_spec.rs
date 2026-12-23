@@ -1466,8 +1466,8 @@ pub(crate) fn build_hybrid_tree_with_secondary(
         let mut ranks = [0u8; GLM_MAX_TOPK];
         if cal.rank_decay != 0.0 || use_rank_scale {
             let mut order = [0u8; GLM_MAX_TOPK];
-            for i in 0..lat_top_k {
-                order[i] = i as u8;
+            for (i, o) in order[..lat_top_k].iter_mut().enumerate() {
+                *o = i as u8;
             }
             order[..lat_top_k].sort_unstable_by(|&a, &b| {
                 col[b as usize].total_cmp(&col[a as usize]).then_with(|| a.cmp(&b))
@@ -1501,7 +1501,10 @@ pub(crate) fn build_hybrid_tree_with_secondary(
         let tail_pen = if cal.lse_weight > 0.0 {
             if let Some(lse_slice) = lat_lse {
                 if slot < lse_slice.len() && lse_slice[slot].is_finite() {
-                    cal.lse_weight * (lse_raw - lse_slice[slot]).min(0.0).max(-4.0)
+                    // Not `clamp`: this order maps a NaN difference to 0.
+                    #[allow(clippy::manual_clamp)]
+                    let d = (lse_raw - lse_slice[slot]).min(0.0).max(-4.0);
+                    cal.lse_weight * d
                 } else {
                     0.0
                 }

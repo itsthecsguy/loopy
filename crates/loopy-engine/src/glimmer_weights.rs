@@ -6,8 +6,12 @@
 //! `LoopyKernels`.
 
 use std::any::Any;
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,8 +23,8 @@ use loopy_gguf::{
 use loopy_metal::inkling2_quant::{Ink2Mat, Ink2ScaleView};
 use loopy_metal::qwen4_quant::{Q4Mat, Q4Weight, Qwen4QuantKernels};
 use loopy_metal::{
-    align_down, align_up, BufferView, MetalBuffer, MetalDevice, PipelineCache, QuantType,
-    ResidencySet,
+    align_down, align_up, BufferView, MetalBuffer, MetalDevice, MetalIoFileHandle, MetalIoQueue,
+    MetalSharedEvent, PipelineCache, QuantType, ResidencySet,
 };
 use memmap2::Mmap;
 
@@ -28,6 +32,18 @@ use crate::error::{EngineError, Result};
 
 const CHUNK_GAP_SPLIT: usize = 64 << 20;
 const MAX_CHUNK: usize = 7 << 30;
+
+/// Returns `true` when host-side row reads should use `pread` (`FileExt::read_exact_at`)
+/// instead of touching the GGUF `mmap`, avoiding clean page-cache growth on iOS Jetsam.
+#[inline]
+pub fn glimmer_use_pread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LOOPY_GLIMMER_PREAD").ok().as_deref().map(str::trim) {
+        Some("1" | "true" | "TRUE" | "on") => true,
+        Some("0" | "false" | "FALSE" | "off") => false,
+        _ => cfg!(target_os = "ios"),
+    })
+}
 
 /// One 2D quantized or float weight matrix `[cols, rows]` backed by a Metal buffer view.
 #[derive(Clone, Debug)]
@@ -79,9 +95,45 @@ impl GlimmerMat {
         }
     }
 
-    /// Dequantizes row `r` directly from the host GGUF mmap into `dst` (length `cols`).
+    /// Reads the raw quantized bytes of row `r` into `dst` (length `row_byte_size(cols)`).
+    /// Uses `pread` when `glimmer_use_pread()` is active and a backing file exists, preventing
+    /// mmap page-fault accumulation on iOS.
+    pub fn read_row_bytes(&self, gguf: &GgufFile, r: usize, dst: &mut [u8]) -> Result<()> {
+        let row_bytes = self.ggml_type.row_byte_size(self.cols as u64)?;
+        if dst.len() < row_bytes {
+            return Err(EngineError::InvalidArgument(format!(
+                "read_row_bytes: dst len {} < row_bytes {row_bytes}",
+                dst.len()
+            )));
+        }
+        #[cfg(unix)]
+        if glimmer_use_pread() {
+            if let Some(file) = gguf.backing_file() {
+                let file_off = (gguf.data_offset() + self.byte_offset + r * row_bytes) as u64;
+                file.read_exact_at(&mut dst[..row_bytes], file_off)
+                    .map_err(|e| EngineError::Unsupported(format!("pread row {r} failed: {e}")))?;
+                return Ok(());
+            }
+        }
+        let base = self.byte_offset + r * row_bytes;
+        dst[..row_bytes].copy_from_slice(&gguf.gguf_data_slice()[base..base + row_bytes]);
+        Ok(())
+    }
+
+    /// Dequantizes row `r` directly from the host GGUF (via `pread` on iOS, or mmap) into `dst`.
     pub fn dequant_row_host(&self, gguf: &GgufFile, r: usize, dst: &mut [f32]) -> Result<()> {
         let row_bytes = self.ggml_type.row_byte_size(self.cols as u64)?;
+        #[cfg(unix)]
+        if glimmer_use_pread() {
+            if let Some(file) = gguf.backing_file() {
+                let mut raw = vec![0u8; row_bytes];
+                let file_off = (gguf.data_offset() + self.byte_offset + r * row_bytes) as u64;
+                file.read_exact_at(&mut raw, file_off)
+                    .map_err(|e| EngineError::Unsupported(format!("pread row {r} failed: {e}")))?;
+                dequantize_row(self.ggml_type, &raw, dst)?;
+                return Ok(());
+            }
+        }
         let base = self.byte_offset + r * row_bytes;
         let slice = &gguf.gguf_data_slice()[base..base + row_bytes];
         dequantize_row(self.ggml_type, slice, dst)?;
@@ -124,6 +176,218 @@ pub struct Head1bWeights {
     pub bytes: usize,
 }
 
+/// Metadata for one matrix of a streamed transformer layer.
+#[derive(Clone, Debug)]
+pub struct StreamedMatSpec {
+    /// Absolute byte offset in the backing file (`.lpack` when packed, else `.gguf`).
+    pub file_offset: usize,
+    /// Offset inside `pack.data_slice()` or `gguf.gguf_data_slice()` (for CPU/in-memory fallback).
+    pub data_offset: usize,
+    pub byte_size: usize,
+    /// Offset inside the double-buffered layer staging `MetalBuffer` (64-byte aligned).
+    pub staging_offset: usize,
+    pub ty: QuantType,
+    pub ggml_type: GgmlType,
+    pub rows: u32,
+    pub cols: u32,
+    pub raw_byte_offset: usize,
+    pub ilv: bool,
+}
+
+impl StreamedMatSpec {
+    #[inline]
+    fn to_mat(&self, staging: &Arc<MetalBuffer>) -> GlimmerMat {
+        GlimmerMat {
+            view: BufferView {
+                buffer: staging.clone(),
+                offset: self.staging_offset,
+                len: self.byte_size,
+            },
+            ty: self.ty,
+            ggml_type: self.ggml_type,
+            rows: self.rows,
+            cols: self.cols,
+            byte_offset: self.raw_byte_offset,
+            byte_size: self.byte_size,
+            ilv: self.ilv,
+        }
+    }
+}
+
+/// Resident 1D norms + file offsets of the 8 weight matrices for one streamed layer.
+#[derive(Clone, Debug)]
+pub struct StreamedLayerSpec {
+    pub attn_norm: BufferView,
+    pub q_norm: BufferView,
+    pub k_norm: BufferView,
+    pub post_attn_norm: BufferView,
+    pub ffn_norm: BufferView,
+    pub post_ffw_norm: BufferView,
+    pub wq: StreamedMatSpec,
+    pub wk: StreamedMatSpec,
+    pub wv: StreamedMatSpec,
+    pub w_gate: StreamedMatSpec,
+    pub wo: StreamedMatSpec,
+    pub ffn_gate: StreamedMatSpec,
+    pub ffn_up: StreamedMatSpec,
+    pub ffn_down: StreamedMatSpec,
+    pub total_staging_bytes: usize,
+}
+
+impl StreamedLayerSpec {
+    fn all_mats(&self) -> [&StreamedMatSpec; 8] {
+        [
+            &self.wq,
+            &self.wk,
+            &self.wv,
+            &self.w_gate,
+            &self.wo,
+            &self.ffn_gate,
+            &self.ffn_up,
+            &self.ffn_down,
+        ]
+    }
+
+    pub fn to_layer_weights(&self, staging: &Arc<MetalBuffer>) -> GlimmerLayerWeights {
+        GlimmerLayerWeights {
+            attn_norm: self.attn_norm.clone(),
+            wq: self.wq.to_mat(staging),
+            wk: self.wk.to_mat(staging),
+            wv: self.wv.to_mat(staging),
+            w_gate: self.w_gate.to_mat(staging),
+            q_norm: self.q_norm.clone(),
+            k_norm: self.k_norm.clone(),
+            wo: self.wo.to_mat(staging),
+            post_attn_norm: self.post_attn_norm.clone(),
+            ffn_norm: self.ffn_norm.clone(),
+            ffn_gate: self.ffn_gate.to_mat(staging),
+            ffn_up: self.ffn_up.to_mat(staging),
+            ffn_down: self.ffn_down.to_mat(staging),
+            post_ffw_norm: self.post_ffw_norm.clone(),
+        }
+    }
+}
+
+/// Double-buffered async layer streamer (`MTLIOCommandQueue` + `MTLSharedEvent`, with automatic
+/// CPU `pread` fallback when `MTLIOCommandQueue` is unavailable).
+pub struct GlimmerLayerStreamer {
+    pub n_resident_layers: usize,
+    pub staging: [Arc<MetalBuffer>; 2],
+    pub layers: Vec<StreamedLayerSpec>,
+    io_queue: Option<MetalIoQueue>,
+    io_file: Option<MetalIoFileHandle>,
+    io_done_ev: Option<MetalSharedEvent>,
+    slot_free_ev: Option<MetalSharedEvent>,
+    ev_counter: Cell<u64>,
+    use_pack_file: bool,
+    pub staging_bytes: usize,
+}
+
+impl GlimmerLayerStreamer {
+    #[inline]
+    pub fn has_hw_io(&self) -> bool {
+        self.io_queue.is_some()
+            && self.io_file.is_some()
+            && self.io_done_ev.is_some()
+            && self.slot_free_ev.is_some()
+    }
+
+    #[inline]
+    pub fn io_done_event(&self) -> Option<&MetalSharedEvent> {
+        self.io_done_ev.as_ref()
+    }
+
+    #[inline]
+    pub fn slot_free_event(&self) -> Option<&MetalSharedEvent> {
+        self.slot_free_ev.as_ref()
+    }
+
+    #[inline]
+    pub fn next_event_value(&self) -> u64 {
+        let v = self.ev_counter.get() + 1;
+        self.ev_counter.set(v);
+        v
+    }
+
+    #[inline]
+    pub fn layer_views(&self, streamed_idx: usize, slot: usize) -> GlimmerLayerWeights {
+        self.layers[streamed_idx].to_layer_weights(&self.staging[slot & 1])
+    }
+
+    #[inline]
+    pub fn attn_norm(&self, streamed_idx: usize) -> &BufferView {
+        &self.layers[streamed_idx].attn_norm
+    }
+
+    /// Enqueues an async `MTLIOCommandBuffer` that loads all 8 matrices of `streamed_idx` into
+    /// `staging[slot]`, optionally waiting on `slot_free_ev >= wait_free` first and signaling
+    /// `io_done_ev = signal_done` upon completion.
+    pub fn enqueue_hw_load(
+        &self,
+        streamed_idx: usize,
+        slot: usize,
+        wait_free: Option<u64>,
+        signal_done: u64,
+    ) {
+        let (Some(q), Some(file), Some(io_ev), Some(free_ev)) = (
+            self.io_queue.as_ref(),
+            self.io_file.as_ref(),
+            self.io_done_ev.as_ref(),
+            self.slot_free_ev.as_ref(),
+        ) else {
+            return;
+        };
+        let batch = q.begin_batch();
+        if let Some(wf) = wait_free {
+            batch.wait_event(free_ev, wf);
+        }
+        let dst = &self.staging[slot & 1];
+        for m in self.layers[streamed_idx].all_mats() {
+            batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset);
+        }
+        batch.signal_event(io_ev, signal_done);
+        batch.commit();
+    }
+
+    /// Synchronous fallback loader (uses `pread` when backed by a file, else slice copy) when
+    /// `MTLIOCommandQueue` is unavailable (e.g., synthetic in-memory GGUFs or paravirtual GPUs).
+    pub fn load_layer_cpu(
+        &self,
+        gguf: &GgufFile,
+        pack: Option<&LoopyPack>,
+        streamed_idx: usize,
+        slot: usize,
+    ) -> Result<()> {
+        let dst_buf = &self.staging[slot & 1];
+        let spec = &self.layers[streamed_idx];
+        // Safety: caller ensures GPU is idle on `staging[slot]`.
+        let dst_all = unsafe { std::slice::from_raw_parts_mut(dst_buf.contents_ptr(), dst_buf.len()) };
+
+        let backing_file = if self.use_pack_file {
+            pack.and_then(|p| p.backing_file())
+        } else {
+            gguf.backing_file()
+        };
+        let fallback_slice = if self.use_pack_file {
+            pack.map(|p| p.data_slice()).unwrap_or(&[])
+        } else {
+            gguf.gguf_data_slice()
+        };
+
+        for m in spec.all_mats() {
+            let dst = &mut dst_all[m.staging_offset..m.staging_offset + m.byte_size];
+            #[cfg(unix)]
+            if let Some(f) = backing_file {
+                f.read_exact_at(dst, m.file_offset as u64)
+                    .map_err(|e| EngineError::Unsupported(format!("stream pread failed: {e}")))?;
+                continue;
+            }
+            dst.copy_from_slice(&fallback_slice[m.data_offset..m.data_offset + m.byte_size]);
+        }
+        Ok(())
+    }
+}
+
 pub struct GlimmerWeights {
     gguf: Arc<GgufFile>,
     _pack: Option<Arc<LoopyPack>>,
@@ -138,8 +402,14 @@ pub struct GlimmerWeights {
     pub token_embd: GlimmerMat,
     pub output: GlimmerMat,
     pub output_1b: Option<Head1bWeights>,
+    /// `true` when `output.weight` was skipped from GPU mapping and Stage-2 refine reads
+    /// shortlisted rows from disk (`pread`) into a tiny staging buffer (~551 MiB RAM saved).
+    pub output_disk_backed: bool,
     pub output_norm: BufferView,
+    /// Resident layers `0 .. n_resident_layers()`.
     pub layers: Vec<GlimmerLayerWeights>,
+    /// Double-buffered async layer streamer for layers `n_resident_layers() .. n_layers` (if any).
+    pub streamer: Option<GlimmerLayerStreamer>,
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +433,7 @@ pub struct DFlash2LayerWeights {
 
 pub struct DFlash2Weights {
     gguf: Arc<GgufFile>,
+    _pack: Option<Arc<LoopyPack>>,
     config: DFlash2Config,
     device: MetalDevice,
     _residency: Option<ResidencySet>,
@@ -181,7 +452,7 @@ pub struct DFlash2Weights {
 fn map_gguf_chunks(
     device: &MetalDevice,
     gguf: &Arc<GgufFile>,
-    skip_names: &[&str],
+    skip_names: &HashSet<String>,
     label_prefix: &str,
 ) -> Result<(Vec<Chunk>, usize)> {
     let raw = gguf.gguf_data_slice();
@@ -195,7 +466,7 @@ fn map_gguf_chunks(
     let mut spans: Vec<(usize, usize)> = gguf
         .tensors()
         .iter()
-        .filter(|t| t.byte_size > 0 && !skip_names.contains(&t.name.as_str()))
+        .filter(|t| t.byte_size > 0 && !skip_names.contains(t.name.as_str()))
         .map(|t| (t.byte_offset as usize, t.byte_offset as usize + t.byte_size))
         .collect();
     spans.sort_by_key(|&(s, _)| s);
@@ -260,11 +531,11 @@ fn resolve_glimmer_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
             }
         }
     }
-    if std::env::var("LOOPY_PACK_AUTO_BUILD").is_ok_and(|v| v.trim() == "1") {
-        if LoopyPack::build_to_path(gguf, &pack_path).is_ok() {
-            if let Ok(pack) = LoopyPack::open(&pack_path) {
-                return Some(Arc::new(pack));
-            }
+    if std::env::var("LOOPY_PACK_AUTO_BUILD").is_ok_and(|v| v.trim() == "1")
+        && LoopyPack::build_to_path(gguf, &pack_path).is_ok()
+    {
+        if let Ok(pack) = LoopyPack::open(&pack_path) {
+            return Some(Arc::new(pack));
         }
     }
     None
@@ -273,7 +544,7 @@ fn resolve_glimmer_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
 fn map_pack_chunks(
     device: &MetalDevice,
     pack: &Arc<LoopyPack>,
-    skip_names: &[&str],
+    skip_names: &HashSet<String>,
     label_prefix: &str,
 ) -> Result<(Vec<Chunk>, usize)> {
     let raw = pack.data_slice();
@@ -287,7 +558,7 @@ fn map_pack_chunks(
     let mut spans: Vec<(usize, usize)> = pack
         .entries()
         .iter()
-        .filter(|e| !skip_names.contains(&e.name.as_str()))
+        .filter(|e| !skip_names.contains(e.name.as_str()))
         .filter_map(|e| {
             let sz = e.layout.total_bytes();
             (sz > 0).then(|| {
@@ -372,15 +643,16 @@ fn make_residency(
 const HEAD1B_MAGIC: [u8; 4] = *b"H1B2";
 const HEAD1B_HDR: usize = 64;
 
-fn build_or_load_head_1b(
+fn build_or_load_head_1b_forced(
     device: &MetalDevice,
     gguf: &GgufFile,
     output: &GlimmerMat,
+    force_enable: bool,
     extra: &mut Vec<Arc<MetalBuffer>>,
 ) -> Result<Option<Head1bWeights>> {
     let env = std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok();
-    let force_on = matches!(env.as_deref().map(str::trim), Some("1" | "true" | "on"));
-    let force_off = matches!(env.as_deref().map(str::trim), Some("0" | "false" | "off"));
+    let force_on = force_enable || matches!(env.as_deref().map(str::trim), Some("1" | "true" | "on"));
+    let force_off = !force_enable && matches!(env.as_deref().map(str::trim), Some("0" | "false" | "off"));
     let vocab = output.rows as usize;
     let cols = output.cols as usize;
     if force_off
@@ -483,7 +755,7 @@ fn build_or_load_head_1b(
                     dequantize_row(ggml_ty, &src_chunk[r * row_bytes..(r + 1) * row_bytes], &mut tmp)?;
                     let mut abs_sum = 0.0f32;
                     let dst_w = &mut wb_chunk[r * words_per_row..(r + 1) * words_per_row];
-                    for w in 0..words_per_row {
+                    for (w, dst) in dst_w.iter_mut().enumerate() {
                         let base = w * 32;
                         let mut bits = 0u32;
                         for b in 0..32 {
@@ -493,7 +765,7 @@ fn build_or_load_head_1b(
                                 bits |= 1u32 << b;
                             }
                         }
-                        dst_w[w] = bits;
+                        *dst = bits;
                     }
                     rn_chunk[r] = abs_sum * inv_cols;
                 }
@@ -716,7 +988,9 @@ impl<'a> ChunkLookup<'a> {
             });
         }
         if info.ggml_type == GgmlType::F32 {
-            return self.view_for(info);
+            if let Ok(v) = self.view_for(info) {
+                return Ok(v);
+            }
         }
         let data = dequantize_tensor_to_f32(info.ggml_type, self.gguf.tensor_data(info), len)?;
         let buf = self.device.alloc_shared_init(&data, Some(name))?;
@@ -724,6 +998,121 @@ impl<'a> ChunkLookup<'a> {
         self.extra.push(buf.clone());
         Ok(BufferView { buffer: buf, offset: 0, len: bytes })
     }
+
+    fn streamed_mat_spec(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        staging_cursor: &mut usize,
+    ) -> Result<StreamedMatSpec> {
+        let info = self.gguf.require_tensor(name)?;
+        if info.dims[0] as usize != cols || info.n_elements() != cols * rows {
+            return Err(EngineError::TensorError {
+                name: name.to_string(),
+                reason: format!("expected [{cols}, {rows}], got {:?}", info.dims),
+            });
+        }
+        let ty = QuantType::try_from(info.ggml_type).map_err(|e| EngineError::TensorError {
+            name: name.to_string(),
+            reason: format!("unsupported Metal quant {:?}: {e}", info.ggml_type),
+        })?;
+        let staging_offset = align_up(*staging_cursor, 64);
+        if let Some(pack) = self.pack {
+            if let Some(entry) = pack.entry(name) {
+                match entry.layout {
+                    PackedLayout::Q4qIlv4 { offset, byte_size, .. } => {
+                        *staging_cursor = staging_offset + byte_size;
+                        return Ok(StreamedMatSpec {
+                            file_offset: pack.data_offset() + offset,
+                            data_offset: offset,
+                            byte_size,
+                            staging_offset,
+                            ty,
+                            ggml_type: info.ggml_type,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            raw_byte_offset: info.byte_offset as usize,
+                            ilv: true,
+                        });
+                    }
+                    PackedLayout::Raw { offset, byte_size, .. } => {
+                        *staging_cursor = staging_offset + byte_size;
+                        return Ok(StreamedMatSpec {
+                            file_offset: pack.data_offset() + offset,
+                            data_offset: offset,
+                            byte_size,
+                            staging_offset,
+                            ty,
+                            ggml_type: info.ggml_type,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            raw_byte_offset: info.byte_offset as usize,
+                            ilv: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let data_offset = info.byte_offset as usize;
+        let byte_size = info.byte_size;
+        *staging_cursor = staging_offset + byte_size;
+        Ok(StreamedMatSpec {
+            file_offset: self.gguf.data_offset() + data_offset,
+            data_offset,
+            byte_size,
+            staging_offset,
+            ty,
+            ggml_type: info.ggml_type,
+            rows: rows as u32,
+            cols: cols as u32,
+            raw_byte_offset: data_offset,
+            ilv: false,
+        })
+    }
+}
+
+const STREAMED_LAYER_MAT_SUFFIXES: [&str; 8] = [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_gate",
+    "attn_output",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
+];
+
+fn layer_mat_bytes(gguf: &GgufFile, pack: Option<&LoopyPack>, il: usize) -> usize {
+    let mut sum = 0usize;
+    for sfx in STREAMED_LAYER_MAT_SUFFIXES {
+        let name = format!("blk.{il}.{sfx}.weight");
+        if let Some(p) = pack {
+            if let Some(e) = p.entry(&name) {
+                sum += align_up(e.layout.total_bytes(), 64);
+                continue;
+            }
+        }
+        if let Some(t) = gguf.tensor(&name) {
+            sum += align_up(t.byte_size, 64);
+        }
+    }
+    sum
+}
+
+/// Options controlling how [`GlimmerWeights`] maps weights into GPU memory.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerWeightLoadOptions {
+    /// Keep only the 1-bit coarse `H1B2` head (~160 MiB) in GPU RAM and fetch Stage-2 exact
+    /// shortlisted rows via `pread` (~2.8 MiB/step), freeing ~551 MiB of GPU RAM on iOS.
+    pub head_disk_refine: bool,
+    /// Optional explicit cap on GPU resident weight bytes. Any layers past this budget are
+    /// automatically streamed via double-buffered `MTLIOCommandQueue` DMA.
+    pub max_resident_bytes: Option<usize>,
+    /// Optional explicit count of resident layers (`0..=n_layers`), e.g. from
+    /// `LOOPY_GLIMMER_RESIDENT_LAYERS`.
+    pub resident_layers_override: Option<usize>,
 }
 
 impl GlimmerWeights {
@@ -733,15 +1122,102 @@ impl GlimmerWeights {
     }
 
     pub fn load_from_gguf_file(device: MetalDevice, gguf: Arc<GgufFile>) -> Result<Self> {
+        Self::load_from_gguf_file_with_options(device, gguf, GlimmerWeightLoadOptions::default())
+    }
+
+    pub fn load_from_gguf_file_with_options(
+        device: MetalDevice,
+        gguf: Arc<GgufFile>,
+        wopts: GlimmerWeightLoadOptions,
+    ) -> Result<Self> {
         let config = GlimmerConfig::from_gguf(&gguf)?;
         let param_stats = config.estimate_params(&gguf);
         let has_separate_output = gguf.tensor("output.weight").is_some();
-        let skip: &[&str] = if has_separate_output { &["token_embd.weight"] } else { &[] };
+        let disk_head_eligible = wopts.head_disk_refine
+            && has_separate_output
+            && config.hidden_size.is_multiple_of(256)
+            && gguf
+                .tensor("output.weight")
+                .and_then(|t| QuantType::try_from(t.ggml_type).ok())
+                .is_some_and(Qwen4QuantKernels::supports);
         let pack = resolve_glimmer_pack(&gguf);
-        let (chunks, mut gpu_bytes) = if let Some(ref p) = pack {
-            map_pack_chunks(&device, p, skip, "glimmer_pack")?
+
+        // Compute adaptive resident vs streamed layer split against available memory budget.
+        let per_layer: Vec<usize> = (0..config.n_layers)
+            .map(|il| layer_mat_bytes(&gguf, pack.as_deref(), il))
+            .collect();
+        let max_layer_bytes = per_layer.iter().copied().max().unwrap_or(0);
+        let fixed_head_bytes = if disk_head_eligible {
+            // H1B2 1-bit coarse head (~161 MiB for 202k vocab x 6656) + norms
+            (config.vocab_size.next_multiple_of(128) * (config.hidden_size / 8))
+                + config.vocab_size * 4
+                + (16 << 20)
         } else {
-            map_gguf_chunks(&device, &gguf, skip, "glimmer_weights")?
+            gguf.tensor("output.weight").map_or(0, |t| t.byte_size) + (16 << 20)
+        };
+
+        let explicit_res = wopts.resident_layers_override.or_else(|| {
+            std::env::var("LOOPY_GLIMMER_RESIDENT_LAYERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        });
+        let budget_opt = wopts.max_resident_bytes.or_else(|| {
+            if std::env::var("LOOPY_MEM_BUDGET_MB").is_ok() || cfg!(target_os = "ios") {
+                // Leave headroom for Metal runtime, KV cache, scratch, and drafter (configurable via LOOPY_MEM_RESERVE_MB).
+                let avail = device.available_memory_bytes();
+                let reserve_mb = std::env::var("LOOPY_MEM_RESERVE_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(1400);
+                let reserve = reserve_mb << 20;
+                (avail > reserve).then_some(avail - reserve)
+            } else {
+                None
+            }
+        });
+
+        let n_resident_layers = if let Some(n_res) = explicit_res {
+            n_res.min(config.n_layers)
+        } else if let Some(budget) = budget_opt {
+            let total_all: usize = fixed_head_bytes + per_layer.iter().sum::<usize>();
+            if total_all <= budget {
+                config.n_layers
+            } else {
+                // Reserve 2x max_layer_bytes for the double-buffered staging ring.
+                let staging_reserve = align_up(max_layer_bytes, 16384) * 2;
+                let mut used = fixed_head_bytes + staging_reserve;
+                let mut n_res = 0usize;
+                for &lb in &per_layer {
+                    if used + lb <= budget {
+                        used += lb;
+                        n_res += 1;
+                    } else {
+                        break;
+                    }
+                }
+                n_res
+            }
+        } else {
+            config.n_layers
+        };
+
+        let mut skip: HashSet<String> = HashSet::new();
+        if has_separate_output {
+            skip.insert("token_embd.weight".to_string());
+        }
+        if disk_head_eligible {
+            skip.insert("output.weight".to_string());
+        }
+        for il in n_resident_layers..config.n_layers {
+            for sfx in STREAMED_LAYER_MAT_SUFFIXES {
+                skip.insert(format!("blk.{il}.{sfx}.weight"));
+            }
+        }
+
+        let (chunks, mut gpu_bytes) = if let Some(ref p) = pack {
+            map_pack_chunks(&device, p, &skip, "glimmer_pack")?
+        } else {
+            map_gguf_chunks(&device, &gguf, &skip, "glimmer_weights")?
         };
         let residency = make_residency(&device, &chunks, gpu_bytes, "glimmer_weights");
         let pipelines = Arc::new(PipelineCache::new(device.clone()));
@@ -766,19 +1242,22 @@ impl GlimmerWeights {
         } else {
             l.mat("token_embd.weight", d, vocab)?
         };
-        let output = if has_separate_output {
+        let output = if disk_head_eligible {
+            l.mat_cpu_only("output.weight", d, vocab)?
+        } else if has_separate_output {
             l.mat("output.weight", d, vocab)?
         } else {
             token_embd.clone()
         };
-        let output_1b = build_or_load_head_1b(&device, &gguf, &output, &mut l.extra)?;
+        let output_1b = build_or_load_head_1b_forced(&device, &gguf, &output, disk_head_eligible, &mut l.extra)?;
+        let output_disk_backed = disk_head_eligible && output_1b.is_some();
         if let Some(ref h1b) = output_1b {
             gpu_bytes += h1b.bytes;
         }
         let output_norm = l.f32_vec("output_norm.weight", d)?;
 
-        let mut layers = Vec::with_capacity(config.n_layers);
-        for il in 0..config.n_layers {
+        let mut layers = Vec::with_capacity(n_resident_layers);
+        for il in 0..n_resident_layers {
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             layers.push(GlimmerLayerWeights {
                 attn_norm: l.f32_vec(&n("attn_norm"), d)?,
@@ -797,6 +1276,87 @@ impl GlimmerWeights {
                 post_ffw_norm: l.f32_vec(&n("post_ffw_norm"), d)?,
             });
         }
+
+        let streamer = if n_resident_layers < config.n_layers {
+            let mut streamed = Vec::with_capacity(config.n_layers - n_resident_layers);
+            let mut max_stage = 0usize;
+            for il in n_resident_layers..config.n_layers {
+                let n = |s: &str| format!("blk.{il}.{s}.weight");
+                let mut cursor = 0usize;
+                let wq = l.streamed_mat_spec(&n("attn_q"), d, q_dim, &mut cursor)?;
+                let wk = l.streamed_mat_spec(&n("attn_k"), d, kv_dim, &mut cursor)?;
+                let wv = l.streamed_mat_spec(&n("attn_v"), d, kv_dim, &mut cursor)?;
+                let w_gate = l.streamed_mat_spec(&n("attn_gate"), d, q_dim, &mut cursor)?;
+                let wo = l.streamed_mat_spec(&n("attn_output"), q_dim, d, &mut cursor)?;
+                let ffn_gate = l.streamed_mat_spec(&n("ffn_gate"), d, ff, &mut cursor)?;
+                let ffn_up = l.streamed_mat_spec(&n("ffn_up"), d, ff, &mut cursor)?;
+                let ffn_down = l.streamed_mat_spec(&n("ffn_down"), ff, d, &mut cursor)?;
+                let total_staging_bytes = align_up(cursor, 16384);
+                max_stage = max_stage.max(total_staging_bytes);
+                streamed.push(StreamedLayerSpec {
+                    attn_norm: l.f32_vec(&n("attn_norm"), d)?,
+                    q_norm: l.f32_vec(&n("attn_q_norm"), hd)?,
+                    k_norm: l.f32_vec(&n("attn_k_norm"), hd)?,
+                    post_attn_norm: l.f32_vec(&n("post_attention_norm"), d)?,
+                    ffn_norm: l.f32_vec(&n("ffn_norm"), d)?,
+                    post_ffw_norm: l.f32_vec(&n("post_ffw_norm"), d)?,
+                    wq,
+                    wk,
+                    wv,
+                    w_gate,
+                    wo,
+                    ffn_gate,
+                    ffn_up,
+                    ffn_down,
+                    total_staging_bytes,
+                });
+            }
+            let s0 = device.alloc_shared(max_stage.max(16384), Some("glm_stream_slot0"))?;
+            let s1 = device.alloc_shared(max_stage.max(16384), Some("glm_stream_slot1"))?;
+            let staging_bytes = s0.len() + s1.len();
+            gpu_bytes += staging_bytes;
+
+            let use_pack_file = pack.is_some();
+            let io_path = if use_pack_file {
+                pack.as_deref().and_then(|p| p.path())
+            } else {
+                gguf.path()
+            };
+            let force_cpu_io = std::env::var("LOOPY_GLIMMER_STREAM_CPU").as_deref() == Ok("1");
+            let (io_queue, io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
+                if let Some(p) = io_path {
+                    match (
+                        MetalIoQueue::new(&device, Some("glm_io_queue")),
+                        MetalIoFileHandle::open(&device, p),
+                        MetalSharedEvent::new(&device, Some("glm_io_done")),
+                        MetalSharedEvent::new(&device, Some("glm_slot_free")),
+                    ) {
+                        (Ok(q), Ok(f), Ok(ev1), Ok(ev2)) => (Some(q), Some(f), Some(ev1), Some(ev2)),
+                        _ => (None, None, None, None),
+                    }
+                } else {
+                    (None, None, None, None)
+                }
+            } else {
+                (None, None, None, None)
+            };
+
+            Some(GlimmerLayerStreamer {
+                n_resident_layers,
+                staging: [s0, s1],
+                layers: streamed,
+                io_queue,
+                io_file,
+                io_done_ev,
+                slot_free_ev,
+                ev_counter: Cell::new(0),
+                use_pack_file,
+                staging_bytes,
+            })
+        } else {
+            None
+        };
+
         let extra_buffers = l.extra;
 
         Ok(Self {
@@ -813,9 +1373,40 @@ impl GlimmerWeights {
             token_embd,
             output,
             output_1b,
+            output_disk_backed,
             output_norm,
             layers,
+            streamer,
         })
+    }
+
+    pub fn pack(&self) -> Option<&LoopyPack> {
+        self._pack.as_deref()
+    }
+
+    pub fn n_resident_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn n_streamed_layers(&self) -> usize {
+        self.streamer.as_ref().map_or(0, |s| s.layers.len())
+    }
+
+    pub fn has_streamed_layers(&self) -> bool {
+        self.streamer.is_some()
+    }
+
+    pub fn streamer(&self) -> Option<&GlimmerLayerStreamer> {
+        self.streamer.as_ref()
+    }
+
+    pub fn layer_attn_norm(&self, il: usize) -> &BufferView {
+        if il < self.layers.len() {
+            &self.layers[il].attn_norm
+        } else {
+            let s = self.streamer.as_ref().expect("streamed layer");
+            s.attn_norm(il - self.layers.len())
+        }
     }
 
     pub fn config(&self) -> &GlimmerConfig {
@@ -859,8 +1450,18 @@ impl DFlash2Weights {
         vocab: usize,
     ) -> Result<Self> {
         let config = DFlash2Config::from_gguf(&gguf)?;
-        let skip = ["selector_predecessor.weight", "selector_successor.weight"];
-        let (chunks, gpu_bytes) = map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2")?;
+        let skip: HashSet<String> = [
+            "selector_predecessor.weight".to_string(),
+            "selector_successor.weight".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let pack = resolve_glimmer_pack(&gguf);
+        let (chunks, gpu_bytes) = if let Some(ref p) = pack {
+            map_pack_chunks(&device, p, &skip, "glimmer_dflash2_pack")?
+        } else {
+            map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2")?
+        };
         let residency = make_residency(&device, &chunks, gpu_bytes, "glimmer_dflash2");
 
         let d = config.hidden_size;
@@ -875,7 +1476,7 @@ impl DFlash2Weights {
         let mut l = ChunkLookup {
             device: &device,
             gguf: &gguf,
-            pack: None,
+            pack: pack.as_deref(),
             chunks: &chunks,
             extra: Vec::new(),
         };
@@ -912,6 +1513,7 @@ impl DFlash2Weights {
 
         Ok(Self {
             gguf,
+            _pack: pack,
             config,
             device,
             _residency: residency,

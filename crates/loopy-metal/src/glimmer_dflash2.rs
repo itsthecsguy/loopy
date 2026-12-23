@@ -154,7 +154,7 @@ impl GlimmerDFlash2Ops {
         out: &BufferView,
         mut p: DflBlockAttnParams,
     ) -> Result<(), MetalError> {
-        let gqa = if p.n_kv_heads > 0 && p.n_heads % p.n_kv_heads == 0 {
+        let gqa = if p.n_kv_heads > 0 && p.n_heads.is_multiple_of(p.n_kv_heads) {
             p.n_heads / p.n_kv_heads
         } else {
             0

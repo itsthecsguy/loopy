@@ -366,6 +366,8 @@ fn check_ty(op: &str, ty: QuantType) -> Result<(), MetalError> {
         | QuantType::Q4K
         | QuantType::Q5K
         | QuantType::Q6K
+        | QuantType::IQ1S
+        | QuantType::IQ2XXS
         | QuantType::IQ2XS
         | QuantType::IQ2S
         | QuantType::IQ3XXS
@@ -379,6 +381,8 @@ fn check_ty(op: &str, ty: QuantType) -> Result<(), MetalError> {
 /// Bytes of threadgroup memory for the IQ grid of `ty` (16 when the type has none).
 pub fn grid_bytes(ty: QuantType) -> usize {
     match ty {
+        QuantType::IQ1S => 4096,
+        QuantType::IQ2XXS => 2048,
         QuantType::IQ2XS => 4096,
         QuantType::IQ2S => 8192,
         QuantType::IQ3XXS => 1024,
@@ -392,6 +396,8 @@ pub fn grid_bytes(ty: QuantType) -> usize {
 /// 2 KB for Q3_K.
 fn hgrid_bytes(ty: QuantType) -> usize {
     match ty {
+        QuantType::IQ1S => 2048 + 2 * 2048,
+        QuantType::IQ2XXS => 2048 + 2 * 256,
         QuantType::IQ2XS => 2048 + 2 * 512,
         QuantType::IQ2S => 2048 + 2 * 1024,
         QuantType::Q3K => 2048,
@@ -408,6 +414,8 @@ fn row_bytes(ty: QuantType, cols: u32) -> u32 {
 /// holds d and the rest the GGUF block after d. `None` for types without the layout.
 pub fn ilv_words(ty: QuantType) -> Option<u32> {
     match ty {
+        QuantType::IQ1S => Some(13),
+        QuantType::IQ2XXS => Some(17),
         QuantType::IQ2XS => Some(19),
         QuantType::IQ2S => Some(21),
         QuantType::IQ3XXS => Some(25),
@@ -991,7 +999,9 @@ impl Qwen4QuantKernels {
     pub fn mmh_supports(ty: QuantType) -> bool {
         matches!(
             ty,
-            QuantType::IQ2XS
+            QuantType::IQ1S
+                | QuantType::IQ2XXS
+                | QuantType::IQ2XS
                 | QuantType::IQ2S
                 | QuantType::IQ3XXS
                 | QuantType::IQ3S
@@ -1231,7 +1241,7 @@ impl Qwen4QuantKernels {
     /// `ty` with `cols` columns.
     pub fn xmoe_type_ok(ty: QuantType, cols: u32) -> bool {
         match ty {
-            QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S | QuantType::IQ4XS => cols.is_multiple_of(256),
+            QuantType::IQ1S | QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S | QuantType::IQ4XS => cols.is_multiple_of(256),
             QuantType::IQ4NL | QuantType::Q8_0 => cols.is_multiple_of(64),
             _ => false,
         }
@@ -3215,6 +3225,130 @@ impl Qwen4QuantKernels {
         cmd.memory_barrier_buffers();
 
         // 3. Final exact top-k / argmax reduction with logit_scale + softcap.
+        self.bind(cmd, "q4q_head_select_topk", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, cand_ids);
+        cmd.set_view(1, cand_logits);
+        cmd.set_view(2, out_tok);
+        cmd.set_view(3, out_val);
+        cmd.set_bytes(4, &p);
+        cmd.dispatch_threadgroups([n_tok, 1, 1], [128, 1, 1]);
+        Ok(())
+    }
+
+    /// Stage 1 only of the 2-stage 1-bit LM head: writes `cand_ids[n_tok][n_tg * k_tg]`.
+    /// Used when `output.weight` is disk-backed (not resident in GPU RAM) so the host can
+    /// `pread` only the shortlisted rows into a compact staging buffer before Stage 2+3.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_coarse_1b(
+        &self,
+        cmd: &CommandBatch<'_>,
+        vocab: u32,
+        cols: u32,
+        w_bits: &BufferView,
+        rnorm: &BufferView,
+        x: &BufferView,
+        cand_ids: &BufferView,
+        n_tok: u32,
+        x_stride: u32,
+        n_tg: u32,
+        k_tg: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || !cols.is_multiple_of(256) || k_tg == 0 || k_tg > 8 || n_tg == 0 {
+            return Err(invalid(format!(
+                "head_coarse_1b: invalid shape n_tok={n_tok} cols={cols} n_tg={n_tg} k_tg={k_tg}"
+            )));
+        }
+        let m_cand = n_tg * k_tg;
+        let p = Q4qHead1bParams {
+            vocab,
+            cols,
+            vocab_pad: vocab.next_multiple_of(128),
+            n_tok,
+            x_stride,
+            n_tg,
+            k_tg,
+            row_bytes: 0,
+            m_cand,
+            top_k: 1,
+            logit_scale: 0.0,
+            softcap: 0.0,
+        };
+        let (nt_blk, lut_bytes) = if n_tok == 1 {
+            (1u32, 2 * 256 * 4)
+        } else if n_tok <= 4 {
+            (4u32, 2 * 256 * 8)
+        } else if n_tok <= 8 {
+            (8u32, 2 * 2 * 256 * 8)
+        } else {
+            (16u32, 2 * 4 * 256 * 8)
+        };
+        self.bind(cmd, "q4q_head_coarse_1b", QuantType::F32, QuantType::F32, nt_blk)?;
+        cmd.set_view(0, w_bits);
+        cmd.set_view(1, rnorm);
+        cmd.set_view(2, x);
+        cmd.set_view(3, cand_ids);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, lut_bytes);
+        cmd.dispatch_threadgroups([n_tg, n_tok.div_ceil(nt_blk), 1], [128, 1, 1]);
+        Ok(())
+    }
+
+    /// Stage 2 + Stage 3 of the disk-backed 2-stage 1-bit LM head.
+    /// `w_stage` holds only the unique quantized rows packed sequentially (raw GGUF row layout,
+    /// `row_bytes` per row) and `compact_ids[tok * m_cand + cidx]` gives the row index in `w_stage`
+    /// (`u32::MAX` for invalid entries). `cand_ids` holds the original vocab IDs for `select_topk`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_refine_compact_and_select(
+        &self,
+        cmd: &CommandBatch<'_>,
+        ty: QuantType,
+        vocab: u32,
+        cols: u32,
+        row_bytes: u32,
+        w_stage: &BufferView,
+        x: &BufferView,
+        cand_ids: &BufferView,
+        compact_ids: &BufferView,
+        cand_logits: &BufferView,
+        out_tok: &BufferView,
+        out_val: &BufferView,
+        n_tok: u32,
+        x_stride: u32,
+        n_tg: u32,
+        k_tg: u32,
+        top_k: u32,
+        logit_scale: f32,
+        softcap: f32,
+    ) -> Result<(), MetalError> {
+        check_ty("head_refine_compact_and_select", ty)?;
+        let m_cand = n_tg * k_tg;
+        let p = Q4qHead1bParams {
+            vocab,
+            cols,
+            vocab_pad: vocab.next_multiple_of(128),
+            n_tok,
+            x_stride,
+            n_tg,
+            k_tg,
+            row_bytes,
+            m_cand,
+            top_k,
+            logit_scale,
+            softcap,
+        };
+        let mut pk = self.key("q4q_head_refine_compact", ty, ty, 1);
+        pk.ilv = false;
+        let pso = self.cache.get_pipeline(pk)?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, w_stage);
+        cmd.set_view(1, x);
+        cmd.set_view(2, compact_ids);
+        cmd.set_view(3, cand_logits);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, hgrid_bytes(ty));
+        cmd.dispatch_threadgroups([m_cand.div_ceil(8), n_tok, 1], [128, 1, 1]);
+        cmd.memory_barrier_buffers();
+
         self.bind(cmd, "q4q_head_select_topk", QuantType::F32, QuantType::F32, 1)?;
         cmd.set_view(0, cand_ids);
         cmd.set_view(1, cand_logits);

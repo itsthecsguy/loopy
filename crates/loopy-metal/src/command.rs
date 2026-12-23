@@ -14,6 +14,7 @@ use objc2_metal::{
 use crate::buffer::{BufferView, MetalBuffer};
 use crate::device::{MetalDevice, ResidencySet};
 use crate::error::MetalError;
+use crate::io::MetalSharedEvent;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CommandTiming {
@@ -280,6 +281,42 @@ impl<'a> CommandBatch<'a> {
         Ok(())
     }
 
+    /// Ends the current compute encoder, encodes a GPU wait on `event >= value`, and opens a
+    /// fresh compute encoder on the same `MTLCommandBuffer`.
+    pub fn encode_wait_event(&mut self, event: &MetalSharedEvent, value: u64) -> Result<(), MetalError> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let cb = self.cb.as_ref().expect("command buffer active");
+        cb.encodeWaitForEvent_value(event.as_event(), value);
+        let enc = if self.concurrent {
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or(MetalError::ComputeEncoderCreation)?;
+        self.enc = Some(enc);
+        Ok(())
+    }
+
+    /// Ends the current compute encoder, encodes a GPU signal of `event = value`, and opens a
+    /// fresh compute encoder on the same `MTLCommandBuffer`.
+    pub fn encode_signal_event(&mut self, event: &MetalSharedEvent, value: u64) -> Result<(), MetalError> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let cb = self.cb.as_ref().expect("command buffer active");
+        cb.encodeSignalEvent_value(event.as_event(), value);
+        let enc = if self.concurrent {
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or(MetalError::ComputeEncoderCreation)?;
+        self.enc = Some(enc);
+        Ok(())
+    }
+
     /// Record a stage timing boundary when profiling is enabled; zero-cost no-op otherwise.
     pub fn end_stage(&mut self, stage_name: &str) -> Result<(), MetalError> {
         if !self.profile_stages {
@@ -335,6 +372,27 @@ impl<'a> CommandBatch<'a> {
             }
             cb.waitUntilCompleted();
             Self::check_cb_status(&cb)?;
+        }
+        let (cb, enc) = Self::new_cb_and_encoder(self.device, self.residency_set, Some(label), self.concurrent)?;
+        if let Some(extra) = self.extra_residency {
+            if let Some(raw) = extra.raw() {
+                cb.useResidencySet(raw);
+            }
+        }
+        self.cb = Some(cb);
+        self.enc = Some(enc);
+        Ok(())
+    }
+
+    /// Commits the current command buffer asynchronously (no CPU wait) and opens a fresh command
+    /// buffer on the same serial queue. Required between `encode_signal_event` and a later
+    /// `encode_wait_event` that depends on an external queue (e.g. `MTLIOCommandQueue`).
+    pub fn flush_async(&mut self, label: &str) -> Result<(), MetalError> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        if let Some(cb) = self.cb.take() {
+            cb.commit();
         }
         let (cb, enc) = Self::new_cb_and_encoder(self.device, self.residency_set, Some(label), self.concurrent)?;
         if let Some(extra) = self.extra_residency {

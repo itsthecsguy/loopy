@@ -90,6 +90,37 @@ impl MetalDevice {
         self.page_size
     }
 
+    /// Available memory budget in bytes for weight + KV allocations.
+    ///
+    /// - Respects `LOOPY_MEM_BUDGET_MB` when set (also useful on macOS to simulate iOS Jetsam limits).
+    /// - On iOS, queries `os_proc_available_memory()` (the live Jetsam headroom) and caps to
+    ///   `recommendedMaxWorkingSetSize()` when non-zero.
+    /// - On macOS, returns `recommendedMaxWorkingSetSize()`.
+    pub fn available_memory_bytes(&self) -> usize {
+        if let Ok(v) = std::env::var("LOOPY_MEM_BUDGET_MB") {
+            if let Ok(mb) = v.trim().parse::<usize>() {
+                if mb > 0 {
+                    return mb << 20;
+                }
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            extern "C" {
+                fn os_proc_available_memory() -> usize;
+            }
+            let avail = unsafe { os_proc_available_memory() };
+            if avail > 0 {
+                return if self.recommended_max_working_set > 0 {
+                    avail.min(self.recommended_max_working_set)
+                } else {
+                    avail
+                };
+            }
+        }
+        self.recommended_max_working_set
+    }
+
     /// Whether the device can create `MTLResidencySet`s. The paravirtual GPU of a macOS VM cannot.
     pub fn supports_residency_sets(&self) -> bool {
         static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

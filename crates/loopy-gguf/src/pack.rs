@@ -364,6 +364,8 @@ impl PackBacking {
 /// Zero-copy 16 KiB page-aligned `.loopy-pack` v1 repacked tensor store.
 pub struct LoopyPack {
     backing: PackBacking,
+    file: Option<File>,
+    path: Option<PathBuf>,
     data_offset: usize,
     data_len: usize,
     source_fingerprint: [u8; 16],
@@ -479,14 +481,15 @@ impl LoopyPack {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf)?;
         // Safety: `.lpack` files are immutable once atomically renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::parse(PackBacking::Mmap(mmap))
+        Self::parse(PackBacking::Mmap(mmap), Some(file), Some(path_buf))
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        Self::parse(PackBacking::Owned(bytes))
+        Self::parse(PackBacking::Owned(bytes), None, None)
     }
 
     /// Opens an existing `.lpack` matching `gguf`'s fingerprint, or builds it atomically
@@ -552,7 +555,92 @@ impl LoopyPack {
         renamed
     }
 
-    fn parse(backing: PackBacking) -> Result<Self> {
+    /// Like [`Self::build_to_path`] but writes with plain file writes instead of a writable mapping of
+    /// the whole output, so memory use stays at one job per thread. Meant for phones.
+    ///
+    /// `progress(done_bytes, total_bytes)` is called after each piece; returning `false` cancels.
+    #[cfg(unix)]
+    pub fn build_to_path_low_memory(
+        gguf: &GgufFile,
+        out_path: impl AsRef<Path>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicBool;
+        const COPY_CHUNK: usize = 8 << 20;
+
+        let out_path = out_path.as_ref();
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let plan = build_plan(gguf)?;
+        let total = (plan.data_offset + plan.data_len) as u64;
+        let (file, tmp_path) = create_temp_file(out_path)?;
+
+        let done = AtomicU64::new(plan.data_offset as u64);
+        let next = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let report = |n: usize| -> Result<()> {
+            let now = done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if !progress(now.min(total), total) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::other("cancelled").into());
+            }
+            Ok(())
+        };
+        let src = gguf.gguf_data_slice();
+        let worker = || -> Result<()> {
+            let mut buf = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                let Some(job) = plan.jobs.get(i) else { break };
+                let base = (plan.data_offset + job.range_start) as u64;
+                if let JobKind::CopyRaw { src_offset, byte_size } = job.kind {
+                    for (c, piece) in src[src_offset..src_offset + byte_size].chunks(COPY_CHUNK).enumerate() {
+                        file.write_all_at(piece, base + (c * COPY_CHUNK) as u64)?;
+                        report(piece.len())?;
+                    }
+                } else {
+                    buf.clear();
+                    buf.resize(job.range_end - job.range_start, 0);
+                    run_job(src, &job.kind, &mut buf);
+                    file.write_all_at(&buf, base)?;
+                    report(buf.len())?;
+                }
+            }
+            Ok(())
+        };
+
+        let written = (|| -> Result<()> {
+            // The gaps between jobs stay zero, as `set_len` leaves them.
+            file.set_len(total)?;
+            let mut header = vec![0u8; plan.data_offset];
+            write_header_and_manifest(&mut header, &plan)?;
+            file.write_all_at(&header, 0)?;
+            let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..n_threads)
+                    .map(|_| {
+                        s.spawn(|| worker().inspect_err(|_| stop.store(true, Ordering::Relaxed)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .try_for_each(|h| h.join().expect("pack worker panicked"))
+            })?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, out_path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed
+    }
+
+    fn parse(backing: PackBacking, file: Option<File>, path: Option<PathBuf>) -> Result<Self> {
         let data = backing.as_slice();
         if data.len() < HEADER_FIXED_BYTES {
             return Err(GgufError::UnexpectedEof {
@@ -606,12 +694,22 @@ impl LoopyPack {
 
         Ok(Self {
             backing,
+            file,
+            path,
             data_offset,
             data_len,
             source_fingerprint,
             entries: manifest.entries,
             entry_index,
         })
+    }
+
+    pub fn backing_file(&self) -> Option<&File> {
+        self.file.as_ref()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn data_offset(&self) -> usize {
@@ -2177,6 +2275,8 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
 /// after d / 4), for the types the Qwen4 quant kernels read through `FC_ILV`.
 pub const fn q4q_ilv4_words(ggml_type: GgmlType) -> Option<usize> {
     match ggml_type {
+        GgmlType::IQ1_S => Some(13),
+        GgmlType::IQ2_XXS => Some(17),
         GgmlType::IQ2_XS => Some(19),
         GgmlType::IQ2_S => Some(21),
         GgmlType::IQ3_XXS => Some(25),
@@ -2187,6 +2287,8 @@ pub const fn q4q_ilv4_words(ggml_type: GgmlType) -> Option<usize> {
 
 const fn q4q_ilv4_block_bytes(ggml_type: GgmlType) -> usize {
     match ggml_type {
+        GgmlType::IQ1_S => 50,
+        GgmlType::IQ2_XXS => 66,
         GgmlType::IQ2_XS => 74,
         GgmlType::IQ2_S => 82,
         GgmlType::IQ3_XXS => 98,
@@ -2198,7 +2300,7 @@ const fn q4q_ilv4_block_bytes(ggml_type: GgmlType) -> usize {
 /// Dense layer matrices (attention, MLP, and standalone output head), with
 /// whole 4-row groups and 256-column blocks.
 fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
-    const SUFFIXES: [&str; 8] = [
+    const SUFFIXES: [&str; 10] = [
         "attn_q.weight",
         "attn_k.weight",
         "attn_v.weight",
@@ -2207,12 +2309,15 @@ fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
         "ffn_gate.weight",
         "ffn_up.weight",
         "ffn_down.weight",
+        "attn_conv_proj.weight",
+        "ffn_conv_proj.weight",
     ];
-    let is_2d = ndims == 2 || (ndims >= 2 && ndims <= 4 && dims[2] == 1 && dims[3] == 1);
+    let is_2d = ndims == 2 || ((2..=4).contains(&ndims) && dims[2] == 1 && dims[3] == 1);
     is_2d
         && dims[0].is_multiple_of(256)
         && dims[1].is_multiple_of(4)
         && (name == "output.weight"
+            || name == "fc.weight"
             || parse_blk_layer_suffix(name).is_some_and(|(_, suffix)| SUFFIXES.contains(&suffix)))
 }
 
@@ -3765,6 +3870,29 @@ mod cache_tests {
         assert_eq!(names, vec!["model.lpack".to_string()]);
         let pack = LoopyPack::open(&out).unwrap();
         assert_eq!(pack.source_fingerprint(), LoopyPack::fingerprint_gguf(&gguf));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn low_memory_build_is_identical_and_can_be_cancelled() {
+        let gguf =
+            GgufFile::from_bytes(build_mini_gemma4_moe_gguf(&MiniGemma4MoeSpec::default())).unwrap();
+        let dir = unique_dir("lowmem");
+        let out = dir.join("model.lpack");
+        let last = AtomicU64::new(0);
+        LoopyPack::build_to_path_low_memory(&gguf, &out, &|done, total| {
+            assert!(done <= total);
+            last.fetch_max(done, Ordering::Relaxed);
+            true
+        })
+        .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), LoopyPack::build_to_bytes(&gguf).unwrap());
+        assert!(last.load(Ordering::Relaxed) > 0);
+
+        fs::remove_file(&out).unwrap();
+        assert!(LoopyPack::build_to_path_low_memory(&gguf, &out, &|_, _| false).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

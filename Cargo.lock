@@ -435,6 +435,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "loopy-ffi"
+version = "0.2.0"
+dependencies = [
+ "loopy-core",
+ "loopy-engine",
+ "loopy-gguf",
+ "loopy-metal",
+]
+
+[[package]]
 name = "loopy-gguf"
 version = "0.2.0"
 dependencies = [
