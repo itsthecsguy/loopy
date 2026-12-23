@@ -33,6 +33,7 @@ RUN useradd --create-home --shell /bin/bash loopy \
  && chown -R loopy:loopy /models
 
 COPY --from=builder /src/target/release/loopy /usr/local/bin/loopy
+COPY LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md /usr/share/doc/loopy/
 
 ENV HOME=/home/loopy \
     LOOPY_MODELS_DIR=/models \
