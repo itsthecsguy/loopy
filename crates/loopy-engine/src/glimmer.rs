@@ -2089,6 +2089,17 @@ impl MetalGlimmerEngine {
         Ok(out)
     }
 
+    /// Runs up to `max_tok` prompt tokens on slot 0 without predicting, so that a caller can check for
+    /// cancellation between the chunks of a long prompt.
+    pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
+        let pos = self.slot_seq_len[0];
+        self.forward_slot(0, tokens, HeadMode::None)?;
+        if self.drafter.is_some() {
+            self.inject_drafter_contiguous(tokens.len(), pos)?;
+        }
+        Ok(())
+    }
+
     /// Prefill a prompt into `slot`, returning the first predicted token.
     pub fn prefill_slot(&mut self, slot: usize, prompt: &[u32]) -> Result<u32> {
         if prompt.is_empty() {

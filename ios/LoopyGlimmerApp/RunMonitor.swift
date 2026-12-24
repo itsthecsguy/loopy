@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Metal
 import UIKit
 #if os(iOS)
 import os
@@ -9,13 +10,15 @@ import os
 /// was left, the heat, and whether iOS closed the app midway. Nothing leaves the phone unless the report
 /// is copied by hand.
 final class RunMonitor: ObservableObject {
-    @Published private(set) var freeGiB: Double = 0
-    @Published private(set) var thermal = "nominal"
-    /// Set when the previous run was cut off while loading or generating.
-    @Published private(set) var lastCrash: String?
+    private var freeGiB: Double = 0
+    private var thermal = "nominal"
+    /// Set when the previous run was cut off while loading or replying.
+    let lastCrash: String?
 
-    let limitGiB: Double
-    private(set) var lowestGiB: Double
+    /// Not the key of build 1, which also kept a run that the user had closed.
+    private static let key = "running"
+    private let limitGiB: Double
+    private var lowestGiB: Double
     private var stage: String?
     private var timer: Timer?
 
@@ -24,15 +27,15 @@ final class RunMonitor: ObservableObject {
         limitGiB = start
         lowestGiB = start
         freeGiB = start
-        lastCrash = UserDefaults.standard.string(forKey: "stage")
-        UserDefaults.standard.removeObject(forKey: "stage")
+        lastCrash = UserDefaults.standard.string(forKey: Self.key)
+        UserDefaults.standard.removeObject(forKey: Self.key)
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.sample() }
     }
 
     /// Call when heavy work begins, and with nil when it ends normally.
     func enter(_ stage: String?) {
         self.stage = stage
-        if stage == nil { UserDefaults.standard.removeObject(forKey: "stage") }
+        if stage == nil { UserDefaults.standard.removeObject(forKey: Self.key) }
         sample()
     }
 
@@ -48,23 +51,25 @@ final class RunMonitor: ObservableObject {
         }
         if let stage {
             UserDefaults.standard.set(
-                String(format: "while %@, %.2f GiB free, heat %@", stage, freeGiB, thermal), forKey: "stage")
+                String(format: "while %@, %.2f GiB free, heat %@", stage, freeGiB, thermal), forKey: Self.key)
         }
     }
 
-    func report(telemetry t: GlimmerTelemetry, status: String) -> String {
+    func report(telemetry t: GlimmerTelemetry, state: LoopyGlimmerBridge.State) -> String {
         let info = Bundle.main.infoDictionary
         let version = "\(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))"
         var lines = [
             "Loopy \(version)",
             "Device: \(Self.model), \(ProcessInfo.processInfo.operatingSystemVersionString)",
             String(format: "Memory limit at launch: %.2f GiB, lowest free: %.2f GiB", limitGiB, lowestGiB),
-            String(format: "Model: %.2f GiB, %d layers in memory, %d streamed, packed %@",
-                   t.deviceGiB, t.residentLayers, t.streamedLayers, t.packedWeights ? "yes" : "no"),
-            String(format: "Speed: %.1f tok/s, prompt %.1f tok/s, %d tokens",
-                   t.decodeTokS, t.prefillTokS, t.generatedTokens),
+            String(format: "GPU working set: %.2f GiB",
+                   Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / Double(1 << 30)),
+            String(format: "Model: %.2f GiB, %d layers in memory, %d streamed, packed %@, loaded in %.1f s",
+                   t.deviceGiB, t.residentLayers, t.streamedLayers, t.packedWeights ? "yes" : "no", t.loadSeconds),
+            String(format: "Last reply: %.1f tok/s, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
+                   t.decodeTokS, t.generatedTokens, t.prefillTokS, t.promptTokens, t.cachedTokens),
             "Heat: \(thermal)",
-            "Status: \(status)",
+            "Status: \(state)",
         ]
         if let lastCrash { lines.append("Previous run closed \(lastCrash)") }
         return lines.joined(separator: "\n")

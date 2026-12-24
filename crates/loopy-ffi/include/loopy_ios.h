@@ -20,7 +20,7 @@ typedef struct LoopyGlimmerConfig {
     uint8_t head_disk_refine;
     /** 1 = store KV cache in per-head symmetric INT8 (halves KV RAM: ~104 MiB at 4K). */
     uint8_t kv_q8;
-    /** Optional GPU resident weight budget in MiB. 0 = auto from os_proc_available_memory(). */
+    /** Optional GPU resident weight budget in MiB. 0 = auto. */
     uint32_t max_resident_mb;
     /** Optional explicit resident layer count (-1 = automatic). */
     int32_t resident_layers_override;
@@ -48,11 +48,22 @@ typedef struct LoopyGlimmerStats {
     double decode_ms;
     double prefill_tok_s;
     double decode_tok_s;
+    /** Prompt tokens reused from the previous call. */
+    uint32_t cached_tokens;
+    /** 0 = finished, 1 = length limit reached, 2 = cancelled by the callback. */
+    uint32_t finish_reason;
 } LoopyGlimmerStats;
+
+typedef struct LoopyChatMessage {
+    /** true = written by the user, false = an earlier answer of the model (without its thinking). */
+    bool from_user;
+    const char* text;
+} LoopyChatMessage;
 
 /**
  * Streaming text callback. `is_reasoning` is true for the model's thinking and false for the answer.
- * Return `true` to continue generating or `false` to cancel.
+ * Return `true` to continue generating or `false` to cancel. It is also called with an empty piece
+ * while a long prompt is being read, so that this can be cancelled too.
  */
 typedef bool (*LoopyTokenCallback)(const char* utf8_piece, bool is_reasoning, void* user_data);
 
@@ -112,6 +123,29 @@ int32_t loopy_glimmer_generate(
     char* err_buf,
     size_t err_buf_len
 );
+
+/**
+ * Answers the last message of a conversation, oldest message first. The part of the context shared with the
+ * previous call is reused. When the conversation outgrows the context, its oldest turns are left out; call
+ * `loopy_glimmer_reset` before starting a different one. Otherwise like `loopy_glimmer_generate`.
+ */
+int32_t loopy_glimmer_chat(
+    LoopyGlimmerHandle* handle,
+    const LoopyChatMessage* messages,
+    size_t n_messages,
+    uint32_t max_new_tokens,
+    LoopyTokenCallback on_token,
+    void* user_data,
+    LoopyGlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/**
+ * Optional, after loading: runs the start of every conversation once. The first reply is faster, and a model
+ * that does not fit fails here. Returns 0 on success, non-zero on error.
+ */
+int32_t loopy_glimmer_warm_up(LoopyGlimmerHandle* handle, char* err_buf, size_t err_buf_len);
 
 /** Clears KV cache and conversation history. */
 void loopy_glimmer_reset(LoopyGlimmerHandle* handle);

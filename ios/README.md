@@ -1,11 +1,11 @@
 # Loopy iOS: Muse Glimmer 1.5 30B (experimental)
 
-> **Status: experimental and untested on a physical iPhone.** The Rust engine cross-compiles for
-> `aarch64-apple-ios`, and the memory-saving options below run on Apple Silicon Macs. No speed,
-> memory or thermal numbers have been measured on an iPhone yet.
+> **Status: experimental.** Build 1 loaded and ran on an iPhone 17 Pro, but kept only part of the model in
+> memory. No speed or thermal numbers have been measured with all layers in memory yet.
 
-The target is a 12 GB iPhone Pro. The working assumption is that iOS lets one app use about 8.2 GiB
-with the increased-memory entitlement. That limit still has to be confirmed on a device.
+The target is a 12 GB iPhone Pro. iOS closes an app for its dirty memory. The weights are clean pages of a
+mapped file, which do not count: with all layers loaded, the footprint on a Mac was 0.4 GiB. What limits the
+weights is how much the GPU may keep in memory, about 8 GiB on a 12 GB iPhone.
 
 ## How it fits
 
@@ -46,16 +46,16 @@ Finder; the app then skips the download.
 
 ## What the sample app does
 
-- Sends each prompt as a new conversation in Muse Glimmer's chat format, with low reasoning strength.
-  Set `reasoning_strength` or `raw_prompt` in `LoopyGlimmerConfig` to change that.
-- Shows the model's thinking in small grey text above the answer. A reply is capped at 1024 tokens,
+- Loads the model by itself once it is on the phone and shows a chat. The conversation is kept on the phone.
+- Uses Muse Glimmer's chat format with low reasoning strength (`reasoning_strength` in
+  `LoopyGlimmerConfig`). The thinking is folded away above each answer. A reply is capped at 2048 tokens,
   thinking included.
-- Runs without the DFlash-2 drafter. On the Mac it raised memory use to 8.78 GiB, over the assumed limit.
+- Reuses the context of earlier turns. When a chat outgrows the 4K context, its oldest turns are left out.
+- Keeps all 52 layers in memory. If that fails or iOS closes the app, it tries 44, 36 and then 28.
+- Stops replying when it goes to the background, where iOS does not allow GPU work.
+- Runs without the DFlash-2 drafter. On the Mac it raised memory use to 8.78 GiB, over what the GPU may keep in memory.
 - **Copy test report** in the menu copies the memory limit iOS gave the app, the lowest free memory, speed
-  and heat. If the app was closed while loading or generating, it says so on the next launch.
-
-`LoopyBridge.swift` and the C API have been run on a Mac against `Ora-2.5bpw` with packed weights. They
-have not been run on an iPhone.
+  and heat, and whether iOS closed the app while it was loading or replying.
 
 ## Try the memory settings on a Mac
 

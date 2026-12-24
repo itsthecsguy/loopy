@@ -1161,8 +1161,16 @@ impl GlimmerWeights {
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
         });
+        let total_all: usize = fixed_head_bytes + per_layer.iter().sum::<usize>();
+        // iOS closes an app for its dirty memory. The weights are clean pages of a mapped file, which do
+        // not count, so what limits them is the GPU working set and not the free app memory.
+        let fits_working_set = cfg!(target_os = "ios")
+            && std::env::var("LOOPY_MEM_BUDGET_MB").is_err()
+            && total_all <= device.recommended_max_working_set_size();
         let budget_opt = wopts.max_resident_bytes.or_else(|| {
-            if std::env::var("LOOPY_MEM_BUDGET_MB").is_ok() || cfg!(target_os = "ios") {
+            if fits_working_set {
+                None
+            } else if std::env::var("LOOPY_MEM_BUDGET_MB").is_ok() || cfg!(target_os = "ios") {
                 // Leave headroom for Metal runtime, KV cache, scratch, and drafter (configurable via LOOPY_MEM_RESERVE_MB).
                 let avail = device.available_memory_bytes();
                 let reserve_mb = std::env::var("LOOPY_MEM_RESERVE_MB")
@@ -1179,7 +1187,6 @@ impl GlimmerWeights {
         let n_resident_layers = if let Some(n_res) = explicit_res {
             n_res.min(config.n_layers)
         } else if let Some(budget) = budget_opt {
-            let total_all: usize = fixed_head_bytes + per_layer.iter().sum::<usize>();
             if total_all <= budget {
                 config.n_layers
             } else {

@@ -1,0 +1,167 @@
+import SwiftUI
+import UIKit
+
+struct ChatView: View {
+    @ObservedObject var chat: Chat
+    @ObservedObject var bridge: LoopyGlimmerBridge
+    let retry: () -> Void
+    @State private var draft = ""
+    @State private var position = ScrollPosition(edge: .bottom)
+    @FocusState private var typing: Bool
+
+    private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                ForEach(chat.messages) { message in
+                    MessageView(
+                        message: message,
+                        active: bridge.state == .replying && message.id == chat.messages.last?.id
+                    )
+                    .equatable()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
+        }
+        .defaultScrollAnchor(.bottom)
+        .defaultScrollAnchor(.top, for: .alignment)
+        .scrollPosition($position)
+        .scrollDismissesKeyboard(.interactively)
+        .overlay {
+            if chat.messages.isEmpty {
+                VStack(spacing: 6) {
+                    Text("How can I help?").font(.title2.bold())
+                    Text("Muse Glimmer 30B, running on your iPhone")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 8) {
+                status
+                composer
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(.bar)
+        }
+    }
+
+    @ViewBuilder private var status: some View {
+        switch bridge.state {
+        case .idle, .loading:
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("Loading the model…").font(.footnote).foregroundStyle(.secondary)
+            }
+        case .failed(let message):
+            VStack(spacing: 8) {
+                Text(message).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Try again", action: retry).buttonStyle(.bordered)
+            }
+        case .ready, .replying:
+            EmptyView()
+        }
+    }
+
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            TextField("Message", text: $draft, axis: .vertical)
+                .lineLimit(1...6)
+                .focused($typing)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 20))
+            if bridge.state == .replying {
+                roundButton("stop.fill", "Stop replying") { bridge.stop() }
+            } else {
+                roundButton("arrow.up", "Send", action: send)
+                    .disabled(text.isEmpty || bridge.state != .ready)
+            }
+        }
+    }
+
+    private func roundButton(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.body.bold()).frame(width: 26, height: 26)
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.circle)
+        .accessibilityLabel(label)
+    }
+
+    private func send() {
+        let message = text
+        draft = ""
+        chat.send(message, with: bridge)
+        position.scrollTo(edge: .bottom)
+    }
+}
+
+private struct MessageView: View, Equatable {
+    let message: Message
+    /// The reply is still being written.
+    let active: Bool
+    @State private var showThinking = false
+
+    static func == (a: Self, b: Self) -> Bool { a.message == b.message && a.active == b.active }
+
+    var body: some View {
+        if message.fromUser {
+            Text(message.text)
+                .textSelection(.enabled)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.opacity(0.2), in: RoundedRectangle(cornerRadius: 20))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.leading, 48)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                if active && message.text.isEmpty || !message.thinking.isEmpty { thinking }
+                if !message.text.isEmpty { MarkdownView(message.text) }
+                if let note = message.note {
+                    Text(note).font(.footnote).foregroundStyle(.secondary)
+                }
+                if !active && !message.text.isEmpty { footer }
+            }
+        }
+    }
+
+    @ViewBuilder private var thinking: some View {
+        let running = active && message.text.isEmpty
+        Button {
+            withAnimation { showThinking.toggle() }
+        } label: {
+            HStack(spacing: 6) {
+                if running { ProgressView().controlSize(.small) }
+                Text(running ? "Thinking…" : "Thoughts")
+                if !message.thinking.isEmpty {
+                    Image(systemName: "chevron.right").font(.caption2)
+                        .rotationEffect(.degrees(showThinking ? 90 : 0))
+                }
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .disabled(message.thinking.isEmpty)
+        if showThinking && !message.thinking.isEmpty {
+            Text(message.thinking.trimmingCharacters(in: .whitespacesAndNewlines))
+                .font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+            if let tokS = message.tokS { Text(String(format: "%.1f tok/s", tokS)) }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}
