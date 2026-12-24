@@ -450,6 +450,28 @@ impl LoopyPack {
         s
     }
 
+    pub fn parse_fingerprint_hex(hex: &str) -> Option<[u8; 16]> {
+        let b = hex.trim().as_bytes();
+        if b.len() != 32 {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            let hi = (b[2 * i] as char).to_digit(16)?;
+            let lo = (b[2 * i + 1] as char).to_digit(16)?;
+            out[i] = ((hi << 4) | lo) as u8;
+        }
+        Some(out)
+    }
+
+    /// Returns the explicit `loopy.pack.fingerprint` KV when `gguf` is a slimmed GGUF paired with
+    /// a lean `.lpack`, otherwise hashes `gguf` directly via [`Self::fingerprint_gguf`].
+    pub fn effective_fingerprint(gguf: &GgufFile) -> [u8; 16] {
+        gguf.get_str("loopy.pack.fingerprint")
+            .and_then(Self::parse_fingerprint_hex)
+            .unwrap_or_else(|| Self::fingerprint_gguf(gguf))
+    }
+
     /// Directory for cached packs: `$LOOPY_PACK_DIR`, else `~/.cache/loopy/packs`.
     ///
     /// Fails when neither is known. A shared temp directory is not used, because another
@@ -475,7 +497,7 @@ impl LoopyPack {
     }
 
     pub fn default_cache_path(gguf: &GgufFile) -> Result<PathBuf> {
-        let fp = Self::fingerprint_gguf(gguf);
+        let fp = Self::effective_fingerprint(gguf);
         let hex = Self::fingerprint_hex(&fp);
         Ok(Self::default_cache_dir()?.join(format!("{hex}.lpack")))
     }
@@ -565,6 +587,19 @@ impl LoopyPack {
         out_path: impl AsRef<Path>,
         progress: &(dyn Fn(u64, u64) -> bool + Sync),
     ) -> Result<()> {
+        let empty: HashSet<&str> = HashSet::new();
+        Self::build_to_path_low_memory_excluding(gguf, out_path, &empty, progress)
+    }
+
+    /// Low-memory pack builder that omits tensors named in `exclude` (e.g. `token_embd.weight` and
+    /// `output.weight` on iOS, which stay in the slim GGUF instead of being duplicated into `.lpack`).
+    #[cfg(unix)]
+    pub fn build_to_path_low_memory_excluding(
+        gguf: &GgufFile,
+        out_path: impl AsRef<Path>,
+        exclude: &HashSet<&str>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<()> {
         use std::os::unix::fs::FileExt;
         use std::sync::atomic::AtomicBool;
         const COPY_CHUNK: usize = 8 << 20;
@@ -573,7 +608,7 @@ impl LoopyPack {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let plan = build_plan(gguf)?;
+        let plan = build_plan_excluding(gguf, exclude)?;
         let total = (plan.data_offset + plan.data_len) as u64;
         let (file, tmp_path) = create_temp_file(out_path)?;
 
@@ -1439,12 +1474,19 @@ fn parse_blk_layer_suffix(name: &str) -> Option<(usize, &str)> {
 }
 
 fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
-    if let Some(arch) = gguf.get_str("general.architecture") {
-        if arch.starts_with("qwen4") {
-            return build_qwen4_plan(gguf);
-        }
-        if matches!(arch, "inkling2" | "inkling2_loop") {
-            return build_inkling2_plan(gguf);
+    let empty: HashSet<&str> = HashSet::new();
+    build_plan_excluding(gguf, &empty)
+}
+
+fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<PackPlan> {
+    if exclude.is_empty() {
+        if let Some(arch) = gguf.get_str("general.architecture") {
+            if arch.starts_with("qwen4") {
+                return build_qwen4_plan(gguf);
+            }
+            if matches!(arch, "inkling2" | "inkling2_loop") {
+                return build_inkling2_plan(gguf);
+            }
         }
     }
     let mut moe_map: HashMap<usize, MoeLayerSources> = HashMap::new();
@@ -1505,6 +1547,9 @@ fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
     let mut emitted_moe_layers = HashSet::new();
 
     for t in gguf.tensors() {
+        if exclude.contains(t.name.as_str()) {
+            continue;
+        }
         if consumed_moe_tensors.contains(&t.name) {
             let (layer_idx, _) = parse_blk_layer_suffix(&t.name).unwrap();
             if emitted_moe_layers.insert(layer_idx) {

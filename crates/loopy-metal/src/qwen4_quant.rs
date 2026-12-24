@@ -3206,6 +3206,7 @@ impl Qwen4QuantKernels {
         cmd.set_view(2, x);
         cmd.set_view(3, cand_ids);
         cmd.set_bytes(4, &p);
+        cmd.set_view(5, cand_logits);
         cmd.set_threadgroup_memory(0, lut_bytes);
         cmd.dispatch_threadgroups([n_tg, n_tok.div_ceil(nt_blk), 1], [128, 1, 1]);
         cmd.memory_barrier_buffers();
@@ -3235,9 +3236,10 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
-    /// Stage 1 only of the 2-stage 1-bit LM head: writes `cand_ids[n_tok][n_tg * k_tg]`.
+    /// Stage 1 only of the 2-stage 1-bit LM head: writes `cand_ids[n_tok][n_tg * k_tg]` and
+    /// their coarse 1-bit scores `cand_vals[n_tok][n_tg * k_tg]`.
     /// Used when `output.weight` is disk-backed (not resident in GPU RAM) so the host can
-    /// `pread` only the shortlisted rows into a compact staging buffer before Stage 2+3.
+    /// shortlist the global top-M candidates and refine only those rows.
     #[allow(clippy::too_many_arguments)]
     pub fn head_coarse_1b(
         &self,
@@ -3248,6 +3250,7 @@ impl Qwen4QuantKernels {
         rnorm: &BufferView,
         x: &BufferView,
         cand_ids: &BufferView,
+        cand_vals: &BufferView,
         n_tok: u32,
         x_stride: u32,
         n_tg: u32,
@@ -3288,6 +3291,7 @@ impl Qwen4QuantKernels {
         cmd.set_view(2, x);
         cmd.set_view(3, cand_ids);
         cmd.set_bytes(4, &p);
+        cmd.set_view(5, cand_vals);
         cmd.set_threadgroup_memory(0, lut_bytes);
         cmd.dispatch_threadgroups([n_tg, n_tok.div_ceil(nt_blk), 1], [128, 1, 1]);
         Ok(())

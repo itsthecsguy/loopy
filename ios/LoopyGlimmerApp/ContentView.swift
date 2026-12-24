@@ -38,11 +38,22 @@ struct ContentView: View {
             }
         }
         .onChange(of: store.phase == .ready, initial: true) { _, ready in
-            guard ready, bridge.state == .idle else { return }
+            guard ready else { return }
+            store.ensureDrafter()
+            guard bridge.state == .idle else { return }
             if monitor.lastCrash == nil || bridge.useLessMemory() {
                 load()
             } else {
                 bridge.fail("The app closed last time \(monitor.lastCrash ?? "").")
+            }
+        }
+        .onChange(of: store.drafterPhase) { _, dPhase in
+            // Once the compact DFlash-2 drafter finishes downloading in the background, attach it
+            // automatically if the engine is currently idle (no active reply).
+            if dPhase == .ready, bridge.drafterEnabled, bridge.canTryDrafter, !bridge.telemetry.hasDrafter,
+               bridge.state == .ready, scene == .active
+            {
+                load()
             }
         }
         .onChange(of: working) { _, busy in UIApplication.shared.isIdleTimerDisabled = busy }
@@ -58,7 +69,6 @@ struct ContentView: View {
                 chat.save()
             }
             track()
-            // Loading does not survive a trip to the background either.
             if phase == .active, store.phase == .ready, bridge.state == .idle { load() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
@@ -67,13 +77,13 @@ struct ContentView: View {
         .confirmationDialog("Delete the model files?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { bridge.unload { store.deleteFiles() } }
         } message: {
-            Text("This frees about 18 GB. You will have to download the model again.")
+            Text("This frees about 10 GB. You will have to download the model again.")
         }
     }
 
     private func load() {
         monitor.enter("loading the model")
-        bridge.load(modelPath: store.modelURL.path)
+        bridge.load(modelPath: store.modelURL.path, drafterPath: store.drafterPath)
     }
 
     /// Tells the monitor what is running. Being closed in the background is normal and no crash.
@@ -86,8 +96,38 @@ struct ContentView: View {
         }
     }
 
+    private var drafterMenuTitle: String {
+        switch store.drafterPhase {
+        case .downloading(let p):
+            return String(format: "Downloading fast drafter (%.0f%%)", min(max(p, 0), 1) * 100)
+        case .preparing:
+            return "Preparing fast drafter…"
+        case .ready:
+            return bridge.drafterEnabled ? "Disable fast drafter (DFlash-2)" : "Enable fast drafter (DFlash-2)"
+        case .failed:
+            return "Retry fast drafter download"
+        case .idle:
+            return "Download fast drafter (0.9 GB)"
+        }
+    }
+
     private var menu: some View {
         Menu {
+            if store.phase == .ready {
+                Button(drafterMenuTitle, systemImage: "bolt.fill") {
+                    switch store.drafterPhase {
+                    case .ready:
+                        bridge.drafterEnabled.toggle()
+                        if bridge.drafterEnabled { bridge.resetMemoryStep() }
+                        bridge.unload { load() }
+                    case .idle, .failed:
+                        store.ensureDrafter()
+                    case .downloading, .preparing:
+                        break
+                    }
+                }
+                .disabled(bridge.isWorking || store.drafterPhase == .preparing)
+            }
             Button(copied ? "Copied" : "Copy test report", systemImage: "doc.on.doc") {
                 UIPasteboard.general.string = monitor.report(telemetry: bridge.telemetry, state: bridge.state)
                 copied = true
@@ -111,7 +151,7 @@ struct SetupView: View {
                 Text("Muse Glimmer 1.5 30B").font(.title2.bold())
                 switch store.phase {
                 case .missing:
-                    Text("Downloads 8.9 GB over Wi-Fi, then prepares a second copy on the phone. About 19 GB of free storage is needed.")
+                    Text("Downloads 8.9 GB over Wi-Fi, converts it into a compact fast copy (~9.2 GB kept on your phone), and adds the 0.9 GB DFlash-2 accelerator.")
                         .foregroundStyle(.secondary)
                     bigButton(store.canResume ? "Resume download" : "Download model") { store.start() }
                 case .downloading(let done, let rate):
@@ -125,7 +165,7 @@ struct SetupView: View {
                 case .verifying(let f):
                     progress("Checking the download", f, "Keep the app open.")
                 case .preparing(let f):
-                    progress("Preparing the model", f, "Only needed once. Keep the app open.")
+                    progress("Optimizing model & freeing space", f, "Only needed once. Keep the app open.")
                 case .failed(let message):
                     Text(message).foregroundStyle(.red)
                     bigButton("Try again") { store.start() }

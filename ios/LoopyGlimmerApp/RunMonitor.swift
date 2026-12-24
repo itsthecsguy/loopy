@@ -15,7 +15,6 @@ final class RunMonitor: ObservableObject {
     /// Set when the previous run was cut off while loading or replying.
     let lastCrash: String?
 
-    /// Not the key of build 1, which also kept a run that the user had closed.
     private static let key = "running"
     private let limitGiB: Double
     private var lowestGiB: Double
@@ -29,17 +28,26 @@ final class RunMonitor: ObservableObject {
         freeGiB = start
         lastCrash = UserDefaults.standard.string(forKey: Self.key)
         UserDefaults.standard.removeObject(forKey: Self.key)
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.sample() }
+        // Sample memory and thermal every 2s without touching UserDefaults on the hot path.
+        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.sample(persist: false) }
+    }
+
+    deinit {
+        timer?.invalidate()
     }
 
     /// Call when heavy work begins, and with nil when it ends normally.
     func enter(_ stage: String?) {
         self.stage = stage
-        if stage == nil { UserDefaults.standard.removeObject(forKey: Self.key) }
-        sample()
+        if stage == nil {
+            UserDefaults.standard.removeObject(forKey: Self.key)
+            sample(persist: false)
+        } else {
+            sample(persist: true)
+        }
     }
 
-    private func sample() {
+    private func sample(persist: Bool) {
         freeGiB = Self.available()
         lowestGiB = min(lowestGiB, freeGiB)
         switch ProcessInfo.processInfo.thermalState {
@@ -49,7 +57,7 @@ final class RunMonitor: ObservableObject {
         case .critical: thermal = "critical"
         @unknown default: thermal = "unknown"
         }
-        if let stage {
+        if persist, let stage {
             UserDefaults.standard.set(
                 String(format: "while %@, %.2f GiB free, heat %@", stage, freeGiB, thermal), forKey: Self.key)
         }
@@ -64,8 +72,9 @@ final class RunMonitor: ObservableObject {
             String(format: "Memory limit at launch: %.2f GiB, lowest free: %.2f GiB", limitGiB, lowestGiB),
             String(format: "GPU working set: %.2f GiB",
                    Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / Double(1 << 30)),
-            String(format: "Model: %.2f GiB, %d layers in memory, %d streamed, packed %@, loaded in %.1f s",
-                   t.deviceGiB, t.residentLayers, t.streamedLayers, t.packedWeights ? "yes" : "no", t.loadSeconds),
+            String(format: "Model: %.2f GiB, %d layers in memory, %d streamed, packed %@, DFlash-2 %@, loaded in %.1f s",
+                   t.deviceGiB, t.residentLayers, t.streamedLayers,
+                   t.packedWeights ? "yes" : "no", t.hasDrafter ? "yes" : "no", t.loadSeconds),
             String(format: "Last reply: %.1f tok/s, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
                    t.decodeTokS, t.generatedTokens, t.prefillTokS, t.promptTokens, t.cachedTokens),
             "Heat: \(thermal)",

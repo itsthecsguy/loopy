@@ -57,7 +57,7 @@ pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput,
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use glimmer::{GlimmerMetalOptions, HeadMode as GlimmerHeadMode, MetalGlimmerEngine};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use glimmer_weights::{DFlash2Weights, GlimmerWeights};
+pub use glimmer_weights::{prebuild_glimmer_head_1b, DFlash2Weights, GlimmerWeights};
 pub use glimmer_spec::{GlimmerBatchRunStats, GlimmerRunStats, GLM_MAX_BATCH};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use inkling2::MetalInkling2Engine;

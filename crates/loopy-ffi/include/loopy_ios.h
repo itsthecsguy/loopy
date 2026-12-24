@@ -91,6 +91,25 @@ int32_t loopy_glimmer_prepare(
 );
 
 /**
+ * Builds a lean `.lpack` (skipping CPU/disk-only tensors), pre-builds `.head1b` (for target models),
+ * and writes a slim GGUF at `slim_out_path` holding only metadata/tokenizer + CPU/disk-only tensors.
+ * Allows deleting the full GGUF afterward to halve on-device storage (~18 GB -> ~9 GB).
+ */
+int32_t loopy_glimmer_prepare_slim(
+    const char* model_path,
+    const char* pack_dir,
+    const char* slim_out_path,
+    bool is_drafter,
+    LoopyProgressCallback on_progress,
+    void* user_data,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/** Returns true if a DFlash-2 speculative drafter is loaded on `handle`. */
+bool loopy_glimmer_has_drafter(const LoopyGlimmerHandle* handle);
+
+/**
  * Loads Muse Glimmer 1.5 target GGUF (and optional DFlash-2 drafter GGUF; pass NULL for plain decode).
  * Returns NULL on error and writes a NUL-terminated message into `err_buf`.
  */

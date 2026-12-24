@@ -82,7 +82,16 @@ struct GlmTreeCommitParams {
     uint kv_dim;
     uint pos0;
     uint _pad0;
+    uint kv_cap;
+    uint _pad1;
+    uint _pad2;
+    uint _pad3;
 };
+
+inline uint glm_kv_pos(uint pos, uint kv_cap, uint is_swa) {
+    if (is_swa == 0u || kv_cap == 0u) return pos;
+    return ((kv_cap & (kv_cap - 1u)) == 0u) ? (pos & (kv_cap - 1u)) : (pos % kv_cap);
+}
 
 struct GlmArgmaxParams {
     uint n_tok;
@@ -425,7 +434,9 @@ kernel void glm_qk_norm_rope_kv(
             dst_k = node_k + off;
             dst_v = node_v + off;
         } else {
-            ulong off = ulong(slot) * p.kv_slot_stride + ulong(pos) * p.kv_dim + h * p.hd;
+            uint kv_cap = p.kv_slot_stride / p.kv_dim;
+            uint kpos = glm_kv_pos(pos, kv_cap, p.is_swa);
+            ulong off = ulong(slot) * p.kv_slot_stride + ulong(kpos) * p.kv_dim + h * p.hd;
             dst_k = kv_k + off;
             dst_v = kv_v + off;
         }
@@ -510,6 +521,7 @@ kernel void glm_attn_split(
     }
 
     ulong slot_off = ulong(slot) * p.kv_slot_stride + kvh * p.hd;
+    uint kv_cap = p.kv_slot_stride / p.kv_dim;
     float m = -INFINITY;
     float l = 0.0f;
 
@@ -517,7 +529,8 @@ kernel void glm_attn_split(
         device const half* kp;
         device const half* vp;
         if (ki < n_committed) {
-            ulong off = slot_off + ulong(first + ki) * p.kv_dim;
+            uint kpos = glm_kv_pos(first + ki, kv_cap, p.is_swa);
+            ulong off = slot_off + ulong(kpos) * p.kv_dim;
             kp = kv_k + off;
             vp = kv_v + off;
         } else {
@@ -735,6 +748,7 @@ kernel void glm_attn_gqa16_flash(
     }
 
     const ulong slot_off = ulong(slot) * p.kv_slot_stride + ulong(kvh) * 128u;
+    const uint kv_cap = p.kv_slot_stride / p.kv_dim;
     const uint fm = glm_mma_fm(lane);
     threadgroup float* sg_s = s_buf + sgid * 512u;
     threadgroup half* sg_p = (threadgroup half*)sg_s;
@@ -753,7 +767,8 @@ kernel void glm_attn_gqa16_flash(
                     uint node = k_idx - p.pos0;
                     kv = *(device const half4*)(node_k + ulong(node) * p.kv_dim + ulong(kvh) * 128u + kc);
                 } else {
-                    kv = *(device const half4*)(kv_k + slot_off + ulong(k_idx) * p.kv_dim + kc);
+                    uint kpos = glm_kv_pos(k_idx, kv_cap, p.is_swa);
+                    kv = *(device const half4*)(kv_k + slot_off + ulong(kpos) * p.kv_dim + kc);
                 }
             }
             *(threadgroup half4*)(kv_tile + kr * 128u + kc) = kv;
@@ -850,7 +865,8 @@ kernel void glm_attn_gqa16_flash(
                     uint node = k_idx - p.pos0;
                     vv = *(device const half4*)(node_v + ulong(node) * p.kv_dim + ulong(kvh) * 128u + kc);
                 } else {
-                    vv = *(device const half4*)(kv_v + slot_off + ulong(k_idx) * p.kv_dim + kc);
+                    uint kpos = glm_kv_pos(k_idx, kv_cap, p.is_swa);
+                    vv = *(device const half4*)(kv_v + slot_off + ulong(kpos) * p.kv_dim + kc);
                 }
             }
             *(threadgroup half4*)(kv_tile + kr * 128u + kc) = vv;
@@ -931,8 +947,9 @@ kernel void glm_tree_commit(
     uint j = gid.y;
     if (c >= p.kv_dim || j >= p.n_keep) return;
     uint node = keep[j];
+    uint dpos = glm_kv_pos(p.pos0 + j, p.kv_cap, p.kv_cap != 0u ? 1u : 0u);
     ulong src = ulong(node) * p.kv_dim + c;
-    ulong dst = ulong(p.pos0 + j) * p.kv_dim + c;
+    ulong dst = ulong(dpos) * p.kv_dim + c;
     kv_k[dst] = node_k[src];
     kv_v[dst] = node_v[src];
 }
@@ -1194,9 +1211,11 @@ kernel void glm_qk_norm_rope_kv_q8(
             dst_ks = node_ks + soff;
             dst_vs = node_vs + soff;
         } else {
-            ulong off = ulong(slot) * p.kv_slot_stride + ulong(pos) * p.kv_dim + h * p.hd;
+            uint kv_cap = p.kv_slot_stride / p.kv_dim;
+            uint kpos = glm_kv_pos(pos, kv_cap, p.is_swa);
+            ulong off = ulong(slot) * p.kv_slot_stride + ulong(kpos) * p.kv_dim + h * p.hd;
             ulong scale_slot_stride = ulong(p.kv_slot_stride) / ulong(p.hd);
-            ulong soff = ulong(slot) * scale_slot_stride + ulong(pos) * p.n_kv_heads + h;
+            ulong soff = ulong(slot) * scale_slot_stride + ulong(kpos) * p.n_kv_heads + h;
             dst_k = kv_k + off;
             dst_v = kv_v + off;
             dst_ks = kv_ks + soff;
@@ -1298,8 +1317,10 @@ kernel void glm_attn_split_q8(
         float ks;
         float vs;
         if (ki < n_committed) {
-            ulong off = slot_off + ulong(first + ki) * p.kv_dim;
-            ulong soff = scale_slot_off + ulong(first + ki) * p.n_kv_heads;
+            uint kv_cap = p.kv_slot_stride / p.kv_dim;
+            uint kpos = glm_kv_pos(first + ki, kv_cap, p.is_swa);
+            ulong off = slot_off + ulong(kpos) * p.kv_dim;
+            ulong soff = scale_slot_off + ulong(kpos) * p.n_kv_heads;
             kp = kv_k + off;
             vp = kv_v + off;
             ks = float(kv_ks[soff]);
@@ -1468,6 +1489,7 @@ kernel void glm_attn_gqa16_flash_q8(
 
     const ulong slot_off = ulong(slot) * p.kv_slot_stride + ulong(kvh) * 128u;
     const ulong scale_slot_off = ulong(slot) * (ulong(p.kv_slot_stride) >> 7) + ulong(kvh);
+    const uint kv_cap = p.kv_slot_stride / p.kv_dim;
     const uint fm = glm_mma_fm(lane);
     threadgroup float* sg_s = s_buf + sgid * 512u;
     threadgroup half* sg_p = (threadgroup half*)sg_s;
@@ -1488,8 +1510,9 @@ kernel void glm_attn_gqa16_flash_q8(
                     half s = node_ks[ulong(node) * p.n_kv_heads + kvh];
                     kv = half4(q4) * s;
                 } else {
-                    char4 q4 = *(device const char4*)(kv_k + slot_off + ulong(k_idx) * p.kv_dim + kc);
-                    half s = kv_ks[scale_slot_off + ulong(k_idx) * p.n_kv_heads];
+                    uint kpos = glm_kv_pos(k_idx, kv_cap, p.is_swa);
+                    char4 q4 = *(device const char4*)(kv_k + slot_off + ulong(kpos) * p.kv_dim + kc);
+                    half s = kv_ks[scale_slot_off + ulong(kpos) * p.n_kv_heads];
                     kv = half4(q4) * s;
                 }
             }
@@ -1588,8 +1611,9 @@ kernel void glm_attn_gqa16_flash_q8(
                     half s = node_vs[ulong(node) * p.n_kv_heads + kvh];
                     vv = half4(q4) * s;
                 } else {
-                    char4 q4 = *(device const char4*)(kv_v + slot_off + ulong(k_idx) * p.kv_dim + kc);
-                    half s = kv_vs[scale_slot_off + ulong(k_idx) * p.n_kv_heads];
+                    uint kpos = glm_kv_pos(k_idx, kv_cap, p.is_swa);
+                    char4 q4 = *(device const char4*)(kv_v + slot_off + ulong(kpos) * p.kv_dim + kc);
+                    half s = kv_vs[scale_slot_off + ulong(kpos) * p.n_kv_heads];
                     vv = half4(q4) * s;
                 }
             }
@@ -1671,14 +1695,15 @@ kernel void glm_tree_commit_q8(
     uint j = gid.y;
     if (c >= p.kv_dim || j >= p.n_keep) return;
     uint node = keep[j];
+    uint dpos = glm_kv_pos(p.pos0 + j, p.kv_cap, p.kv_cap != 0u ? 1u : 0u);
     ulong src = ulong(node) * p.kv_dim + c;
-    ulong dst = ulong(p.pos0 + j) * p.kv_dim + c;
+    ulong dst = ulong(dpos) * p.kv_dim + c;
     kv_k[dst] = node_k[src];
     kv_v[dst] = node_v[src];
     // `_pad0` carries `n_kv_heads` for Q8 scale commit.
     if (c < p._pad0) {
         ulong ssrc = ulong(node) * p._pad0 + c;
-        ulong sdst = ulong(p.pos0 + j) * p._pad0 + c;
+        ulong sdst = ulong(dpos) * p._pad0 + c;
         kv_ks[sdst] = node_ks[ssrc];
         kv_vs[sdst] = node_vs[ssrc];
     }

@@ -523,7 +523,7 @@ fn resolve_glimmer_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
         Some(path) => PathBuf::from(path),
         None => LoopyPack::default_cache_path(gguf).ok()?,
     };
-    let expected_fp = LoopyPack::fingerprint_gguf(gguf);
+    let expected_fp = LoopyPack::effective_fingerprint(gguf);
     if pack_path.exists() {
         if let Ok(pack) = LoopyPack::open(&pack_path) {
             if pack.source_fingerprint() == expected_fp {
@@ -676,7 +676,7 @@ fn build_or_load_head_1b_forced(
     let cache_path: Option<PathBuf> = LoopyPack::default_cache_path(gguf)
         .ok()
         .map(|p| p.with_extension("head1b"));
-    let fp = LoopyPack::fingerprint_gguf(gguf);
+    let fp = LoopyPack::effective_fingerprint(gguf);
 
     if let Some(ref path) = cache_path {
         if path.exists() {
@@ -858,6 +858,158 @@ fn build_or_load_head_1b_forced(
     }))
 }
 
+/// Pre-builds `<out_dir>/<hex(fp)>.head1b` on CPU without initializing Metal, so first model load
+/// on iOS is instant and zero-copy mmapped. No-op if the model lacks `output.weight` or if a valid
+/// `.head1b` matching `fp` already exists.
+pub fn prebuild_glimmer_head_1b(gguf: &GgufFile, out_dir: &Path, fp: [u8; 16]) -> Result<()> {
+    let Some(info) = gguf.tensor("output.weight") else {
+        return Ok(());
+    };
+    let cols = info.dims[0] as usize;
+    let vocab = info.dims[1] as usize;
+    if !cols.is_multiple_of(256)
+        || QuantType::try_from(info.ggml_type)
+            .ok()
+            .is_none_or(|ty| !Qwen4QuantKernels::supports(ty))
+    {
+        return Ok(());
+    }
+    let n_steps = cols / 64;
+    let vocab_pad = align_up(vocab, 128);
+    let rnorm_bytes = align_up(vocab * 4, 64);
+    let bits_u32_len = n_steps * vocab_pad * 2;
+    let bits_bytes = align_up(bits_u32_len * 4, 64);
+    let total_file_bytes = HEAD1B_HDR + rnorm_bytes + bits_bytes;
+    let path = out_dir.join(format!("{}.head1b", LoopyPack::fingerprint_hex(&fp)));
+    if path.exists() {
+        if let Ok(file) = File::open(&path) {
+            if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+                let ok = mmap.len() == total_file_bytes
+                    && mmap[0..4] == HEAD1B_MAGIC
+                    && mmap[4..20] == fp
+                    && u32::from_le_bytes(mmap[36..40].try_into().unwrap()) as usize == vocab
+                    && u32::from_le_bytes(mmap[40..44].try_into().unwrap()) as usize == cols;
+                if ok {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let mut rnorm = vec![0.0f32; vocab];
+    let words_per_row = cols / 32;
+    let mut row_bits = vec![0u32; vocab * words_per_row];
+    let row_bytes = info.ggml_type.row_byte_size(cols as u64)?;
+    let raw_slice = gguf.tensor_data(info);
+    let ggml_ty = info.ggml_type;
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let rows_per_t = vocab.div_ceil(n_threads);
+    let inv_cols = 1.0f32 / (cols as f32);
+
+    std::thread::scope(|s| -> Result<()> {
+        let mut handles = Vec::with_capacity(n_threads);
+        let mut rn_rest = rnorm.as_mut_slice();
+        let mut wb_rest = row_bits.as_mut_slice();
+        let mut r0 = 0usize;
+        while r0 < vocab {
+            let cnt = (vocab - r0).min(rows_per_t);
+            let (rn_chunk, rn_next) = rn_rest.split_at_mut(cnt);
+            let (wb_chunk, wb_next) = wb_rest.split_at_mut(cnt * words_per_row);
+            rn_rest = rn_next;
+            wb_rest = wb_next;
+            let src_chunk = &raw_slice[r0 * row_bytes..(r0 + cnt) * row_bytes];
+            handles.push(s.spawn(move || -> Result<()> {
+                let mut tmp = vec![0.0f32; cols];
+                for r in 0..cnt {
+                    dequantize_row(ggml_ty, &src_chunk[r * row_bytes..(r + 1) * row_bytes], &mut tmp)?;
+                    let mut abs_sum = 0.0f32;
+                    let dst_w = &mut wb_chunk[r * words_per_row..(r + 1) * words_per_row];
+                    for (w, dst) in dst_w.iter_mut().enumerate() {
+                        let base = w * 32;
+                        let mut bits = 0u32;
+                        for b in 0..32 {
+                            let v = tmp[base + b];
+                            abs_sum += v.abs();
+                            if v >= 0.0 {
+                                bits |= 1u32 << b;
+                            }
+                        }
+                        *dst = bits;
+                    }
+                    rn_chunk[r] = abs_sum * inv_cols;
+                }
+                Ok(())
+            }));
+            r0 += cnt;
+        }
+        for h in handles {
+            h.join().map_err(|_| EngineError::Unsupported("head1b thread panicked".into()))??;
+        }
+        Ok(())
+    })?;
+
+    let mut w_bits = vec![0u32; bits_u32_len];
+    let steps_per_t = n_steps.div_ceil(n_threads);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        let mut dst_rest = w_bits.as_mut_slice();
+        let rb_ref = row_bits.as_slice();
+        let mut g0 = 0usize;
+        while g0 < n_steps {
+            let cnt = (n_steps - g0).min(steps_per_t);
+            let (dst_chunk, dst_next) = dst_rest.split_at_mut(cnt * vocab_pad * 2);
+            dst_rest = dst_next;
+            handles.push(s.spawn(move || {
+                for lg in 0..cnt {
+                    let g = g0 + lg;
+                    let dst_g = &mut dst_chunk[lg * vocab_pad * 2..(lg + 1) * vocab_pad * 2];
+                    for r in 0..vocab {
+                        let src_off = r * words_per_row + g * 2;
+                        dst_g[r * 2] = rb_ref[src_off];
+                        dst_g[r * 2 + 1] = rb_ref[src_off + 1];
+                    }
+                }
+            }));
+            g0 += cnt;
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+    drop(row_bits);
+
+    fs::create_dir_all(out_dir).map_err(|e| EngineError::Unsupported(format!("create_dir_all failed: {e}")))?;
+    let tmp_path = path.with_extension(format!("head1b.tmp.{}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        let mut hdr = [0u8; HEAD1B_HDR];
+        hdr[0..4].copy_from_slice(&HEAD1B_MAGIC);
+        hdr[4..20].copy_from_slice(&fp);
+        hdr[36..40].copy_from_slice(&(vocab as u32).to_le_bytes());
+        hdr[40..44].copy_from_slice(&(cols as u32).to_le_bytes());
+        let rn_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(rnorm.as_ptr() as *const u8, rnorm.len() * 4)
+        };
+        let wb_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(w_bits.as_ptr() as *const u8, w_bits.len() * 4)
+        };
+        let pad_rn = vec![0u8; rnorm_bytes - rn_bytes.len()];
+        let pad_wb = vec![0u8; bits_bytes - wb_bytes.len()];
+        f.write_all(&hdr)?;
+        f.write_all(rn_bytes)?;
+        f.write_all(&pad_rn)?;
+        f.write_all(wb_bytes)?;
+        f.write_all(&pad_wb)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res.and_then(|()| fs::rename(&tmp_path, &path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(EngineError::Unsupported(format!("write head1b failed: {e}")));
+    }
+    Ok(())
+}
+
 struct ChunkLookup<'a> {
     device: &'a MetalDevice,
     gguf: &'a GgufFile,
@@ -896,6 +1048,64 @@ impl<'a> ChunkLookup<'a> {
     }
 
     fn mat(&self, name: &str, cols: usize, rows: usize) -> Result<GlimmerMat> {
+        // Check `.lpack` first so slim GGUFs (which omit packed layer weights to halve disk space)
+        // resolve all layer matrices directly from the pack manifest.
+        if let Some(pack) = self.pack {
+            if let Some(entry) = pack.entry(name) {
+                match entry.layout {
+                    PackedLayout::Q4qIlv4 { ggml_type, n_rows, n_cols, offset, byte_size, .. } => {
+                        if n_cols != cols || n_rows != rows {
+                            return Err(EngineError::TensorError {
+                                name: name.to_string(),
+                                reason: format!("expected [{cols}, {rows}], got [{n_cols}, {n_rows}] in pack"),
+                            });
+                        }
+                        let ty = QuantType::try_from(ggml_type).map_err(|e| EngineError::TensorError {
+                            name: name.to_string(),
+                            reason: format!("unsupported Metal quant {ggml_type:?}: {e}"),
+                        })?;
+                        let view = self.view_range(name, offset, byte_size)?;
+                        let raw_off = self.gguf.tensor(name).map_or(0, |t| t.byte_offset as usize);
+                        return Ok(GlimmerMat {
+                            view,
+                            ty,
+                            ggml_type,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            byte_offset: raw_off,
+                            byte_size,
+                            ilv: true,
+                        });
+                    }
+                    PackedLayout::Raw { ggml_type, dims, offset, byte_size, .. } => {
+                        let n_elems = (dims[0] * dims[1] * dims[2] * dims[3]) as usize;
+                        if dims[0] as usize != cols || n_elems != cols * rows {
+                            return Err(EngineError::TensorError {
+                                name: name.to_string(),
+                                reason: format!("expected [{cols}, {rows}], got {dims:?} in pack"),
+                            });
+                        }
+                        let ty = QuantType::try_from(ggml_type).map_err(|e| EngineError::TensorError {
+                            name: name.to_string(),
+                            reason: format!("unsupported Metal quant {ggml_type:?}: {e}"),
+                        })?;
+                        let view = self.view_range(name, offset, byte_size)?;
+                        let raw_off = self.gguf.tensor(name).map_or(0, |t| t.byte_offset as usize);
+                        return Ok(GlimmerMat {
+                            view,
+                            ty,
+                            ggml_type,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            byte_offset: raw_off,
+                            byte_size,
+                            ilv: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
         let info = self.gguf.require_tensor(name)?;
         if info.dims[0] as usize != cols || info.n_elements() != cols * rows {
             return Err(EngineError::TensorError {
@@ -907,39 +1117,6 @@ impl<'a> ChunkLookup<'a> {
             name: name.to_string(),
             reason: format!("unsupported Metal quant {:?}: {e}", info.ggml_type),
         })?;
-        if let Some(pack) = self.pack {
-            if let Some(entry) = pack.entry(name) {
-                match entry.layout {
-                    PackedLayout::Q4qIlv4 { offset, byte_size, .. } => {
-                        let view = self.view_range(name, offset, byte_size)?;
-                        return Ok(GlimmerMat {
-                            view,
-                            ty,
-                            ggml_type: info.ggml_type,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            byte_offset: info.byte_offset as usize,
-                            byte_size,
-                            ilv: true,
-                        });
-                    }
-                    PackedLayout::Raw { offset, byte_size, .. } => {
-                        let view = self.view_range(name, offset, byte_size)?;
-                        return Ok(GlimmerMat {
-                            view,
-                            ty,
-                            ggml_type: info.ggml_type,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            byte_offset: info.byte_offset as usize,
-                            byte_size,
-                            ilv: false,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
         let view = self.view_range(name, info.byte_offset as usize, info.byte_size)?;
         Ok(GlimmerMat {
             view,
@@ -980,6 +1157,33 @@ impl<'a> ChunkLookup<'a> {
     }
 
     fn f32_vec(&mut self, name: &str, len: usize) -> Result<BufferView> {
+        if let Some(pack) = self.pack {
+            if let Some(entry) = pack.entry(name) {
+                if let PackedLayout::Raw { ggml_type, dims, offset, byte_size, .. } = entry.layout {
+                    let n_elems = (dims[0] * dims[1] * dims[2] * dims[3]) as usize;
+                    if n_elems != len {
+                        return Err(EngineError::TensorError {
+                            name: name.to_string(),
+                            reason: format!("expected [{len}], got {dims:?} in pack"),
+                        });
+                    }
+                    if ggml_type == GgmlType::F32 {
+                        if let Ok(v) = self.view_range(name, offset, byte_size) {
+                            return Ok(v);
+                        }
+                    }
+                    let data = dequantize_tensor_to_f32(
+                        ggml_type,
+                        &pack.data_slice()[offset..offset + byte_size],
+                        len,
+                    )?;
+                    let buf = self.device.alloc_shared_init(&data, Some(name))?;
+                    let bytes = buf.len();
+                    self.extra.push(buf.clone());
+                    return Ok(BufferView { buffer: buf, offset: 0, len: bytes });
+                }
+            }
+        }
         let info = self.gguf.require_tensor(name)?;
         if info.n_elements() != len {
             return Err(EngineError::TensorError {
@@ -1006,6 +1210,67 @@ impl<'a> ChunkLookup<'a> {
         rows: usize,
         staging_cursor: &mut usize,
     ) -> Result<StreamedMatSpec> {
+        let staging_offset = align_up(*staging_cursor, 64);
+        if let Some(pack) = self.pack {
+            if let Some(entry) = pack.entry(name) {
+                match entry.layout {
+                    PackedLayout::Q4qIlv4 { ggml_type, n_rows, n_cols, offset, byte_size, .. } => {
+                        if n_cols != cols || n_rows != rows {
+                            return Err(EngineError::TensorError {
+                                name: name.to_string(),
+                                reason: format!("expected [{cols}, {rows}], got [{n_cols}, {n_rows}] in pack"),
+                            });
+                        }
+                        let ty = QuantType::try_from(ggml_type).map_err(|e| EngineError::TensorError {
+                            name: name.to_string(),
+                            reason: format!("unsupported Metal quant {ggml_type:?}: {e}"),
+                        })?;
+                        let raw_off = self.gguf.tensor(name).map_or(0, |t| t.byte_offset as usize);
+                        *staging_cursor = staging_offset + byte_size;
+                        return Ok(StreamedMatSpec {
+                            file_offset: pack.data_offset() + offset,
+                            data_offset: offset,
+                            byte_size,
+                            staging_offset,
+                            ty,
+                            ggml_type,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            raw_byte_offset: raw_off,
+                            ilv: true,
+                        });
+                    }
+                    PackedLayout::Raw { ggml_type, dims, offset, byte_size, .. } => {
+                        let n_elems = (dims[0] * dims[1] * dims[2] * dims[3]) as usize;
+                        if dims[0] as usize != cols || n_elems != cols * rows {
+                            return Err(EngineError::TensorError {
+                                name: name.to_string(),
+                                reason: format!("expected [{cols}, {rows}], got {dims:?} in pack"),
+                            });
+                        }
+                        let ty = QuantType::try_from(ggml_type).map_err(|e| EngineError::TensorError {
+                            name: name.to_string(),
+                            reason: format!("unsupported Metal quant {ggml_type:?}: {e}"),
+                        })?;
+                        let raw_off = self.gguf.tensor(name).map_or(0, |t| t.byte_offset as usize);
+                        *staging_cursor = staging_offset + byte_size;
+                        return Ok(StreamedMatSpec {
+                            file_offset: pack.data_offset() + offset,
+                            data_offset: offset,
+                            byte_size,
+                            staging_offset,
+                            ty,
+                            ggml_type,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            raw_byte_offset: raw_off,
+                            ilv: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
         let info = self.gguf.require_tensor(name)?;
         if info.dims[0] as usize != cols || info.n_elements() != cols * rows {
             return Err(EngineError::TensorError {
@@ -1017,44 +1282,6 @@ impl<'a> ChunkLookup<'a> {
             name: name.to_string(),
             reason: format!("unsupported Metal quant {:?}: {e}", info.ggml_type),
         })?;
-        let staging_offset = align_up(*staging_cursor, 64);
-        if let Some(pack) = self.pack {
-            if let Some(entry) = pack.entry(name) {
-                match entry.layout {
-                    PackedLayout::Q4qIlv4 { offset, byte_size, .. } => {
-                        *staging_cursor = staging_offset + byte_size;
-                        return Ok(StreamedMatSpec {
-                            file_offset: pack.data_offset() + offset,
-                            data_offset: offset,
-                            byte_size,
-                            staging_offset,
-                            ty,
-                            ggml_type: info.ggml_type,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            raw_byte_offset: info.byte_offset as usize,
-                            ilv: true,
-                        });
-                    }
-                    PackedLayout::Raw { offset, byte_size, .. } => {
-                        *staging_cursor = staging_offset + byte_size;
-                        return Ok(StreamedMatSpec {
-                            file_offset: pack.data_offset() + offset,
-                            data_offset: offset,
-                            byte_size,
-                            staging_offset,
-                            ty,
-                            ggml_type: info.ggml_type,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            raw_byte_offset: info.byte_offset as usize,
-                            ilv: false,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
         let data_offset = info.byte_offset as usize;
         let byte_size = info.byte_size;
         *staging_cursor = staging_offset + byte_size;

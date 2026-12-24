@@ -102,6 +102,11 @@ pub struct GlmTreeCommitParams {
     pub kv_dim: u32,
     pub pos0: u32,
     pub _pad0: u32,
+    /// Ring-buffer KV capacity (`0` = linear / no wrap).
+    pub kv_cap: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+    pub _pad3: u32,
 }
 
 #[repr(C)]

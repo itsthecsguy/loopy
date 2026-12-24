@@ -248,6 +248,8 @@ pub struct GgufFile {
     version: u32,
     alignment: usize,
     data_offset: usize,
+    kv_count: usize,
+    kv_end_offset: usize,
     metadata: HashMap<String, GgufValue>,
     tensors: Vec<TensorInfo>,
     tensor_index: HashMap<String, usize>,
@@ -295,6 +297,7 @@ impl GgufFile {
             let val = read_gguf_value(&mut cursor, val_type)?;
             metadata.insert(key, val);
         }
+        let kv_end_offset = cursor.pos;
         // The metadata is consumed, so the bound on the tensor table is tighter now.
         cursor.check_count("tensor count", raw_tensor_count, MIN_TENSOR_BYTES)?;
 
@@ -403,10 +406,128 @@ impl GgufFile {
             version,
             alignment,
             data_offset,
+            kv_count,
+            kv_end_offset,
             metadata,
             tensors,
             tensor_index,
         })
+    }
+
+    /// Writes a valid slim GGUF v3 file containing all original metadata (plus
+    /// `loopy.pack.fingerprint`) and ONLY the tensors listed in `keep_tensors` (which exist in
+    /// `self`). Used on iOS so the phone keeps only `token_embd` + `output` + metadata beside a
+    /// lean `.lpack` (~9 GB total instead of ~18 GB).
+    pub fn write_slim(
+        &self,
+        dst_path: impl AsRef<Path>,
+        keep_tensors: &[&str],
+        pack_fingerprint_hex: &str,
+    ) -> Result<()> {
+        use std::io::Write;
+        let dst_path = dst_path.as_ref();
+        if let Some(parent) = dst_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let kept: Vec<&TensorInfo> = keep_tensors
+            .iter()
+            .filter_map(|&name| self.tensor(name))
+            .collect();
+
+        let align = self.alignment.max(GGUF_DEFAULT_ALIGNMENT);
+        let align_up = |v: usize| -> usize {
+            let r = v % align;
+            if r == 0 { v } else { v + (align - r) }
+        };
+
+        let mut offsets: Vec<u64> = Vec::with_capacity(kept.len());
+        let mut cur = 0usize;
+        for t in &kept {
+            cur = align_up(cur);
+            offsets.push(cur as u64);
+            cur += t.byte_size;
+        }
+
+        let tmp_path = dst_path.with_extension(format!("slim.tmp.{}", std::process::id()));
+        let written = (|| -> Result<()> {
+            let mut f = File::create(&tmp_path)?;
+            let extra_kv = !self.metadata.contains_key("loopy.pack.fingerprint");
+            let new_kv_count = self.kv_count + usize::from(extra_kv);
+
+            // Header
+            f.write_all(&GGUF_MAGIC)?;
+            f.write_all(&3u32.to_le_bytes())?;
+            f.write_all(&(kept.len() as u64).to_le_bytes())?;
+            f.write_all(&(new_kv_count as u64).to_le_bytes())?;
+
+            // Original KV bytes verbatim
+            let raw = self.backing.as_slice();
+            f.write_all(&raw[24..self.kv_end_offset])?;
+
+            // Append `loopy.pack.fingerprint` string KV
+            if extra_kv {
+                let k = b"loopy.pack.fingerprint";
+                let v = pack_fingerprint_hex.as_bytes();
+                f.write_all(&(k.len() as u64).to_le_bytes())?;
+                f.write_all(k)?;
+                f.write_all(&8u32.to_le_bytes())?; // GGUF_TYPE_STRING
+                f.write_all(&(v.len() as u64).to_le_bytes())?;
+                f.write_all(v)?;
+            }
+
+            // Tensor table
+            let mut pos = 24
+                + (self.kv_end_offset - 24)
+                + if extra_kv {
+                    8 + b"loopy.pack.fingerprint".len() + 4 + 8 + pack_fingerprint_hex.len()
+                } else {
+                    0
+                };
+            for (t, &off) in kept.iter().zip(&offsets) {
+                let nb = t.name.as_bytes();
+                f.write_all(&(nb.len() as u64).to_le_bytes())?;
+                f.write_all(nb)?;
+                f.write_all(&t.ndims.to_le_bytes())?;
+                for &dim in t.dims.iter().take(t.ndims as usize) {
+                    f.write_all(&dim.to_le_bytes())?;
+                }
+                f.write_all(&(t.ggml_type as u32).to_le_bytes())?;
+                f.write_all(&off.to_le_bytes())?;
+                pos += 8 + nb.len() + 4 + (t.ndims as usize) * 8 + 4 + 8;
+            }
+
+            // Pad to data alignment
+            let data_start = if kept.is_empty() { pos } else { align_up(pos) };
+            if data_start > pos {
+                let pad = vec![0u8; data_start - pos];
+                f.write_all(&pad)?;
+            }
+
+            // Stream kept tensor bytes in 8 MiB chunks
+            let data_slice = self.gguf_data_slice();
+            let mut written_data = 0usize;
+            for (t, &off) in kept.iter().zip(&offsets) {
+                let off_u = off as usize;
+                if off_u > written_data {
+                    let pad = vec![0u8; off_u - written_data];
+                    f.write_all(&pad)?;
+                    written_data = off_u;
+                }
+                let src = &data_slice[t.byte_offset as usize..t.byte_offset as usize + t.byte_size];
+                for chunk in src.chunks(8 << 20) {
+                    f.write_all(chunk)?;
+                }
+                written_data += t.byte_size;
+            }
+            f.sync_all()?;
+            Ok(())
+        })();
+
+        let res = written.and_then(|()| Ok(std::fs::rename(&tmp_path, dst_path)?));
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        res
     }
 
     pub fn version(&self) -> u32 {

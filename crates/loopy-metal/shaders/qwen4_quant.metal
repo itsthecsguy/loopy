@@ -7219,6 +7219,7 @@ inline void q4q_head_coarse_1b_t1(
     device const float* rnorm,
     device const float* x,
     device uint* cand_ids,
+    device float* cand_vals,
     constant Q4qHead1bParams& p,
     uint2 tgp, uint tid, uint sgid, uint lane,
     threadgroup float* lut,
@@ -7326,7 +7327,9 @@ inline void q4q_head_coarse_1b_t1(
     }
 
     if (tid < k_tg) {
-        cand_ids[tok0 * p.m_cand + tgp.x * k_tg + tid] = top_i[tid];
+        uint dst = tok0 * p.m_cand + tgp.x * k_tg + tid;
+        cand_ids[dst] = top_i[tid];
+        cand_vals[dst] = top_v[tid];
     }
 }
 
@@ -7338,6 +7341,7 @@ inline void q4q_head_coarse_1b_m4r(
     device const float* rnorm,
     device const float* x,
     device uint* cand_ids,
+    device float* cand_vals,
     constant Q4qHead1bParams& p,
     uint2 tgp, uint tid, uint sgid, uint lane,
     threadgroup half4* lut,
@@ -7470,7 +7474,9 @@ inline void q4q_head_coarse_1b_m4r(
     for (uint idx = tid; idx < nt * k_tg; idx += 128u) {
         uint t = idx / k_tg;
         uint k = idx % k_tg;
-        cand_ids[(tok0 + t) * p.m_cand + tgp.x * k_tg + k] = top_i[idx];
+        uint dst = (tok0 + t) * p.m_cand + tgp.x * k_tg + k;
+        cand_ids[dst] = top_i[idx];
+        cand_vals[dst] = top_v[idx];
     }
 }
 
@@ -7480,6 +7486,7 @@ kernel void q4q_head_coarse_1b(
     device const float* x [[buffer(2)]],
     device uint* cand_ids [[buffer(3)]],
     constant Q4qHead1bParams& p [[buffer(4)]],
+    device float* cand_vals [[buffer(5)]],
     threadgroup half4* lut_h4 [[threadgroup(0)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
@@ -7491,13 +7498,13 @@ kernel void q4q_head_coarse_1b(
     threadgroup float sg_v[4];
     threadgroup uint sg_r[4];
     if (FC_N_TOK == 1u) {
-        q4q_head_coarse_1b_t1(w_bits, rnorm, x, cand_ids, p, tgp, tid, sgid, lane, (threadgroup float*)lut_h4, top_v, top_i, sg_v, sg_r);
+        q4q_head_coarse_1b_t1(w_bits, rnorm, x, cand_ids, cand_vals, p, tgp, tid, sgid, lane, (threadgroup float*)lut_h4, top_v, top_i, sg_v, sg_r);
     } else if (FC_N_TOK <= 4u) {
-        q4q_head_coarse_1b_m4r<1u>(w_bits, rnorm, x, cand_ids, p, tgp, tid, sgid, lane, lut_h4, top_v, top_i, sg_v, sg_r);
+        q4q_head_coarse_1b_m4r<1u>(w_bits, rnorm, x, cand_ids, cand_vals, p, tgp, tid, sgid, lane, lut_h4, top_v, top_i, sg_v, sg_r);
     } else if (FC_N_TOK <= 8u) {
-        q4q_head_coarse_1b_m4r<2u>(w_bits, rnorm, x, cand_ids, p, tgp, tid, sgid, lane, lut_h4, top_v, top_i, sg_v, sg_r);
+        q4q_head_coarse_1b_m4r<2u>(w_bits, rnorm, x, cand_ids, cand_vals, p, tgp, tid, sgid, lane, lut_h4, top_v, top_i, sg_v, sg_r);
     } else {
-        q4q_head_coarse_1b_m4r<4u>(w_bits, rnorm, x, cand_ids, p, tgp, tid, sgid, lane, lut_h4, top_v, top_i, sg_v, sg_r);
+        q4q_head_coarse_1b_m4r<4u>(w_bits, rnorm, x, cand_ids, cand_vals, p, tgp, tid, sgid, lane, lut_h4, top_v, top_i, sg_v, sg_r);
     }
 }
 

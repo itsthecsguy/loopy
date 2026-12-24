@@ -23,7 +23,7 @@ struct DflQkRopeParams {
     uint kv_dim;
     uint inject_mode; // 1 = K-only norm+RoPE + write F16 ctx_k/ctx_v; 0 = in-place Q&K norm+RoPE
     float eps;
-    uint _pad0;
+    uint ctx_cap;     // >0: ring-buffer wrap capacity for ctx_k/ctx_v
     uint _pad1;
     uint _pad2;
 };
@@ -39,7 +39,7 @@ struct DflBlockAttnParams {
     uint is_swa;
     uint n_splits;
     float scale;
-    uint _pad0;
+    uint ctx_cap;     // >0: ring-buffer wrap capacity for ctx_k/ctx_v
     uint _pad1;
 };
 
@@ -143,7 +143,8 @@ kernel void dfl_qk_norm_rope_neox(
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     if (p.inject_mode != 0u) {
-        ulong dst = ulong(pos) * p.kv_dim + h * p.hd;
+        uint slot = (p.ctx_cap > 0u) ? (pos % p.ctx_cap) : pos;
+        ulong dst = ulong(slot) * p.kv_dim + h * p.hd;
         device const float* vr = v + ulong(t) * p.kv_dim + h * p.hd;
         for (uint i = lane; i < p.hd; i += 32u) {
             ctx_k[dst + i] = half(buf[i]);
@@ -211,7 +212,9 @@ kernel void dfl_block_attn_split(
     for (uint ki = k_beg; ki < k_end; ++ki) {
         float dot = 0.0f;
         if (ki < n_c) {
-            ulong off = ulong(first + ki) * p.kv_dim + kvh * p.hd;
+            uint kpos = first + ki;
+            uint slot = (p.ctx_cap > 0u) ? (kpos % p.ctx_cap) : kpos;
+            ulong off = ulong(slot) * p.kv_dim + kvh * p.hd;
             device const half* kp = ctx_k + off;
             device const half* vp = ctx_v + off;
             for (uint r = 0u; r < 8u; ++r) {
@@ -373,7 +376,9 @@ kernel void dfl_block_attn_flash(
             half4 kv = half4(0.0h);
             if (ki < k_end) {
                 if (ki < n_c) {
-                    kv = *(device const half4*)(ctx_k + ulong(tg_first + ki) * p.kv_dim + ulong(kvh) * 128u + kc);
+                    uint kpos = tg_first + ki;
+                    uint slot = (p.ctx_cap > 0u) ? (kpos % p.ctx_cap) : kpos;
+                    kv = *(device const half4*)(ctx_k + ulong(slot) * p.kv_dim + ulong(kvh) * 128u + kc);
                 } else {
                     uint b = ki - n_c;
                     kv = half4(*(device const float4*)(blk_k + ulong(b) * p.kv_dim + ulong(kvh) * 128u + kc));
@@ -463,7 +468,9 @@ kernel void dfl_block_attn_flash(
             half4 vv = half4(0.0h);
             if (ki < k_end) {
                 if (ki < n_c) {
-                    vv = *(device const half4*)(ctx_v + ulong(tg_first + ki) * p.kv_dim + ulong(kvh) * 128u + kc);
+                    uint kpos = tg_first + ki;
+                    uint slot = (p.ctx_cap > 0u) ? (kpos % p.ctx_cap) : kpos;
+                    vv = *(device const half4*)(ctx_v + ulong(slot) * p.kv_dim + ulong(kvh) * 128u + kc);
                 } else {
                     uint b = ki - n_c;
                     vv = half4(*(device const float4*)(blk_v + ulong(b) * p.kv_dim + ulong(kvh) * 128u + kc));

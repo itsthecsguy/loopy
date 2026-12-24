@@ -1418,12 +1418,49 @@ pub fn dot_row_f32(ty: GgmlType, weight_row: &[u8], x: &[f32]) -> Result<f32> {
                 acc += f8_e4m3_to_fp32(w) * xv;
             }
         }
+        GgmlType::IQ3_XXS => {
+            for b in 0..nb {
+                let blk = &weight_row[b * 98..(b + 1) * 98];
+                let xb = &x[b * 256..(b + 1) * 256];
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let qs = &blk[2..66];
+                let ss = &blk[66..98];
+                let mut block_acc = 0.0f32;
+                for ib32 in 0..8 {
+                    let aux = u32::from_le_bytes([
+                        ss[4 * ib32],
+                        ss[4 * ib32 + 1],
+                        ss[4 * ib32 + 2],
+                        ss[4 * ib32 + 3],
+                    ]);
+                    let db = d * (0.5f32 + (aux >> 28) as f32) * 0.5f32;
+                    let mut sub_acc = 0.0f32;
+                    let x32 = &xb[ib32 * 32..ib32 * 32 + 32];
+                    for l in 0..4 {
+                        let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                        let g1 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l] as usize].to_le_bytes();
+                        let g2 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+                        let xl = &x32[l * 8..l * 8 + 8];
+                        let s0 = if signs & 1 != 0 { -(g1[0] as f32) } else { g1[0] as f32 } * xl[0]
+                            + if signs & 2 != 0 { -(g1[1] as f32) } else { g1[1] as f32 } * xl[1]
+                            + if signs & 4 != 0 { -(g1[2] as f32) } else { g1[2] as f32 } * xl[2]
+                            + if signs & 8 != 0 { -(g1[3] as f32) } else { g1[3] as f32 } * xl[3];
+                        let s1 = if signs & 16 != 0 { -(g2[0] as f32) } else { g2[0] as f32 } * xl[4]
+                            + if signs & 32 != 0 { -(g2[1] as f32) } else { g2[1] as f32 } * xl[5]
+                            + if signs & 64 != 0 { -(g2[2] as f32) } else { g2[2] as f32 } * xl[6]
+                            + if signs & 128 != 0 { -(g2[3] as f32) } else { g2[3] as f32 } * xl[7];
+                        sub_acc += s0 + s1;
+                    }
+                    block_acc += db * sub_acc;
+                }
+                acc += block_acc;
+            }
+        }
         GgmlType::Q5_K
         | GgmlType::IQ1_S
         | GgmlType::IQ2_XXS
         | GgmlType::IQ2_XS
         | GgmlType::IQ2_S
-        | GgmlType::IQ3_XXS
         | GgmlType::IQ3_S
         | GgmlType::IQ4_XS => {
             // Dequantize one block exactly to f32, then dot it with x.

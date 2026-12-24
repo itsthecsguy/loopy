@@ -8,6 +8,8 @@ struct GlimmerTelemetry {
     var streamedLayers = 0
     /// False when no matching .lpack was found, which means slower kernels.
     var packedWeights = false
+    /// True when the DFlash-2 speculative drafter is attached.
+    var hasDrafter = false
     var loadSeconds: Double = 0
     var prefillTokS: Double = 0
     var decodeTokS: Double = 0
@@ -28,11 +30,15 @@ final class LoopyGlimmerBridge: ObservableObject {
         var note: String?
     }
 
-    /// Shared with the C callback, which runs on the engine's queue.
+    /// Shared with the C callback, which runs on the engine's queue. Coalesces streamed pieces to
+    /// ~30 Hz so SwiftUI never re-lays out on every single token.
     private final class CallbackBox {
         let onPiece: (String, Bool) -> Void
         private let lock = NSLock()
         private var stopped = false
+        private var pendingAnswer = ""
+        private var pendingThinking = ""
+        private var flushScheduled = false
 
         init(_ onPiece: @escaping (String, Bool) -> Void) { self.onPiece = onPiece }
 
@@ -40,15 +46,64 @@ final class LoopyGlimmerBridge: ObservableObject {
             get { lock.withLock { stopped } }
             set { lock.withLock { stopped = newValue } }
         }
+
+        func append(_ text: String, isThinking: Bool) {
+            var shouldSchedule = false
+            lock.withLock {
+                if isThinking {
+                    pendingThinking.append(text)
+                } else {
+                    pendingAnswer.append(text)
+                }
+                if !flushScheduled {
+                    flushScheduled = true
+                    shouldSchedule = true
+                }
+            }
+            if shouldSchedule {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.033) { [weak self] in
+                    self?.flushNow()
+                }
+            }
+        }
+
+        func flushNow() {
+            let (think, ans) = lock.withLock { () -> (String, String) in
+                flushScheduled = false
+                let t = pendingThinking
+                let a = pendingAnswer
+                pendingThinking = ""
+                pendingAnswer = ""
+                return (t, a)
+            }
+            if !think.isEmpty { onPiece(think, true) }
+            if !ans.isEmpty { onPiece(ans, false) }
+        }
     }
 
-    /// Layers to keep in memory, in the order they are tried. The rest are read from storage for every token,
-    /// which is far slower, so later steps are only for phones where iOS does not allow more.
-    private static let layerSteps: [Int32] = [52, 44, 36, 28]
+    private struct LoadProfile {
+        let layers: Int32
+        let useDrafter: Bool
+    }
+
+    /// Profiles tried in order. Step 0 enables all 52 layers + DFlash-2 speculative decoding for
+    /// 2x-8x speed with exact target verification. If iOS closes the app under memory pressure,
+    /// reopening drops cleanly to Step 1 (52 layers target-only + SAM copy-lookup, ~7.8 GiB)
+    /// before ever falling back to streamed layers.
+    private static let profiles: [LoadProfile] = [
+        LoadProfile(layers: 52, useDrafter: true),
+        LoadProfile(layers: 52, useDrafter: false),
+        LoadProfile(layers: 44, useDrafter: false),
+        LoadProfile(layers: 36, useDrafter: false),
+        LoadProfile(layers: 28, useDrafter: false),
+    ]
     /// Thinking and answer together.
     private static let maxReplyTokens: UInt32 = 2048
 
     @Published private(set) var state: State = .idle
+    @Published var drafterEnabled: Bool {
+        didSet { UserDefaults.standard.set(drafterEnabled, forKey: "drafterEnabled") }
+    }
     private(set) var telemetry = GlimmerTelemetry()
     var inBackground = false
 
@@ -62,11 +117,15 @@ final class LoopyGlimmerBridge: ObservableObject {
     /// Starts over with every new build, which may need less memory.
     private let stepKey = "layerStep.\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
     private var step: Int {
-        get { min(max(UserDefaults.standard.integer(forKey: stepKey), 0), Self.layerSteps.count - 1) }
+        get { min(max(UserDefaults.standard.integer(forKey: stepKey), 0), Self.profiles.count - 1) }
         set { UserDefaults.standard.set(newValue, forKey: stepKey) }
     }
 
     init() {
+        if UserDefaults.standard.object(forKey: "drafterEnabled") == nil {
+            UserDefaults.standard.set(true, forKey: "drafterEnabled")
+        }
+        drafterEnabled = UserDefaults.standard.bool(forKey: "drafterEnabled")
         let center = NotificationCenter.default
         observers = [
             center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) {
@@ -87,37 +146,52 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     /// Call after iOS closed the app. Returns false when there is nothing left to try.
     func useLessMemory() -> Bool {
-        guard step + 1 < Self.layerSteps.count else { return false }
+        guard step + 1 < Self.profiles.count else { return false }
         step += 1
         return true
     }
 
+    /// True when the current memory ladder step still permits trying DFlash-2.
+    var canTryDrafter: Bool { step == 0 }
+
+    /// Resets the step ladder so DFlash-2 can be tried again after toggling it back on.
+    func resetMemoryStep() { step = 0 }
+
     func fail(_ message: String) { state = .failed(message) }
 
-    func load(modelPath: String) {
+    func load(modelPath: String, drafterPath: String? = nil) {
         guard !isWorking else { return }
         state = .loading
-        let first = step
+        let wantDrafter = drafterEnabled && drafterPath != nil
+        let first = (step == 0 && !wantDrafter) ? 1 : step
         queue.async { [self] in
             if let old = handle { loopy_glimmer_destroy(old) }
             handle = nil
             let start = Date()
             var error = ""
             var interrupted = false
-            for step in first..<Self.layerSteps.count {
-                switch create(modelPath: modelPath, layers: Self.layerSteps[step]) {
+            for idx in first..<Self.profiles.count {
+                let profile = Self.profiles[idx]
+                if profile.useDrafter && !wantDrafter { continue }
+                let dPath = profile.useDrafter ? drafterPath : nil
+                switch create(modelPath: modelPath, drafterPath: dPath, layers: profile.layers) {
                 case .success(let h):
                     handle = h
                     syncThermalState()
                     var stats = LoopyGlimmerStats()
                     loopy_glimmer_info(h, &stats)
+                    let hasDfl = loopy_glimmer_has_drafter(h)
                     DispatchQueue.main.async { [self] in
-                        self.step = step
+                        // Preserve step 0 if we only skipped it because the drafter wasn't downloaded yet.
+                        if !(self.step == 0 && !wantDrafter && idx == 1) {
+                            self.step = idx
+                        }
                         telemetry = GlimmerTelemetry(
                             deviceGiB: Double(stats.device_bytes) / Double(1 << 30),
                             residentLayers: Int(stats.n_resident_layers),
                             streamedLayers: Int(stats.n_streamed_layers),
                             packedWeights: stats.packed_weights != 0,
+                            hasDrafter: hasDfl,
                             loadSeconds: Date().timeIntervalSince(start))
                         state = .ready
                     }
@@ -125,7 +199,6 @@ final class LoopyGlimmerBridge: ObservableObject {
                 case .failure(let e):
                     error = e.message
                 }
-                // The GPU is off limits in the background, which says nothing about memory.
                 interrupted = DispatchQueue.main.sync { inBackground }
                 if interrupted { break }
             }
@@ -137,21 +210,24 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     private struct LoadError: Error { let message: String }
 
-    private func create(modelPath: String, layers: Int32) -> Swift.Result<OpaquePointer, LoadError> {
+    private func create(modelPath: String, drafterPath: String?, layers: Int32) -> Swift.Result<OpaquePointer, LoadError> {
         var cfg = loopy_glimmer_default_config()
         cfg.resident_layers_override = layers
         var err = [CChar](repeating: 0, count: 1024)
-        // The .lpack files live next to the model. An empty string means "not set" to the C API.
         let packDir = (modelPath as NSString).deletingLastPathComponent
         let created: OpaquePointer? = packDir.withCString { packPtr in
             (Bundle.main.resourcePath ?? "").withCString { libPtr in
                 cfg.pack_dir = packPtr
                 cfg.metallib_dir = libPtr
+                if let dp = drafterPath {
+                    return dp.withCString { dPtr in
+                        loopy_glimmer_create(modelPath, dPtr, &cfg, &err, err.count)
+                    }
+                }
                 return loopy_glimmer_create(modelPath, nil, &cfg, &err, err.count)
             }
         }
         guard let h = created else { return .failure(LoadError(message: String(cString: err))) }
-        // Reads the model into memory now instead of during the first reply.
         guard loopy_glimmer_warm_up(h, &err, err.count) == 0 else {
             loopy_glimmer_destroy(h)
             return .failure(LoadError(message: String(cString: err)))
@@ -199,12 +275,13 @@ final class LoopyGlimmerBridge: ObservableObject {
                     let box = Unmanaged<CallbackBox>.fromOpaque(user).takeUnretainedValue()
                     if box.cancelled { return false }
                     let text = String(cString: piece)
-                    if !text.isEmpty { DispatchQueue.main.async { box.onPiece(text, isThinking) } }
+                    if !text.isEmpty { box.append(text, isThinking: isThinking) }
                     return true
                 },
                 Unmanaged.passUnretained(box).toOpaque(), &stats, &err, err.count)
 
             DispatchQueue.main.async { [self] in
+                box.flushNow()
                 current = nil
                 state = .ready
                 var result = Result()
@@ -220,7 +297,6 @@ final class LoopyGlimmerBridge: ObservableObject {
                 } else if rc == -5 {
                     result.note = "That message is too long for the model."
                 } else if box.cancelled {
-                    // Leaving the app takes the GPU away in the middle of a step.
                     result.note = "Stopped."
                 } else {
                     result.note = "Something went wrong: \(String(cString: err))"

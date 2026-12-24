@@ -246,10 +246,11 @@ fn iq2xxs_raw_and_ilv4_gemv_mma_mmh_and_head_compact() {
 
     // Compact disk-refine path
     let cand_ids_c = dev.alloc_shared_zeroed(n_tok * m_cand * 4, None).unwrap();
+    let cand_log_c = dev.alloc_shared_zeroed(n_tok * m_cand * 4, None).unwrap();
     let cmd = CommandBatch::begin(&dev, None, Some("head_s1")).unwrap();
     q4q.head_coarse_1b(
         &cmd, vocab as u32, cols as u32, &wb_buf.full_view(), &rn_buf.full_view(),
-        &xh4_buf.full_view(), &cand_ids_c.full_view(), n_tok as u32, cols as u32, n_tg, k_tg,
+        &xh4_buf.full_view(), &cand_ids_c.full_view(), &cand_log_c.full_view(), n_tok as u32, cols as u32, n_tg, k_tg,
     ).unwrap();
     cmd.commit_and_wait().unwrap();
 
@@ -268,7 +269,6 @@ fn iq2xxs_raw_and_ilv4_gemv_mma_mmh_and_head_compact() {
     let compact: Vec<u32> = cids.iter().map(|r| map.get(r).copied().unwrap_or(u32::MAX)).collect();
     let stage_buf = dev.alloc_shared_init(&stage_bytes, None).unwrap();
     let compact_buf = dev.alloc_shared_init(&compact, None).unwrap();
-    let cand_log_c = dev.alloc_shared_zeroed(n_tok * m_cand * 4, None).unwrap();
     let out_tok_c = dev.alloc_shared_zeroed(n_tok * 4, None).unwrap();
     let out_val_c = dev.alloc_shared_zeroed(n_tok * 4, None).unwrap();
 
@@ -420,7 +420,7 @@ fn kv_q8_matches_fp16_gqa16_flash_and_tree_commit() {
         &node_k_q8.full_view(), &node_v_q8.full_view(), &node_ks_q8.full_view(), &node_vs_q8.full_view(),
         &kv_k_q8.full_view(), &kv_v_q8.full_view(), &kv_ks_q8.full_view(), &kv_vs_q8.full_view(),
         &keep_b.full_view(), n_kv_heads as u32,
-        GlmTreeCommitParams { n_keep: 2, kv_dim: kv_dim as u32, pos0: n_tok as u32, _pad0: 0 },
+        GlmTreeCommitParams { n_keep: 2, kv_dim: kv_dim as u32, pos0: n_tok as u32, ..Default::default() },
     ).unwrap();
     cmd.commit_and_wait().unwrap();
 

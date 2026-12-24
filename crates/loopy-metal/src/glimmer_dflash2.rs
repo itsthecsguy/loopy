@@ -37,7 +37,7 @@ pub struct DflQkRopeParams {
     pub kv_dim: u32,
     pub inject_mode: u32,
     pub eps: f32,
-    pub _pad0: u32,
+    pub ctx_cap: u32,
     pub _pad1: u32,
     pub _pad2: u32,
 }
@@ -55,7 +55,7 @@ pub struct DflBlockAttnParams {
     pub is_swa: u32,
     pub n_splits: u32,
     pub scale: f32,
-    pub _pad0: u32,
+    pub ctx_cap: u32,
     pub _pad1: u32,
 }
 

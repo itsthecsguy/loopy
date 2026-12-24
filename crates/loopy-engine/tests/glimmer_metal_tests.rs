@@ -409,7 +409,7 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
                 is_swa,
                 n_splits: 2,
                 scale,
-                _pad0: 0,
+                ctx_cap: 0,
                 _pad1: 0,
             };
             std::env::set_var("LOOPY_GLIMMER_FLASH_ATTN", "0");

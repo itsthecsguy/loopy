@@ -13,7 +13,7 @@ struct ChatView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            LazyVStack(alignment: .leading, spacing: 24) {
                 ForEach(chat.messages) { message in
                     MessageView(
                         message: message,
@@ -121,7 +121,15 @@ private struct MessageView: View, Equatable {
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 if active && message.text.isEmpty || !message.thinking.isEmpty { thinking }
-                if !message.text.isEmpty { MarkdownView(message.text) }
+                if !message.text.isEmpty {
+                    // Render plain Text while streaming so SwiftUI never re-runs regex Markdown
+                    // parsing on every update; switch to full MarkdownView when finished.
+                    if active {
+                        Text(message.text).frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        MarkdownView(message.text)
+                    }
+                }
                 if let note = message.note {
                     Text(note).font(.footnote).foregroundStyle(.secondary)
                 }
