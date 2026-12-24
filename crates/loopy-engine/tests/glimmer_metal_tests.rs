@@ -241,9 +241,9 @@ fn multi_user_batch_matches_single_stream_exact() {
     let mut batch_exact = MetalGlimmerEngine::load_batch(dev, tg, opts(GlimmerActQuant::None, 64), 8).unwrap();
     batch_exact.set_mat_mode("gemv");
     let exact4 = batch_exact.generate_batch_greedy(&refs[..4], &[24; 4], &[]).unwrap();
-    for s in 0..4 {
+    for (s, want) in expected.iter().enumerate().take(4) {
         assert_eq!(
-            exact4.streams[s], expected[s],
+            &exact4.streams[s], want,
             "Metal exact batch B=4 slot {s} diverged from single-stream greedy"
         );
     }

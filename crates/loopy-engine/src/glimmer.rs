@@ -171,6 +171,13 @@ fn make_rope_freqs(device: &MetalDevice, theta: f32, rope_dim: usize, label: &st
     Ok(device.alloc_shared_init(&freqs, Some(label))?)
 }
 
+/// `output.weight` rows of one step that do not fit in `DiskHeadRowCache`.
+#[derive(Default)]
+struct StagedHeadRows {
+    data: Vec<u8>,
+    row_to_idx: HashMap<u32, usize>,
+}
+
 /// Flat-arena LRU/clock cache of raw quantized `output.weight` rows for disk-backed LM head
 /// refinement. Keeps the hottest vocabulary rows in CPU RAM (~10 MiB on iOS) so >95% of
 /// global top-M candidates resolve with zero `pread()` syscalls.
@@ -202,7 +209,9 @@ impl DiskHeadRowCache {
         Some(&self.data[off..off + self.row_bytes])
     }
 
-    fn alloc_slot(&mut self, row: u32) -> &mut [u8] {
+    /// Slot for `row`. Never evicts a row in `needed` (sorted), which must hold at most `cap` rows
+    /// including `row`.
+    fn alloc_slot(&mut self, row: u32, needed: &[u32]) -> &mut [u8] {
         if let Some(&slot) = self.row_to_slot.get(&row) {
             let off = slot * self.row_bytes;
             return &mut self.data[off..off + self.row_bytes];
@@ -213,7 +222,10 @@ impl DiskHeadRowCache {
             self.data.resize((s + 1) * self.row_bytes, 0);
             s
         } else {
-            let s = self.next_evict;
+            let mut s = self.next_evict;
+            while needed.binary_search(&self.slot_to_row[s]).is_ok() {
+                s = (s + 1) % self.cap;
+            }
             self.next_evict = (s + 1) % self.cap;
             let old = self.slot_to_row[s];
             self.row_to_slot.remove(&old);
@@ -223,6 +235,42 @@ impl DiskHeadRowCache {
         self.row_to_slot.insert(row, slot);
         let off = slot * self.row_bytes;
         &mut self.data[off..off + self.row_bytes]
+    }
+
+    /// Reads the rows of `needed` (sorted, unique) that are not cached yet. All of them, hits too, stay
+    /// readable through `row` until the next call. If they do not all fit in the cache, the missing ones
+    /// go to the returned staging area and nothing is evicted.
+    fn load(&mut self, needed: &[u32], mut read: impl FnMut(u32, &mut [u8]) -> Result<()>) -> Result<StagedHeadRows> {
+        let mut staged = StagedHeadRows::default();
+        let misses: Vec<u32> = needed.iter().copied().filter(|&r| self.get(r).is_none()).collect();
+        if needed.len() <= self.cap {
+            for &r in &misses {
+                if let Err(e) = read(r, self.alloc_slot(r, needed)) {
+                    self.clear(); // the slot of `r` holds no valid row
+                    return Err(e);
+                }
+            }
+        } else {
+            staged.data.resize(misses.len() * self.row_bytes, 0);
+            for (i, &r) in misses.iter().enumerate() {
+                read(r, &mut staged.data[i * self.row_bytes..(i + 1) * self.row_bytes])?;
+                staged.row_to_idx.insert(r, i);
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Bytes of a row passed to the last `load`. A missing row is an error: skipping it would silently
+    /// drop a candidate token.
+    #[inline]
+    fn row<'a>(&'a self, staged: &'a StagedHeadRows, row: u32) -> Result<&'a [u8]> {
+        if let Some(s) = self.get(row) {
+            return Ok(s);
+        }
+        match staged.row_to_idx.get(&row) {
+            Some(&i) => Ok(&staged.data[i * self.row_bytes..(i + 1) * self.row_bytes]),
+            None => Err(EngineError::Unsupported(format!("LM head row {row} was not loaded"))),
+        }
     }
 
     fn clear(&mut self) {
@@ -2019,71 +2067,21 @@ impl MetalGlimmerEngine {
         }
 
         // 2. Fetch cache misses in ascending row order via `pread`.
-        let row_bytes = out_mat.ggml_type.row_byte_size(d as u64)?;
         let mut cache = self.scratch.head_row_cache.borrow_mut();
-        let mut uncached_data: Vec<u8> = Vec::new();
-        let mut uncached_map: HashMap<u32, usize> = HashMap::new();
-
-        if cache.cap > 0 {
-            let mut misses: Vec<u32> = Vec::new();
-            for rows in &per_tok_rows {
-                for &r in rows {
-                    if cache.get(r).is_none() {
-                        misses.push(r);
-                    }
-                }
-            }
-            misses.sort_unstable();
-            misses.dedup();
-            // If a single batch has more unique misses than cache capacity, fall back to
-            // uncached staging for the overflow so we never evict rows needed in this same step.
-            if misses.len() <= cache.cap {
-                for &r in &misses {
-                    let dst = cache.alloc_slot(r);
-                    out_mat.read_row_bytes(self.weights.gguf(), r as usize, dst)?;
-                }
-            } else {
-                uncached_data.resize(misses.len() * row_bytes, 0);
-                for (i, &r) in misses.iter().enumerate() {
-                    out_mat.read_row_bytes(
-                        self.weights.gguf(),
-                        r as usize,
-                        &mut uncached_data[i * row_bytes..(i + 1) * row_bytes],
-                    )?;
-                    uncached_map.insert(r, i);
-                }
-            }
-        } else {
-            let mut uniq: Vec<u32> = per_tok_rows.iter().flat_map(|v| v.iter().copied()).collect();
-            uniq.sort_unstable();
-            uniq.dedup();
-            uncached_data.resize(uniq.len() * row_bytes, 0);
-            for (i, &r) in uniq.iter().enumerate() {
-                out_mat.read_row_bytes(
-                    self.weights.gguf(),
-                    r as usize,
-                    &mut uncached_data[i * row_bytes..(i + 1) * row_bytes],
-                )?;
-                uncached_map.insert(r, i);
-            }
-        }
+        let mut needed: Vec<u32> = per_tok_rows.iter().flat_map(|v| v.iter().copied()).collect();
+        needed.sort_unstable();
+        needed.dedup();
+        let staged = cache.load(&needed, |r, dst| out_mat.read_row_bytes(self.weights.gguf(), r as usize, dst))?;
 
         // 3. Exact quantized dot products + top-k selection on CPU (zero extra Metal CB / sync!).
         let ggml_ty = out_mat.ggml_type;
         let cache_ref = &*cache;
-        let uncached_slice = uncached_data.as_slice();
-        let uncached_map_ref = &uncached_map;
+        let staged_ref = &staged;
 
         let score_rows = |x_tok: &[f32], rows: &[u32]| -> Result<Vec<(u32, f32)>> {
             let mut best: Vec<(u32, f32)> = Vec::with_capacity(k_want + 1);
             for &r in rows {
-                let raw = if let Some(s) = cache_ref.get(r) {
-                    s
-                } else if let Some(&idx) = uncached_map_ref.get(&r) {
-                    &uncached_slice[idx * row_bytes..(idx + 1) * row_bytes]
-                } else {
-                    continue;
-                };
+                let raw = cache_ref.row(staged_ref, r)?;
                 let mut v = dot_row_f32(ggml_ty, raw, x_tok)?;
                 if logit_scale != 0.0 {
                     v *= logit_scale;
@@ -4192,5 +4190,61 @@ impl MetalGlimmerEngine {
             decode_steps,
             streams,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill(row: u32, dst: &mut [u8]) -> Result<()> {
+        dst.fill(row as u8);
+        Ok(())
+    }
+
+    fn check(cache: &DiskHeadRowCache, staged: &StagedHeadRows, rows: &[u32]) {
+        for &r in rows {
+            assert_eq!(cache.row(staged, r).unwrap(), [r as u8; 4], "row {r}");
+        }
+    }
+
+    #[test]
+    fn head_row_cache_keeps_every_row_of_the_step() {
+        let mut cache = DiskHeadRowCache::new(4, 4);
+        let staged = cache.load(&[1, 2, 3, 4], fill).unwrap();
+        check(&cache, &staged, &[1, 2, 3, 4]);
+
+        // Full cache, and the step hits row 1, the next one to be evicted, next to two misses.
+        let mut read = Vec::new();
+        let staged = cache
+            .load(&[1, 5, 6], |r, dst| {
+                read.push(r);
+                fill(r, dst)
+            })
+            .unwrap();
+        assert_eq!(read, [5, 6]);
+        check(&cache, &staged, &[1, 5, 6]);
+        assert!(staged.row_to_idx.is_empty());
+
+        // More rows than the cache holds: misses are staged and the hits stay.
+        let staged = cache.load(&[1, 5, 6, 7, 8], fill).unwrap();
+        check(&cache, &staged, &[1, 5, 6, 7, 8]);
+        assert_eq!(staged.row_to_idx.len(), 2);
+
+        // No cache at all.
+        let mut none = DiskHeadRowCache::new(4, 0);
+        let staged = none.load(&[1, 2], fill).unwrap();
+        check(&none, &staged, &[1, 2]);
+    }
+
+    #[test]
+    fn head_row_cache_reports_missing_rows() {
+        let mut cache = DiskHeadRowCache::new(4, 2);
+        let staged = cache.load(&[1, 2], fill).unwrap();
+        assert!(cache.row(&staged, 3).is_err());
+
+        // A failed read must not leave a slot that looks valid.
+        assert!(cache.load(&[3], |_, _| Err(EngineError::Unsupported("read failed".into()))).is_err());
+        assert!(cache.row(&staged, 3).is_err());
     }
 }
