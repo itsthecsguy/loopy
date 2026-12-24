@@ -2936,12 +2936,12 @@ fn bench_gemma_dense() {
     }
 }
 
-/// GGUF rows in the 4-row interleaved .loopy-pack layout (`FC_ILV`).
+/// GGUF rows in the compact 4-row interleaved .loopy-pack layout (`FC_ILV`, zero padding overhead).
 fn ilv_pack(ty: QuantType, w: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     let words = ilv_words(ty).expect("interleaved type") as usize;
     let n_blocks = cols / 256;
     let block_bytes = ty.row_bytes(256);
-    let mut out = vec![0u8; rows / 4 * n_blocks * words * 16];
+    let mut out = vec![0u8; rows * n_blocks * block_bytes];
     loopy_gguf::pack_q4q_ilv4_groups(w, block_bytes, n_blocks, words, rows / 4, &mut out);
     out
 }

@@ -139,6 +139,8 @@ fn glimmer_ios_disk_head_mtlio_streaming_and_kv_q8_parity() {
     let (ram_dfl_toks, _) = eng_ram_dfl.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
     std::env::remove_var("LOOPY_GLIMMER_HEAD_2STAGE");
 
+    let (dev_clone, gguf_clone, dgguf_clone, ios_opts_clone) =
+        (dev.clone(), gguf.clone(), dgguf.clone(), ios_opts.clone());
     let mut eng_ios =
         MetalGlimmerEngine::load_with_drafter(dev, gguf, dgguf, ios_opts).unwrap();
     assert!(eng_ios.head_disk_refine_enabled());
@@ -161,6 +163,25 @@ fn glimmer_ios_disk_head_mtlio_streaming_and_kv_q8_parity() {
     eng_ios.reset().unwrap();
     let (ios_toks2, _) = eng_ios.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
     assert_eq!(ios_toks2, ram_dfl_toks, "Post-memory-warning + thermal-throttle run diverged!");
+
+    // 7. Exercise lazy KV growth (init=8 -> 16 -> 32 -> 64) across prompt + speculative decode,
+    //    verifying lower initial device_bytes and 100% exact token parity vs eager KV.
+    let eager_bytes = eng_ios.device_bytes().unwrap();
+    std::env::set_var("LOOPY_GLIMMER_KV_INIT", "8");
+    let mut eng_lazy =
+        MetalGlimmerEngine::load_with_drafter(dev_clone, gguf_clone, dgguf_clone, ios_opts_clone).unwrap();
+    std::env::remove_var("LOOPY_GLIMMER_KV_INIT");
+    let lazy_init_bytes = eng_lazy.device_bytes().unwrap();
+    assert!(
+        lazy_init_bytes < eager_bytes,
+        "lazy KV init ({lazy_init_bytes}) should be < eager ({eager_bytes})"
+    );
+    let (lazy_toks, _) = eng_lazy.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(lazy_toks, ram_dfl_toks, "Lazy KV growth diverged from eager KV!");
+    assert!(
+        eng_lazy.device_bytes().unwrap() > lazy_init_bytes,
+        "lazy KV should grow device_bytes past initial cap"
+    );
 
     let _ = std::fs::remove_file(&model_path);
     let _ = std::fs::remove_file(&draft_path);

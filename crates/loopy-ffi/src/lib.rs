@@ -355,16 +355,12 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
         let fp_hex = LoopyPack::fingerprint_hex(&fp);
         let pack_out = dir_path.join(format!("{fp_hex}.lpack"));
 
+        // Keep only tensors excluded from `.lpack` in `.slim.gguf` (zero duplication!).
+        // All norms and `selector_hidden.weight` are already stored in the lean `.lpack`.
         let keep: &[&str] = if is_drafter {
-            &[
-                "selector_hidden.weight",
-                "selector_predecessor.weight",
-                "selector_successor.weight",
-                "enc.output_norm.weight",
-                "output_norm.weight",
-            ]
+            &["selector_predecessor.weight", "selector_successor.weight"]
         } else {
-            &["token_embd.weight", "output.weight", "output_norm.weight"]
+            &["token_embd.weight", "output.weight"]
         };
         let exclude: std::collections::HashSet<&str> = if is_drafter {
             ["selector_predecessor.weight", "selector_successor.weight"].into_iter().collect()
@@ -372,7 +368,8 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
             ["token_embd.weight", "output.weight"].into_iter().collect()
         };
 
-        let pack_ready = LoopyPack::open(&pack_out).is_ok_and(|p| p.source_fingerprint() == fp);
+        let pack_ready = LoopyPack::open(&pack_out)
+            .is_ok_and(|p| p.source_fingerprint() == fp && !p.has_legacy_q4q_ilv4());
         let user_data = user_data as usize;
         if !pack_ready {
             // Map pack building to 0..85% of total progress.
@@ -397,8 +394,27 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
             }
         }
         if !slim_p.exists() || gguf.get_str("loopy.pack.fingerprint").is_none() {
-            gguf.write_slim(slim_p, keep, &fp_hex)
-                .map_err(|e| format!("failed to write slim GGUF: {e}"))?;
+            if is_drafter {
+                // Drafter only reads `tokenizer.ggml.mask_token_id` (not the 12.5 MiB vocab/merges),
+                // and its CPU-only selector tables can safely use Q4_0 (-49.3 MiB, zero target quality loss).
+                gguf.write_slim_with_options(
+                    slim_p,
+                    keep,
+                    &fp_hex,
+                    &[
+                        "tokenizer.ggml.tokens",
+                        "tokenizer.ggml.merges",
+                        "tokenizer.ggml.token_type",
+                        "tokenizer.ggml.scores",
+                        "tokenizer.chat_template",
+                    ],
+                    &["selector_predecessor.weight", "selector_successor.weight"],
+                )
+                .map_err(|e| format!("failed to write slim drafter GGUF: {e}"))?;
+            } else {
+                gguf.write_slim(slim_p, keep, &fp_hex)
+                    .map_err(|e| format!("failed to write slim GGUF: {e}"))?;
+            }
         }
         if let Some(cb) = on_progress {
             let _ = cb(100, 100, user_data as *mut c_void);
@@ -441,7 +457,7 @@ pub unsafe extern "C" fn loopy_glimmer_prepare(
         let gguf = GgufFile::open(mpath)?;
         let fp = LoopyPack::fingerprint_gguf(&gguf);
         let out = std::path::Path::new(dir).join(format!("{}.lpack", LoopyPack::fingerprint_hex(&fp)));
-        if LoopyPack::open(&out).is_ok_and(|p| p.source_fingerprint() == fp) {
+        if LoopyPack::open(&out).is_ok_and(|p| p.source_fingerprint() == fp && !p.has_legacy_q4q_ilv4()) {
             return Ok(());
         }
         // The address is only handed back to the caller's callback.

@@ -291,6 +291,42 @@ impl MetalDevice {
         Ok(t0.elapsed().as_secs_f64() * 1e3)
     }
 
+    /// Blit-copies `(src, dst, byte_len)` pairs from offset 0 in a single GPU command buffer.
+    pub fn copy_buffers(&self, copies: &[(&MetalBuffer, &MetalBuffer, usize)]) -> Result<(), MetalError> {
+        if copies.is_empty() || copies.iter().all(|&(_, _, len)| len == 0) {
+            return Ok(());
+        }
+        let cb = self.queue.commandBuffer().ok_or(MetalError::CommandBufferCreation)?;
+        let blit = cb.blitCommandEncoder().ok_or(MetalError::CommandBufferCreation)?;
+        for &(src, dst, len) in copies {
+            if len > 0 {
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        src.raw(),
+                        0,
+                        dst.raw(),
+                        0,
+                        len,
+                    );
+                }
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if cb.status() != objc2_metal::MTLCommandBufferStatus::Completed {
+            let msg = cb
+                .error()
+                .map(|e| e.localizedDescription().to_string())
+                .unwrap_or_default();
+            return Err(MetalError::CommandExecution {
+                status: cb.status().0,
+                message: format!("copy_buffers: {msg}"),
+            });
+        }
+        Ok(())
+    }
+
     pub fn new_residency_set(
         &self,
         initial_capacity: usize,

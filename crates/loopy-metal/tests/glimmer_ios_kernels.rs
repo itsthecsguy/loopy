@@ -94,7 +94,7 @@ fn iq2xxs_raw_and_ilv4_gemv_mma_mmh_and_head_compact() {
     assert_eq!(words, 17);
 
     let raw = make_random_iq2xxs(&mut rng, rows, cols);
-    let mut packed = vec![0u8; (rows / 4) * n_blocks * words * 16];
+    let mut packed = vec![0u8; raw.len()];
     pack_q4q_ilv4_groups(&raw, 66, n_blocks, words, rows / 4, &mut packed);
 
     let w_raw_buf = dev.alloc_shared_init(&raw, Some("iq2xxs_raw")).unwrap();
@@ -497,7 +497,7 @@ fn iq1s_raw_and_ilv4_gemv_mma_mmh() {
             raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
         }
     }
-    let mut packed = vec![0u8; (rows / 4) * n_blocks * words * 16];
+    let mut packed = vec![0u8; raw.len()];
     pack_q4q_ilv4_groups(&raw, 50, n_blocks, words, rows / 4, &mut packed);
 
     let w_raw_buf = dev.alloc_shared_init(&raw, Some("iq1s_raw")).unwrap();

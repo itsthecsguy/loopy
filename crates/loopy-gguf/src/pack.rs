@@ -201,12 +201,24 @@ pub enum PackedLayout {
         expert_stride: usize,
         base_offset: usize,
     },
-    /// Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S matrix in 4-row groups for the Qwen4 quant kernels
-    /// (`FC_ILV`). Group `g` (rows `4 g .. 4 g + 3`) and 256-column block `b` hold `words` 32-bit
-    /// words per row at `offset + ((g * n_blocks + b) * words + w) * 16 + 4 r`: word 0 is the
-    /// block's f16 d (upper half zero) and word `1 + j` is bytes `2 + 4 j .. 5 + 4 j` of the
-    /// GGUF block of row `4 g + r`.
+    /// Legacy 4-row interleaved layout with 2-byte zero padding after each `f16` `d` scale
+    /// (retained only so older `.lpack` manifests deserialize cleanly and trigger a rebuild to
+    /// [`Self::Q4qIlv4Compact`]).
     Q4qIlv4 {
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        words: usize,
+        offset: usize,
+        byte_size: usize,
+    },
+    /// Compact 4-row interleaved IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S matrix for
+    /// the Qwen4 quant kernels (`FC_ILV`). Group `g` (rows `4 g .. 4 g + 3`) and 256-column block
+    /// `b` span `4 * block_bytes` bytes (0% padding overhead vs raw GGUF):
+    /// - bytes `0..8`: the four `f16` `d` scales (`d` of row `r` at byte `2 * r`),
+    /// - bytes `8 .. 4 * block_bytes`: interleaved 32-bit payload words (`word j` of row `r` at
+    ///   byte `8 + 16 * j + 4 * r`).
+    Q4qIlv4Compact {
         ggml_type: GgmlType,
         n_rows: usize,
         n_cols: usize,
@@ -277,6 +289,7 @@ impl PackedLayout {
             | Self::RouterF16 { byte_size, .. }
             | Self::Inkling2Bf16Mat { byte_size, .. }
             | Self::Q4qIlv4 { byte_size, .. }
+            | Self::Q4qIlv4Compact { byte_size, .. }
             | Self::Raw { byte_size, .. } => byte_size,
         }
     }
@@ -296,6 +309,7 @@ impl PackedLayout {
             | Self::RouterF16 { offset, .. }
             | Self::Inkling2Bf16Mat { offset, .. }
             | Self::Q4qIlv4 { offset, .. }
+            | Self::Q4qIlv4Compact { offset, .. }
             | Self::Raw { offset, .. } => offset,
         }
     }
@@ -529,7 +543,7 @@ impl LoopyPack {
 
         if path.exists() {
             if let Ok(pack) = Self::open(&path) {
-                if pack.source_fingerprint == expected_fp {
+                if pack.source_fingerprint == expected_fp && !pack.has_legacy_q4q_ilv4() {
                     return Ok((pack, path, false));
                 }
             }
@@ -779,6 +793,14 @@ impl LoopyPack {
         &self.entries
     }
 
+    /// Returns `true` if this pack contains any legacy padded [`PackedLayout::Q4qIlv4`] entries
+    /// (which must be rebuilt to compact [`PackedLayout::Q4qIlv4Compact`] for current kernels).
+    pub fn has_legacy_q4q_ilv4(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.layout, PackedLayout::Q4qIlv4 { .. }))
+    }
+
     pub fn entry(&self, name: &str) -> Option<&PackedEntry> {
         self.entry_index.get(name).map(|&idx| &self.entries[idx])
     }
@@ -849,6 +871,25 @@ impl LoopyPack {
                 Ok(out)
             }
             PackedLayout::Q4qIlv4 {
+                ggml_type,
+                n_rows,
+                n_cols,
+                words,
+                offset,
+                byte_size,
+            } => {
+                let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+                let n_blocks = n_cols / 256;
+                let packed = &data[offset..offset + byte_size];
+                let mut raw = vec![0u8; n_blocks * block_bytes];
+                let mut out = Vec::with_capacity(n_rows * n_cols);
+                for row in 0..n_rows {
+                    unpack_q4q_ilv4_legacy_row(packed, block_bytes, n_blocks, words, row, &mut raw);
+                    out.extend(crate::quant::dequantize_tensor_to_f32(ggml_type, &raw, n_cols)?);
+                }
+                Ok(out)
+            }
+            PackedLayout::Q4qIlv4Compact {
                 ggml_type,
                 n_rows,
                 n_cols,
@@ -1683,13 +1724,14 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
             continue;
         }
 
-        // Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> Q4qIlv4
+        // Dense IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> compact Q4qIlv4
         if let Some(words) = q4q_ilv4_words(t.ggml_type).filter(|_| q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)) {
             let n_cols = t.dims[0] as usize;
             let n_rows = t.dims[1] as usize;
             let n_blocks = n_cols / 256;
             let n_groups = n_rows / 4;
-            let group_bytes = n_blocks * words * 16;
+            let block_bytes = q4q_ilv4_block_bytes(t.ggml_type);
+            let group_bytes = n_blocks * 4 * block_bytes;
             let offset = cur_off;
             let byte_size = n_groups * group_bytes;
             let chunk_groups = 1024usize;
@@ -1701,7 +1743,7 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
                     range_end: offset + (gs + gc) * group_bytes,
                     kind: JobKind::Q4qIlv4Chunk {
                         src_offset: t.byte_offset as usize,
-                        block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
+                        block_bytes,
                         n_blocks,
                         words,
                         group_start: gs,
@@ -1712,7 +1754,7 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
             }
             entries.push(PackedEntry {
                 name: t.name.clone(),
-                layout: PackedLayout::Q4qIlv4 {
+                layout: PackedLayout::Q4qIlv4Compact {
                     ggml_type: t.ggml_type,
                     n_rows,
                     n_cols,
@@ -2367,21 +2409,25 @@ fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
 }
 
 /// Packs `group_count` 4-row groups of GGUF rows (`src`, `n_blocks` blocks of `block_bytes` each
-/// per row) into `PackedLayout::Q4qIlv4` order.
+/// per row) into compact `PackedLayout::Q4qIlv4Compact` order (`4 * block_bytes` per group block,
+/// zero padding overhead vs raw GGUF):
+/// - bytes `0..8`: four `f16` `d` scales at `gb + 2 * r`
+/// - bytes `8..`: interleaved 32-bit payload words at `gb + 8 + 16 * (w - 1) + 4 * r`
 pub fn pack_q4q_ilv4_groups(src: &[u8], block_bytes: usize, n_blocks: usize, words: usize, group_count: usize, dst: &mut [u8]) {
     let row_bytes = n_blocks * block_bytes;
+    let group_blk_bytes = 4 * block_bytes;
     debug_assert_eq!(words, 1 + (block_bytes - 2) / 4);
-    debug_assert!(dst.len() >= group_count * n_blocks * words * 16);
+    debug_assert_eq!(group_blk_bytes, 8 + (words - 1) * 16);
+    debug_assert!(dst.len() >= group_count * n_blocks * group_blk_bytes);
     for g in 0..group_count {
         for b in 0..n_blocks {
-            let gb = (g * n_blocks + b) * words * 16;
+            let gb = (g * n_blocks + b) * group_blk_bytes;
             for r in 0..4 {
                 let blk = &src[(g * 4 + r) * row_bytes + b * block_bytes..][..block_bytes];
-                let o = gb + 4 * r;
-                dst[o..o + 2].copy_from_slice(&blk[0..2]);
-                dst[o + 2..o + 4].fill(0);
+                let d_off = gb + 2 * r;
+                dst[d_off..d_off + 2].copy_from_slice(&blk[0..2]);
                 for w in 1..words {
-                    let o = gb + w * 16 + 4 * r;
+                    let o = gb + 8 + (w - 1) * 16 + 4 * r;
                     dst[o..o + 4].copy_from_slice(&blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)]);
                 }
             }
@@ -2389,8 +2435,24 @@ pub fn pack_q4q_ilv4_groups(src: &[u8], block_bytes: usize, n_blocks: usize, wor
     }
 }
 
-/// Inverse of `pack_q4q_ilv4_groups`: the GGUF bytes of row `row` of a `Q4qIlv4` matrix.
+/// Inverse of `pack_q4q_ilv4_groups`: the GGUF bytes of row `row` of a `Q4qIlv4Compact` matrix.
 pub fn unpack_q4q_ilv4_row(packed: &[u8], block_bytes: usize, n_blocks: usize, words: usize, row: usize, dst: &mut [u8]) {
+    let (g, r) = (row / 4, row % 4);
+    let group_blk_bytes = 4 * block_bytes;
+    for b in 0..n_blocks {
+        let gb = (g * n_blocks + b) * group_blk_bytes;
+        let blk = &mut dst[b * block_bytes..][..block_bytes];
+        let d_off = gb + 2 * r;
+        blk[0..2].copy_from_slice(&packed[d_off..d_off + 2]);
+        for w in 1..words {
+            let o = gb + 8 + (w - 1) * 16 + 4 * r;
+            blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)].copy_from_slice(&packed[o..o + 4]);
+        }
+    }
+}
+
+/// Inverse of legacy padded `PackedLayout::Q4qIlv4` (kept for inspecting legacy `.lpack` files).
+fn unpack_q4q_ilv4_legacy_row(packed: &[u8], block_bytes: usize, n_blocks: usize, words: usize, row: usize, dst: &mut [u8]) {
     let (g, r) = (row / 4, row % 4);
     for b in 0..n_blocks {
         let gb = (g * n_blocks + b) * words * 16;

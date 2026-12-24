@@ -320,7 +320,8 @@ struct TargetScratch {
     node_v: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16 or i8
     node_ks: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [GLM_MAX_TREE * n_kv_heads] f16 (INT8 layers only)
     node_vs: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [GLM_MAX_TREE * n_kv_heads] f16 (INT8 layers only)
-    kv_cap_layer: Vec<usize>,               // [n_layers] KV slots per batch slot (ring-capped on SWA layers)
+    kv_cap_layer: Vec<usize>,               // [n_layers] currently allocated KV slots per batch slot
+    kv_max_cap_layer: Vec<usize>,           // [n_layers] max KV slots per batch slot (ring-capped on SWA)
     kv_slot_stride: Vec<u32>,               // [n_layers] kv_cap_layer[il] * kv_dim
     max_head_tok: usize,
     total_bytes: usize,
@@ -332,37 +333,39 @@ struct MetalDFlash2State {
     n_ctx: usize,
     ctx_cap: usize,
     ctx_cap_layer: Vec<usize>,
+    ctx_max_cap_layer: Vec<usize>,
     // Context KV cache [n_layers] of [ctx_cap_layer[il] * kv_dim] f16
     ctx_k: Vec<Arc<MetalBuffer>>,
     ctx_v: Vec<Arc<MetalBuffer>>,
-    // Working buffers
+    // Working buffers (aliased into TargetScratch whenever lifetimes are disjoint & large enough)
     rope_freq: Arc<MetalBuffer>,
-    tap_gather: Arc<MetalBuffer>,   // [GLM_TREE_DEPTH][fc_in] f32 (pre-allocated gather scratch)
-    xh: Arc<MetalBuffer>,           // f16 staged activations for drafter mmh (up to 64 tokens, fc_in stride)
-    fused: Arc<MetalBuffer>,        // [max_tok][d] f32
-    inj_k: Arc<MetalBuffer>,        // [max_tok][kv_dim] f32
-    inj_v: Arc<MetalBuffer>,        // [max_tok][kv_dim] f32
-    x: Arc<MetalBuffer>,            // [max_block][d] f32 (shared)
-    h: Arc<MetalBuffer>,            // [max_block][d] f32
-    dyn_w: Arc<MetalBuffer>,        // [max_block][conv_proj_dim] f32
-    conv_in: Arc<MetalBuffer>,      // [max_block][d] f32
-    q: Arc<MetalBuffer>,            // [max_block][q_dim] f32
-    k: Arc<MetalBuffer>,            // [max_block][kv_dim] f32
-    v: Arc<MetalBuffer>,            // [max_block][kv_dim] f32
-    attn_part: Arc<MetalBuffer>,    // [max_block][n_heads][MAX_SPLITS][hd+2] f32
-    attn_out: Arc<MetalBuffer>,     // [max_block][q_dim] f32
-    y_o: Arc<MetalBuffer>,          // [max_block][d] f32
-    ff_gate: Arc<MetalBuffer>,      // [max_block][ff] f32 (also reused in-place as ff_mid)
-    ff_up: Arc<MetalBuffer>,        // [max_block][ff] f32
-    hidden: Arc<MetalBuffer>,       // [max_block][d] f32
+    tap_gather: BufferView,         // [GLM_TREE_DEPTH][fc_in] f32 (pre-allocated gather scratch)
+    xh: BufferView,                 // f16 staged activations for drafter mmh (up to 64 tokens, fc_in stride)
+    fused: BufferView,              // [max_tok][d] f32
+    inj_k: BufferView,              // [max_tok][kv_dim] f32
+    inj_v: BufferView,              // [max_tok][kv_dim] f32
+    x: BufferView,                  // [max_block][d] f32 (shared)
+    h: BufferView,                  // [max_block][d] f32 (shared when disk_head)
+    dyn_w: BufferView,              // [max_block][conv_proj_dim] f32
+    conv_in: BufferView,            // [max_block][d] f32
+    q: BufferView,                  // [max_block][q_dim] f32
+    k: BufferView,                  // [max_block][kv_dim] f32
+    v: BufferView,                  // [max_block][kv_dim] f32
+    attn_part: BufferView,          // [max_block][n_heads][splits][hd+2] f32
+    attn_out: BufferView,           // [max_block][q_dim] f32
+    y_o: BufferView,                // [max_block][d] f32
+    ff_gate: BufferView,            // [max_block][ff] f32 (also reused in-place as ff_mid)
+    ff_up: BufferView,              // [max_block][ff] f32
+    hidden: BufferView,             // [max_block][d] f32 (shared when disk_head)
     logits: Arc<MetalBuffer>,       // [1 or (max_block - 1)][vocab] f32
-    cand_ids: Arc<MetalBuffer>,     // [max_block - 1][1024] u32
-    cand_logits: Arc<MetalBuffer>,  // [max_block - 1][1024] f32
-    part_tok: Arc<MetalBuffer>,     // [max_block - 1][TOPK_TGS][top_k] u32
-    part_val: Arc<MetalBuffer>,     // [max_block - 1][TOPK_TGS][top_k] f32
+    cand_ids: Arc<MetalBuffer>,     // [max_block - 1][1024] u32 (aliased to scratch.cand_ids when it fits)
+    cand_logits: Arc<MetalBuffer>,  // [max_block - 1][1024] f32 (aliased to scratch.cand_logits when it fits)
+    part_tok: BufferView,           // [max_block - 1][TOPK_TGS][top_k] u32
+    part_val: BufferView,           // [max_block - 1][TOPK_TGS][top_k] f32
     out_cand: Arc<MetalBuffer>,     // [max_block - 1][top_k] u32 (shared)
     out_unary: Arc<MetalBuffer>,    // [max_block - 1][top_k] f32 (shared)
     sel_gate: Arc<MetalBuffer>,     // [max_block - 1][rank] f32 (shared)
+    _scratch_backing: Vec<Arc<MetalBuffer>>, // fallback buffers only when TargetScratch is smaller
     mask_embd: Vec<f32>,            // cached dequantized mask token embedding [d]
     total_bytes: usize,
 }
@@ -511,32 +514,37 @@ impl MetalGlimmerEngine {
         let v = alloc_priv(mt * kv_dim, 4, "glm_v")?;
         let gate = alloc_priv(mt * q_dim, 4, "glm_gate")?;
         let attn_out = alloc_priv(mt * q_dim, 4, "glm_attn_out")?;
-        let attn_part = alloc_priv(
-            GlimmerOps::attn_partial_floats(mt, cfg.n_heads, cfg.head_dim),
-            4,
-            "glm_attn_part",
-        )?;
+        // Attention partials index by `p.n_splits` (not `MAX_SPLITS`), and `choose_splits_gqa`
+        // shrinks `n_splits` as `n_tok` grows. Size the shared pool to the exact worst-case of
+        // `attn_part` vs `2 * ff_bytes` (saving ~6.5 MiB on Glimmer 30B with mt=64).
+        let max_tok_splits = (1..=mt as u32)
+            .flat_map(|nt| {
+                [0u32, 1u32, 2u32].into_iter().map(move |mode| {
+                    nt * GlimmerOps::choose_splits_gqa(
+                        opts.ctx_len.max(1) as u32,
+                        nt,
+                        cfg.n_heads as u32,
+                        cfg.n_kv_heads as u32,
+                        cfg.head_dim as u32,
+                        mode,
+                    )
+                })
+            })
+            .max()
+            .unwrap_or(1) as usize;
+        let attn_part_bytes =
+            (max_tok_splits * cfg.n_heads * (cfg.head_dim + 2) * 4).next_multiple_of(256);
+        let ff_bytes = (mt * ff * 4).next_multiple_of(256);
+        let shared_pool_bytes = attn_part_bytes.max(2 * ff_bytes);
+        let attn_part = alloc_priv(shared_pool_bytes / 4, 4, "glm_attn_part")?;
         let y_o = alloc_priv(mt * d, 4, "glm_y_o")?;
         // Attention (`attn_part`) and FFN (`ff_gate`, `ff_up`, `ff_mid`) have strictly disjoint
         // lifetimes separated by a buffer barrier, and `glm_swiglu` writes elementwise so `ff_mid`
-        // can safely alias `ff_gate` in-place. Reuse `attn_part` whenever it fits `2 * ff_bytes`.
-        let ff_bytes = (mt * ff * 4).next_multiple_of(256);
-        let mut _ff_backing = Vec::new();
-        let (ff_gate, ff_up, ff_mid) = if attn_part.len() >= 2 * ff_bytes {
-            let fg = sub_view(&attn_part, 0, ff_bytes);
-            let fu = sub_view(&attn_part, ff_bytes, ff_bytes);
-            let fm = fg.clone();
-            (fg, fu, fm)
-        } else {
-            let fg_buf = alloc_priv(mt * ff, 4, "glm_ff_gate")?;
-            let fu_buf = alloc_priv(mt * ff, 4, "glm_ff_up")?;
-            let fg = full_view(&fg_buf);
-            let fu = full_view(&fu_buf);
-            let fm = fg.clone();
-            _ff_backing.push(fg_buf);
-            _ff_backing.push(fu_buf);
-            (fg, fu, fm)
-        };
+        // can safely alias `ff_gate` in-place.
+        let _ff_backing = Vec::new();
+        let ff_gate = sub_view(&attn_part, 0, ff_bytes);
+        let ff_up = sub_view(&attn_part, ff_bytes, ff_bytes);
+        let ff_mid = ff_gate.clone();
         let xh_stride = d.max(q_dim).max(ff) as u32;
         let xh = alloc_priv(Qwen4QuantKernels::mmh_halves(xh_stride, mt as u32), 2, "glm_xh")?;
         let logits_elems = if use_2stage { 4 } else { max_head_tok * vocab };
@@ -587,8 +595,24 @@ impl MetalGlimmerEngine {
         } else {
             opts.ctx_len
         };
-        let kv_cap_layer: Vec<usize> = (0..cfg.n_layers)
+        let kv_max_cap_layer: Vec<usize> = (0..cfg.n_layers)
             .map(|il| if cfg.layer_is_swa[il] { swa_ring_cap } else { opts.ctx_len })
+            .collect();
+        // Single-stream lazy KV growth: start at 512 tokens (~26 MiB total target+drafter KV vs
+        // ~134 MiB eager at ctx=4096) and double on demand via a single GPU blit copy before any
+        // layer wraps. Opt out with `LOOPY_GLIMMER_KV_EAGER=1` or override initial cap via
+        // `LOOPY_GLIMMER_KV_INIT`.
+        let kv_eager = max_batch > 1
+            || std::env::var("LOOPY_GLIMMER_KV_EAGER")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on"));
+        let kv_init_cap = std::env::var("LOOPY_GLIMMER_KV_INIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512)
+            .max(1);
+        let kv_cap_layer: Vec<usize> = kv_max_cap_layer
+            .iter()
+            .map(|&max_c| if kv_eager { max_c } else { max_c.min(kv_init_cap) })
             .collect();
         let kv_slot_stride: Vec<u32> = kv_cap_layer.iter().map(|&c| (c * kv_dim) as u32).collect();
         let node_layer_elems = if max_batch == 1 { GLM_MAX_TREE * kv_dim } else { 1 };
@@ -662,6 +686,7 @@ impl MetalGlimmerEngine {
             node_ks,
             node_vs,
             kv_cap_layer,
+            kv_max_cap_layer,
             kv_slot_stride,
             max_head_tok,
             total_bytes: total_bytes.get(),
@@ -695,17 +720,20 @@ impl MetalGlimmerEngine {
                 let dk_dim = dcfg.kv_dim();
                 let dq_dim = dcfg.q_dim();
                 let ctx_cap = opts.ctx_len + nb;
+                let mut ctx_max_cap_layer = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_cap_layer = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_k = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_v = Vec::with_capacity(dcfg.n_layers);
                 for il in 0..dcfg.n_layers {
                     let is_swa = dcfg.layer_is_swa.get(il).copied().unwrap_or(false);
                     let swa_ring = dcfg.sliding_window + nb.max(mt);
-                    let cap_l = if is_swa && dcfg.sliding_window > 0 && swa_ring < ctx_cap {
+                    let max_l = if is_swa && dcfg.sliding_window > 0 && swa_ring < ctx_cap {
                         swa_ring
                     } else {
                         ctx_cap
                     };
+                    let cap_l = if kv_eager { max_l } else { max_l.min(kv_init_cap) };
+                    ctx_max_cap_layer.push(max_l);
                     ctx_cap_layer.push(cap_l);
                     ctx_k.push(da_priv(cap_l * dk_dim, 2, &format!("dfl_ctx_k_{il}"))?);
                     ctx_v.push(da_priv(cap_l * dk_dim, 2, &format!("dfl_ctx_v_{il}"))?);
@@ -716,56 +744,183 @@ impl MetalGlimmerEngine {
                     .token_embd
                     .dequant_row_host(weights.gguf(), dcfg.mask_token_id as usize, &mut mask_embd)?;
 
+                // Target and drafter never execute simultaneously (even inside the fused
+                // `commit_inject_and_draft` CB, `tree_commit` -> `dfl_inject` -> `draft_lattice`
+                // are strictly barrier-separated). Alias drafter working scratch into disjoint
+                // slices of `TargetScratch` buffers (saving ~19.86 MiB dirty GPU RAM on 30B!),
+                // falling back to dedicated allocations only when a synthetic test has smaller
+                // target buffers.
+                let mut _scratch_backing: Vec<Arc<MetalBuffer>> = Vec::new();
+                let mut alias_view = |parent: &Arc<MetalBuffer>,
+                                      cursor: &mut usize,
+                                      elems: usize,
+                                      eb: usize,
+                                      shared: bool,
+                                      label: &str|
+                 -> Result<BufferView> {
+                    let bytes = (elems.max(1) * eb).next_multiple_of(256);
+                    let start = cursor.next_multiple_of(256);
+                    if start + bytes <= parent.len() {
+                        *cursor = start + bytes;
+                        Ok(sub_view(parent, start, bytes))
+                    } else {
+                        let buf = if shared {
+                            da_shared(bytes / 16, 16, label)?
+                        } else {
+                            da_priv(bytes / 16, 16, label)?
+                        };
+                        let v = full_view(&buf);
+                        _scratch_backing.push(buf);
+                        Ok(v)
+                    }
+                };
+
+                // 1. `scratch.x` (shared, 1.62 MiB): `dfl.x` (0.41 MiB) + `dfl.hidden` (0.41 MiB).
+                //    `scratch.x` is untouched during `tree_commit` & `dfl_inject`, so CPU writes to
+                //    `dfl.x` before the CB remain intact until `draft_lattice` runs.
+                let mut cur_x = 0usize;
+                let dfl_x = alias_view(&scratch.x, &mut cur_x, nb * d, 4, true, "dfl_x")?;
+                let dfl_hidden = alias_view(&scratch.x, &mut cur_x, nb * d, 4, true, "dfl_hidden")?;
+
+                // 2. `scratch.h` (shared when disk_head, 1.62 MiB): `dfl.h` (0.41 MiB).
+                let mut cur_h = 0usize;
+                let dfl_h = alias_view(&scratch.h, &mut cur_h, nb * d, 4, disk_head, "dfl_h")?;
+
+                // 3. `scratch.attn_part` (priv, 9.75 MiB): `tap_gather` (4.06 MiB) + `xh` (4.06 MiB).
+                //    Both are live simultaneously during `dfl_inject` and disjoint.
                 let dfl_xh_stride = dcfg.fc_in().max(dcfg.ff_dim).max(dq_dim).max(d) as u32;
+                let mut cur_ap = 0usize;
+                let dfl_tap_gather = alias_view(
+                    &scratch.attn_part,
+                    &mut cur_ap,
+                    GLM_TREE_DEPTH * dcfg.fc_in(),
+                    4,
+                    false,
+                    "dfl_tap_gather",
+                )?;
+                let dfl_xh = alias_view(
+                    &scratch.attn_part,
+                    &mut cur_ap,
+                    Qwen4QuantKernels::mmh_halves(dfl_xh_stride, 64),
+                    2,
+                    false,
+                    "dfl_xh",
+                )?;
+
+                // 4. `scratch.y_o` (priv, 1.62 MiB):
+                //    Phase 1 (`dfl_inject`): `fused` (1.62 MiB).
+                //    Phase 2 (`draft_lattice`, after barrier): `conv_in` + `y_o` + `dyn_w` (0.92 MiB).
+                let mut cur_yo_p1 = 0usize;
+                let dfl_fused = alias_view(&scratch.y_o, &mut cur_yo_p1, mt * d, 4, false, "dfl_fused")?;
+                let mut cur_yo_p2 = 0usize;
+                let dfl_conv_in = alias_view(&scratch.y_o, &mut cur_yo_p2, nb * d, 4, false, "dfl_conv_in")?;
+                let dfl_y_o = alias_view(&scratch.y_o, &mut cur_yo_p2, nb * d, 4, false, "dfl_yo")?;
+                let dfl_dyn_w = alias_view(
+                    &scratch.y_o,
+                    &mut cur_yo_p2,
+                    nb * dcfg.conv_proj_dim(),
+                    4,
+                    false,
+                    "dfl_dyn",
+                )?;
+
+                // 5. `scratch.q` (priv, 1.00 MiB):
+                //    Phase 1 (`dfl_inject`): `inj_k` (0.25 MiB) + `inj_v` (0.25 MiB).
+                //    Phase 2 (`draft_lattice`, after barrier): `q` + `k` + `v` + `attn_out` (0.62 MiB).
+                let mut cur_q_p1 = 0usize;
+                let dfl_inj_k = alias_view(&scratch.q, &mut cur_q_p1, mt * dk_dim, 4, false, "dfl_inj_k")?;
+                let dfl_inj_v = alias_view(&scratch.q, &mut cur_q_p1, mt * dk_dim, 4, false, "dfl_inj_v")?;
+                let mut cur_q_p2 = 0usize;
+                let dfl_q = alias_view(&scratch.q, &mut cur_q_p2, nb * dq_dim, 4, false, "dfl_q")?;
+                let dfl_k = alias_view(&scratch.q, &mut cur_q_p2, nb * dk_dim, 4, false, "dfl_k")?;
+                let dfl_v = alias_view(&scratch.q, &mut cur_q_p2, nb * dk_dim, 4, false, "dfl_v")?;
+                let dfl_attn_out = alias_view(&scratch.q, &mut cur_q_p2, nb * dq_dim, 4, false, "dfl_attn_out")?;
+
+                // 6. `scratch.taps` (priv, 8.12 MiB — dead once `dfl_inject` completes):
+                //    Phase 2 (`draft_lattice`): `ff_gate` (1.22 MiB) + `ff_up` (1.22 MiB) +
+                //    exact `attn_part` (0.25 MiB for 32-head drafter!) + `part_tok` + `part_val`.
+                let max_dfl_tok_splits = (2..=nb.max(2) as u32)
+                    .map(|nt| {
+                        nt * GlimmerOps::choose_splits(ctx_cap.max(1) as u32, nt, dcfg.n_heads as u32)
+                            .min(DFL_METAL_MAX_SPLITS)
+                    })
+                    .max()
+                    .unwrap_or(1) as usize;
+                let mut cur_taps_p2 = 0usize;
+                let dfl_ff_gate = alias_view(&scratch.taps, &mut cur_taps_p2, nb * dcfg.ff_dim, 4, false, "dfl_ff_gate")?;
+                let dfl_ff_up = alias_view(&scratch.taps, &mut cur_taps_p2, nb * dcfg.ff_dim, 4, false, "dfl_ff_up")?;
+                let dfl_attn_part = alias_view(
+                    &scratch.taps,
+                    &mut cur_taps_p2,
+                    max_dfl_tok_splits * dcfg.n_heads * (dcfg.head_dim + 2),
+                    4,
+                    false,
+                    "dfl_attn_part",
+                )?;
+                let dfl_part_tok = alias_view(
+                    &scratch.taps,
+                    &mut cur_taps_p2,
+                    n_slots * (DFL_METAL_TOPK_TGS as usize) * top_k,
+                    4,
+                    false,
+                    "dfl_ptok",
+                )?;
+                let dfl_part_val = alias_view(
+                    &scratch.taps,
+                    &mut cur_taps_p2,
+                    n_slots * (DFL_METAL_TOPK_TGS as usize) * top_k,
+                    4,
+                    false,
+                    "dfl_pval",
+                )?;
+
+                // 7. `scratch.cand_ids` / `scratch.cand_logits` (0.25 MiB each, same storage mode).
+                let dfl_cand_need = (n_slots * 1024 * 4).next_multiple_of(16);
+                let dfl_cand_ids = if scratch.cand_ids.len() >= dfl_cand_need {
+                    scratch.cand_ids.clone()
+                } else if disk_head {
+                    da_shared(n_slots * 1024, 4, "dfl_cand_ids")?
+                } else {
+                    da_priv(n_slots * 1024, 4, "dfl_cand_ids")?
+                };
+                let dfl_cand_logits = if scratch.cand_logits.len() >= dfl_cand_need {
+                    scratch.cand_logits.clone()
+                } else if disk_head {
+                    da_shared(n_slots * 1024, 4, "dfl_cand_logits")?
+                } else {
+                    da_priv(n_slots * 1024, 4, "dfl_cand_logits")?
+                };
+
                 let dfl_logits_elems = if use_2stage { 4 } else { n_slots * vocab };
                 let dfl_state = MetalDFlash2State {
                     rope_freq: make_rope_freqs(&device, dcfg.rope_theta, dcfg.rope_dim, "dfl_rope_freq")?,
-                    tap_gather: da_priv(GLM_TREE_DEPTH * dcfg.fc_in(), 4, "dfl_tap_gather")?,
-                    xh: da_priv(Qwen4QuantKernels::mmh_halves(dfl_xh_stride, 64), 2, "dfl_xh")?,
-                    fused: da_priv(mt * d, 4, "dfl_fused")?,
-                    inj_k: da_priv(mt * dk_dim, 4, "dfl_inj_k")?,
-                    inj_v: da_priv(mt * dk_dim, 4, "dfl_inj_v")?,
-                    x: da_shared(nb * d, 4, "dfl_x")?,
-                    h: if disk_head {
-                        da_shared(nb * d, 4, "dfl_h")?
-                    } else {
-                        da_priv(nb * d, 4, "dfl_h")?
-                    },
-                    dyn_w: da_priv(nb * dcfg.conv_proj_dim(), 4, "dfl_dyn")?,
-                    conv_in: da_priv(nb * d, 4, "dfl_conv_in")?,
-                    q: da_priv(nb * dq_dim, 4, "dfl_q")?,
-                    k: da_priv(nb * dk_dim, 4, "dfl_k")?,
-                    v: da_priv(nb * dk_dim, 4, "dfl_v")?,
-                    attn_part: da_priv(
-                        nb * dcfg.n_heads * (DFL_METAL_MAX_SPLITS as usize) * (dcfg.head_dim + 2),
-                        4,
-                        "dfl_attn_part",
-                    )?,
-                    attn_out: da_priv(nb * dq_dim, 4, "dfl_attn_out")?,
-                    y_o: da_priv(nb * d, 4, "dfl_yo")?,
-                    ff_gate: da_priv(nb * dcfg.ff_dim, 4, "dfl_ff_gate")?,
-                    ff_up: da_priv(nb * dcfg.ff_dim, 4, "dfl_ff_up")?,
-                    hidden: if disk_head {
-                        da_shared(nb * d, 4, "dfl_hidden")?
-                    } else {
-                        da_priv(nb * d, 4, "dfl_hidden")?
-                    },
+                    tap_gather: dfl_tap_gather,
+                    xh: dfl_xh,
+                    fused: dfl_fused,
+                    inj_k: dfl_inj_k,
+                    inj_v: dfl_inj_v,
+                    x: dfl_x,
+                    h: dfl_h,
+                    dyn_w: dfl_dyn_w,
+                    conv_in: dfl_conv_in,
+                    q: dfl_q,
+                    k: dfl_k,
+                    v: dfl_v,
+                    attn_part: dfl_attn_part,
+                    attn_out: dfl_attn_out,
+                    y_o: dfl_y_o,
+                    ff_gate: dfl_ff_gate,
+                    ff_up: dfl_ff_up,
+                    hidden: dfl_hidden,
                     logits: da_priv(dfl_logits_elems, 4, "dfl_logits")?,
-                    cand_ids: if disk_head {
-                        da_shared(n_slots * 1024, 4, "dfl_cand_ids")?
-                    } else {
-                        da_priv(n_slots * 1024, 4, "dfl_cand_ids")?
-                    },
-                    cand_logits: if disk_head {
-                        da_shared(n_slots * 1024, 4, "dfl_cand_logits")?
-                    } else {
-                        da_priv(n_slots * 1024, 4, "dfl_cand_logits")?
-                    },
-                    part_tok: da_priv(n_slots * (DFL_METAL_TOPK_TGS as usize) * top_k, 4, "dfl_ptok")?,
-                    part_val: da_priv(n_slots * (DFL_METAL_TOPK_TGS as usize) * top_k, 4, "dfl_pval")?,
+                    cand_ids: dfl_cand_ids,
+                    cand_logits: dfl_cand_logits,
+                    part_tok: dfl_part_tok,
+                    part_val: dfl_part_val,
                     out_cand: da_shared(n_slots * top_k, 4, "dfl_cand")?,
                     out_unary: da_shared(n_slots * top_k, 4, "dfl_unary")?,
                     sel_gate: da_shared(n_slots * dcfg.selector_rank, 4, "dfl_sel_gate")?,
+                    _scratch_backing,
                     ctx_k,
                     ctx_v,
                     mask_embd,
@@ -774,6 +929,7 @@ impl MetalGlimmerEngine {
                     n_ctx: 0,
                     ctx_cap,
                     ctx_cap_layer,
+                    ctx_max_cap_layer,
                     total_bytes: d_bytes.get(),
                 };
                 Some(dfl_state)
@@ -907,6 +1063,7 @@ impl MetalGlimmerEngine {
                 .alloc_private(need_part, Some("glm_pval_full"))?;
         }
         let max_k = (self.slot_seq_len[0] + tokens.len()) as u32;
+        self.ensure_target_kv_capacity(self.slot_seq_len[0] + tokens.len())?;
         let capture_taps = !self.tap_layers.is_empty();
         let (ot, _) = self.run_target_pass_inner(tokens, 0, 0, HeadMode::All, max_k, capture_taps, true)?;
         self.slot_seq_len[0] += tokens.len();
@@ -2195,6 +2352,157 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
+    /// Grows single-stream target KV cache buffers on demand (before `needed_pos` exceeds the
+    /// currently allocated capacity and before any SWA layer wraps).
+    fn ensure_target_kv_capacity(&mut self, needed_pos: usize) -> Result<()> {
+        if self.max_batch != 1 {
+            return Ok(());
+        }
+        let need_grow = (0..self.scratch.kv_cap_layer.len()).any(|il| {
+            let cur = self.scratch.kv_cap_layer[il];
+            let max_c = self.scratch.kv_max_cap_layer[il];
+            needed_pos > cur && cur < max_c
+        });
+        if !need_grow {
+            return Ok(());
+        }
+        let cfg = self.weights.config();
+        let kv_dim = cfg.kv_dim();
+        let n_kv_heads = cfg.n_kv_heads;
+        let seq_len = self.slot_seq_len[0];
+        let device = self.weights.device();
+
+        let mut new_kv_k: Vec<Option<Arc<MetalBuffer>>> = vec![None; cfg.n_layers];
+        let mut new_kv_v: Vec<Option<Arc<MetalBuffer>>> = vec![None; cfg.n_layers];
+        let mut new_kv_ks: Vec<Option<Arc<MetalBuffer>>> = vec![None; cfg.n_layers];
+        let mut new_kv_vs: Vec<Option<Arc<MetalBuffer>>> = vec![None; cfg.n_layers];
+        let mut new_caps: Vec<usize> = self.scratch.kv_cap_layer.clone();
+
+        for il in 0..cfg.n_layers {
+            let cur = self.scratch.kv_cap_layer[il];
+            let max_c = self.scratch.kv_max_cap_layer[il];
+            if needed_pos <= cur || cur >= max_c {
+                continue;
+            }
+            let target = needed_pos.min(max_c);
+            let grown = (cur * 2).max(target.next_power_of_two()).min(max_c);
+            let eb = if self.scratch.kv_q8_layer[il] { 1usize } else { 2usize };
+            let kv_bytes = (grown * kv_dim * eb).next_multiple_of(16);
+            new_kv_k[il] = Some(device.alloc_private(kv_bytes, Some(&format!("glm_kv_k_{il}")))?);
+            new_kv_v[il] = Some(device.alloc_private(kv_bytes, Some(&format!("glm_kv_v_{il}")))?);
+            if self.scratch.kv_q8_layer[il] {
+                let sc_bytes = (grown * n_kv_heads * 2).next_multiple_of(16);
+                new_kv_ks[il] = Some(device.alloc_private(sc_bytes, Some(&format!("glm_kv_ks_{il}")))?);
+                new_kv_vs[il] = Some(device.alloc_private(sc_bytes, Some(&format!("glm_kv_vs_{il}")))?);
+            }
+            new_caps[il] = grown;
+        }
+
+        if seq_len > 0 {
+            let mut copies: Vec<(&MetalBuffer, &MetalBuffer, usize)> = Vec::new();
+            for il in 0..cfg.n_layers {
+                if let (Some(nk), Some(nv)) = (new_kv_k[il].as_deref(), new_kv_v[il].as_deref()) {
+                    let eb = if self.scratch.kv_q8_layer[il] { 1usize } else { 2usize };
+                    let copy_kv = seq_len * kv_dim * eb;
+                    copies.push((self.scratch.kv_k[il].as_ref(), nk, copy_kv));
+                    copies.push((self.scratch.kv_v[il].as_ref(), nv, copy_kv));
+                    if let (Some(nks), Some(nvs), Some(oks), Some(ovs)) = (
+                        new_kv_ks[il].as_deref(),
+                        new_kv_vs[il].as_deref(),
+                        self.scratch.kv_ks[il].as_deref(),
+                        self.scratch.kv_vs[il].as_deref(),
+                    ) {
+                        let copy_sc = seq_len * n_kv_heads * 2;
+                        copies.push((oks, nks, copy_sc));
+                        copies.push((ovs, nvs, copy_sc));
+                    }
+                }
+            }
+            device.copy_buffers(&copies)?;
+        }
+
+        for il in 0..cfg.n_layers {
+            if let (Some(nk), Some(nv)) = (new_kv_k[il].take(), new_kv_v[il].take()) {
+                let old_bytes = self.scratch.kv_k[il].len() + self.scratch.kv_v[il].len();
+                let new_bytes = nk.len() + nv.len();
+                self.scratch.total_bytes = self.scratch.total_bytes + new_bytes - old_bytes;
+                self.scratch.kv_k[il] = nk;
+                self.scratch.kv_v[il] = nv;
+                if let (Some(nks), Some(nvs)) = (new_kv_ks[il].take(), new_kv_vs[il].take()) {
+                    let old_sc = self.scratch.kv_ks[il].as_ref().map_or(0, |b| b.len())
+                        + self.scratch.kv_vs[il].as_ref().map_or(0, |b| b.len());
+                    let new_sc = nks.len() + nvs.len();
+                    self.scratch.total_bytes = self.scratch.total_bytes + new_sc - old_sc;
+                    self.scratch.kv_ks[il] = Some(nks);
+                    self.scratch.kv_vs[il] = Some(nvs);
+                }
+                self.scratch.kv_cap_layer[il] = new_caps[il];
+                self.scratch.kv_slot_stride[il] = (new_caps[il] * kv_dim) as u32;
+            }
+        }
+        Ok(())
+    }
+
+    /// Grows DFlash-2 drafter KV cache buffers on demand before `needed_pos` exceeds capacity.
+    fn ensure_drafter_kv_capacity(&mut self, needed_pos: usize) -> Result<()> {
+        let Some(dfl) = self.drafter.as_mut() else {
+            return Ok(());
+        };
+        let n_layers = dfl.ctx_cap_layer.len();
+        let need_grow = (0..n_layers).any(|il| {
+            let cur = dfl.ctx_cap_layer[il];
+            let max_c = dfl.ctx_max_cap_layer[il];
+            needed_pos > cur && cur < max_c
+        });
+        if !need_grow {
+            return Ok(());
+        }
+        let dk_dim = dfl.weights.config().kv_dim();
+        let n_ctx = dfl.n_ctx;
+        let device = self.weights.device();
+
+        let mut new_k: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
+        let mut new_v: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
+        let mut new_caps: Vec<usize> = dfl.ctx_cap_layer.clone();
+        for il in 0..n_layers {
+            let cur = dfl.ctx_cap_layer[il];
+            let max_c = dfl.ctx_max_cap_layer[il];
+            if needed_pos <= cur || cur >= max_c {
+                continue;
+            }
+            let target = needed_pos.min(max_c);
+            let grown = (cur * 2).max(target.next_power_of_two()).min(max_c);
+            let bytes = (grown * dk_dim * 2).next_multiple_of(16);
+            new_k[il] = Some(device.alloc_private(bytes, Some(&format!("dfl_ctx_k_{il}")))?);
+            new_v[il] = Some(device.alloc_private(bytes, Some(&format!("dfl_ctx_v_{il}")))?);
+            new_caps[il] = grown;
+        }
+
+        if n_ctx > 0 {
+            let copy_bytes = n_ctx * dk_dim * 2;
+            let mut copies: Vec<(&MetalBuffer, &MetalBuffer, usize)> = Vec::new();
+            for il in 0..n_layers {
+                if let (Some(nk), Some(nv)) = (new_k[il].as_deref(), new_v[il].as_deref()) {
+                    copies.push((dfl.ctx_k[il].as_ref(), nk, copy_bytes));
+                    copies.push((dfl.ctx_v[il].as_ref(), nv, copy_bytes));
+                }
+            }
+            device.copy_buffers(&copies)?;
+        }
+
+        for il in 0..n_layers {
+            if let (Some(nk), Some(nv)) = (new_k[il].take(), new_v[il].take()) {
+                let old_bytes = dfl.ctx_k[il].len() + dfl.ctx_v[il].len();
+                let new_bytes = nk.len() + nv.len();
+                dfl.total_bytes = dfl.total_bytes + new_bytes - old_bytes;
+                dfl.ctx_k[il] = nk;
+                dfl.ctx_v[il] = nv;
+                dfl.ctx_cap_layer[il] = new_caps[il];
+            }
+        }
+        Ok(())
+    }
+
     /// Forward `tokens` into slot `slot` (contiguous, advancing `slot_seq_len[slot]`).
     pub fn forward_slot(&mut self, slot: usize, tokens: &[u32], head: HeadMode) -> Result<(Vec<u32>, Vec<f32>)> {
         if slot >= self.max_batch || tokens.is_empty() || tokens.len() > self.opts.max_tok {
@@ -2210,6 +2518,9 @@ impl MetalGlimmerEngine {
                 self.slot_seq_len[slot] + tokens.len(),
                 self.opts.ctx_len
             )));
+        }
+        if slot == 0 {
+            self.ensure_target_kv_capacity(self.slot_seq_len[0] + tokens.len())?;
         }
         let max_k = (self.slot_seq_len[slot] + tokens.len()) as u32;
         let capture_taps = slot == 0 && !self.tap_layers.is_empty();
@@ -2332,6 +2643,8 @@ impl MetalGlimmerEngine {
         }
         let n_keep = keep.len();
         let pos0 = self.slot_seq_len[0];
+        self.ensure_target_kv_capacity(pos0 + n_keep)?;
+        self.ensure_drafter_kv_capacity(pos0 + n_keep)?;
         self.scratch.keep.write_slice(0, keep);
 
         let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_tree_commit"))?;
@@ -2464,11 +2777,11 @@ impl MetalGlimmerEngine {
         let kv_dim = dcfg.kv_dim() as u32;
         let act_q = act_code(self.opts.drafter_act);
 
-        let dfl_xh_v = full_view(&dfl.xh);
-        let fused_v = full_view(&dfl.fused);
+        let dfl_xh_v = dfl.xh.clone();
+        let fused_v = dfl.fused.clone();
         let h_v = full_view(&self.scratch.h);
-        let k_v = full_view(&dfl.inj_k);
-        let v_v = full_view(&dfl.inj_v);
+        let k_v = dfl.inj_k.clone();
+        let v_v = dfl.inj_v.clone();
         let rope_v = full_view(&dfl.rope_freq);
 
         // Process in chunks of <= 64 tokens so `dfl.xh` (4.2 MiB) enables fast `mmh` for fc & wk/wv!
@@ -2588,7 +2901,11 @@ impl MetalGlimmerEngine {
                     (src_node as usize) * fc_in_bytes + (ti as usize) * (d as usize) * 4,
                     (d as usize) * 4,
                 );
-                let dst_v = sub_view(&dfl.tap_gather, dst_i * fc_in_bytes, fc_in_bytes);
+                let dst_v = BufferView {
+                    buffer: dfl.tap_gather.buffer.clone(),
+                    offset: dfl.tap_gather.offset + dst_i * fc_in_bytes,
+                    len: fc_in_bytes,
+                };
                 self.ops.copy_tap(
                     cmd,
                     &src_v,
@@ -2605,7 +2922,7 @@ impl MetalGlimmerEngine {
             }
         }
         cmd.memory_barrier_buffers();
-        self.encode_inject_drafter_from(cmd, &full_view(&dfl.tap_gather), n_keep, pos0)
+        self.encode_inject_drafter_from(cmd, &dfl.tap_gather, n_keep, pos0)
     }
 
     /// Injects `n` contiguous tap vectors from `self.scratch.taps[0..n]` into the DFlash-2 KV cache at `pos0`.
@@ -2616,6 +2933,7 @@ impl MetalGlimmerEngine {
         if n == 0 || pos0 + n > ctx_cap {
             return Ok(());
         }
+        self.ensure_drafter_kv_capacity(pos0 + n)?;
         let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_inject"))?;
         self.encode_inject_drafter_from(&cmd, &full_view(&self.scratch.taps), n, pos0)?;
         cmd.commit_and_wait()?;
@@ -2650,22 +2968,22 @@ impl MetalGlimmerEngine {
         let nb_u32 = n_block as u32;
         let act_q = act_code(self.opts.drafter_act);
 
-        let x_v = full_view(&dfl.x);
-        let h_v = full_view(&dfl.h);
-        let dyn_v = full_view(&dfl.dyn_w);
-        let conv_in_v = full_view(&dfl.conv_in);
-        let q_v = full_view(&dfl.q);
-        let k_v = full_view(&dfl.k);
-        let v_v = full_view(&dfl.v);
-        let attn_part_v = full_view(&dfl.attn_part);
-        let attn_out_v = full_view(&dfl.attn_out);
-        let y_o_v = full_view(&dfl.y_o);
-        let ff_gate_v = full_view(&dfl.ff_gate);
-        let ff_up_v = full_view(&dfl.ff_up);
-        let ff_mid_v = full_view(&dfl.ff_gate);
+        let x_v = dfl.x.clone();
+        let h_v = dfl.h.clone();
+        let dyn_v = dfl.dyn_w.clone();
+        let conv_in_v = dfl.conv_in.clone();
+        let q_v = dfl.q.clone();
+        let k_v = dfl.k.clone();
+        let v_v = dfl.v.clone();
+        let attn_part_v = dfl.attn_part.clone();
+        let attn_out_v = dfl.attn_out.clone();
+        let y_o_v = dfl.y_o.clone();
+        let ff_gate_v = dfl.ff_gate.clone();
+        let ff_up_v = dfl.ff_up.clone();
+        let ff_mid_v = dfl.ff_gate.clone();
         let rope_v = full_view(&dfl.rope_freq);
-        let hidden_v = full_view(&dfl.hidden);
-        let xh_v = full_view(&dfl.xh);
+        let hidden_v = dfl.hidden.clone();
+        let xh_v = dfl.xh.clone();
 
         let total_keys = n_ctx_eff + nb_u32;
         let n_splits = GlimmerOps::choose_splits(total_keys.max(1), nb_u32, dcfg.n_heads as u32)
@@ -3005,7 +3323,11 @@ impl MetalGlimmerEngine {
         }
 
         // Final output norm on slots 1..n_block (skipping slot 0!)
-        let x_slots = sub_view(&dfl.x, (d as usize) * 4, n_slots * (d as usize) * 4);
+        let x_slots = BufferView {
+            buffer: dfl.x.buffer.clone(),
+            offset: dfl.x.offset + (d as usize) * 4,
+            len: n_slots * (d as usize) * 4,
+        };
         self.ops.rms_norm(
             cmd,
             &x_slots,
@@ -3122,8 +3444,8 @@ impl MetalGlimmerEngine {
             dfl.dfl_ops.topk(
                 cmd,
                 &logits_v,
-                &full_view(&dfl.part_tok),
-                &full_view(&dfl.part_val),
+                &dfl.part_tok,
+                &dfl.part_val,
                 &full_view(&dfl.out_cand),
                 &full_view(&dfl.out_unary),
                 DflTopkParams {
@@ -3159,9 +3481,9 @@ impl MetalGlimmerEngine {
         if self.weights.output_disk_backed && self.weights.output_1b.is_some() {
             let act_q = act_code(self.opts.drafter_act);
             let head_in = if act_q != 0 {
-                full_view(&dfl.h)
+                dfl.h.clone()
             } else {
-                full_view(&dfl.hidden)
+                dfl.hidden.clone()
             };
             let softcap_pre = if dcfg.final_logit_softcap > 0.0 && !dcfg.softcap_after_correction {
                 dcfg.final_logit_softcap
@@ -3243,9 +3565,9 @@ impl MetalGlimmerEngine {
             anchor as usize,
             &mut anchor_row,
         )?;
-        dfl.x.write_slice(0, &anchor_row);
+        dfl.x.buffer.write_slice(dfl.x.offset, &anchor_row);
         for s in 1..n_block {
-            dfl.x.write_slice(s * du * 4, &dfl.mask_embd);
+            dfl.x.buffer.write_slice(dfl.x.offset + s * du * 4, &dfl.mask_embd);
         }
         Ok(())
     }
@@ -3307,8 +3629,10 @@ impl MetalGlimmerEngine {
     ) -> Result<Option<(Vec<u32>, Vec<f32>, Vec<f32>, usize)>> {
         let n_keep = accepted_tokens.len();
         if let Some(keep) = keep_tree {
+            self.ensure_target_kv_capacity(pos0 + n_keep)?;
             self.scratch.keep.write_slice(0, keep);
         }
+        self.ensure_drafter_kv_capacity(pos0 + n_keep)?;
         let next_nb = next_n_block.and_then(|nb| {
             self.drafter
                 .as_ref()
