@@ -17,10 +17,10 @@
 //   DeltaNet state and recurrence, convolutions, MoE weights) is f32 and summed sequentially in
 //   the CPU's order.
 // The file is compiled with --fmad=false so nvcc never contracts a*b+c into an FMA (Rust never
-// does). rf_expf is a port of glibc's expf in the FMA build that x86-64 glibc selects at run time,
-// and it matches the CPU's f32::exp on every input (see tests/qwen4_ref_gpu.rs). rf_log1pf is
-// correctly rounded like glibc's. RoPE cos/sin come from a host table computed with Rust's powf and
-// sin_cos.
+// does). rf_expf is a port of expf from Arm Optimized Routines, which glibc also uses, with the fused
+// multiply-adds of the FMA build that x86-64 glibc selects at run time. It matches the CPU's
+// f32::exp on every input (see tests/qwen4_ref_gpu.rs). rf_log1pf is correctly rounded like glibc's.
+// RoPE cos/sin come from a host table computed with Rust's powf and sin_cos.
 //
 // All kernels run on the legacy default stream. Speed is not a goal: kernels are small and naive.
 
@@ -47,7 +47,7 @@ enum {
 // Scalar math
 // ---------------------------------------------------------------------------------------------
 
-// glibc __exp2f_data.tab: tab[i] = bits(2^(i/32)) - (i << 47).
+// __exp2f_data.tab of Arm Optimized Routines (math/exp2f_data.c): tab[i] = bits(2^(i/32)) - (i << 47).
 __constant__ unsigned long long rf_exp2_tab[32] = {
     0x3ff0000000000000ull, 0x3fefd9b0d3158574ull, 0x3fefb5586cf9890full, 0x3fef9301d0125b51ull,
     0x3fef72b83c7d517bull, 0x3fef54873168b9aaull, 0x3fef387a6e756238ull, 0x3fef1e9df51fdee1ull,
@@ -59,7 +59,8 @@ __constant__ unsigned long long rf_exp2_tab[32] = {
     0x3fef5818dcfba487ull, 0x3fef7c97337b9b5full, 0x3fefa4afa2a490daull, 0x3fefd0765b6e4540ull,
 };
 
-// glibc sysdeps/ieee754/flt-32/e_expf.c, as gcc builds it for the x86-64 FMA variant: the
+// Port of math/expf.c from Arm Optimized Routines, Copyright (c) 2017-2019, Arm Limited, used under
+// the MIT license (see THIRD_PARTY_NOTICES.md). As in the x86-64 FMA build of glibc's copy, the
 // k/r split and the polynomial both use fused multiply-adds.
 __device__ float rf_expf(float x) {
   const double inv_ln2_n = 0x1.71547652b82fep+5;  // 32 / ln 2

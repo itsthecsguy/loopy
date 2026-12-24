@@ -113,6 +113,6 @@ The [summary table](#benchmark-gains) at the top of this page has the best resul
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE). Model weights have [separate terms](docs/usage.md#models-and-licences).
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. Code from other projects is listed in the [third-party notices](THIRD_PARTY_NOTICES.md). Model weights have [separate terms](docs/usage.md#models-and-licences).
 
 [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)

@@ -15,7 +15,7 @@
 //!   `crates/loopy-cuda/kernels/qwen4_ref_f64.cu` that share no code with the production kernels.
 //!   The trunk weights are uploaded unchanged (about 21 GiB of VRAM) and dequantized on the fly.
 //!   It repeats the CPU reference's arithmetic operation for operation: the same f64 dot-product
-//!   order, the same f32 steps, no FMA contraction, and a port of glibc's expf. On
+//!   order, the same f32 steps, no FMA contraction, and a port of the expf glibc uses. On
 //!   Qwen4-35B-A3B-Q4_K_M its logits equal the CPU reference's bit for bit. A full four-prompt
 //!   run takes about 4.5 minutes on the 5090 (0.06 s per token, prompt tokens included).
 //!   `--accum f32` and `LOOPY_REF_KV_F16` are CPU-only.
