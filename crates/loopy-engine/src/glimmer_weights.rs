@@ -534,7 +534,7 @@ fn resolve_glimmer_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
     let expected_fp = LoopyPack::effective_fingerprint(gguf);
     if pack_path.exists() {
         if let Ok(pack) = LoopyPack::open(&pack_path) {
-            if pack.source_fingerprint() == expected_fp && !pack.has_legacy_q4q_ilv4() {
+            if pack.source_fingerprint() == expected_fp {
                 return Some(Arc::new(pack));
             }
         }
@@ -1079,7 +1079,7 @@ impl<'a> ChunkLookup<'a> {
         if let Some(pack) = self.pack {
             if let Some(entry) = pack.entry(name) {
                 match entry.layout {
-                    PackedLayout::Q4qIlv4Compact { ggml_type, n_rows, n_cols, offset, byte_size, .. } => {
+                    PackedLayout::Q4qIlv4 { ggml_type, n_rows, n_cols, offset, byte_size, .. } => {
                         if n_cols != cols || n_rows != rows {
                             return Err(EngineError::TensorError {
                                 name: name.to_string(),
@@ -1240,7 +1240,7 @@ impl<'a> ChunkLookup<'a> {
         if let Some(pack) = self.pack {
             if let Some(entry) = pack.entry(name) {
                 match entry.layout {
-                    PackedLayout::Q4qIlv4Compact { ggml_type, n_rows, n_cols, offset, byte_size, .. } => {
+                    PackedLayout::Q4qIlv4 { ggml_type, n_rows, n_cols, offset, byte_size, .. } => {
                         if n_cols != cols || n_rows != rows {
                             return Err(EngineError::TensorError {
                                 name: name.to_string(),

@@ -11,7 +11,7 @@ use loopy_engine::{
 };
 use loopy_gguf::{
     format_glimmer_chat_with, glimmer_reasoning_strength, utc_date_today, ChatFormatOptions, ChatMessage, ChatRole,
-    GgmlType, GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer, GLIMMER_DEFAULT_REASONING_STRENGTH,
+    GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer, GLIMMER_DEFAULT_REASONING_STRENGTH,
 };
 use loopy_metal::MetalDevice;
 
@@ -370,8 +370,7 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
             ["token_embd.weight", "output.weight"].into_iter().collect()
         };
 
-        let pack_ready = LoopyPack::open(&pack_out)
-            .is_ok_and(|p| p.source_fingerprint() == fp && !p.has_legacy_q4q_ilv4());
+        let pack_ready = LoopyPack::open(&pack_out).is_ok_and(|p| p.source_fingerprint() == fp);
         let user_data = user_data as usize;
         if !pack_ready {
             // Map pack building to 0..85% of total progress.
@@ -397,16 +396,10 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
         }
         if !slim_p.exists() || gguf.get_str("loopy.pack.fingerprint").is_none() {
             if is_drafter {
-                // Drafter only reads `tokenizer.ggml.mask_token_id` (not the 12.5 MiB vocab/merges),
-                // and its CPU-only selector tables can safely use Q4_0 (-49.3 MiB, zero target quality loss).
-                gguf.write_slim_with_options(
-                    slim_p,
-                    keep,
-                    &fp_hex,
-                    DRAFTER_STRIP_KV,
-                    &["selector_predecessor.weight", "selector_successor.weight"],
-                )
-                .map_err(|e| format!("failed to write slim drafter GGUF: {e}"))?;
+                // Drafter only reads `tokenizer.ggml.mask_token_id` (not the 12.5 MiB vocab/merges).
+                // Keep exact Q8_0 selector tables so DFlash-2 draft acceptance is unaffected.
+                gguf.write_slim_with_options(slim_p, keep, &fp_hex, DRAFTER_STRIP_KV, &[])
+                    .map_err(|e| format!("failed to write slim drafter GGUF: {e}"))?;
             } else {
                 gguf.write_slim(slim_p, keep, &fp_hex)
                     .map_err(|e| format!("failed to write slim GGUF: {e}"))?;
@@ -459,39 +452,32 @@ const DRAFTER_STRIP_KV: &[&str] = &[
 fn drafter_slim_needs_upgrade(gguf: &GgufFile) -> bool {
     gguf.tensor("selector_hidden.weight").is_some()
         || gguf.get_metadata("tokenizer.ggml.tokens").is_some()
-        || ["selector_predecessor.weight", "selector_successor.weight"]
-            .iter()
-            .any(|name| {
-                gguf.tensor(name)
-                    .is_some_and(|t| t.ggml_type != GgmlType::Q4_0 && t.dims[0].is_multiple_of(32))
-            })
 }
 
 /// Returns `true` when an existing slim GGUF + `.lpack` pair (e.g. from Build 4) needs in-place
-/// migration to Build 5's compact `Q4qIlv4Compact` pack or leaner drafter `.slim.gguf`.
+/// migration (currently only stripping unused tokenizer KV / duplicated tensors from Build 4
+/// drafter `.slim.gguf`).
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_needs_migration(
     slim_path: *const c_char,
     pack_dir: *const c_char,
     is_drafter: bool,
 ) -> bool {
-    let (Some(spath), Some(dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
+    let (Some(spath), Some(_dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
         return false;
     };
+    if !is_drafter {
+        return false;
+    }
     let Ok(gguf) = GgufFile::open(spath) else {
         return false;
     };
-    let fp = LoopyPack::effective_fingerprint(&gguf);
-    let pack_path = std::path::Path::new(dir).join(format!("{}.lpack", LoopyPack::fingerprint_hex(&fp)));
-    let legacy_pack = LoopyPack::open(&pack_path)
-        .is_ok_and(|p| p.source_fingerprint() == fp && p.has_legacy_q4q_ilv4());
-    legacy_pack || (is_drafter && drafter_slim_needs_upgrade(&gguf))
+    drafter_slim_needs_upgrade(&gguf)
 }
 
-/// Migrates an existing Build 4 slim GGUF + padded `.lpack` in-place to Build 5's compact
-/// `Q4qIlv4Compact` `.lpack` (stripping the 2-byte `d`-plane padding without re-downloading the
-/// full GGUF) and, for drafters, slims/requantizes the `.slim.gguf` (`Q8_0 -> Q4_0` selector
-/// tables, strips unused tokenizer arrays, drops duplicated tensors).
+/// Migrates an existing Build 4 drafter `.slim.gguf` in-place (strips unused 12.5 MiB tokenizer
+/// arrays and duplicated `selector_hidden.weight`/norms while preserving exact Q8_0 selector
+/// tables). No-op for target models or already-migrated files.
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_migrate_slim(
     slim_path: *const c_char,
@@ -502,7 +488,7 @@ pub unsafe extern "C" fn loopy_glimmer_migrate_slim(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
-    let (Some(spath), Some(dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
+    let (Some(spath), Some(_dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
         write_err(err_buf, err_buf_len, "slim_path or pack_dir is null or invalid UTF-8");
         return -1;
     };
@@ -510,28 +496,16 @@ pub unsafe extern "C" fn loopy_glimmer_migrate_slim(
         let gguf = GgufFile::open(spath).map_err(|e| format!("failed to open slim GGUF: {e}"))?;
         let fp = LoopyPack::effective_fingerprint(&gguf);
         let fp_hex = LoopyPack::fingerprint_hex(&fp);
-        let pack_path = std::path::Path::new(dir).join(format!("{fp_hex}.lpack"));
         let user_data = user_data as usize;
 
-        if pack_path.exists() {
-            let needs_pack = LoopyPack::open(&pack_path)
-                .is_ok_and(|p| p.source_fingerprint() == fp && p.has_legacy_q4q_ilv4());
-            if needs_pack {
-                LoopyPack::migrate_legacy_to_compact(&pack_path, &pack_path, &|done, total| {
-                    let scaled_total = if is_drafter { total.max(1) * 100 / 90 } else { total.max(1) };
-                    on_progress.is_none_or(|cb| cb(done, scaled_total, user_data as *mut c_void))
-                })
-                .map_err(|e| format!("failed to compact pack: {e}"))?;
-            }
-        }
         if is_drafter && drafter_slim_needs_upgrade(&gguf) {
             if let Some(cb) = on_progress {
-                if !cb(90, 100, user_data as *mut c_void) {
+                if !cb(20, 100, user_data as *mut c_void) {
                     return Err("cancelled".into());
                 }
             }
             let keep = ["selector_predecessor.weight", "selector_successor.weight"];
-            gguf.write_slim_with_options(spath, &keep, &fp_hex, DRAFTER_STRIP_KV, &keep)
+            gguf.write_slim_with_options(spath, &keep, &fp_hex, DRAFTER_STRIP_KV, &[])
                 .map_err(|e| format!("failed to slim drafter GGUF: {e}"))?;
         }
         if let Some(cb) = on_progress {
@@ -575,7 +549,7 @@ pub unsafe extern "C" fn loopy_glimmer_prepare(
         let gguf = GgufFile::open(mpath)?;
         let fp = LoopyPack::fingerprint_gguf(&gguf);
         let out = std::path::Path::new(dir).join(format!("{}.lpack", LoopyPack::fingerprint_hex(&fp)));
-        if LoopyPack::open(&out).is_ok_and(|p| p.source_fingerprint() == fp && !p.has_legacy_q4q_ilv4()) {
+        if LoopyPack::open(&out).is_ok_and(|p| p.source_fingerprint() == fp) {
             return Ok(());
         }
         // The address is only handed back to the caller's callback.
@@ -650,9 +624,6 @@ pub unsafe extern "C" fn loopy_glimmer_create(
     }
     opts.head_disk_refine = c.head_disk_refine != 0;
     opts.kv_q8 = c.kv_q8 != 0;
-    if opts.kv_q8 && cfg!(target_os = "ios") && std::env::var("LOOPY_GLIMMER_KV_Q8").is_err() {
-        opts.kv_q8_hybrid = false;
-    }
     if c.max_resident_mb > 0 {
         opts.max_resident_bytes = Some((c.max_resident_mb as usize) << 20);
     }

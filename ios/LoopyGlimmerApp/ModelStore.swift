@@ -27,7 +27,7 @@ final class ModelStore: NSObject, ObservableObject {
     static let slimFileName = "Muse-Glimmer-1.5-30B-Ora-2.5bpw.slim.gguf"
     static let fileSize: Int64 = 8_878_685_888
     static let fileSHA256 = "4d89510f733a0d9ef08eda22157f7ac7df6e1fdd0c3c3186085c9bb68a6567f8"
-    static let leanPackSize: Int64 = 7_920_000_000
+    static let leanPackSize: Int64 = 8_110_000_000
     /// Room for slim GGUF (~0.97 GB), 1-bit head (~0.17 GB), drafter (~0.93 GB), and slack.
     static let spare: Int64 = 1_500_000_000
     // Pinned to one commit so the downloaded file always matches the checksum above.
@@ -221,7 +221,7 @@ final class ModelStore: NSObject, ObservableObject {
     private func migrateDrafter() {
         drafterPhase = .preparing
         drafterWork.async { [self] in
-            let need = Self.drafterFileSize + 200_000_000
+            let need: Int64 = 200_000_000
             if let free = freeSpace(), free < need {
                 DispatchQueue.main.async {
                     self.drafterPhase = .failed("Not enough free storage to optimize the fast drafter in place (\(Self.gb(need)) needed transiently, \(Self.gb(free)) free).")

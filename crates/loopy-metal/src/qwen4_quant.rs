@@ -423,14 +423,16 @@ pub fn ilv_words(ty: QuantType) -> Option<u32> {
     }
 }
 
-/// Row stride the kernels see: in the compact interleaved layout a 4-row group spans 4 times the
-/// raw GGUF row stride (zero d-plane padding).
+/// Row stride the kernels see: in the interleaved layout a 4-row group spans 4 times this.
 fn mat_row_bytes(m: &Q4Mat) -> u32 {
-    row_bytes(m.ty, m.cols)
+    match (m.ilv, ilv_words(m.ty)) {
+        (true, Some(w)) => (m.cols / 256) * 4 * w,
+        _ => row_bytes(m.ty, m.cols),
+    }
 }
 
 /// Layout of a call's matrices: all raw or all interleaved (types with `ilv_words`, rows a
-/// multiple of 4, 8-byte aligned weight base).
+/// multiple of 4).
 fn mats_ilv(op: &str, mats: &[Q4Mat]) -> Result<bool, MetalError> {
     let ilv = mats.first().is_some_and(|m| m.ilv);
     for m in mats {
@@ -439,9 +441,6 @@ fn mats_ilv(op: &str, mats: &[Q4Mat]) -> Result<bool, MetalError> {
         }
         if m.ilv && (ilv_words(m.ty).is_none() || !m.rows.is_multiple_of(4)) {
             return Err(invalid(format!("{op}: no interleaved layout for {:?} with {} rows", m.ty, m.rows)));
-        }
-        if m.ilv && !m.w.offset.is_multiple_of(8) {
-            return Err(invalid(format!("{op}: interleaved weight offset {} must be 8-byte aligned", m.w.offset)));
         }
     }
     Ok(ilv)
@@ -3217,12 +3216,6 @@ impl Qwen4QuantKernels {
         cmd.memory_barrier_buffers();
 
         // 2. Exact quantized dot product ONLY on shortlisted candidate rows.
-        if w_exact.ilv && !w_exact.w.offset.is_multiple_of(8) {
-            return Err(invalid(format!(
-                "head_2stage_1b: interleaved weight offset {} must be 8-byte aligned",
-                w_exact.w.offset
-            )));
-        }
         let mut pk = self.key("q4q_head_refine_exact", w_exact.ty, w_exact.ty, 1);
         pk.ilv = w_exact.ilv;
         let pso = self.cache.get_pipeline(pk)?;

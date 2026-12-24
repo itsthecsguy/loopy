@@ -1,37 +1,36 @@
 # Loopy iOS: Muse Glimmer 1.5 30B (experimental)
 
-> **Status: experimental.** Build 5 targets a 12 GB iPhone Pro with compact zero-pad `.lpack` weights
-> (~9.05 GB for the target model, +0.87 GB for the optional DFlash-2 drafter = ~9.91 GB total),
-> shared target/drafter scratch, lazy KV growth with full INT8 KV, fast cached disk-head refinement,
-> speculative decoding (DFlash-2 + SAM copy-lookup), and non-blocking 120 FPS UI updates.
+> **Status: experimental.** Build 5 targets a 12 GB iPhone Pro with halved storage (~9.24 GB for the
+> target model, +0.93 GB for the optional DFlash-2 drafter), shared target/drafter scratch, lazy KV
+> growth, fixed Metal residency sets, cached disk-head/selector/embedding rows, speculative decoding
+> (DFlash-2 + SAM copy-lookup), and non-blocking 120 FPS UI updates.
 
 The target is a 12 GB iPhone Pro. iOS closes an app for its dirty memory. The weights are clean pages of a
 mapped file, which do not count: with all layers loaded, dirty memory stays low while the GPU working set
-holds the active weights (~7.56 GiB target-only / ~8.33 GiB with DFlash-2 at startup, growing lazily up to
-~7.61 GiB / ~8.41 GiB at full 4K context on an Apple Silicon Mac).
+holds the active weights (~7.74 GiB target-only / ~8.53 GiB with DFlash-2 at startup, growing lazily up to
+~7.82 GiB / ~8.63 GiB at full 4K context on an Apple Silicon Mac).
 
 ## How it fits and runs fast
 
-- **Compact zero-pad storage (~9.05 GB target + ~0.87 GB drafter vs ~18+ GB raw).** After downloading and
-  verifying `Ora-2.5bpw` (8.9 GB), the app builds a compact zero-pad lean `.lpack` (`Q4qIlv4Compact`,
-  ~7.91 GB — saving 186 MiB vs Build 4's padded pack), a prebuilt 1-bit coarse head (`.head1b`, 0.17 GB),
-  and a slim `.slim.gguf` (tokenizer + embeddings + `output.weight`, ~0.97 GB), then deletes the original
-  8.9 GB GGUF. The drafter `.slim.gguf` strips unused tokenizer tables and requantizes its CPU-only
-  selector tables to `Q4_0` (~55 MiB). Upgrading from Build 4 migrates `.lpack` and drafter files in place
-  without re-downloading.
-- **Fast cached disk-backed LM head (0 extra GPU RAM, exact parity).** Keeps a 1-bit coarse LM head in GPU
-  memory, shortlists the global top candidates, caches decoded rows in a small host LRU, and
-  evaluates exact `IQ3_XXS` dot products in parallel on CPU directly from shared activations — eliminating
-  the per-token 1,024 random `pread`s and second Metal command-buffer sync from Build 2.
+- **Halved storage (~9.24 GB target + ~0.93 GB drafter vs ~18+ GB raw).** After downloading and verifying
+  `Ora-2.5bpw` (8.9 GB), the app builds a 16-byte-aligned lean `.lpack` (layers only, ~8.1 GB), a prebuilt
+  1-bit coarse head (`.head1b`, 0.17 GB), and a slim `.slim.gguf` (tokenizer + embeddings + `output.weight`,
+  ~0.97 GB), then deletes the original 8.9 GB GGUF. The drafter `.slim.gguf` strips unused tokenizer tables
+  and duplicated tensors while keeping exact `Q8_0` selector tables. Upgrading from Build 4 reuses the
+  existing `.lpack` directly without re-downloading or copying 8 GB.
+- **Fast cached disk-backed LM head, selectors & embeddings (0 extra GPU RAM, exact parity).** Keeps a
+  1-bit coarse LM head in GPU memory, shortlists the global top candidates, caches hot rows in clock-LRU
+  host caches (`output.weight`, `selector_predecessor`/`selector_successor`, and `token_embd`), and
+  evaluates exact `IQ3_XXS` dot products directly on CPU from shared activations.
 - **Speculative decoding (zero quality loss).** Automatically downloads the compact 0.9 GB DFlash-2
-  drafter (`Q2_K_S-MIX`, ~0.87 GB after slimming) in the background and verifies draft blocks against the
-  exact target model. If iOS closes the app under memory pressure or the drafter is disabled, the app falls
-  back to all 52 target layers (~7.56 GiB) with target-only SAM copy-lookup self-speculation (0 extra RAM)
-  before ever streaming layers from storage.
+  drafter (`Q2_K_S-MIX`) in the background and verifies draft blocks against the exact target model. If
+  iOS closes the app under memory pressure or the drafter is disabled, the app falls back to all 52 target
+  layers (~7.74 GiB) with target-only SAM copy-lookup self-speculation (0 extra RAM) before ever streaming
+  layers from storage.
 - **Memory diet.** Target and drafter share working scratch buffers (~26 MiB saved), SWA layers (39/52
-  target + all 5 DFlash-2 layers) use ring-buffer KV caches capped to `sliding_window`, target KV uses
-  per-head INT8 across all 52 layers on iOS (-25.8 MiB at 4K), and single-stream KV caches grow lazily
-  from 512 tokens on demand (-108 MiB at startup).
+  target + all 5 DFlash-2 layers) use ring-buffer KV caches capped to `sliding_window` with hybrid FP16
+  global / INT8 SWA KV, and single-stream KV caches grow lazily from 512 tokens on demand (-108 MiB at
+  startup).
 - **Smooth UI.** On iOS, resident layer passes flush command buffers periodically so CoreAnimation can
   composite frames between chunks; streamed tokens coalesce at ~30 Hz and render plain `Text` while
   streaming, switching to full `MarkdownView` once complete.

@@ -2202,7 +2202,7 @@ fn load_pack_quant_weight(
                     ilv: false,
                 });
             }
-            PackedLayout::Q4qIlv4Compact {
+            PackedLayout::Q4qIlv4 {
                 ggml_type,
                 n_rows,
                 n_cols,
@@ -2224,8 +2224,7 @@ fn load_pack_quant_weight(
                     ilv: true,
                 });
             }
-            PackedLayout::Q4qIlv4 { .. }
-            | PackedLayout::LoopyQ6_K { .. }
+            PackedLayout::LoopyQ6_K { .. }
             | PackedLayout::LoopyMoeQ4_0 { .. }
             | PackedLayout::Qwen4HcDownStream { .. }
             | PackedLayout::Qwen4HcUpColMajor { .. }

@@ -201,24 +201,12 @@ pub enum PackedLayout {
         expert_stride: usize,
         base_offset: usize,
     },
-    /// Legacy 4-row interleaved layout with 2-byte zero padding after each `f16` `d` scale
-    /// (retained only so older `.lpack` manifests deserialize cleanly and trigger a rebuild to
-    /// [`Self::Q4qIlv4Compact`]).
+    /// Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S matrix in 4-row groups for the Qwen4 quant kernels
+    /// (`FC_ILV`). Group `g` (rows `4 g .. 4 g + 3`) and 256-column block `b` hold `words` 32-bit
+    /// words per row at `offset + ((g * n_blocks + b) * words + w) * 16 + 4 r`: word 0 is the
+    /// block's f16 d (upper half zero) and word `1 + j` is bytes `2 + 4 j .. 5 + 4 j` of the
+    /// GGUF block of row `4 g + r`.
     Q4qIlv4 {
-        ggml_type: GgmlType,
-        n_rows: usize,
-        n_cols: usize,
-        words: usize,
-        offset: usize,
-        byte_size: usize,
-    },
-    /// Compact 4-row interleaved IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S matrix for
-    /// the Qwen4 quant kernels (`FC_ILV`). Group `g` (rows `4 g .. 4 g + 3`) and 256-column block
-    /// `b` span `4 * block_bytes` bytes (0% padding overhead vs raw GGUF):
-    /// - bytes `0..8`: the four `f16` `d` scales (`d` of row `r` at byte `2 * r`),
-    /// - bytes `8 .. 4 * block_bytes`: interleaved 32-bit payload words (`word j` of row `r` at
-    ///   byte `8 + 16 * j + 4 * r`).
-    Q4qIlv4Compact {
         ggml_type: GgmlType,
         n_rows: usize,
         n_cols: usize,
@@ -289,7 +277,6 @@ impl PackedLayout {
             | Self::RouterF16 { byte_size, .. }
             | Self::Inkling2Bf16Mat { byte_size, .. }
             | Self::Q4qIlv4 { byte_size, .. }
-            | Self::Q4qIlv4Compact { byte_size, .. }
             | Self::Raw { byte_size, .. } => byte_size,
         }
     }
@@ -309,7 +296,6 @@ impl PackedLayout {
             | Self::RouterF16 { offset, .. }
             | Self::Inkling2Bf16Mat { offset, .. }
             | Self::Q4qIlv4 { offset, .. }
-            | Self::Q4qIlv4Compact { offset, .. }
             | Self::Raw { offset, .. } => offset,
         }
     }
@@ -543,7 +529,7 @@ impl LoopyPack {
 
         if path.exists() {
             if let Ok(pack) = Self::open(&path) {
-                if pack.source_fingerprint == expected_fp && !pack.has_legacy_q4q_ilv4() {
+                if pack.source_fingerprint == expected_fp {
                     return Ok((pack, path, false));
                 }
             }
@@ -689,232 +675,6 @@ impl LoopyPack {
         renamed
     }
 
-    /// Streams an existing v1 `.lpack` containing legacy padded [`PackedLayout::Q4qIlv4`] entries
-    /// into compact [`PackedLayout::Q4qIlv4Compact`] format (stripping the 2-byte zero pad after
-    /// each `f16` `d` scale while keeping all other entries and `source_fingerprint` verbatim).
-    ///
-    /// Uses ~16 MiB of streaming I/O buffers and writes atomically to a temp file before renaming
-    /// over `dst_path` (safe when `src_path == dst_path`). Returns `Ok(true)` if migration ran,
-    /// or `Ok(false)` if `src_path` was already compact.
-    #[cfg(unix)]
-    pub fn migrate_legacy_to_compact(
-        src_path: impl AsRef<Path>,
-        dst_path: impl AsRef<Path>,
-        progress: &(dyn Fn(u64, u64) -> bool + Sync),
-    ) -> Result<bool> {
-        use std::io::Read;
-        use std::os::unix::fs::FileExt;
-        const CHUNK_BYTES: usize = 8 << 20;
-
-        let src_path = src_path.as_ref();
-        let dst_path = dst_path.as_ref();
-        let mut src_file = File::open(src_path)?;
-        let src_file_len = src_file.metadata()?.len() as usize;
-        if src_file_len < HEADER_FIXED_BYTES {
-            return Err(GgufError::UnexpectedEof {
-                offset: 0,
-                need: HEADER_FIXED_BYTES,
-            });
-        }
-        let mut hdr = [0u8; HEADER_FIXED_BYTES];
-        src_file.read_exact(&mut hdr)?;
-        if hdr[0..4] != LOOPY_PACK_MAGIC {
-            let mut magic = [0u8; 4];
-            magic.copy_from_slice(&hdr[0..4]);
-            return Err(GgufError::InvalidMagic(magic));
-        }
-        let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        if version != LOOPY_PACK_VERSION {
-            return Err(GgufError::UnsupportedVersion(version));
-        }
-        let mut source_fingerprint = [0u8; 16];
-        source_fingerprint.copy_from_slice(&hdr[16..32]);
-        let meta_len = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
-        let old_data_offset = u64::from_le_bytes(hdr[40..48].try_into().unwrap()) as usize;
-        let old_data_len = u64::from_le_bytes(hdr[48..56].try_into().unwrap()) as usize;
-        let source_file_len = u64::from_le_bytes(hdr[56..64].try_into().unwrap()) as usize;
-
-        if HEADER_FIXED_BYTES.checked_add(meta_len).is_none_or(|e| e > old_data_offset)
-            || old_data_offset.checked_add(old_data_len).is_none_or(|e| e > src_file_len)
-        {
-            return Err(GgufError::UnexpectedEof {
-                offset: HEADER_FIXED_BYTES,
-                need: meta_len,
-            });
-        }
-
-        let mut meta_bytes = vec![0u8; meta_len];
-        src_file.read_exact(&mut meta_bytes)?;
-        let manifest_json = std::str::from_utf8(&meta_bytes)?;
-        let old_manifest: PackManifest = serde_json::from_str(manifest_json)
-            .map_err(|e| GgufError::BufferSizeMismatch(format!("invalid lpack manifest: {e}")))?;
-
-        let has_legacy = old_manifest
-            .entries
-            .iter()
-            .any(|e| matches!(e.layout, PackedLayout::Q4qIlv4 { .. }));
-        if !has_legacy {
-            if src_path != dst_path {
-                fs::copy(src_path, dst_path)?;
-            }
-            return Ok(false);
-        }
-
-        // Plan compact offsets preserving exact entry order.
-        let mut new_entries = Vec::with_capacity(old_manifest.entries.len());
-        let mut cur_off = 0usize;
-        let mut total_out_bytes = 0u64;
-        for e in &old_manifest.entries {
-            cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
-            let new_layout = match e.layout {
-                PackedLayout::Q4qIlv4 {
-                    ggml_type,
-                    n_rows,
-                    n_cols,
-                    words,
-                    ..
-                } => {
-                    let block_bytes = q4q_ilv4_block_bytes(ggml_type);
-                    let byte_size = n_rows * (n_cols / 256) * block_bytes;
-                    PackedLayout::Q4qIlv4Compact {
-                        ggml_type,
-                        n_rows,
-                        n_cols,
-                        words,
-                        offset: cur_off,
-                        byte_size,
-                    }
-                }
-                ref other => relocate_layout(other, cur_off),
-            };
-            let sz = new_layout.total_bytes();
-            total_out_bytes += sz as u64;
-            cur_off += sz;
-            new_entries.push(PackedEntry {
-                name: e.name.clone(),
-                layout: new_layout,
-            });
-        }
-
-        let new_data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
-        let new_manifest = PackManifest {
-            version: LOOPY_PACK_VERSION,
-            source_file_len,
-            source_fingerprint: old_manifest.source_fingerprint,
-            entries: new_entries.clone(),
-        };
-        let new_manifest_bytes = serde_json::to_vec(&new_manifest).map_err(|e| {
-            GgufError::BufferSizeMismatch(format!("failed to serialize compact lpack manifest: {e}"))
-        })?;
-        let new_data_offset = align_up(
-            HEADER_FIXED_BYTES + new_manifest_bytes.len(),
-            LOOPY_PACK_PAGE_ALIGN,
-        );
-        let new_total = new_data_offset + new_data_len;
-
-        if let Some(parent) = dst_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let (dst_file, tmp_path) = create_temp_file(dst_path)?;
-        let written = (|| -> Result<()> {
-            dst_file.set_len(new_total as u64)?;
-            let mut header_area = vec![0u8; new_data_offset];
-            header_area[0..4].copy_from_slice(&LOOPY_PACK_MAGIC);
-            header_area[4..8].copy_from_slice(&LOOPY_PACK_VERSION.to_le_bytes());
-            header_area[8..12].copy_from_slice(&(LOOPY_PACK_PAGE_ALIGN as u32).to_le_bytes());
-            header_area[12..16].copy_from_slice(&(new_entries.len() as u32).to_le_bytes());
-            header_area[16..32].copy_from_slice(&source_fingerprint);
-            header_area[32..40].copy_from_slice(&(new_manifest_bytes.len() as u64).to_le_bytes());
-            header_area[40..48].copy_from_slice(&(new_data_offset as u64).to_le_bytes());
-            header_area[48..56].copy_from_slice(&(new_data_len as u64).to_le_bytes());
-            header_area[56..64].copy_from_slice(&(source_file_len as u64).to_le_bytes());
-            header_area[HEADER_FIXED_BYTES..HEADER_FIXED_BYTES + new_manifest_bytes.len()]
-                .copy_from_slice(&new_manifest_bytes);
-            dst_file.write_all_at(&header_area, 0)?;
-
-            let mut src_buf = vec![0u8; CHUNK_BYTES];
-            let mut dst_buf = vec![0u8; CHUNK_BYTES];
-            let mut done = 0u64;
-
-            for (old_e, new_e) in old_manifest.entries.iter().zip(&new_entries) {
-                match (&old_e.layout, &new_e.layout) {
-                    (
-                        PackedLayout::Q4qIlv4 {
-                            words,
-                            offset: old_off,
-                            byte_size: old_sz,
-                            ..
-                        },
-                        PackedLayout::Q4qIlv4Compact {
-                            offset: new_off,
-                            ..
-                        },
-                    ) => {
-                        let legacy_blk = words * 16;
-                        let compact_blk = legacy_blk - 8;
-                        let total_blks = old_sz / legacy_blk;
-                        let blks_per_chunk = (CHUNK_BYTES / legacy_blk).max(1);
-                        let mut b = 0usize;
-                        while b < total_blks {
-                            let cnt = (total_blks - b).min(blks_per_chunk);
-                            let in_len = cnt * legacy_blk;
-                            let out_len = cnt * compact_blk;
-                            let s_pos = (old_data_offset + old_off + b * legacy_blk) as u64;
-                            let d_pos = (new_data_offset + new_off + b * compact_blk) as u64;
-                            src_file.read_exact_at(&mut src_buf[..in_len], s_pos)?;
-                            for i in 0..cnt {
-                                let sb = &src_buf[i * legacy_blk..(i + 1) * legacy_blk];
-                                let db = &mut dst_buf[i * compact_blk..(i + 1) * compact_blk];
-                                db[0..2].copy_from_slice(&sb[0..2]);
-                                db[2..4].copy_from_slice(&sb[4..6]);
-                                db[4..6].copy_from_slice(&sb[8..10]);
-                                db[6..8].copy_from_slice(&sb[12..14]);
-                                db[8..compact_blk].copy_from_slice(&sb[16..legacy_blk]);
-                            }
-                            dst_file.write_all_at(&dst_buf[..out_len], d_pos)?;
-                            done += out_len as u64;
-                            if !progress(done, total_out_bytes.max(1)) {
-                                return Err(std::io::Error::other("cancelled").into());
-                            }
-                            b += cnt;
-                        }
-                    }
-                    (old_l, new_l) => {
-                        let sz = old_l.total_bytes();
-                        let old_off = old_l.base_offset();
-                        let new_off = new_l.base_offset();
-                        let mut pos = 0usize;
-                        while pos < sz {
-                            let cnt = (sz - pos).min(CHUNK_BYTES);
-                            src_file.read_exact_at(
-                                &mut src_buf[..cnt],
-                                (old_data_offset + old_off + pos) as u64,
-                            )?;
-                            dst_file.write_all_at(
-                                &src_buf[..cnt],
-                                (new_data_offset + new_off + pos) as u64,
-                            )?;
-                            done += cnt as u64;
-                            if !progress(done, total_out_bytes.max(1)) {
-                                return Err(std::io::Error::other("cancelled").into());
-                            }
-                            pos += cnt;
-                        }
-                    }
-                }
-            }
-            dst_file.sync_all()?;
-            Ok(())
-        })();
-        drop(dst_file);
-
-        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, dst_path)?));
-        if renamed.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        renamed.map(|()| true)
-    }
-
     fn parse(backing: PackBacking, file: Option<File>, path: Option<PathBuf>) -> Result<Self> {
         let data = backing.as_slice();
         if data.len() < HEADER_FIXED_BYTES {
@@ -1019,14 +779,6 @@ impl LoopyPack {
         &self.entries
     }
 
-    /// Returns `true` if this pack contains any legacy padded [`PackedLayout::Q4qIlv4`] entries
-    /// (which must be rebuilt to compact [`PackedLayout::Q4qIlv4Compact`] for current kernels).
-    pub fn has_legacy_q4q_ilv4(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|e| matches!(e.layout, PackedLayout::Q4qIlv4 { .. }))
-    }
-
     pub fn entry(&self, name: &str) -> Option<&PackedEntry> {
         self.entry_index.get(name).map(|&idx| &self.entries[idx])
     }
@@ -1097,25 +849,6 @@ impl LoopyPack {
                 Ok(out)
             }
             PackedLayout::Q4qIlv4 {
-                ggml_type,
-                n_rows,
-                n_cols,
-                words,
-                offset,
-                byte_size,
-            } => {
-                let block_bytes = q4q_ilv4_block_bytes(ggml_type);
-                let n_blocks = n_cols / 256;
-                let packed = &data[offset..offset + byte_size];
-                let mut raw = vec![0u8; n_blocks * block_bytes];
-                let mut out = Vec::with_capacity(n_rows * n_cols);
-                for row in 0..n_rows {
-                    unpack_q4q_ilv4_legacy_row(packed, block_bytes, n_blocks, words, row, &mut raw);
-                    out.extend(crate::quant::dequantize_tensor_to_f32(ggml_type, &raw, n_cols)?);
-                }
-                Ok(out)
-            }
-            PackedLayout::Q4qIlv4Compact {
                 ggml_type,
                 n_rows,
                 n_cols,
@@ -1950,14 +1683,13 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
             continue;
         }
 
-        // Dense IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> compact Q4qIlv4
+        // Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> Q4qIlv4
         if let Some(words) = q4q_ilv4_words(t.ggml_type).filter(|_| q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)) {
             let n_cols = t.dims[0] as usize;
             let n_rows = t.dims[1] as usize;
             let n_blocks = n_cols / 256;
             let n_groups = n_rows / 4;
-            let block_bytes = q4q_ilv4_block_bytes(t.ggml_type);
-            let group_bytes = n_blocks * 4 * block_bytes;
+            let group_bytes = n_blocks * words * 16;
             let offset = cur_off;
             let byte_size = n_groups * group_bytes;
             let chunk_groups = 1024usize;
@@ -1969,7 +1701,7 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
                     range_end: offset + (gs + gc) * group_bytes,
                     kind: JobKind::Q4qIlv4Chunk {
                         src_offset: t.byte_offset as usize,
-                        block_bytes,
+                        block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
                         n_blocks,
                         words,
                         group_start: gs,
@@ -1980,7 +1712,7 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
             }
             entries.push(PackedEntry {
                 name: t.name.clone(),
-                layout: PackedLayout::Q4qIlv4Compact {
+                layout: PackedLayout::Q4qIlv4 {
                     ggml_type: t.ggml_type,
                     n_rows,
                     n_cols,
@@ -2635,25 +2367,21 @@ fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
 }
 
 /// Packs `group_count` 4-row groups of GGUF rows (`src`, `n_blocks` blocks of `block_bytes` each
-/// per row) into compact `PackedLayout::Q4qIlv4Compact` order (`4 * block_bytes` per group block,
-/// zero padding overhead vs raw GGUF):
-/// - bytes `0..8`: four `f16` `d` scales at `gb + 2 * r`
-/// - bytes `8..`: interleaved 32-bit payload words at `gb + 8 + 16 * (w - 1) + 4 * r`
+/// per row) into `PackedLayout::Q4qIlv4` order.
 pub fn pack_q4q_ilv4_groups(src: &[u8], block_bytes: usize, n_blocks: usize, words: usize, group_count: usize, dst: &mut [u8]) {
     let row_bytes = n_blocks * block_bytes;
-    let group_blk_bytes = 4 * block_bytes;
     debug_assert_eq!(words, 1 + (block_bytes - 2) / 4);
-    debug_assert_eq!(group_blk_bytes, 8 + (words - 1) * 16);
-    debug_assert!(dst.len() >= group_count * n_blocks * group_blk_bytes);
+    debug_assert!(dst.len() >= group_count * n_blocks * words * 16);
     for g in 0..group_count {
         for b in 0..n_blocks {
-            let gb = (g * n_blocks + b) * group_blk_bytes;
+            let gb = (g * n_blocks + b) * words * 16;
             for r in 0..4 {
                 let blk = &src[(g * 4 + r) * row_bytes + b * block_bytes..][..block_bytes];
-                let d_off = gb + 2 * r;
-                dst[d_off..d_off + 2].copy_from_slice(&blk[0..2]);
+                let o = gb + 4 * r;
+                dst[o..o + 2].copy_from_slice(&blk[0..2]);
+                dst[o + 2..o + 4].fill(0);
                 for w in 1..words {
-                    let o = gb + 8 + (w - 1) * 16 + 4 * r;
+                    let o = gb + w * 16 + 4 * r;
                     dst[o..o + 4].copy_from_slice(&blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)]);
                 }
             }
@@ -2661,327 +2389,8 @@ pub fn pack_q4q_ilv4_groups(src: &[u8], block_bytes: usize, n_blocks: usize, wor
     }
 }
 
-/// Inverse of `pack_q4q_ilv4_groups`: the GGUF bytes of row `row` of a `Q4qIlv4Compact` matrix.
+/// Inverse of `pack_q4q_ilv4_groups`: the GGUF bytes of row `row` of a `Q4qIlv4` matrix.
 pub fn unpack_q4q_ilv4_row(packed: &[u8], block_bytes: usize, n_blocks: usize, words: usize, row: usize, dst: &mut [u8]) {
-    let (g, r) = (row / 4, row % 4);
-    let group_blk_bytes = 4 * block_bytes;
-    for b in 0..n_blocks {
-        let gb = (g * n_blocks + b) * group_blk_bytes;
-        let blk = &mut dst[b * block_bytes..][..block_bytes];
-        let d_off = gb + 2 * r;
-        blk[0..2].copy_from_slice(&packed[d_off..d_off + 2]);
-        for w in 1..words {
-            let o = gb + 8 + (w - 1) * 16 + 4 * r;
-            blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)].copy_from_slice(&packed[o..o + 4]);
-        }
-    }
-}
-
-/// Shifts a [`PackedLayout`]'s data-section offset(s) to start at `new_base`, preserving all
-/// internal plane gaps verbatim.
-#[cfg(unix)]
-fn relocate_layout(layout: &PackedLayout, new_base: usize) -> PackedLayout {
-    let old_base = layout.base_offset();
-    let shift = |off: usize| new_base + (off - old_base);
-    match *layout {
-        PackedLayout::LoopyQ4_0 {
-            n_rows,
-            n_cols,
-            row_tiles,
-            n_blocks,
-            qs_offset,
-            qs_bytes,
-            scales_offset,
-            scales_bytes,
-        } => PackedLayout::LoopyQ4_0 {
-            n_rows,
-            n_cols,
-            row_tiles,
-            n_blocks,
-            qs_offset: shift(qs_offset),
-            qs_bytes,
-            scales_offset: shift(scales_offset),
-            scales_bytes,
-        },
-        PackedLayout::LoopyMoeQ4_0 {
-            layer_idx,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            expert_slab_stride,
-            gate_qs_off,
-            up_qs_off,
-            down_qs_off,
-            gate_scales_off,
-            up_scales_off,
-            down_scales_off,
-            gate_row_tiles,
-            gate_n_blocks,
-            down_row_tiles,
-            down_n_blocks,
-            ..
-        } => PackedLayout::LoopyMoeQ4_0 {
-            layer_idx,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            base_offset: new_base,
-            expert_slab_stride,
-            gate_qs_off,
-            up_qs_off,
-            down_qs_off,
-            gate_scales_off,
-            up_scales_off,
-            down_scales_off,
-            gate_row_tiles,
-            gate_n_blocks,
-            down_row_tiles,
-            down_n_blocks,
-        },
-        PackedLayout::LoopyQ6_K {
-            n_rows,
-            n_cols,
-            row_tiles,
-            n_blocks,
-            ql_offset,
-            ql_bytes,
-            qh_offset,
-            qh_bytes,
-            scales_offset,
-            scales_bytes,
-            d_offset,
-            d_bytes,
-        } => PackedLayout::LoopyQ6_K {
-            n_rows,
-            n_cols,
-            row_tiles,
-            n_blocks,
-            ql_offset: shift(ql_offset),
-            ql_bytes,
-            qh_offset: shift(qh_offset),
-            qh_bytes,
-            scales_offset: shift(scales_offset),
-            scales_bytes,
-            d_offset: shift(d_offset),
-            d_bytes,
-        },
-        PackedLayout::RouterF16 {
-            n_rows,
-            n_cols,
-            byte_size,
-            ..
-        } => PackedLayout::RouterF16 {
-            n_rows,
-            n_cols,
-            offset: new_base,
-            byte_size,
-        },
-        PackedLayout::Qwen4HcDownStream {
-            ggml_type,
-            n_rows,
-            n_cols,
-            n_streams,
-            stream_row_bytes,
-            stream_stride,
-            byte_size,
-            ..
-        } => PackedLayout::Qwen4HcDownStream {
-            ggml_type,
-            n_rows,
-            n_cols,
-            n_streams,
-            stream_row_bytes,
-            stream_stride,
-            offset: new_base,
-            byte_size,
-        },
-        PackedLayout::Qwen4HcUpColMajor {
-            ggml_type,
-            n_rows,
-            n_cols,
-            n_streams,
-            d,
-            row_bytes,
-            byte_size,
-            ..
-        } => PackedLayout::Qwen4HcUpColMajor {
-            ggml_type,
-            n_rows,
-            n_cols,
-            n_streams,
-            d,
-            row_bytes,
-            offset: new_base,
-            byte_size,
-        },
-        PackedLayout::Qwen4MoeGateUpPair {
-            layer_idx,
-            ggml_type,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            body_block_bytes,
-            expert_stride,
-            ..
-        } => PackedLayout::Qwen4MoeGateUpPair {
-            layer_idx,
-            ggml_type,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            body_block_bytes,
-            expert_stride,
-            base_offset: new_base,
-        },
-        PackedLayout::Qwen4MoeDownPacked {
-            layer_idx,
-            ggml_type,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            body_block_bytes,
-            expert_stride,
-            ..
-        } => PackedLayout::Qwen4MoeDownPacked {
-            layer_idx,
-            ggml_type,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            body_block_bytes,
-            expert_stride,
-            base_offset: new_base,
-        },
-        PackedLayout::Raw {
-            ggml_type,
-            dims,
-            ndims,
-            byte_size,
-            ..
-        } => PackedLayout::Raw {
-            ggml_type,
-            dims,
-            ndims,
-            offset: new_base,
-            byte_size,
-        },
-        PackedLayout::Inkling2Bf16Mat {
-            n_rows,
-            n_cols,
-            transposed,
-            byte_size,
-            ..
-        } => PackedLayout::Inkling2Bf16Mat {
-            n_rows,
-            n_cols,
-            transposed,
-            offset: new_base,
-            byte_size,
-        },
-        PackedLayout::Inkling2MoeGateUpPair {
-            layer_idx,
-            ggml_type,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            body_block_bytes,
-            expert_stride,
-            ..
-        } => PackedLayout::Inkling2MoeGateUpPair {
-            layer_idx,
-            ggml_type,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            body_block_bytes,
-            expert_stride,
-            base_offset: new_base,
-        },
-        PackedLayout::Inkling2MoeDownNvfp4 {
-            layer_idx,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            expert_stride,
-            ..
-        } => PackedLayout::Inkling2MoeDownNvfp4 {
-            layer_idx,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            expert_stride,
-            base_offset: new_base,
-        },
-        PackedLayout::Q4qIlv4 {
-            ggml_type,
-            n_rows,
-            n_cols,
-            words,
-            byte_size,
-            ..
-        } => PackedLayout::Q4qIlv4 {
-            ggml_type,
-            n_rows,
-            n_cols,
-            words,
-            offset: new_base,
-            byte_size,
-        },
-        PackedLayout::Q4qIlv4Compact {
-            ggml_type,
-            n_rows,
-            n_cols,
-            words,
-            byte_size,
-            ..
-        } => PackedLayout::Q4qIlv4Compact {
-            ggml_type,
-            n_rows,
-            n_cols,
-            words,
-            offset: new_base,
-            byte_size,
-        },
-        PackedLayout::Inkling2MoeDownIq4Nl {
-            layer_idx,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            expert_stride,
-            ..
-        } => PackedLayout::Inkling2MoeDownIq4Nl {
-            layer_idx,
-            n_experts,
-            hidden_size,
-            moe_ff,
-            n_blocks,
-            d_plane_stride,
-            expert_stride,
-            base_offset: new_base,
-        },
-    }
-}
-
-/// Inverse of legacy padded `PackedLayout::Q4qIlv4` (kept for inspecting legacy `.lpack` files).
-fn unpack_q4q_ilv4_legacy_row(packed: &[u8], block_bytes: usize, n_blocks: usize, words: usize, row: usize, dst: &mut [u8]) {
     let (g, r) = (row / 4, row % 4);
     for b in 0..n_blocks {
         let gb = (g * n_blocks + b) * words * 16;
@@ -4569,143 +3978,5 @@ mod cache_tests {
                 assert!(LoopyPack::from_bytes(bad).is_err(), "field {field} value {value}");
             }
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn migrate_legacy_q4q_ilv4_to_compact_matches_fresh_build_byte_for_byte() {
-        use std::io::Write;
-        // Build a synthetic Glimmer-shaped GGUF covering all 6 Q4qIlv4 IQ types + Raw F32 norms.
-        let mut b = crate::synthetic::GgufBuilder::new()
-            .kv_str("general.architecture", "muse-glimmer")
-            .kv_u32("muse-glimmer.embedding_length", 512);
-        let mk_iq = |ty: GgmlType, rows: usize, cols: usize, seed: u8| -> Vec<u8> {
-            let n_blks = rows * (cols / 256);
-            let bs = ty.type_size();
-            let mut out = vec![0u8; n_blks * bs];
-            for (i, byte) in out.iter_mut().enumerate() {
-                *byte = seed.wrapping_add((i * 37) as u8);
-            }
-            for blk in 0..n_blks {
-                let d = f16::from_f32(0.05 + 0.01 * ((blk % 7) as f32));
-                out[blk * bs..blk * bs + 2].copy_from_slice(&d.to_le_bytes());
-            }
-            out
-        };
-        b.add_raw_tensor("blk.0.attn_norm.weight", &[512], GgmlType::F32, vec![0u8; 512 * 4]);
-        b.add_raw_tensor("blk.0.attn_q.weight", &[512, 16], GgmlType::IQ1_S, mk_iq(GgmlType::IQ1_S, 16, 512, 1));
-        b.add_raw_tensor("blk.0.attn_k.weight", &[512, 16], GgmlType::IQ2_XXS, mk_iq(GgmlType::IQ2_XXS, 16, 512, 2));
-        b.add_raw_tensor("blk.0.attn_v.weight", &[512, 16], GgmlType::IQ2_XS, mk_iq(GgmlType::IQ2_XS, 16, 512, 3));
-        b.add_raw_tensor("blk.0.attn_gate.weight", &[512, 16], GgmlType::IQ2_S, mk_iq(GgmlType::IQ2_S, 16, 512, 4));
-        b.add_raw_tensor("blk.0.ffn_gate.weight", &[512, 16], GgmlType::IQ3_XXS, mk_iq(GgmlType::IQ3_XXS, 16, 512, 5));
-        b.add_raw_tensor("blk.0.ffn_up.weight", &[512, 16], GgmlType::IQ3_S, mk_iq(GgmlType::IQ3_S, 16, 512, 6));
-        b.add_raw_tensor("output_norm.weight", &[512], GgmlType::F32, vec![1u8; 512 * 4]);
-
-        let gguf = GgufFile::from_bytes(b.build()).unwrap();
-        let fresh_bytes = LoopyPack::build_to_bytes(&gguf).unwrap();
-        let fresh = LoopyPack::from_bytes(fresh_bytes.clone()).unwrap();
-        assert!(!fresh.has_legacy_q4q_ilv4());
-
-        // Construct a genuine legacy v1 padded Q4qIlv4 `.lpack` from the compact one by expanding
-        // every Q4qIlv4Compact entry back into legacy 16*words padded blocks.
-        let mut legacy_entries = Vec::new();
-        let mut legacy_data = Vec::new();
-        let mut n_ilv = 0usize;
-        for e in fresh.entries() {
-            let aligned = align_up(legacy_data.len(), LOOPY_PACK_TENSOR_ALIGN);
-            legacy_data.resize(aligned, 0);
-            let off = legacy_data.len();
-            match e.layout {
-                PackedLayout::Q4qIlv4Compact {
-                    ggml_type,
-                    n_rows,
-                    n_cols,
-                    words,
-                    offset,
-                    byte_size,
-                } => {
-                    n_ilv += 1;
-                    let src = fresh.entry_bytes(offset, byte_size);
-                    let compact_blk = words * 16 - 8;
-                    let legacy_blk = words * 16;
-                    let n_blks = byte_size / compact_blk;
-                    for i in 0..n_blks {
-                        let sb = &src[i * compact_blk..(i + 1) * compact_blk];
-                        let mut lb = vec![0u8; legacy_blk];
-                        lb[0..2].copy_from_slice(&sb[0..2]);
-                        lb[4..6].copy_from_slice(&sb[2..4]);
-                        lb[8..10].copy_from_slice(&sb[4..6]);
-                        lb[12..14].copy_from_slice(&sb[6..8]);
-                        lb[16..legacy_blk].copy_from_slice(&sb[8..compact_blk]);
-                        legacy_data.extend_from_slice(&lb);
-                    }
-                    legacy_entries.push(PackedEntry {
-                        name: e.name.clone(),
-                        layout: PackedLayout::Q4qIlv4 {
-                            ggml_type,
-                            n_rows,
-                            n_cols,
-                            words,
-                            offset: off,
-                            byte_size: n_blks * legacy_blk,
-                        },
-                    });
-                }
-                ref other => {
-                    let src = fresh.entry_bytes(other.base_offset(), other.total_bytes());
-                    legacy_data.extend_from_slice(src);
-                    legacy_entries.push(PackedEntry {
-                        name: e.name.clone(),
-                        layout: relocate_layout(other, off),
-                    });
-                }
-            }
-        }
-        assert_eq!(n_ilv, 6);
-        let legacy_data_len = align_up(legacy_data.len(), LOOPY_PACK_PAGE_ALIGN);
-        legacy_data.resize(legacy_data_len, 0);
-        let fp = fresh.source_fingerprint();
-        let legacy_manifest = PackManifest {
-            version: LOOPY_PACK_VERSION,
-            source_file_len: gguf.file_len(),
-            source_fingerprint: LoopyPack::fingerprint_hex(&fp),
-            entries: legacy_entries,
-        };
-        let man_bytes = serde_json::to_vec(&legacy_manifest).unwrap();
-        let data_off = align_up(HEADER_FIXED_BYTES + man_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
-        let mut hdr = vec![0u8; data_off];
-        hdr[0..4].copy_from_slice(&LOOPY_PACK_MAGIC);
-        hdr[4..8].copy_from_slice(&LOOPY_PACK_VERSION.to_le_bytes());
-        hdr[8..12].copy_from_slice(&(LOOPY_PACK_PAGE_ALIGN as u32).to_le_bytes());
-        hdr[12..16].copy_from_slice(&(legacy_manifest.entries.len() as u32).to_le_bytes());
-        hdr[16..32].copy_from_slice(&fp);
-        hdr[32..40].copy_from_slice(&(man_bytes.len() as u64).to_le_bytes());
-        hdr[40..48].copy_from_slice(&(data_off as u64).to_le_bytes());
-        hdr[48..56].copy_from_slice(&(legacy_data_len as u64).to_le_bytes());
-        hdr[56..64].copy_from_slice(&(gguf.file_len() as u64).to_le_bytes());
-        hdr[HEADER_FIXED_BYTES..HEADER_FIXED_BYTES + man_bytes.len()].copy_from_slice(&man_bytes);
-
-        let dir = unique_dir("migrate_compact");
-        let pack_path = dir.join("legacy.lpack");
-        {
-            let mut f = File::create(&pack_path).unwrap();
-            f.write_all(&hdr).unwrap();
-            f.write_all(&legacy_data).unwrap();
-        }
-        let opened_legacy = LoopyPack::open(&pack_path).unwrap();
-        assert!(opened_legacy.has_legacy_q4q_ilv4());
-        // Verify legacy dequant matches compact dequant on every tensor.
-        let ref_q = opened_legacy.dequantize_entry_to_f32("blk.0.ffn_gate.weight").unwrap();
-
-        let migrated = LoopyPack::migrate_legacy_to_compact(&pack_path, &pack_path, &|_, _| true).unwrap();
-        assert!(migrated);
-        let after = LoopyPack::open(&pack_path).unwrap();
-        assert!(!after.has_legacy_q4q_ilv4());
-        assert_eq!(after.source_fingerprint(), fp);
-        assert_eq!(after.dequantize_entry_to_f32("blk.0.ffn_gate.weight").unwrap(), ref_q);
-        assert_eq!(fs::read(&pack_path).unwrap(), fresh_bytes);
-        // Second call is a clean no-op.
-        assert!(!LoopyPack::migrate_legacy_to_compact(&pack_path, &pack_path, &|_, _| true).unwrap());
-        let _ = fs::remove_dir_all(&dir);
     }
 }
