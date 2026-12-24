@@ -126,11 +126,19 @@ impl GlimmerMat {
         #[cfg(unix)]
         if glimmer_use_pread() {
             if let Some(file) = gguf.backing_file() {
-                let mut raw = vec![0u8; row_bytes];
                 let file_off = (gguf.data_offset() + self.byte_offset + r * row_bytes) as u64;
-                file.read_exact_at(&mut raw, file_off)
-                    .map_err(|e| EngineError::Unsupported(format!("pread row {r} failed: {e}")))?;
-                dequantize_row(self.ggml_type, &raw, dst)?;
+                if row_bytes <= 4096 {
+                    let mut stack_buf = [0u8; 4096];
+                    let raw = &mut stack_buf[..row_bytes];
+                    file.read_exact_at(raw, file_off)
+                        .map_err(|e| EngineError::Unsupported(format!("pread row {r} failed: {e}")))?;
+                    dequantize_row(self.ggml_type, raw, dst)?;
+                } else {
+                    let mut raw = vec![0u8; row_bytes];
+                    file.read_exact_at(&mut raw, file_off)
+                        .map_err(|e| EngineError::Unsupported(format!("pread row {r} failed: {e}")))?;
+                    dequantize_row(self.ggml_type, &raw, dst)?;
+                }
                 return Ok(());
             }
         }
@@ -613,25 +621,43 @@ fn map_pack_chunks(
 fn make_residency(
     device: &MetalDevice,
     chunks: &[Chunk],
-    gpu_bytes: usize,
+    extra_bufs: &[&MetalBuffer],
     label: &str,
 ) -> Option<ResidencySet> {
     let env = std::env::var("LOOPY_GLIMMER_RESIDENCY").ok();
-    match env.as_deref().map(str::trim) {
+    let force_all = match env.as_deref().map(str::trim) {
         Some("0" | "false" | "off") => return None,
-        Some("1" | "true" | "on") => {}
-        _ => {
-            // Avoid pinning past ~96% of the device's recommended working set (allows headless 16 GB
-            // Macs with 14 GiB working set to keep 12.6 GiB resident without paging).
-            let ws = device.recommended_max_working_set_size();
-            if ws > 0 && gpu_bytes.saturating_mul(100) > ws.saturating_mul(96) {
-                return None;
-            }
+        Some("1" | "true" | "on") => true,
+        _ => false,
+    };
+    let ws = device.recommended_max_working_set_size();
+    let budget = if force_all || ws == 0 { usize::MAX } else { ws };
+
+    // Pin all buffers that fit within `ws` (hot extra buffers like `output_1b` first, then weight
+    // chunks in order) instead of dropping residency completely when total slightly exceeds 96%
+    // of `ws`. Deduplicate by MetalBuffer identity since mmap'd `output_1b` shares one buffer.
+    let mut pinned: Vec<&MetalBuffer> = Vec::with_capacity(extra_bufs.len() + chunks.len());
+    let mut pinned_bytes = 0usize;
+    for buf in extra_bufs
+        .iter()
+        .copied()
+        .chain(chunks.iter().map(|c| c.buffer.as_ref()))
+    {
+        if pinned.iter().any(|&b| std::ptr::eq(b, buf)) {
+            continue;
+        }
+        let len = buf.len();
+        if pinned_bytes.saturating_add(len) <= budget {
+            pinned.push(buf);
+            pinned_bytes = pinned_bytes.saturating_add(len);
         }
     }
-    match device.new_residency_set(chunks.len().max(1), Some(label)) {
+    if pinned.is_empty() {
+        return None;
+    }
+    match device.new_residency_set(pinned.len(), Some(label)) {
         Ok(rs) => {
-            rs.add_buffers(chunks.iter().map(|c| c.buffer.as_ref()));
+            rs.add_buffers(pinned);
             rs.commit();
             rs.request_residency();
             Some(rs)
@@ -1453,7 +1479,6 @@ impl GlimmerWeights {
         } else {
             map_gguf_chunks(&device, &gguf, &skip, "glimmer_weights")?
         };
-        let residency = make_residency(&device, &chunks, gpu_bytes, "glimmer_weights");
         let pipelines = Arc::new(PipelineCache::new(device.clone()));
 
         let d = config.hidden_size;
@@ -1488,6 +1513,12 @@ impl GlimmerWeights {
         if let Some(ref h1b) = output_1b {
             gpu_bytes += h1b.bytes;
         }
+        let mut res_extra: Vec<&MetalBuffer> = Vec::new();
+        if let Some(ref h1b) = output_1b {
+            res_extra.push(h1b.w_bits.buffer.as_ref());
+            res_extra.push(h1b.rnorm.buffer.as_ref());
+        }
+        let residency = make_residency(&device, &chunks, &res_extra, "glimmer_weights");
         let output_norm = l.f32_vec("output_norm.weight", d)?;
 
         let mut layers = Vec::with_capacity(n_resident_layers);
@@ -1696,7 +1727,7 @@ impl DFlash2Weights {
         } else {
             map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2")?
         };
-        let residency = make_residency(&device, &chunks, gpu_bytes, "glimmer_dflash2");
+        let residency = make_residency(&device, &chunks, &[], "glimmer_dflash2");
 
         let d = config.hidden_size;
         let hd = config.head_dim;

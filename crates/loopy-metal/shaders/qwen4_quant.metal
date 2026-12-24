@@ -891,12 +891,7 @@ inline Q4qHGrid q4q_load_hgrid(uint qt, threadgroup uint* gu, uint tid, uint nth
     threadgroup half4* h = (threadgroup half4*)gu;
     threadgroup ushort* c = (threadgroup ushort*)(gu + 512u);
     if (qt == Q4T_IQ1S) {
-        const half lv[4] = {-1.0h, 0.0h, 1.0h, 0.0h};
-        for (uint i = tid; i < 256u; i += nthr) {
-            h[i] = half4(lv[i & 3u], lv[(i >> 2) & 3u], lv[(i >> 4) & 3u], lv[i >> 6]);
-        }
-        threadgroup uint* cu = gu + 512u;
-        for (uint i = tid; i < 1024u; i += nthr) cu[i] = q4q_iq1s_grid[i];
+        // IQ1_S decodes ternary {-1, 0, +1} directly from constant q4q_iq1s_grid (0 KB TG mem).
     } else if (qt == Q4T_IQ2XXS || qt == Q4T_IQ2XS || qt == Q4T_IQ2S) {
         const half lv[4] = {8.0h, 25.0h, 43.0h, 0.0h};
         for (uint i = tid; i < 256u; i += nthr) {
@@ -921,7 +916,7 @@ inline Q4qHGrid q4q_load_hgrid(uint qt, threadgroup uint* gu, uint tid, uint nth
             h[i] = half4(half(i & 3u), half((i >> 2) & 3u), half((i >> 4) & 3u), half(i >> 6)) - 4.0h;
         }
     }
-    if (q4q_grid_words(qt) != 0u || qt == Q4T_Q3K) {
+    if ((q4q_grid_words(qt) != 0u && qt != Q4T_IQ1S) || qt == Q4T_Q3K) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     Q4qHGrid g;
@@ -975,10 +970,15 @@ inline void q4q_g8_iq1s(GP grid, uint i, float delta, thread float4& a, thread f
     b = float4(float((c >> 8) & 3u), float((c >> 10) & 3u), float((c >> 12) & 3u), float((c >> 14) & 3u)) - 1.0f + delta;
 }
 
+inline uint q4q_iq1s_code(uint i) {
+    return ((constant ushort*)q4q_iq1s_grid)[i];
+}
+
 inline void q4q_g8_iq1s(Q4qHGrid grid, uint i, float delta, thread float4& a, thread float4& b) {
-    uint c = grid.c[i];
-    a = float4(grid.h[c & 0xFFu]) + delta;
-    b = float4(grid.h[c >> 8]) + delta;
+    uint c = q4q_iq1s_code(i);
+    float d0 = delta - 1.0f;
+    a = float4(float(c & 3u), float((c >> 2) & 3u), float((c >> 4) & 3u), float((c >> 6) & 3u)) + d0;
+    b = float4(float((c >> 8) & 3u), float((c >> 10) & 3u), float((c >> 12) & 3u), float((c >> 14) & 3u)) + d0;
 }
 
 // Q3_K values of a lane slice: q[j] holds the weights whose low bits sit at bit 2j of the 4 bytes
@@ -2038,12 +2038,12 @@ inline void q4q_decode_hq(device const uchar* blk, uint sub, Q4qHGrid grid, thre
         uint i0 = (qab & 0xFFu) | (((qh >> (3u * l0)) & 7u) << 8);
         uint i1 = (qab >> 8) | (((qh >> (3u * l0 + 3u)) & 7u) << 8);
         half m = half(1u + 2u * ((qh >> 12) & 7u));
-        half delta = (qh & 0x8000u) != 0u ? -0.125h : 0.125h;
-        uint c0 = grid.c[i0], c1 = grid.c[i1];
-        v[0] = (grid.h[c0 & 0xFFu] + delta) * m;
-        v[1] = (grid.h[c0 >> 8] + delta) * m;
-        v[2] = (grid.h[c1 & 0xFFu] + delta) * m;
-        v[3] = (grid.h[c1 >> 8] + delta) * m;
+        half d0 = (qh & 0x8000u) != 0u ? -1.125h : -0.875h;
+        uint c0 = q4q_iq1s_code(i0), c1 = q4q_iq1s_code(i1);
+        v[0] = (half4(half(c0 & 3u), half((c0 >> 2) & 3u), half((c0 >> 4) & 3u), half((c0 >> 6) & 3u)) + d0) * m;
+        v[1] = (half4(half((c0 >> 8) & 3u), half((c0 >> 10) & 3u), half((c0 >> 12) & 3u), half((c0 >> 14) & 3u)) + d0) * m;
+        v[2] = (half4(half(c1 & 3u), half((c1 >> 2) & 3u), half((c1 >> 4) & 3u), half((c1 >> 6) & 3u)) + d0) * m;
+        v[3] = (half4(half((c1 >> 8) & 3u), half((c1 >> 10) & 3u), half((c1 >> 12) & 3u), half((c1 >> 14) & 3u)) + d0) * m;
     } else if (QT == Q4T_IQ2XXS) {
         device const uchar* pay = q4q_ilv_pay(blk);
         uint aux0 = q4q_ld32(pay + q4q_io(2u + 8u * ib));

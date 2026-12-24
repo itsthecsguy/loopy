@@ -15,7 +15,7 @@ use std::time::Instant;
 use loopy_core::{
     DFlash2Config, GlimmerActQuant, GlimmerConfig, GLIMMER_POST_NORM_EPS,
 };
-use loopy_gguf::{dot_row_f32, GgufFile};
+use loopy_gguf::{dequantize_row, dot_row_f32, GgufFile};
 use loopy_metal::glimmer_dflash2::{
     DflBlockAttnParams, DflConvParams, DflQkRopeParams, DflTopkParams, GlimmerDFlash2Ops,
     DFL_METAL_MAX_SPLITS, DFL_METAL_TOPK_TGS,
@@ -178,14 +178,15 @@ struct StagedHeadRows {
     row_to_idx: HashMap<u32, usize>,
 }
 
-/// Flat-arena LRU/clock cache of raw quantized `output.weight` rows for disk-backed LM head
-/// refinement. Keeps the hottest vocabulary rows in CPU RAM (~10 MiB on iOS) so >95% of
-/// global top-M candidates resolve with zero `pread()` syscalls.
+/// Flat-arena clock-second-chance (LRU approximation) cache of raw quantized rows for disk-backed
+/// LM head, token embedding, and DFlash-2 selector lookups. Keeps hot vocabulary rows in CPU RAM
+/// so >95% of lookups resolve with zero `pread()` syscalls.
 struct DiskHeadRowCache {
     row_bytes: usize,
     cap: usize,
     data: Vec<u8>,
     slot_to_row: Vec<u32>,
+    referenced: Vec<bool>,
     row_to_slot: HashMap<u32, usize>,
     next_evict: usize,
 }
@@ -197,6 +198,7 @@ impl DiskHeadRowCache {
             cap,
             data: Vec::new(),
             slot_to_row: Vec::new(),
+            referenced: Vec::new(),
             row_to_slot: HashMap::new(),
             next_evict: 0,
         }
@@ -210,26 +212,37 @@ impl DiskHeadRowCache {
     }
 
     /// Slot for `row`. Never evicts a row in `needed` (sorted), which must hold at most `cap` rows
-    /// including `row`.
+    /// including `row`. Uses clock second-chance so recently hit rows stay resident.
     fn alloc_slot(&mut self, row: u32, needed: &[u32]) -> &mut [u8] {
         if let Some(&slot) = self.row_to_slot.get(&row) {
+            self.referenced[slot] = true;
             let off = slot * self.row_bytes;
             return &mut self.data[off..off + self.row_bytes];
         }
         let slot = if self.slot_to_row.len() < self.cap {
             let s = self.slot_to_row.len();
             self.slot_to_row.push(row);
+            self.referenced.push(true);
             self.data.resize((s + 1) * self.row_bytes, 0);
             s
         } else {
             let mut s = self.next_evict;
-            while needed.binary_search(&self.slot_to_row[s]).is_ok() {
-                s = (s + 1) % self.cap;
+            loop {
+                if needed.binary_search(&self.slot_to_row[s]).is_ok() {
+                    self.referenced[s] = true;
+                    s = (s + 1) % self.cap;
+                } else if self.referenced[s] {
+                    self.referenced[s] = false;
+                    s = (s + 1) % self.cap;
+                } else {
+                    break;
+                }
             }
             self.next_evict = (s + 1) % self.cap;
             let old = self.slot_to_row[s];
             self.row_to_slot.remove(&old);
             self.slot_to_row[s] = row;
+            self.referenced[s] = true;
             s
         };
         self.row_to_slot.insert(row, slot);
@@ -242,7 +255,14 @@ impl DiskHeadRowCache {
     /// go to the returned staging area and nothing is evicted.
     fn load(&mut self, needed: &[u32], mut read: impl FnMut(u32, &mut [u8]) -> Result<()>) -> Result<StagedHeadRows> {
         let mut staged = StagedHeadRows::default();
-        let misses: Vec<u32> = needed.iter().copied().filter(|&r| self.get(r).is_none()).collect();
+        let mut misses = Vec::new();
+        for &r in needed {
+            if let Some(&slot) = self.row_to_slot.get(&r) {
+                self.referenced[slot] = true;
+            } else {
+                misses.push(r);
+            }
+        }
         if needed.len() <= self.cap {
             for &r in &misses {
                 if let Err(e) = read(r, self.alloc_slot(r, needed)) {
@@ -276,6 +296,7 @@ impl DiskHeadRowCache {
     fn clear(&mut self) {
         self.row_to_slot.clear();
         self.slot_to_row.clear();
+        self.referenced.clear();
         self.data.clear();
         self.data.shrink_to_fit();
         self.next_evict = 0;
@@ -302,6 +323,7 @@ struct TargetScratch {
     cand_ids: Arc<MetalBuffer>,     // [max_head_tok][1024] u32 (shared when disk-backed head refine)
     cand_logits: Arc<MetalBuffer>,  // [max_head_tok][1024] f32 (shared when disk-backed head refine: holds coarse vals)
     head_row_cache: RefCell<DiskHeadRowCache>, // hot output.weight row cache for disk-backed refine
+    embd_row_cache: RefCell<DiskHeadRowCache>, // hot token_embd.weight row cache (2048 rows)
     part_tok: Arc<MetalBuffer>,     // [max_head_tok][ARGMAX_TGS] u32
     part_val: Arc<MetalBuffer>,     // [max_head_tok][ARGMAX_TGS] f32
     out_tok: Arc<MetalBuffer>,      // [max_head_tok] u32 (shared)
@@ -367,6 +389,8 @@ struct MetalDFlash2State {
     sel_gate: Arc<MetalBuffer>,     // [max_block - 1][rank] f32 (shared)
     _scratch_backing: Vec<Arc<MetalBuffer>>, // fallback buffers only when TargetScratch is smaller
     mask_embd: Vec<f32>,            // cached dequantized mask token embedding [d]
+    selector_prev_cache: RefCell<DiskHeadRowCache>, // 4096-row clock cache for selector_prev
+    selector_next_cache: RefCell<DiskHeadRowCache>, // 4096-row clock cache for selector_next
     total_bytes: usize,
 }
 
@@ -569,6 +593,9 @@ impl MetalGlimmerEngine {
             0
         };
         let head_row_cache = RefCell::new(DiskHeadRowCache::new(head_row_bytes, head_cache_cap));
+        let embd_row_bytes = weights.token_embd.ggml_type.row_byte_size(d as u64).unwrap_or(0);
+        let embd_cache_cap = if embd_row_bytes > 0 { 2048 } else { 0 };
+        let embd_row_cache = RefCell::new(DiskHeadRowCache::new(embd_row_bytes, embd_cache_cap));
         let part_elems = if use_2stage { 4 } else { max_head_tok * (GLM_METAL_ARGMAX_TGS as usize) };
         let part_tok = alloc_priv(part_elems, 4, "glm_ptok")?;
         let part_val = alloc_priv(part_elems, 4, "glm_pval")?;
@@ -667,6 +694,7 @@ impl MetalGlimmerEngine {
             cand_ids,
             cand_logits,
             head_row_cache,
+            embd_row_cache,
             part_tok,
             part_val,
             out_tok,
@@ -892,6 +920,24 @@ impl MetalGlimmerEngine {
                 };
 
                 let dfl_logits_elems = if use_2stage { 4 } else { n_slots * vocab };
+                let sel_prev_row_bytes = dweights
+                    .selector_prev
+                    .ggml_type
+                    .row_byte_size(dcfg.selector_rank as u64)
+                    .unwrap_or(0);
+                let sel_next_row_bytes = dweights
+                    .selector_next
+                    .ggml_type
+                    .row_byte_size(dcfg.selector_rank as u64)
+                    .unwrap_or(0);
+                let selector_prev_cache = RefCell::new(DiskHeadRowCache::new(
+                    sel_prev_row_bytes,
+                    if sel_prev_row_bytes > 0 { 4096 } else { 0 },
+                ));
+                let selector_next_cache = RefCell::new(DiskHeadRowCache::new(
+                    sel_next_row_bytes,
+                    if sel_next_row_bytes > 0 { 4096 } else { 0 },
+                ));
                 let dfl_state = MetalDFlash2State {
                     rope_freq: make_rope_freqs(&device, dcfg.rope_theta, dcfg.rope_dim, "dfl_rope_freq")?,
                     tap_gather: dfl_tap_gather,
@@ -924,6 +970,8 @@ impl MetalGlimmerEngine {
                     ctx_k,
                     ctx_v,
                     mask_embd,
+                    selector_prev_cache,
+                    selector_next_cache,
                     weights: dweights,
                     dfl_ops: GlimmerDFlash2Ops::new(pipelines),
                     n_ctx: 0,
@@ -1022,10 +1070,16 @@ impl MetalGlimmerEngine {
         self.weights.output_disk_backed
     }
 
-    /// Responds to iOS `didReceiveMemoryWarning`: clears temporary CPU caches (e.g. disk-head
-    /// row cache) back to minimal footprint while preserving active KV history.
+    /// Responds to iOS `didReceiveMemoryWarning`: clears temporary CPU caches (e.g. disk-head,
+    /// token embedding, and drafter selector row caches) back to minimal footprint while
+    /// preserving active KV history.
     pub fn handle_memory_warning(&mut self) {
         self.scratch.head_row_cache.borrow_mut().clear();
+        self.scratch.embd_row_cache.borrow_mut().clear();
+        if let Some(dfl) = self.drafter.as_ref() {
+            dfl.selector_prev_cache.borrow_mut().clear();
+            dfl.selector_next_cache.borrow_mut().clear();
+        }
     }
 
     /// Adjusts speculative draft width for iOS `ProcessInfo.thermalState`:
@@ -1274,7 +1328,8 @@ impl MetalGlimmerEngine {
 
             if n_tok == 1 || mat_mode == "gemv" {
                 if n_tok == 1 && ilv0 {
-                    q4q.gemv_wide(cmd, &group, x, x_stride, 8)?;
+                    let wide_r = if cfg!(target_os = "ios") { 4 } else { 8 };
+                    q4q.gemv_wide(cmd, &group, x, x_stride, wide_r)?;
                 } else if n_tok == 1 && group.len() == 1 && group[0].ty == loopy_metal::QuantType::Q4_0 && group[0].cols >= 16384 {
                     q4q.gemv_wide(cmd, &group, x, x_stride, 4)?;
                 } else {
@@ -1377,21 +1432,31 @@ impl MetalGlimmerEngine {
     fn write_embeddings_to_buf(
         gguf: &GgufFile,
         embd: &GlimmerMat,
+        embd_cache: &RefCell<DiskHeadRowCache>,
         tokens: &[u32],
         eps: f32,
         dst: &Arc<MetalBuffer>,
     ) -> Result<()> {
-        let d = embd.cols as usize;
-        let mut raw = vec![0.0f32; d];
-        let mut normed = vec![0.0f32; d];
-        for (t, &tok) in tokens.iter().enumerate() {
+        for &tok in tokens {
             if tok as usize >= embd.rows as usize {
                 return Err(EngineError::InvalidArgument(format!(
                     "token {tok} out of vocab {}",
                     embd.rows
                 )));
             }
-            embd.dequant_row_host(gguf, tok as usize, &mut raw)?;
+        }
+        let mut needed: Vec<u32> = tokens.to_vec();
+        needed.sort_unstable();
+        needed.dedup();
+        let mut cache = embd_cache.borrow_mut();
+        let staged = cache.load(&needed, |r, buf| embd.read_row_bytes(gguf, r as usize, buf))?;
+
+        let d = embd.cols as usize;
+        let mut raw = vec![0.0f32; d];
+        let mut normed = vec![0.0f32; d];
+        for (t, &tok) in tokens.iter().enumerate() {
+            let row_bytes = cache.row(&staged, tok)?;
+            dequantize_row(embd.ggml_type, row_bytes, &mut raw)?;
             // Muse Glimmer target embeddings pass through a weightless RMSNorm.
             let ss: f32 = raw.iter().map(|&v| v * v).sum();
             let inv = 1.0f32 / (ss / d as f32 + eps).sqrt();
@@ -1801,6 +1866,7 @@ impl MetalGlimmerEngine {
         Self::write_embeddings_to_buf(
             self.weights.gguf(),
             &self.weights.token_embd,
+            &self.scratch.embd_row_cache,
             tokens,
             cfg.rms_norm_eps,
             &self.scratch.x,
@@ -1848,16 +1914,23 @@ impl MetalGlimmerEngine {
         }
 
         // 1. Resident layers 0 .. n_res
-        // On iOS, split resident layers across back-to-back async command buffers (~9 layers each)
-        // so CoreAnimation / UIKit can preempt the GPU for 120 FPS UI frames with zero CPU stalls.
+        // On iOS, split resident layers across back-to-back async command buffers (18 layers for
+        // decode/verify `n_tok <= 16`, 9 layers for prefill `n_tok > 16`) so CoreAnimation / UIKit
+        // can preempt the GPU for 120 FPS UI frames with minimal CB overhead.
         let cb_chunk: usize = {
-            static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *CHUNK.get_or_init(|| {
+            static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            let override_val = *CHUNK.get_or_init(|| {
                 std::env::var("LOOPY_GLIMMER_CB_LAYERS")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(if cfg!(target_os = "ios") { 9 } else { 0 })
-            })
+            });
+            match override_val {
+                Some(v) => v,
+                None if cfg!(target_os = "ios") => {
+                    if n <= 16 { 18 } else { 9 }
+                }
+                None => 0,
+            }
         };
         for il in 0..n_res {
             let next_norm = (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
@@ -2180,7 +2253,7 @@ impl MetalGlimmerEngine {
                 std::env::var("LOOPY_GLIMMER_HEAD_TOPM")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(64)
+                    .unwrap_or(if cfg!(target_os = "ios") { 32 } else { 64 })
             })
         } else {
             static DRAFTER_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2188,7 +2261,7 @@ impl MetalGlimmerEngine {
                 std::env::var("LOOPY_GLIMMER_DRAFTER_HEAD_TOPM")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(48)
+                    .unwrap_or(if cfg!(target_os = "ios") { 24 } else { 48 })
             })
         }
         .max(k_want * 2)
@@ -2315,31 +2388,6 @@ impl MetalGlimmerEngine {
                     out_val[t * k_want..(t + 1) * k_want].copy_from_slice(&vals);
                 }
             }
-        } else if n_tok == 1 && per_tok_rows[0].len() >= 32 && n_threads >= 2 {
-            let rows = &per_tok_rows[0];
-            let x_tok = &x_all[0..d];
-            let nt_use = n_threads.min(4);
-            let chunk = rows.len().div_ceil(nt_use);
-            let partials: Vec<Result<Vec<(u32, f32)>>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(nt_use);
-                for ch in rows.chunks(chunk) {
-                    let score_ref = &score_rows;
-                    handles.push(s.spawn(move || score_ref(x_tok, ch)));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().map_err(|_| EngineError::Unsupported("head refine worker panicked".into()))?)
-                    .collect()
-            });
-            let mut merged: Vec<(u32, f32)> = Vec::with_capacity(k_want * nt_use);
-            for p in partials {
-                merged.extend(p?);
-            }
-            merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            merged.truncate(k_want);
-            let (toks, vals) = finalize_best(merged);
-            out_tok[0..k_want].copy_from_slice(&toks);
-            out_val[0..k_want].copy_from_slice(&vals);
         } else if n_tok == 1 {
             let best = score_rows(&x_all[0..d], &per_tok_rows[0])?;
             let (toks, vals) = finalize_best(best);
@@ -2934,7 +2982,10 @@ impl MetalGlimmerEngine {
             return Ok(());
         }
         self.ensure_drafter_kv_capacity(pos0 + n)?;
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_inject"))?;
+        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_inject"))?;
+        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
+            cmd.add_residency_set(dfl_rs);
+        }
         self.encode_inject_drafter_from(&cmd, &full_view(&self.scratch.taps), n, pos0)?;
         cmd.commit_and_wait()?;
         if let Some(dfl) = self.drafter.as_mut() {
@@ -3512,6 +3563,34 @@ impl MetalGlimmerEngine {
         } else {
             0.0
         };
+        // Collect all unique selector rows needed this step, sort by row index, and serve hits
+        // from the 4096-row clock caches (preading only misses in ascending file-offset order).
+        let mut prev_needed: Vec<u32> = Vec::with_capacity(1 + n_slots.saturating_sub(1) * top_k);
+        prev_needed.push(anchor);
+        if n_slots > 1 {
+            prev_needed.extend_from_slice(&cand[..(n_slots - 1) * top_k]);
+        }
+        prev_needed.sort_unstable();
+        prev_needed.dedup();
+        let mut next_needed: Vec<u32> = cand.clone();
+        next_needed.sort_unstable();
+        next_needed.dedup();
+
+        let mut prev_cache = dfl.selector_prev_cache.borrow_mut();
+        let prev_staged = prev_cache.load(&prev_needed, |r, dst| {
+            dfl.weights
+                .selector_prev
+                .read_row_bytes(dfl.weights.gguf(), r as usize, dst)
+        })?;
+        let mut next_cache = dfl.selector_next_cache.borrow_mut();
+        let next_staged = next_cache.load(&next_needed, |r, dst| {
+            dfl.weights
+                .selector_next
+                .read_row_bytes(dfl.weights.gguf(), r as usize, dst)
+        })?;
+
+        let prev_ty = dfl.weights.selector_prev.ggml_type;
+        let next_ty = dfl.weights.selector_next.ggml_type;
         let mut scores = vec![0.0f32; n_slots * top_k * top_k];
         let mut pred_buf = vec![0.0f32; rank];
         let mut succ_buf = vec![0.0f32; rank];
@@ -3522,9 +3601,8 @@ impl MetalGlimmerEngine {
             let n_preds = if s == 0 { 1 } else { top_k };
             for j in 0..n_preds {
                 let ptok = if s == 0 { anchor } else { cand[(s - 1) * top_k + j] };
-                dfl.weights
-                    .selector_prev
-                    .dequant_row_host(dfl.weights.gguf(), ptok as usize, &mut pred_buf)?;
+                let raw = prev_cache.row(&prev_staged, ptok)?;
+                dequantize_row(prev_ty, raw, &mut pred_buf)?;
                 for r in 0..rank {
                     pred_rows[j][r] = pred_buf[r] * g_row[r];
                 }
@@ -3532,9 +3610,8 @@ impl MetalGlimmerEngine {
             let sc_out = &mut scores[s * top_k * top_k..(s + 1) * top_k * top_k];
             for ci in 0..top_k {
                 let ctok = cand[s * top_k + ci];
-                dfl.weights
-                    .selector_next
-                    .dequant_row_host(dfl.weights.gguf(), ctok as usize, &mut succ_buf)?;
+                let raw = next_cache.row(&next_staged, ctok)?;
+                dequantize_row(next_ty, raw, &mut succ_buf)?;
                 let u = unary[s * top_k + ci];
                 for j in 0..top_k {
                     let pr = &pred_rows[if s == 0 { 0 } else { j }];
@@ -3560,11 +3637,14 @@ impl MetalGlimmerEngine {
             .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
         let du = dfl.weights.config().hidden_size;
         let mut anchor_row = vec![0.0f32; du];
-        self.weights.token_embd.dequant_row_host(
-            self.weights.gguf(),
-            anchor as usize,
-            &mut anchor_row,
-        )?;
+        let mut embd_cache = self.scratch.embd_row_cache.borrow_mut();
+        let staged = embd_cache.load(&[anchor], |r, dst| {
+            self.weights
+                .token_embd
+                .read_row_bytes(self.weights.gguf(), r as usize, dst)
+        })?;
+        let raw = embd_cache.row(&staged, anchor)?;
+        dequantize_row(self.weights.token_embd.ggml_type, raw, &mut anchor_row)?;
         dfl.x.buffer.write_slice(dfl.x.offset, &anchor_row);
         for s in 1..n_block {
             dfl.x.buffer.write_slice(dfl.x.offset + s * du * 4, &dfl.mask_embd);
@@ -3587,7 +3667,10 @@ impl MetalGlimmerEngine {
             (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
         };
         self.write_drafter_anchor(anchor, n_block)?;
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_draft"))?;
+        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_draft"))?;
+        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
+            cmd.add_residency_set(dfl_rs);
+        }
         self.encode_draft_lattice(&cmd, n_block, n_ctx, n_ctx)?;
         cmd.commit_and_wait()?;
         self.finish_draft_lattice(anchor, n_block)
@@ -3610,7 +3693,10 @@ impl MetalGlimmerEngine {
             (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
         };
         self.write_drafter_anchor(spine_leaf, n_block)?;
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_chain"))?;
+        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_chain"))?;
+        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
+            cmd.add_residency_set(dfl_rs);
+        }
         self.encode_draft_lattice(&cmd, n_block, n_ctx, n_ctx + pos_offset as u32)?;
         cmd.commit_and_wait()?;
         self.finish_draft_lattice(spine_leaf, n_block)
@@ -3642,11 +3728,14 @@ impl MetalGlimmerEngine {
             self.write_drafter_anchor(next_anchor, nb)?;
         }
 
-        let cmd = CommandBatch::begin(
+        let mut cmd = CommandBatch::begin(
             self.weights.device(),
             self.weights.residency(),
             Some("glm_commit_inject_draft"),
         )?;
+        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
+            cmd.add_residency_set(dfl_rs);
+        }
         if keep_tree.is_some() {
             self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
             cmd.memory_barrier_buffers();
@@ -4573,5 +4662,36 @@ mod tests {
         // A failed read must not leave a slot that looks valid.
         assert!(cache.load(&[3], |_, _| Err(EngineError::Unsupported("read failed".into()))).is_err());
         assert!(cache.row(&staged, 3).is_err());
+    }
+
+    #[test]
+    fn head_row_cache_clock_retains_hot_rows() {
+        let mut cache = DiskHeadRowCache::new(4, 3);
+        // Fill slots 0, 1, 2 with rows 10, 20, 30. All start referenced=true, hand at 0.
+        let staged = cache.load(&[10, 20, 30], fill).unwrap();
+        check(&cache, &staged, &[10, 20, 30]);
+
+        // Evict one slot for row 40: hand sweeps 0,1,2 clearing referenced, then evicts slot 0 (row 10).
+        // Now slots hold [40 (ref=T), 20 (ref=F), 30 (ref=F)], hand at 1.
+        let staged = cache.load(&[40], fill).unwrap();
+        check(&cache, &staged, &[40]);
+        assert!(cache.get(10).is_none());
+
+        // Touch row 20 (hot!) so its referenced bit becomes true, while row 30 stays cold (ref=F).
+        let staged = cache.load(&[20], fill).unwrap();
+        check(&cache, &staged, &[20]);
+
+        // Insert row 50: hand at 1 sees row 20 is referenced -> gives second chance and evicts cold row 30!
+        let mut reads = Vec::new();
+        let staged = cache
+            .load(&[50], |r, dst| {
+                reads.push(r);
+                fill(r, dst)
+            })
+            .unwrap();
+        assert_eq!(reads, [50]);
+        check(&cache, &staged, &[50]);
+        assert!(cache.get(20).is_some(), "hot row 20 should be retained by clock second-chance");
+        assert!(cache.get(30).is_none(), "cold row 30 should be evicted before hot row 20");
     }
 }

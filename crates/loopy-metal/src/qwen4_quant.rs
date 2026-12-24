@@ -393,10 +393,9 @@ pub fn grid_bytes(ty: QuantType) -> usize {
 
 /// Threadgroup bytes of the half-float table `q4q_load_hgrid` fills: 8 per uint grid word for
 /// IQ3_S and 16 for IQ3_XXS, a 2 KB value table plus 2 bytes per grid entry for the IQ2 types,
-/// 2 KB for Q3_K.
+/// 2 KB for Q3_K. IQ1_S decodes directly from `constant q4q_iq1s_grid` (0 KB TG memory).
 fn hgrid_bytes(ty: QuantType) -> usize {
     match ty {
-        QuantType::IQ1S => 2048 + 2 * 2048,
         QuantType::IQ2XXS => 2048 + 2 * 256,
         QuantType::IQ2XS => 2048 + 2 * 512,
         QuantType::IQ2S => 2048 + 2 * 1024,
@@ -490,9 +489,10 @@ pub fn gemv_ks(rows: u32, cols: u32) -> u32 {
 
 /// `gemv_ks` for kernels whose halves own `rows_per_half` rows.
 fn ks_for(rows: u32, cols: u32, rows_per_half: u32) -> u32 {
+    let min_tg = if cfg!(target_os = "ios") { 96 } else { 256 };
     let nblk = cols / 256;
     let mut ks = 1u32;
-    while ks < 8 && ks * 2 <= nblk && rows.div_ceil(rows_per_half * (8 / ks)) < 256 {
+    while ks < 8 && ks * 2 <= nblk && rows.div_ceil(rows_per_half * (8 / ks)) < min_tg {
         ks *= 2;
     }
     ks
