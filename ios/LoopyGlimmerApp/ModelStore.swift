@@ -71,6 +71,8 @@ final class ModelStore: NSObject, ObservableObject {
     private var drafterTask: URLSessionDownloadTask?
     private var speedMark = (time: Date.distantPast, bytes: Int64(0), rate: 0.0)
     private var moveError: String?
+    private var attemptedTargetMigration = false
+    private var attemptedDrafterMigration = false
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: Self.sessionID)
         config.allowsCellularAccess = false
@@ -96,7 +98,7 @@ final class ModelStore: NSObject, ObservableObject {
             if FileManager.default.fileExists(atPath: fullModelURL.path) {
                 try? FileManager.default.removeItem(at: fullModelURL)
             }
-            if needsMigration(slimModelURL, isDrafter: false) {
+            if !attemptedTargetMigration && needsMigration(slimModelURL, isDrafter: false) {
                 migrateTarget()
             } else {
                 pruneOrphanedPacks()
@@ -134,7 +136,7 @@ final class ModelStore: NSObject, ObservableObject {
     func start() {
         guard !isBusy else { return }
         if hasReadySlimTarget() {
-            if needsMigration(slimModelURL, isDrafter: false) {
+            if !attemptedTargetMigration && needsMigration(slimModelURL, isDrafter: false) {
                 migrateTarget()
             } else {
                 pruneOrphanedPacks()
@@ -180,6 +182,8 @@ final class ModelStore: NSObject, ObservableObject {
         try? FileManager.default.removeItem(at: resumeURL)
         UserDefaults.standard.removeObject(forKey: "verified")
         UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
+        attemptedTargetMigration = false
+        attemptedDrafterMigration = false
         drafterPhase = .idle
         phase = .missing
     }
@@ -208,7 +212,14 @@ final class ModelStore: NSObject, ObservableObject {
             if FileManager.default.fileExists(atPath: fullDrafterURL.path) {
                 try? FileManager.default.removeItem(at: fullDrafterURL)
             }
-            if needsMigration(drafterSlimURL, isDrafter: true) {
+            if !attemptedDrafterMigration && needsMigration(drafterSlimURL, isDrafter: true) {
+                // Skip optional in-place drafter migration when free space is tight (<200 MB) and
+                // keep using the existing drafter file cleanly instead of failing.
+                if let free = freeSpace(), free < 200_000_000 {
+                    attemptedDrafterMigration = true
+                    drafterPhase = .ready
+                    return
+                }
                 if autoPrepare { migrateDrafter() }
                 return
             }
@@ -219,13 +230,13 @@ final class ModelStore: NSObject, ObservableObject {
     }
 
     private func migrateDrafter() {
+        attemptedDrafterMigration = true
         drafterPhase = .preparing
         drafterWork.async { [self] in
             let need: Int64 = 200_000_000
             if let free = freeSpace(), free < need {
-                DispatchQueue.main.async {
-                    self.drafterPhase = .failed("Not enough free storage to optimize the fast drafter in place (\(Self.gb(need)) needed transiently, \(Self.gb(free)) free).")
-                }
+                // Tight on free space: keep using the existing drafter file cleanly.
+                DispatchQueue.main.async { self.drafterPhase = .ready }
                 return
             }
             var err = [CChar](repeating: 0, count: 512)
@@ -233,8 +244,13 @@ final class ModelStore: NSObject, ObservableObject {
                 drafterSlimURL.path, folder.path, true,
                 nil, nil, &err, err.count)
             guard rc == 0 else {
-                let msg = String(cString: err)
-                DispatchQueue.main.async { self.drafterPhase = .failed(msg) }
+                removeLeftovers()
+                if hasReadySlimDrafter() {
+                    DispatchQueue.main.async { self.drafterPhase = .ready }
+                } else {
+                    let msg = String(cString: err)
+                    DispatchQueue.main.async { self.drafterPhase = .failed(msg) }
+                }
                 return
             }
             excludeFromBackup(drafterSlimURL)
@@ -282,10 +298,18 @@ final class ModelStore: NSObject, ObservableObject {
     // MARK: Target verification, migration & slim preparation
 
     private func migrateTarget() {
+        attemptedTargetMigration = true
         phase = .preparing(0)
         work.async { [self] in
+            let finishReady = {
+                DispatchQueue.main.async {
+                    self.phase = .ready
+                    self.checkDrafter(autoPrepare: false)
+                }
+            }
             if let free = freeSpace(), free < Self.leanPackSize + 500_000_000 {
-                set(.failed("Not enough free storage to optimize the model in place (\(Self.gb(Self.leanPackSize + 500_000_000)) needed transiently, \(Self.gb(free)) free)."))
+                // Tight on free space: keep using the existing slim target + pack cleanly.
+                finishReady()
                 return
             }
             var err = [CChar](repeating: 0, count: 512)
@@ -303,15 +327,17 @@ final class ModelStore: NSObject, ObservableObject {
                 },
                 me, &err, err.count)
             guard rc == 0 else {
-                set(.failed(String(cString: err)))
+                removeLeftovers()
+                if hasReadySlimTarget() {
+                    finishReady()
+                } else {
+                    set(.failed(String(cString: err)))
+                }
                 return
             }
             for url in contents() where ["lpack", "head1b"].contains(url.pathExtension) { excludeFromBackup(url) }
             pruneOrphanedPacks()
-            DispatchQueue.main.async {
-                self.phase = .ready
-                self.checkDrafter(autoPrepare: false)
-            }
+            finishReady()
         }
     }
 

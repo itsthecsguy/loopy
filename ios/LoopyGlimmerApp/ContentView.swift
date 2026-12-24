@@ -12,6 +12,12 @@ struct ContentView: View {
     @State private var copied = false
 
     private var working: Bool { store.isBusy || bridge.isWorking }
+    private var needsDrafterAttach: Bool {
+        store.drafterPhase == .ready
+            && bridge.drafterEnabled
+            && bridge.canTryDrafter
+            && !bridge.telemetry.hasDrafter
+    }
 
     var body: some View {
         NavigationStack {
@@ -30,7 +36,11 @@ struct ContentView: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("New chat", systemImage: "square.and.pencil") {
                             chat.clear()
-                            bridge.newChat()
+                            if needsDrafterAttach, bridge.state == .ready, scene == .active {
+                                load()
+                            } else {
+                                bridge.newChat()
+                            }
                         }
                         .disabled(chat.messages.isEmpty || bridge.state == .replying)
                     }
@@ -45,14 +55,10 @@ struct ContentView: View {
                 bridge.fail("The app closed last time \(monitor.lastCrash ?? "").")
             }
         }
-        .onChange(of: store.drafterPhase) { _, dPhase in
-            // Once the compact DFlash-2 drafter finishes downloading in the background, attach it
-            // automatically if the engine is currently idle (no active reply).
-            if dPhase == .ready, bridge.drafterEnabled, bridge.canTryDrafter, !bridge.telemetry.hasDrafter,
-               bridge.state == .ready, scene == .active
-            {
-                load()
-            }
+        .onChange(of: store.drafterPhase) { _, _ in
+            // Attach the compact DFlash-2 drafter automatically once ready if idle with an empty
+            // chat; if a reply or conversation is active, wait until New chat or the next idle empty state.
+            attachDrafterIfIdle()
         }
         .onChange(of: working) { _, busy in UIApplication.shared.isIdleTimerDisabled = busy }
         .onChange(of: bridge.state) { _, state in
@@ -61,6 +67,7 @@ struct ContentView: View {
                 // Start downloading/preparing the compact drafter only after the target model has
                 // finished loading, so packing it never competes with model load memory.
                 store.ensureDrafter()
+                attachDrafterIfIdle()
             }
             if state == .idle, scene == .active, store.phase == .ready { load() }
         }
@@ -72,7 +79,13 @@ struct ContentView: View {
                 chat.save()
             }
             track()
-            if phase == .active, store.phase == .ready, bridge.state == .idle { load() }
+            if phase == .active, store.phase == .ready {
+                if bridge.state == .idle {
+                    load()
+                } else {
+                    attachDrafterIfIdle()
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
             monitor.enter(nil)
@@ -87,6 +100,11 @@ struct ContentView: View {
     private func load() {
         monitor.enter("loading the model")
         bridge.load(modelPath: store.modelURL.path, drafterPath: store.drafterPath)
+    }
+
+    private func attachDrafterIfIdle() {
+        guard needsDrafterAttach, bridge.state == .ready, scene == .active, chat.messages.isEmpty else { return }
+        load()
     }
 
     /// Tells the monitor what is running. Being closed in the background is normal and no crash.
@@ -106,6 +124,9 @@ struct ContentView: View {
         case .preparing:
             return "Preparing fast drafter…"
         case .ready:
+            if needsDrafterAttach {
+                return "Attach fast drafter (DFlash-2)"
+            }
             return bridge.drafterEnabled ? "Disable fast drafter (DFlash-2)" : "Enable fast drafter (DFlash-2)"
         case .failed:
             return "Retry fast drafter download"
@@ -120,9 +141,13 @@ struct ContentView: View {
                 Button(drafterMenuTitle, systemImage: "bolt.fill") {
                     switch store.drafterPhase {
                     case .ready:
-                        bridge.drafterEnabled.toggle()
-                        if bridge.drafterEnabled { bridge.resetMemoryStep() }
-                        bridge.unload { load() }
+                        if needsDrafterAttach {
+                            bridge.unload { load() }
+                        } else {
+                            bridge.drafterEnabled.toggle()
+                            if bridge.drafterEnabled { bridge.resetMemoryStep() }
+                            bridge.unload { load() }
+                        }
                     case .idle, .failed:
                         store.ensureDrafter()
                     case .downloading, .preparing:

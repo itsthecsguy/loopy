@@ -16,6 +16,9 @@ struct GlimmerTelemetry {
     var promptTokens = 0
     var cachedTokens = 0
     var generatedTokens = 0
+    var specTokPerStep: Double = 0
+    var avgDraftMs: Double = 0
+    var avgTargetMs: Double = 0
 }
 
 /// Runs the engine on its own queue. Everything else here is used on the main thread.
@@ -27,6 +30,7 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     struct Result {
         var tokS: Double?
+        var specTokPerStep: Double?
         var note: String?
     }
 
@@ -291,7 +295,15 @@ final class LoopyGlimmerBridge: ObservableObject {
                     telemetry.promptTokens = Int(stats.prompt_tokens)
                     telemetry.cachedTokens = Int(stats.cached_tokens)
                     telemetry.generatedTokens = Int(stats.generated_tokens)
-                    if stats.generated_tokens > 1 { result.tokS = stats.decode_tok_s }
+                    telemetry.specTokPerStep = stats.spec_tok_per_step
+                    telemetry.avgDraftMs = stats.avg_draft_ms
+                    telemetry.avgTargetMs = stats.avg_target_ms
+                    if stats.generated_tokens > 1 {
+                        result.tokS = stats.decode_tok_s
+                        if stats.spec_tok_per_step > 1.2 {
+                            result.specTokPerStep = stats.spec_tok_per_step
+                        }
+                    }
                     if stats.finish_reason == 1 { result.note = "Stopped at the length limit." }
                     if stats.finish_reason == 2 { result.note = "Stopped." }
                 } else if rc == -5 {

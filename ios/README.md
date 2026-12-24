@@ -1,9 +1,9 @@
 # Loopy iOS: Muse Glimmer 1.5 30B (experimental)
 
-> **Status: experimental.** Build 5 targets a 12 GB iPhone Pro with halved storage (~9.24 GB for the
+> **Status: experimental.** Build 6 targets a 12 GB iPhone Pro with halved storage (~9.24 GB for the
 > target model, +0.93 GB for the optional DFlash-2 drafter), shared target/drafter scratch, lazy KV
 > growth, fixed Metal residency sets, cached disk-head/selector/embedding rows, speculative decoding
-> (DFlash-2 + SAM copy-lookup), and non-blocking 120 FPS UI updates.
+> (DFlash-2 + SAM copy-lookup), per-step on-device speed/speculation diagnostics, and non-blocking 120 FPS UI updates.
 
 The target is a 12 GB iPhone Pro. iOS closes an app for its dirty memory. The weights are clean pages of a
 mapped file, which do not count: with all layers loaded, dirty memory stays low while the GPU working set
@@ -74,8 +74,10 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
 - Memory ladder: tries all 52 layers + DFlash-2, then 52 layers target-only (with SAM lookup), then 44, 36,
   and 28 resident layers. DFlash-2 can also be toggled from the **⋯** menu.
 - Stops replying when it goes to the background, where iOS does not allow GPU work.
-- **Copy test report** in the menu copies the memory limit iOS gave the app, the lowest free memory, speed,
-  whether DFlash-2 is active, heat, and whether iOS closed the app while it was loading or replying.
+- **Copy test report** in the menu copies the memory limit iOS gave the app, the lowest free memory,
+  layer residency (`52/52 RAM · DFlash-2` or `44/52 (8 streamed)`), decode/prefill speed with per-step
+  speculation ratio and draft/target latency (`ms`), heat, and whether iOS closed the app while it was
+  loading or replying. Each reply footer also shows `tok/s` (plus `· X.X×` when speculation accelerated it).
 
 ## Try the memory settings on a Mac
 

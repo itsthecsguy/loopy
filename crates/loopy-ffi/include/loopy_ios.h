@@ -52,6 +52,12 @@ typedef struct LoopyGlimmerStats {
     uint32_t cached_tokens;
     /** 0 = finished, 1 = length limit reached, 2 = cancelled by the callback. */
     uint32_t finish_reason;
+    /** Average committed decode tokens per target step (1.0 when plain, >1.0 with speculation). */
+    double spec_tok_per_step;
+    /** Mean DFlash-2 drafter latency per speculative step in milliseconds (0 when no drafter ran). */
+    double avg_draft_ms;
+    /** Mean target forward pass latency per decode step in milliseconds. */
+    double avg_target_ms;
 } LoopyGlimmerStats;
 
 typedef struct LoopyChatMessage {
@@ -117,8 +123,8 @@ int32_t loopy_glimmer_pack_fingerprint(
 );
 
 /**
- * Returns true if an existing slim GGUF + `.lpack` pair needs in-place migration to compact
- * `Q4qIlv4Compact` packing or a leaner drafter `.slim.gguf`.
+ * Returns true if an existing slim GGUF + `.lpack` pair needs in-place migration (currently
+ * stripping unused tokenizer tables and duplicated tensors from Build 4 drafter `.slim.gguf`).
  */
 bool loopy_glimmer_needs_migration(
     const char* slim_path,
@@ -127,9 +133,9 @@ bool loopy_glimmer_needs_migration(
 );
 
 /**
- * Migrates an existing slim GGUF + legacy padded `.lpack` in-place to compact `Q4qIlv4Compact`
- * packing (and for drafters, strips unused tokenizer metadata, drops duplicated tensors, and
- * requantizes CPU-only selector tables to Q4_0) without re-downloading the full GGUF.
+ * Migrates an existing Build 4 drafter `.slim.gguf` in-place (strips unused tokenizer metadata
+ * and duplicated tensors while keeping exact Q8_0 selector tables) without re-downloading the
+ * full GGUF. No-op for target models or already-migrated files.
  */
 int32_t loopy_glimmer_migrate_slim(
     const char* slim_path,

@@ -7,6 +7,7 @@ struct Message: Identifiable, Codable, Equatable {
     var text = ""
     var thinking = ""
     var tokS: Double?
+    var specTokPerStep: Double?
     /// Why a reply is missing or cut short.
     var note: String?
 }
@@ -38,6 +39,7 @@ final class Chat: ObservableObject {
         } onDone: { [weak self] result in
             self?.update(reply.id) { m in
                 m.tokS = result.tokS
+                m.specTokPerStep = result.specTokPerStep
                 m.note = result.note
             }
             self?.save()

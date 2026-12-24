@@ -66,17 +66,42 @@ final class RunMonitor: ObservableObject {
     func report(telemetry t: GlimmerTelemetry, state: LoopyGlimmerBridge.State) -> String {
         let info = Bundle.main.infoDictionary
         let version = "\(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))"
+        let totalLayers = t.residentLayers + t.streamedLayers
+        let layerDesc: String
+        if totalLayers == 0 {
+            layerDesc = "not loaded"
+        } else if t.streamedLayers == 0 {
+            layerDesc = "\(t.residentLayers)/\(totalLayers) RAM"
+        } else {
+            layerDesc = "\(t.residentLayers)/\(totalLayers) (\(t.streamedLayers) streamed)"
+        }
+        let modeDesc = t.hasDrafter ? "\(layerDesc) · DFlash-2" : layerDesc
+        let specDetail: String
+        if t.avgDraftMs > 0 {
+            specDetail = String(
+                format: " (%.2f× tok/step, draft %.1f ms, target %.1f ms)",
+                t.specTokPerStep, t.avgDraftMs, t.avgTargetMs)
+        } else if t.avgTargetMs > 0 {
+            if t.specTokPerStep > 1.05 {
+                specDetail = String(
+                    format: " (%.2f× tok/step, target %.1f ms)",
+                    t.specTokPerStep, t.avgTargetMs)
+            } else {
+                specDetail = String(format: " (target %.1f ms/tok)", t.avgTargetMs)
+            }
+        } else {
+            specDetail = ""
+        }
         var lines = [
             "Loopy \(version)",
             "Device: \(Self.model), \(ProcessInfo.processInfo.operatingSystemVersionString)",
             String(format: "Memory limit at launch: %.2f GiB, lowest free: %.2f GiB", limitGiB, lowestGiB),
             String(format: "GPU working set: %.2f GiB",
                    Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / Double(1 << 30)),
-            String(format: "Model: %.2f GiB, %d layers in memory, %d streamed, packed %@, DFlash-2 %@, loaded in %.1f s",
-                   t.deviceGiB, t.residentLayers, t.streamedLayers,
-                   t.packedWeights ? "yes" : "no", t.hasDrafter ? "yes" : "no", t.loadSeconds),
-            String(format: "Last reply: %.1f tok/s, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
-                   t.decodeTokS, t.generatedTokens, t.prefillTokS, t.promptTokens, t.cachedTokens),
+            String(format: "Model: %.2f GiB, %@, packed %@, loaded in %.1f s",
+                   t.deviceGiB, modeDesc, t.packedWeights ? "yes" : "no", t.loadSeconds),
+            String(format: "Last reply: %.1f tok/s%@, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
+                   t.decodeTokS, specDetail, t.generatedTokens, t.prefillTokS, t.promptTokens, t.cachedTokens),
             "Heat: \(thermal)",
             "Status: \(state)",
         ]

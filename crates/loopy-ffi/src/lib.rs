@@ -47,6 +47,9 @@ pub struct LoopyGlimmerStats {
     pub decode_tok_s: f64,
     pub cached_tokens: u32,
     pub finish_reason: u32,
+    pub spec_tok_per_step: f64,
+    pub avg_draft_ms: f64,
+    pub avg_target_ms: f64,
 }
 
 const FINISH_DONE: u32 = 0;
@@ -183,6 +186,10 @@ impl LoopyGlimmerHandle {
             loopy_glimmer_info(self, out_stats);
             let st = &mut *out_stats;
             let prefill_secs = feed_secs + stats.prefill_secs;
+            let decode_toks = stats.generated.saturating_sub(1);
+            let spec_toks = stats.spec.accepted + stats.spec.steps;
+            let plain_steps = decode_toks.saturating_sub(spec_toks);
+            let total_steps = stats.spec.steps + plain_steps;
             st.prompt_tokens = ids.len() as u32;
             st.cached_tokens = cached as u32;
             st.generated_tokens = stats.generated as u32;
@@ -191,6 +198,21 @@ impl LoopyGlimmerHandle {
             st.decode_ms = stats.decode_secs * 1e3;
             st.prefill_tok_s = (ids.len() - cached) as f64 / prefill_secs.max(1e-9);
             st.decode_tok_s = stats.decode_tok_per_sec();
+            st.spec_tok_per_step = if total_steps > 0 {
+                decode_toks as f64 / total_steps as f64
+            } else {
+                0.0
+            };
+            st.avg_draft_ms = if stats.spec.steps > 0 {
+                (stats.draft_secs * 1e3) / stats.spec.steps as f64
+            } else {
+                0.0
+            };
+            st.avg_target_ms = if total_steps > 0 {
+                (stats.target_secs * 1e3) / total_steps as f64
+            } else {
+                0.0
+            };
         }
         Ok(())
     }
@@ -937,6 +959,9 @@ mod tests {
             );
             assert_eq!(rc, 0, "generate error: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
             assert_eq!(stats.generated_tokens, 8);
+            assert!(stats.spec_tok_per_step >= 1.0, "expected spec_tok_per_step >= 1.0, got {}", stats.spec_tok_per_step);
+            assert!(stats.avg_draft_ms > 0.0, "expected avg_draft_ms > 0.0, got {}", stats.avg_draft_ms);
+            assert!(stats.avg_target_ms > 0.0, "expected avg_target_ms > 0.0, got {}", stats.avg_target_ms);
 
             let first = std::mem::take(&mut out);
             let rc = loopy_glimmer_generate(
@@ -1008,6 +1033,9 @@ mod tests {
             let (rc, _, first) = chat(&["one"], Some(collect));
             assert_eq!(rc, 0);
             assert_eq!(first.cached_tokens, warm, "the warm-up must be reused");
+            assert!(first.spec_tok_per_step >= 1.0, "plain decode spec_tok_per_step={}", first.spec_tok_per_step);
+            assert_eq!(first.avg_draft_ms, 0.0, "plain decode should have 0 draft ms");
+            assert!(first.avg_target_ms > 0.0, "plain decode should measure target step ms");
             let (rc, reused, second) = chat(&["one", "two", "three"], Some(collect));
             assert_eq!(rc, 0);
             assert!(second.cached_tokens > warm, "the first turn must be reused");
@@ -1017,6 +1045,7 @@ mod tests {
 
             let (rc, out, st) = chat(&["one"], Some(refuse));
             assert_eq!((rc, out.as_str(), st.finish_reason, st.generated_tokens), (0, "", FINISH_CANCELLED, 0));
+            assert_eq!((st.spec_tok_per_step, st.avg_draft_ms, st.avg_target_ms), (0.0, 0.0, 0.0));
 
             let long = "word ".repeat(20);
             let mut turns = vec![long.as_str(); 5];

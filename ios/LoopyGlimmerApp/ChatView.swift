@@ -167,7 +167,13 @@ private struct MessageView: View, Equatable {
             Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)
-            if let tokS = message.tokS { Text(String(format: "%.1f tok/s", tokS)) }
+            if let tokS = message.tokS {
+                if let spec = message.specTokPerStep, spec > 1.2 {
+                    Text(String(format: "%.1f tok/s · %.1f×", tokS, spec))
+                } else {
+                    Text(String(format: "%.1f tok/s", tokS))
+                }
+            }
         }
         .font(.caption)
         .foregroundStyle(.secondary)
