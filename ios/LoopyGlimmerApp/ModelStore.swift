@@ -96,8 +96,13 @@ final class ModelStore: NSObject, ObservableObject {
             if FileManager.default.fileExists(atPath: fullModelURL.path) {
                 try? FileManager.default.removeItem(at: fullModelURL)
             }
-            phase = .ready
-            checkDrafter()
+            if needsMigration(slimModelURL, isDrafter: false) {
+                migrateTarget()
+            } else {
+                pruneOrphanedPacks()
+                phase = .ready
+                checkDrafter(autoPrepare: false)
+            }
         } else if fileLength(fullModelURL) == Self.fileSize {
             // Build 2 -> Build 3 seamless migration: rebuild lean pack + slim GGUF and delete full GGUF.
             prepareTarget()
@@ -129,8 +134,13 @@ final class ModelStore: NSObject, ObservableObject {
     func start() {
         guard !isBusy else { return }
         if hasReadySlimTarget() {
-            phase = .ready
-            checkDrafter()
+            if needsMigration(slimModelURL, isDrafter: false) {
+                migrateTarget()
+            } else {
+                pruneOrphanedPacks()
+                phase = .ready
+                checkDrafter(autoPrepare: false)
+            }
             return
         }
         if fileLength(fullModelURL) == Self.fileSize {
@@ -178,7 +188,7 @@ final class ModelStore: NSObject, ObservableObject {
 
     func ensureDrafter() {
         guard phase == .ready else { return }
-        checkDrafter()
+        checkDrafter(autoPrepare: true)
         switch drafterPhase {
         case .idle, .failed: break
         case .downloading, .preparing, .ready: return
@@ -193,14 +203,37 @@ final class ModelStore: NSObject, ObservableObject {
         drafterTask?.resume()
     }
 
-    private func checkDrafter() {
+    private func checkDrafter(autoPrepare: Bool) {
         if hasReadySlimDrafter() {
             if FileManager.default.fileExists(atPath: fullDrafterURL.path) {
                 try? FileManager.default.removeItem(at: fullDrafterURL)
             }
+            if needsMigration(drafterSlimURL, isDrafter: true) {
+                if autoPrepare { migrateDrafter() }
+                return
+            }
             drafterPhase = .ready
-        } else if fileLength(fullDrafterURL) == Self.drafterFileSize {
+        } else if autoPrepare && fileLength(fullDrafterURL) == Self.drafterFileSize {
             prepareDrafter()
+        }
+    }
+
+    private func migrateDrafter() {
+        drafterPhase = .preparing
+        drafterWork.async { [self] in
+            var err = [CChar](repeating: 0, count: 512)
+            let rc = loopy_glimmer_migrate_slim(
+                drafterSlimURL.path, folder.path, true,
+                nil, nil, &err, err.count)
+            guard rc == 0 else {
+                let msg = String(cString: err)
+                DispatchQueue.main.async { self.drafterPhase = .failed(msg) }
+                return
+            }
+            excludeFromBackup(drafterSlimURL)
+            for url in contents() where url.pathExtension == "lpack" { excludeFromBackup(url) }
+            pruneOrphanedPacks()
+            DispatchQueue.main.async { self.drafterPhase = .ready }
         }
     }
 
@@ -234,11 +267,46 @@ final class ModelStore: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: fullDrafterURL)
             excludeFromBackup(drafterSlimURL)
             for url in contents() where url.pathExtension == "lpack" { excludeFromBackup(url) }
+            pruneOrphanedPacks()
             DispatchQueue.main.async { self.drafterPhase = .ready }
         }
     }
 
-    // MARK: Target verification & slim preparation
+    // MARK: Target verification, migration & slim preparation
+
+    private func migrateTarget() {
+        phase = .preparing(0)
+        work.async { [self] in
+            if let free = freeSpace(), free < Self.leanPackSize + 500_000_000 {
+                set(.failed("Not enough free storage to optimize the model in place (\(Self.gb(Self.leanPackSize + 500_000_000)) needed transiently, \(Self.gb(free)) free)."))
+                return
+            }
+            var err = [CChar](repeating: 0, count: 512)
+            let me = Unmanaged.passUnretained(self).toOpaque()
+            let rc = loopy_glimmer_migrate_slim(
+                slimModelURL.path, folder.path, false,
+                { done, total, user in
+                    guard let user, total > 0 else { return true }
+                    let store = Unmanaged<ModelStore>.fromOpaque(user).takeUnretainedValue()
+                    let fraction = Double(done) / Double(total)
+                    DispatchQueue.main.async {
+                        if case .preparing(let old) = store.phase, fraction > old { store.phase = .preparing(fraction) }
+                    }
+                    return true
+                },
+                me, &err, err.count)
+            guard rc == 0 else {
+                set(.failed(String(cString: err)))
+                return
+            }
+            for url in contents() where ["lpack", "head1b"].contains(url.pathExtension) { excludeFromBackup(url) }
+            pruneOrphanedPacks()
+            DispatchQueue.main.async {
+                self.phase = .ready
+                self.checkDrafter(autoPrepare: false)
+            }
+        }
+    }
 
     private func prepareTarget() {
         phase = .verifying(0)
@@ -290,6 +358,7 @@ final class ModelStore: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: fullModelURL)
             excludeFromBackup(slimModelURL)
             for url in contents() where ["lpack", "head1b"].contains(url.pathExtension) { excludeFromBackup(url) }
+            pruneOrphanedPacks()
             set(.ready)
         }
     }
@@ -318,13 +387,48 @@ final class ModelStore: NSObject, ObservableObject {
 
     // MARK: Files
 
+    private func needsMigration(_ slimURL: URL, isDrafter: Bool) -> Bool {
+        loopy_glimmer_needs_migration(slimURL.path, folder.path, isDrafter)
+    }
+
+    private func packFingerprint(of url: URL) -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        var buf = [CChar](repeating: 0, count: 40)
+        guard loopy_glimmer_pack_fingerprint(url.path, &buf, buf.count) == 0 else { return nil }
+        let hex = String(cString: buf)
+        return hex.count == 32 ? hex : nil
+    }
+
+    /// Removes any `.lpack` / `.head1b` whose fingerprint no longer matches an installed model.
+    private func pruneOrphanedPacks() {
+        var keep = Set<String>()
+        for url in [slimModelURL, fullModelURL, drafterSlimURL, fullDrafterURL] {
+            if let fp = packFingerprint(of: url) { keep.insert(fp) }
+        }
+        guard !keep.isEmpty else { return }
+        for url in contents() where ["lpack", "head1b"].contains(url.pathExtension) {
+            let stem = url.deletingPathExtension().lastPathComponent
+            if !keep.contains(stem) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
     private func hasReadySlimTarget() -> Bool {
         guard FileManager.default.fileExists(atPath: slimModelURL.path) else { return false }
+        if let fp = packFingerprint(of: slimModelURL) {
+            let pack = folder.appendingPathComponent("\(fp).lpack")
+            if FileManager.default.fileExists(atPath: pack.path) { return true }
+        }
         return contents().contains { $0.pathExtension == "lpack" && (fileLength($0) ?? 0) > 5_000_000_000 }
     }
 
     private func hasReadySlimDrafter() -> Bool {
         guard FileManager.default.fileExists(atPath: drafterSlimURL.path) else { return false }
+        if let fp = packFingerprint(of: drafterSlimURL) {
+            let pack = folder.appendingPathComponent("\(fp).lpack")
+            if FileManager.default.fileExists(atPath: pack.path) { return true }
+        }
         return contents().contains {
             $0.pathExtension == "lpack" && (fileLength($0) ?? 0) > 500_000_000 && (fileLength($0) ?? 0) < 1_500_000_000
         }

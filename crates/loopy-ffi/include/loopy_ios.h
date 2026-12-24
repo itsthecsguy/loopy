@@ -106,6 +106,41 @@ int32_t loopy_glimmer_prepare_slim(
     size_t err_buf_len
 );
 
+/**
+ * Writes the 32-character hex `.lpack` fingerprint of `gguf_path` into `out_hex` (NUL-terminated).
+ * Returns 0 on success, non-zero on error or if `out_len < 33`.
+ */
+int32_t loopy_glimmer_pack_fingerprint(
+    const char* gguf_path,
+    char* out_hex,
+    size_t out_len
+);
+
+/**
+ * Returns true if an existing slim GGUF + `.lpack` pair needs in-place migration to compact
+ * `Q4qIlv4Compact` packing or a leaner drafter `.slim.gguf`.
+ */
+bool loopy_glimmer_needs_migration(
+    const char* slim_path,
+    const char* pack_dir,
+    bool is_drafter
+);
+
+/**
+ * Migrates an existing slim GGUF + legacy padded `.lpack` in-place to compact `Q4qIlv4Compact`
+ * packing (and for drafters, strips unused tokenizer metadata, drops duplicated tensors, and
+ * requantizes CPU-only selector tables to Q4_0) without re-downloading the full GGUF.
+ */
+int32_t loopy_glimmer_migrate_slim(
+    const char* slim_path,
+    const char* pack_dir,
+    bool is_drafter,
+    LoopyProgressCallback on_progress,
+    void* user_data,
+    char* err_buf,
+    size_t err_buf_len
+);
+
 /** Returns true if a DFlash-2 speculative drafter is loaded on `handle`. */
 bool loopy_glimmer_has_drafter(const LoopyGlimmerHandle* handle);
 
