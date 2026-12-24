@@ -221,6 +221,13 @@ final class ModelStore: NSObject, ObservableObject {
     private func migrateDrafter() {
         drafterPhase = .preparing
         drafterWork.async { [self] in
+            let need = Self.drafterFileSize + 200_000_000
+            if let free = freeSpace(), free < need {
+                DispatchQueue.main.async {
+                    self.drafterPhase = .failed("Not enough free storage to optimize the fast drafter in place (\(Self.gb(need)) needed transiently, \(Self.gb(free)) free).")
+                }
+                return
+            }
             var err = [CChar](repeating: 0, count: 512)
             let rc = loopy_glimmer_migrate_slim(
                 drafterSlimURL.path, folder.path, true,
@@ -417,8 +424,7 @@ final class ModelStore: NSObject, ObservableObject {
     private func hasReadySlimTarget() -> Bool {
         guard FileManager.default.fileExists(atPath: slimModelURL.path) else { return false }
         if let fp = packFingerprint(of: slimModelURL) {
-            let pack = folder.appendingPathComponent("\(fp).lpack")
-            if FileManager.default.fileExists(atPath: pack.path) { return true }
+            return FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(fp).lpack").path)
         }
         return contents().contains { $0.pathExtension == "lpack" && (fileLength($0) ?? 0) > 5_000_000_000 }
     }
@@ -426,8 +432,7 @@ final class ModelStore: NSObject, ObservableObject {
     private func hasReadySlimDrafter() -> Bool {
         guard FileManager.default.fileExists(atPath: drafterSlimURL.path) else { return false }
         if let fp = packFingerprint(of: drafterSlimURL) {
-            let pack = folder.appendingPathComponent("\(fp).lpack")
-            if FileManager.default.fileExists(atPath: pack.path) { return true }
+            return FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(fp).lpack").path)
         }
         return contents().contains {
             $0.pathExtension == "lpack" && (fileLength($0) ?? 0) > 500_000_000 && (fileLength($0) ?? 0) < 1_500_000_000
