@@ -291,7 +291,6 @@ final class ModelStore: NSObject, ObservableObject {
             excludeFromBackup(slimModelURL)
             for url in contents() where ["lpack", "head1b"].contains(url.pathExtension) { excludeFromBackup(url) }
             set(.ready)
-            DispatchQueue.main.async { self.ensureDrafter() }
         }
     }
 

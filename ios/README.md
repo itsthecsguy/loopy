@@ -40,8 +40,10 @@ Requires macOS, full Xcode 16 or later and Rust with the iPhone target (`rustup 
    ```
 2. Open `ios/LoopyGlimmer.xcodeproj`, choose your iPhone and press Run. Xcode builds the Rust engine first.
 
-`ios/build_ios.sh` is only needed to use the engine in another app: it makes `LoopyEngine.xcframework` and
-precompiled Metal libraries. The sample app compiles its shaders on the phone.
+`ios/build_engine.sh` compiles `libloopy_ffi.a` and bundles the four precompiled Metal 3.2
+`.metallib` libraries into the app (requires Apple's Metal Toolchain:
+`xcodebuild -downloadComponent MetalToolchain`), so the iPhone skips on-device shader compilation.
+`ios/build_ios.sh` is only needed to package `LoopyEngine.xcframework` for another app.
 
 ## Getting the model onto the phone
 

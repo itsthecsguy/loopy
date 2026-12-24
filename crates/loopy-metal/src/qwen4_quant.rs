@@ -598,6 +598,12 @@ pub struct Qwen4QuantKernels {
 
 impl Qwen4QuantKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
+        Self::try_new(cache).expect("compile q4q_init_dev_grids")
+    }
+
+    /// Initializes the Qwen4/Glimmer quant kernels without panicking if shader compilation or
+    /// pipeline creation fails (important on iOS so the app can report the Metal error cleanly).
+    pub fn try_new(cache: Arc<PipelineCache>) -> Result<Self, MetalError> {
         let grid_const = std::env::var("LOOPY_Q4_GRIDC").map_or(true, |v| v.trim() != "0");
         let grid_dev = std::env::var("LOOPY_QWEN4_GRID_DEV").is_ok_and(|v| v.trim() == "1");
         let grouped_fit = std::env::var("LOOPY_Q4_GROUPED_FIT").map_or(true, |v| v.trim() != "0");
@@ -607,8 +613,7 @@ impl Qwen4QuantKernels {
         let dev_grid_bytes = 3328 * 4;
         let dev_grid = cache
             .device()
-            .alloc_shared_zeroed(dev_grid_bytes, Some("q4q_dev_grid"))
-            .expect("allocate q4q_dev_grid")
+            .alloc_shared_zeroed(dev_grid_bytes, Some("q4q_dev_grid"))?
             .full_view();
         {
             let key = PipelineKey {
@@ -622,17 +627,16 @@ impl Qwen4QuantKernels {
                 separate_gu: exp & 4 != 0,
                 ..Default::default()
             };
-            let pso = cache.get_pipeline(key).expect("compile q4q_init_dev_grids");
-            let cmd = CommandBatch::begin(cache.device(), None, Some("q4q_init_dev_grids"))
-                .expect("begin q4q_init_dev_grids");
+            let pso = cache.get_pipeline(key)?;
+            let cmd = CommandBatch::begin(cache.device(), None, Some("q4q_init_dev_grids"))?;
             cmd.set_pipeline(&pso);
             cmd.set_view(0, &dev_grid);
             cmd.dispatch_threadgroups([13, 1, 1], [256, 1, 1]);
-            cmd.commit_and_wait().expect("commit q4q_init_dev_grids");
+            cmd.commit_and_wait()?;
         }
         let half_prefill = !std::env::var("LOOPY_Q4Q_PREFILL_F32").is_ok_and(|v| v.trim() == "1");
         let half_split = !std::env::var("LOOPY_Q4Q_MMH_SPLIT").is_ok_and(|v| v.trim() == "0");
-        Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, half_prefill, half_split, dev_grid }
+        Ok(Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, half_prefill, half_split, dev_grid })
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {

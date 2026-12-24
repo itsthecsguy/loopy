@@ -19,7 +19,7 @@ cargo build --manifest-path "${ROOT}/Cargo.toml" \
 LIB_IOS="${ROOT}/target/aarch64-apple-ios/release/libloopy_ffi.a"
 HDR_DIR="${ROOT}/crates/loopy-ffi/include"
 
-if xcrun -sdk iphoneos --find metal >/dev/null 2>&1; then
+if xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
     echo "==> [2/3] AOT-compiling Metal 3.2 shaders for iphoneos -> ${METALLIB_DIR}"
     compile_suite() {
         local stem="$1"
@@ -32,7 +32,7 @@ if xcrun -sdk iphoneos --find metal >/dev/null 2>&1; then
             cat "${SHADERS_DIR}/${f}" >> "${tmp_metal}"
             printf '\n' >> "${tmp_metal}"
         done
-        xcrun -sdk iphoneos metal -std=metal3.2 "${math_flag}" -O2 \
+        xcrun -sdk iphoneos metal -std=metal3.2 -mios-version-min=18.0 "${math_flag}" -O2 \
             -c "${tmp_metal}" -o "${tmp_air}"
         xcrun -sdk iphoneos metallib "${tmp_air}" -o "${METALLIB_DIR}/${stem}.metallib"
         rm -f "${tmp_metal}" "${tmp_air}"

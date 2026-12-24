@@ -391,9 +391,18 @@ impl PipelineCache {
             if path.is_file() {
                 let ns_path = NSString::from_str(&path.to_string_lossy());
                 let url = NSURL::fileURLWithPath(&ns_path);
-                if let Ok(lib) = self.device.raw().newLibraryWithURL_error(&url) {
-                    let _ = self.libs[idx].set(lib);
-                    return Ok(self.libs[idx].get().unwrap());
+                match self.device.raw().newLibraryWithURL_error(&url) {
+                    Ok(lib) => {
+                        let _ = self.libs[idx].set(lib);
+                        return Ok(self.libs[idx].get().unwrap());
+                    }
+                    Err(e) if cfg!(target_os = "ios") => {
+                        return Err(MetalError::ShaderCompile {
+                            library: Self::suite_name(suite),
+                            message: format!("failed to load {}: {}", path.display(), e.localizedDescription()),
+                        });
+                    }
+                    Err(_) => {}
                 }
             }
         }

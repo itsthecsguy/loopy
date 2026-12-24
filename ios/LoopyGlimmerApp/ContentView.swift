@@ -38,9 +38,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: store.phase == .ready, initial: true) { _, ready in
-            guard ready else { return }
-            store.ensureDrafter()
-            guard bridge.state == .idle else { return }
+            guard ready, bridge.state == .idle else { return }
             if monitor.lastCrash == nil || bridge.useLessMemory() {
                 load()
             } else {
@@ -59,6 +57,11 @@ struct ContentView: View {
         .onChange(of: working) { _, busy in UIApplication.shared.isIdleTimerDisabled = busy }
         .onChange(of: bridge.state) { _, state in
             track()
+            if state == .ready, store.phase == .ready {
+                // Start downloading/preparing the compact drafter only after the target model has
+                // finished loading, so packing it never competes with model load memory.
+                store.ensureDrafter()
+            }
             if state == .idle, scene == .active, store.phase == .ready { load() }
         }
         .onChange(of: scene) { _, phase in

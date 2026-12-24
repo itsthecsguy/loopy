@@ -27,7 +27,7 @@ use loopy_metal::glimmer_ops::{
 };
 use loopy_metal::inkling2_quant::Inkling2QuantKernels;
 use loopy_metal::qwen4_quant::{Q4Epilogue, Q4Mat, Qwen4QuantKernels};
-use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice};
+use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice, PipelineCache};
 
 use crate::error::{EngineError, Result};
 use crate::glimmer_spec::*;
@@ -436,6 +436,14 @@ impl MetalGlimmerEngine {
         tap_layers: &[usize],
         max_batch: usize,
     ) -> Result<Self> {
+        // Load/compile Metal shader libraries and initialize quant lookup grids BEFORE mapping
+        // multi-GB weight files, so any on-device Metal compiler fallback runs with full memory
+        // headroom and errors return cleanly instead of panicking.
+        let pipelines = Arc::new(PipelineCache::new(device.clone()));
+        let q4q = Qwen4QuantKernels::try_new(pipelines.clone())?;
+        let ink2q = Inkling2QuantKernels::new(pipelines.clone())?;
+        let ops = GlimmerOps::new(pipelines.clone());
+
         let weights = GlimmerWeights::load_from_gguf_file_with_options(
             device.clone(),
             gguf,
@@ -467,11 +475,6 @@ impl MetalGlimmerEngine {
             opts.max_tok = 64;
         }
         opts.max_tok = opts.max_tok.clamp(1, GLM_MAX_TOK);
-
-        let pipelines = weights.pipelines().clone();
-        let q4q = Qwen4QuantKernels::new(pipelines.clone());
-        let ink2q = Inkling2QuantKernels::new(pipelines.clone())?;
-        let ops = GlimmerOps::new(pipelines.clone());
 
         let d = cfg.hidden_size;
         let q_dim = cfg.q_dim();
