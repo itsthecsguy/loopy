@@ -4144,13 +4144,18 @@ impl MetalGlimmerEngine {
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
         // Calibrated for Apple M6 Metal (`mma_h4x4` q4q_mma_hq_body at T<=8, `mma_h4x4` at T<=16,
         // `mmh141` at T>=17, M4R 2-stage 1-bit head, GQA-16 + DFlash-2 GQA-4 FlashAttention-2).
-        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 19.0);
+        let streamed = self.weights.has_streamed_layers();
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", if streamed { 55.0 } else { 19.0 });
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 7.) as usize).clamp(7, GLM_MAX_TREE - 1);
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", 31.) as usize).min(GLM_MAX_TREE - 1);
         let cut_tail_scale = tuning("LOOPY_GLIMMER_CUT_TAIL_SCALE", 1.0).clamp(0.05, 2.0);
         let cut_corr_decay = tuning("LOOPY_GLIMMER_CUT_CORR_DECAY", 0.0).clamp(0.0, 1.0);
         let tree_lat = if std::env::var("LOOPY_GLIMMER_TREE_LAT_MS").is_ok() {
             TreeLatencyCurve::from_env()
+        } else if streamed {
+            // Streamed-layer profile (e.g. 44/52 + 8 HW-DMA layers on 8 GiB iPhone): NVMe DMA is
+            // fixed across T=8..16, so T=16 verify is almost as fast as T=8 and amortizes DMA.
+            TreeLatencyCurve { ms_t8: 440.0, ms: [520.0, 680.0, 820.0, 1100.0, 1400.0, 1950.0, 2500.0] }
         } else {
             // Measured Apple M6 curve: T8=113ms, T16=196ms, T24/32=355ms, T48=520ms, T64=680ms.
             TreeLatencyCurve { ms_t8: 113.0, ms: [196.0, 355.0, 355.0, 520.0, 680.0, 1000.0, 1320.0] }

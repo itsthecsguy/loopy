@@ -75,7 +75,7 @@ struct ContentView: View {
             // iOS does not let apps use the GPU in the background.
             bridge.inBackground = phase == .background
             if phase == .background {
-                bridge.stop()
+                bridge.stop(reason: "Paused in background.")
                 chat.save()
             }
             track()

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Metal
 import UIKit
 
 struct GlimmerTelemetry {
@@ -42,6 +43,7 @@ final class LoopyGlimmerBridge: ObservableObject {
         let onPiece: (String, Bool) -> Void
         private let lock = NSLock()
         private var stopped = false
+        private var reason: String?
         private var pendingAnswer = ""
         private var pendingThinking = ""
         private var flushScheduled = false
@@ -49,8 +51,18 @@ final class LoopyGlimmerBridge: ObservableObject {
         init(_ onPiece: @escaping (String, Bool) -> Void) { self.onPiece = onPiece }
 
         var cancelled: Bool {
-            get { lock.withLock { stopped } }
-            set { lock.withLock { stopped = newValue } }
+            lock.withLock { stopped }
+        }
+
+        var stopReason: String? {
+            lock.withLock { reason }
+        }
+
+        func cancel(reason: String) {
+            lock.withLock {
+                stopped = true
+                if self.reason == nil { self.reason = reason }
+            }
         }
 
         func append(_ text: String, isThinking: Bool) {
@@ -92,17 +104,22 @@ final class LoopyGlimmerBridge: ObservableObject {
         let useDrafter: Bool
     }
 
-    /// Profiles tried in order. Step 0 enables all 52 layers + DFlash-2 speculative decoding for
-    /// 2x-8x speed with exact target verification. If iOS closes the app under memory pressure,
-    /// reopening drops cleanly to Step 1 (52 layers target-only + SAM copy-lookup, ~7.8 GiB)
-    /// before ever falling back to streamed layers.
-    private static let profiles: [LoadProfile] = [
-        LoadProfile(layers: 52, useDrafter: true),
-        LoadProfile(layers: 52, useDrafter: false),
-        LoadProfile(layers: 44, useDrafter: false),
-        LoadProfile(layers: 36, useDrafter: false),
-        LoadProfile(layers: 28, useDrafter: false),
-    ]
+    /// Profiles tried in order. On devices with an 8 GiB GPU working set (e.g. iPhone 17 Pro),
+    /// 52L + DFlash-2 (8.53 GiB) overflows physical RAM and thrashes NVMe page cache, so Step 0
+    /// uses 44 resident layers + 8 HW-DMA streamed layers + DFlash-2 (~7.66 GiB) so DFlash-2 and
+    /// all 44 resident layers stay pinned in RAM with zero thrashing. Disabling DFlash-2 or falling
+    /// back moves cleanly to Step 1 (52 layers target-only, 7.74 GiB).
+    private static let profiles: [LoadProfile] = {
+        let wsGiB = Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / Double(1 << 30)
+        let drafterLayers: Int32 = (wsGiB > 0 && wsGiB < 8.75) ? 44 : 52
+        return [
+            LoadProfile(layers: drafterLayers, useDrafter: true),
+            LoadProfile(layers: 52, useDrafter: false),
+            LoadProfile(layers: 44, useDrafter: false),
+            LoadProfile(layers: 36, useDrafter: false),
+            LoadProfile(layers: 28, useDrafter: false),
+        ]
+    }()
     /// Thinking and answer together.
     private static let maxReplyTokens: UInt32 = 2048
 
@@ -313,11 +330,11 @@ final class LoopyGlimmerBridge: ObservableObject {
                         }
                     }
                     if stats.finish_reason == 1 { result.note = "Stopped at the length limit." }
-                    if stats.finish_reason == 2 { result.note = "Stopped." }
+                    if stats.finish_reason == 2 { result.note = box.stopReason ?? "Stopped." }
                 } else if rc == -5 {
                     result.note = "That message is too long for the model."
                 } else if box.cancelled {
-                    result.note = "Stopped."
+                    result.note = box.stopReason ?? "Stopped."
                 } else {
                     result.note = "Something went wrong: \(String(cString: err))"
                 }
@@ -326,7 +343,7 @@ final class LoopyGlimmerBridge: ObservableObject {
         }
     }
 
-    func stop() { current?.cancelled = true }
+    func stop(reason: String = "Stopped.") { current?.cancel(reason: reason) }
 
     func newChat() {
         queue.async { [self] in
