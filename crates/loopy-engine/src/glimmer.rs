@@ -474,6 +474,9 @@ impl MetalGlimmerEngine {
         let ink2q = Inkling2QuantKernels::new(pipelines.clone())?;
         let ops = GlimmerOps::new(pipelines.clone());
 
+        let dfl_reserve = drafter_gguf
+            .as_ref()
+            .map_or(0, |dg| DFlash2Weights::estimate_gpu_bytes(dg).saturating_add(256 << 20));
         let weights = GlimmerWeights::load_from_gguf_file_with_options(
             device.clone(),
             gguf,
@@ -481,6 +484,7 @@ impl MetalGlimmerEngine {
                 head_disk_refine: opts.head_disk_refine,
                 max_resident_bytes: opts.max_resident_bytes,
                 resident_layers_override: opts.resident_layers_override,
+                residency_reserve_bytes: dfl_reserve,
             },
         )?;
         // When layers are streamed from NVMe, widen DFlash-2 verify trees (T up to 32) by default
@@ -725,7 +729,9 @@ impl MetalGlimmerEngine {
 
         let drafter = match drafter_gguf {
             Some(dg) => {
-                let dweights = DFlash2Weights::load_from_gguf_file(device.clone(), dg, vocab)?;
+                let head_extra = weights.head_1b_buffers();
+                let dweights =
+                    DFlash2Weights::load_from_gguf_file_with_extra(device.clone(), dg, vocab, &head_extra)?;
                 let dcfg = dweights.config().clone();
                 if dcfg.hidden_size != cfg.hidden_size {
                     return Err(EngineError::InvalidArgument(format!(
@@ -2736,6 +2742,23 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
+    /// Starts a command batch for drafter / tree-commit work.
+    /// When the LM head is disk-backed (`output_1b` is included in `dfl.weights.residency()`),
+    /// these command buffers never touch target layer weights, so omitting `self.weights.residency()`
+    /// avoids exceeding iOS's GPU working set limit (`8.00 GiB` on iPhone 17 Pro).
+    fn begin_drafter_cmd(&self, label: &str) -> Result<CommandBatch<'_>> {
+        let dfl_rs = self.drafter.as_ref().and_then(|d| d.weights.residency());
+        if self.weights.output_disk_backed {
+            Ok(CommandBatch::begin(self.weights.device(), dfl_rs, Some(label))?)
+        } else {
+            let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some(label))?;
+            if let Some(rs) = dfl_rs {
+                cmd.add_residency_set(rs);
+            }
+            Ok(cmd)
+        }
+    }
+
     /// Commits the accepted tree path (`keep` node indices, root first) into slot 0 KV cache.
     pub fn tree_commit(&mut self, keep: &[u32], accepted_tokens: &[u32]) -> Result<()> {
         if self.tree_pending_n == 0 || keep.is_empty() || keep.len() != accepted_tokens.len() {
@@ -2747,10 +2770,7 @@ impl MetalGlimmerEngine {
         self.ensure_drafter_kv_capacity(pos0 + n_keep)?;
         self.scratch.keep.write_slice(0, keep);
 
-        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_tree_commit"))?;
-        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
-            cmd.add_residency_set(dfl_rs);
-        }
+        let cmd = self.begin_drafter_cmd("glm_tree_commit")?;
         self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
         if self.drafter.is_some() {
             cmd.memory_barrier_buffers();
@@ -3055,10 +3075,7 @@ impl MetalGlimmerEngine {
             return Ok(());
         }
         self.ensure_drafter_kv_capacity(pos0 + n)?;
-        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_inject"))?;
-        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
-            cmd.add_residency_set(dfl_rs);
-        }
+        let cmd = self.begin_drafter_cmd("dfl_inject")?;
         self.encode_inject_drafter_from(&cmd, &full_view(&self.scratch.taps), n, pos0)?;
         cmd.commit_and_wait()?;
         if let Some(dfl) = self.drafter.as_mut() {
@@ -3777,10 +3794,7 @@ impl MetalGlimmerEngine {
             (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
         };
         self.write_drafter_anchor(anchor, n_block)?;
-        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_draft"))?;
-        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
-            cmd.add_residency_set(dfl_rs);
-        }
+        let cmd = self.begin_drafter_cmd("dfl_draft")?;
         self.encode_draft_lattice(&cmd, n_block, n_ctx, n_ctx)?;
         cmd.commit_and_wait()?;
         self.finish_draft_lattice(anchor, n_block)
@@ -3803,10 +3817,7 @@ impl MetalGlimmerEngine {
             (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
         };
         self.write_drafter_anchor(spine_leaf, n_block)?;
-        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("dfl_chain"))?;
-        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
-            cmd.add_residency_set(dfl_rs);
-        }
+        let cmd = self.begin_drafter_cmd("dfl_chain")?;
         self.encode_draft_lattice(&cmd, n_block, n_ctx, n_ctx + pos_offset as u32)?;
         cmd.commit_and_wait()?;
         self.finish_draft_lattice(spine_leaf, n_block)
@@ -3838,14 +3849,7 @@ impl MetalGlimmerEngine {
             self.write_drafter_anchor(next_anchor, nb)?;
         }
 
-        let mut cmd = CommandBatch::begin(
-            self.weights.device(),
-            self.weights.residency(),
-            Some("glm_commit_inject_draft"),
-        )?;
-        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
-            cmd.add_residency_set(dfl_rs);
-        }
+        let cmd = self.begin_drafter_cmd("glm_commit_inject_draft")?;
         if keep_tree.is_some() {
             self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
             cmd.memory_barrier_buffers();

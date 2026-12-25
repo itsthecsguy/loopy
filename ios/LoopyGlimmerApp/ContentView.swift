@@ -124,10 +124,16 @@ struct ContentView: View {
         case .preparing:
             return "Preparing fast drafter…"
         case .ready:
+            if bridge.telemetry.hasDrafter {
+                return "Disable fast drafter (DFlash-2)"
+            }
             if needsDrafterAttach {
                 return "Attach fast drafter (DFlash-2)"
             }
-            return bridge.drafterEnabled ? "Disable fast drafter (DFlash-2)" : "Enable fast drafter (DFlash-2)"
+            if bridge.drafterEnabled {
+                return "Retry fast drafter (DFlash-2)"
+            }
+            return "Enable fast drafter (DFlash-2)"
         case .failed:
             return "Retry fast drafter download"
         case .idle:
@@ -141,11 +147,14 @@ struct ContentView: View {
                 Button(drafterMenuTitle, systemImage: "bolt.fill") {
                     switch store.drafterPhase {
                     case .ready:
-                        if needsDrafterAttach {
+                        if bridge.telemetry.hasDrafter {
+                            bridge.drafterEnabled = false
+                            bridge.unload { load() }
+                        } else if needsDrafterAttach {
                             bridge.unload { load() }
                         } else {
-                            bridge.drafterEnabled.toggle()
-                            if bridge.drafterEnabled { bridge.resetMemoryStep() }
+                            bridge.drafterEnabled = true
+                            bridge.resetMemoryStep()
                             bridge.unload { load() }
                         }
                     case .idle, .failed:
@@ -157,7 +166,11 @@ struct ContentView: View {
                 .disabled(bridge.isWorking || store.drafterPhase == .preparing)
             }
             Button(copied ? "Copied" : "Copy test report", systemImage: "doc.on.doc") {
-                UIPasteboard.general.string = monitor.report(telemetry: bridge.telemetry, state: bridge.state)
+                UIPasteboard.general.string = monitor.report(
+                    telemetry: bridge.telemetry,
+                    state: bridge.state,
+                    drafterStatus: store.drafterStatusDescription,
+                    drafterEnabled: bridge.drafterEnabled)
                 copied = true
             }
             Button("Delete model files", systemImage: "trash", role: .destructive) { confirmDelete = true }

@@ -63,7 +63,12 @@ final class RunMonitor: ObservableObject {
         }
     }
 
-    func report(telemetry t: GlimmerTelemetry, state: LoopyGlimmerBridge.State) -> String {
+    func report(
+        telemetry t: GlimmerTelemetry,
+        state: LoopyGlimmerBridge.State,
+        drafterStatus: String,
+        drafterEnabled: Bool
+    ) -> String {
         let info = Bundle.main.infoDictionary
         let version = "\(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))"
         let totalLayers = t.residentLayers + t.streamedLayers
@@ -102,9 +107,11 @@ final class RunMonitor: ObservableObject {
                    t.deviceGiB, modeDesc, t.packedWeights ? "yes" : "no", t.loadSeconds),
             String(format: "Last reply: %.1f tok/s%@, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
                    t.decodeTokS, specDetail, t.generatedTokens, t.prefillTokS, t.promptTokens, t.cachedTokens),
+            "Drafter: \(drafterStatus), enabled \(drafterEnabled ? "yes" : "no"), step \(t.memoryStep)",
             "Heat: \(thermal)",
             "Status: \(state)",
         ]
+        if let fb = t.loadFallback { lines.append("Fallback: \(fb)") }
         if let lastCrash { lines.append("Previous run closed \(lastCrash)") }
         return lines.joined(separator: "\n")
     }

@@ -31,7 +31,9 @@ use memmap2::Mmap;
 use crate::error::{EngineError, Result};
 
 const CHUNK_GAP_SPLIT: usize = 64 << 20;
-const MAX_CHUNK: usize = 7 << 30;
+// On iOS, cap weight buffer chunks at 512 MiB so `MTLResidencySet` can pin right up to the
+// device working set budget (e.g. 8 GiB on iPhone 17 Pro) when a drafter is also loaded.
+const MAX_CHUNK: usize = if cfg!(target_os = "ios") { 512 << 20 } else { 7 << 30 };
 
 /// Returns `true` when host-side row reads should use `pread` (`FileExt::read_exact_at`)
 /// instead of touching the GGUF `mmap`, avoiding clean page-cache growth on iOS Jetsam.
@@ -623,6 +625,7 @@ fn make_residency(
     chunks: &[Chunk],
     extra_bufs: &[&MetalBuffer],
     label: &str,
+    reserve_bytes: usize,
 ) -> Option<ResidencySet> {
     let env = std::env::var("LOOPY_GLIMMER_RESIDENCY").ok();
     let force_all = match env.as_deref().map(str::trim) {
@@ -631,7 +634,11 @@ fn make_residency(
         _ => false,
     };
     let ws = device.recommended_max_working_set_size();
-    let budget = if force_all || ws == 0 { usize::MAX } else { ws };
+    let budget = if force_all || ws == 0 {
+        usize::MAX
+    } else {
+        ws.saturating_sub(reserve_bytes)
+    };
 
     // Pin all buffers that fit within `ws` (hot extra buffers like `output_1b` first, then weight
     // chunks in order) instead of dropping residency completely when total slightly exceeds 96%
@@ -1366,6 +1373,9 @@ pub struct GlimmerWeightLoadOptions {
     /// Optional explicit count of resident layers (`0..=n_layers`), e.g. from
     /// `LOOPY_GLIMMER_RESIDENT_LAYERS`.
     pub resident_layers_override: Option<usize>,
+    /// Bytes to reserve out of the Metal residency set budget (e.g. for a DFlash-2 drafter +
+    /// KV/scratch headroom so combined persistent residency stays under `recommendedMaxWorkingSetSize`).
+    pub residency_reserve_bytes: usize,
 }
 
 impl GlimmerWeights {
@@ -1518,7 +1528,13 @@ impl GlimmerWeights {
             res_extra.push(h1b.w_bits.buffer.as_ref());
             res_extra.push(h1b.rnorm.buffer.as_ref());
         }
-        let residency = make_residency(&device, &chunks, &res_extra, "glimmer_weights");
+        let residency = make_residency(
+            &device,
+            &chunks,
+            &res_extra,
+            "glimmer_weights",
+            wopts.residency_reserve_bytes,
+        );
         let output_norm = l.f32_vec("output_norm.weight", d)?;
 
         let mut layers = Vec::with_capacity(n_resident_layers);
@@ -1701,9 +1717,44 @@ impl GlimmerWeights {
     pub fn residency(&self) -> Option<&ResidencySet> {
         self._residency.as_ref()
     }
+
+    /// Unique Metal buffers backing the 1-bit coarse LM head (`output_1b`), so a drafter
+    /// residency set can include them without binding the full target weight chunks.
+    pub fn head_1b_buffers(&self) -> Vec<&MetalBuffer> {
+        let mut out = Vec::new();
+        if let Some(ref h1b) = self.output_1b {
+            let w = h1b.w_bits.buffer.as_ref();
+            out.push(w);
+            let r = h1b.rnorm.buffer.as_ref();
+            if !std::ptr::eq(w, r) {
+                out.push(r);
+            }
+        }
+        out
+    }
 }
 
 impl DFlash2Weights {
+    /// Estimates the GPU weight bytes required for `gguf` (excluding CPU-only selector tables).
+    pub fn estimate_gpu_bytes(gguf: &GgufFile) -> usize {
+        let skip = |name: &str| {
+            matches!(name, "selector_predecessor.weight" | "selector_successor.weight")
+        };
+        if let Some(pack) = resolve_glimmer_pack(gguf) {
+            pack.entries()
+                .iter()
+                .filter(|e| !skip(e.name.as_str()))
+                .map(|e| e.layout.total_bytes())
+                .sum()
+        } else {
+            gguf.tensors()
+                .iter()
+                .filter(|t| !skip(t.name.as_str()))
+                .map(|t| t.byte_size)
+                .sum()
+        }
+    }
+
     pub fn load_from_gguf(device: MetalDevice, path: impl AsRef<Path>, vocab: usize) -> Result<Self> {
         let gguf = Arc::new(GgufFile::open(path)?);
         Self::load_from_gguf_file(device, gguf, vocab)
@@ -1713,6 +1764,15 @@ impl DFlash2Weights {
         device: MetalDevice,
         gguf: Arc<GgufFile>,
         vocab: usize,
+    ) -> Result<Self> {
+        Self::load_from_gguf_file_with_extra(device, gguf, vocab, &[])
+    }
+
+    pub fn load_from_gguf_file_with_extra(
+        device: MetalDevice,
+        gguf: Arc<GgufFile>,
+        vocab: usize,
+        extra_residency: &[&MetalBuffer],
     ) -> Result<Self> {
         let config = DFlash2Config::from_gguf(&gguf)?;
         let skip: HashSet<String> = [
@@ -1727,7 +1787,7 @@ impl DFlash2Weights {
         } else {
             map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2")?
         };
-        let residency = make_residency(&device, &chunks, &[], "glimmer_dflash2");
+        let residency = make_residency(&device, &chunks, extra_residency, "glimmer_dflash2", 0);
 
         let d = config.hidden_size;
         let hd = config.head_dim;

@@ -63,6 +63,15 @@ final class ModelStore: NSObject, ObservableObject {
         if FileManager.default.fileExists(atPath: fullDrafterURL.path) { return fullDrafterURL.path }
         return nil
     }
+    var drafterStatusDescription: String {
+        switch drafterPhase {
+        case .idle: return "idle"
+        case .downloading(let p): return String(format: "downloading %.0f%%", min(max(p, 0), 1) * 100)
+        case .preparing: return "preparing"
+        case .ready: return drafterPath != nil ? "ready" : "ready (missing file)"
+        case .failed(let msg): return "failed (\(msg))"
+        }
+    }
 
     private let work = DispatchQueue(label: "loopy.model-store", qos: .userInitiated)
     private let drafterWork = DispatchQueue(label: "loopy.drafter-store", qos: .utility)

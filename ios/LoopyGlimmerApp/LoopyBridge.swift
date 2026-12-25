@@ -19,6 +19,8 @@ struct GlimmerTelemetry {
     var specTokPerStep: Double = 0
     var avgDraftMs: Double = 0
     var avgTargetMs: Double = 0
+    var memoryStep = 0
+    var loadFallback: String?
 }
 
 /// Runs the engine on its own queue. Everything else here is used on the main thread.
@@ -173,6 +175,7 @@ final class LoopyGlimmerBridge: ObservableObject {
             handle = nil
             let start = Date()
             var error = ""
+            var fallbacks: [String] = []
             var interrupted = false
             for idx in first..<Self.profiles.count {
                 let profile = Self.profiles[idx]
@@ -185,6 +188,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                     var stats = LoopyGlimmerStats()
                     loopy_glimmer_info(h, &stats)
                     let hasDfl = loopy_glimmer_has_drafter(h)
+                    let fallbackText = fallbacks.isEmpty ? nil : fallbacks.joined(separator: "; ")
                     DispatchQueue.main.async { [self] in
                         // Preserve step 0 if we only skipped it because the drafter wasn't downloaded yet.
                         if !(self.step == 0 && !wantDrafter && idx == 1) {
@@ -196,12 +200,16 @@ final class LoopyGlimmerBridge: ObservableObject {
                             streamedLayers: Int(stats.n_streamed_layers),
                             packedWeights: stats.packed_weights != 0,
                             hasDrafter: hasDfl,
-                            loadSeconds: Date().timeIntervalSince(start))
+                            loadSeconds: Date().timeIntervalSince(start),
+                            memoryStep: self.step,
+                            loadFallback: fallbackText)
                         state = .ready
                     }
                     return
                 case .failure(let e):
                     error = e.message
+                    let tag = "\(profile.layers)L\(profile.useDrafter ? "+DFlash" : "")"
+                    fallbacks.append("Step \(idx) (\(tag)): \(e.message)")
                 }
                 interrupted = DispatchQueue.main.sync { inBackground }
                 if interrupted { break }
