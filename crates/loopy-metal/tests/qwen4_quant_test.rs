@@ -164,7 +164,7 @@ fn rand_weights(ty: QuantType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
             }
             QuantType::Q6K => put_f16(blk, 208, 0.001 * s),
             QuantType::Q8_0 => put_f16(blk, 0, 0.001 * s),
-            QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS => put_f16(blk, 0, 0.004 * s),
+            QuantType::IQ1S | QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS => put_f16(blk, 0, 0.004 * s),
             QuantType::IQ3S => put_f16(blk, 0, 0.002 * s),
             QuantType::IQ4XS => put_f16(blk, 0, 0.0002 * s),
             QuantType::IQ4NL => put_f16(blk, 0, 0.002 * s),
@@ -2936,7 +2936,7 @@ fn bench_gemma_dense() {
     }
 }
 
-/// GGUF rows in the 4-row interleaved .loopy-pack layout (`FC_ILV`).
+/// GGUF rows in the 4-row interleaved .loopy-pack layout (`Q4qIlv4`).
 fn ilv_pack(ty: QuantType, w: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     let words = ilv_words(ty).expect("interleaved type") as usize;
     let n_blocks = cols / 256;
@@ -2946,18 +2946,31 @@ fn ilv_pack(ty: QuantType, w: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
-/// The dense kernels give the same bits on the interleaved layout as on GGUF rows.
+/// GGUF rows in the 16-byte-aligned zero-pad planar 4-row interleaved layout (`Q4qIlv4Planar`).
+fn ilv_planar_pack(ty: QuantType, w: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let words = ilv_words(ty).expect("interleaved type") as usize;
+    let n_blocks = cols / 256;
+    let block_bytes = ty.row_bytes(256);
+    let group_bytes = loopy_gguf::pack::q4q_ilv4_planar_group_bytes(n_blocks, words);
+    let mut out = vec![0u8; (rows / 4) * group_bytes];
+    loopy_gguf::pack::pack_q4q_ilv4_planar_groups(w, block_bytes, n_blocks, words, rows / 4, &mut out);
+    out
+}
+
+/// The dense kernels give the same bits on both `Q4qIlv4` and `Q4qIlv4Planar` as on GGUF rows.
 #[test]
 fn ilv_layout_matches_raw() {
     let c = ctx();
-    let types = [QuantType::IQ2XS, QuantType::IQ2S, QuantType::IQ3XXS, QuantType::IQ3S];
+    let types = [QuantType::IQ1S, QuantType::IQ2XXS, QuantType::IQ2XS, QuantType::IQ2S, QuantType::IQ3XXS, QuantType::IQ3S];
     for ty in types {
-        for (rows, cols) in [(36usize, 256usize), (132, 1024), (700, 5376)] {
+        for (rows, cols) in [(36usize, 256usize), (36, 768), (132, 1024), (700, 5376)] {
             let w = rand_weights(ty, rows, cols, 1700 + rows as u64 + ty as u64);
             let wi = ilv_pack(ty, &w, rows, cols);
+            let wp = (cols >= 512).then(|| ilv_planar_pack(ty, &w, rows, cols));
             let (wv, wiv) = (c.bytes(&w), c.bytes(&wi));
-            let mat = |ilv: bool, out: &BufferView| Q4Mat {
-                w: if ilv { wiv.clone() } else { wv.clone() },
+            let wpv = wp.as_ref().map(|b| c.bytes(b));
+            let mat_with = |view: &BufferView, ilv: bool, out: &BufferView| Q4Mat {
+                w: view.clone(),
                 ty,
                 rows: rows as u32,
                 cols: cols as u32,
@@ -2966,76 +2979,99 @@ fn ilv_layout_matches_raw() {
                 ilv,
             };
             let what = format!("{ty:?} {rows}x{cols}");
-            // One-token GEMV.
             let x = Rng::new(1701).vec(130 * cols, 1.0);
             let xv = c.f32s(&x);
-            for rph in [4u32, 8, 16] {
-                let (a, b) = (c.zeros(rows * 4), c.zeros(rows * 4));
-                c.run(|cmd| c.k.gemv_wide(cmd, &[mat(false, &a)], &xv, cols as u32, rph).unwrap());
-                c.run(|cmd| c.k.gemv_wide(cmd, &[mat(true, &b)], &xv, cols as u32, rph).unwrap());
-                assert_bits_eq(&read_f32(&b, rows), &read_f32(&a, rows), &format!("gemv_wide rph{rph} {what}"));
+
+            let mut variants: Vec<(&str, &BufferView)> = vec![("ilv4", &wiv)];
+            if let Some(ref pv) = wpv {
+                variants.push(("planar", pv));
             }
-            for n_tok in [1u32, 2] {
-                let n = rows * n_tok as usize;
-                let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
-                c.run(|cmd| c.k.gemv_multi(cmd, &[mat(false, &a)], &xv, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
-                c.run(|cmd| c.k.gemv_multi(cmd, &[mat(true, &b)], &xv, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
-                assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("gemv_multi T{n_tok} {what}"));
-            }
-            // MMA windows.
-            for (n_tok, nr, rt, half) in [(3u32, 4u32, 1u32, false), (20, 4, 2, false), (70, 2, 8, false), (9, 4, 2, true)] {
-                let n = rows * n_tok as usize;
-                let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
-                c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat(false, &a)], &xv, cols as u32, n_tok, nr, rt, 4, half).unwrap());
-                c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat(true, &b)], &xv, cols as u32, n_tok, nr, rt, 4, half).unwrap());
-                assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("mma T{n_tok} nr{nr} rt{rt} half{half} {what}"));
-            }
-            // Half-staged GEMM, with and without column chunks.
-            for n_tok in [70u32, 129] {
-                let n = rows * n_tok as usize;
-                let xh = c.zeros(Qwen4QuantKernels::mmh_halves(cols as u32, n_tok) * 2);
-                c.run(|cmd| c.k.to_half(cmd, &xv, &xh, cols as u32, n_tok).unwrap());
-                for (rg, ks, tt) in [(2u32, 4u32, 1u32), (1, 8, 2)] {
-                    if !Qwen4QuantKernels::mmh_cols_ok(ty, cols as u32, ks) {
-                        continue;
-                    }
-                    let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
-                    c.run(|cmd| c.k.mmh_multi(cmd, &[mat(false, &a)], &xh, cols as u32, n_tok, rg, ks, tt, None).unwrap());
-                    c.run(|cmd| c.k.mmh_multi(cmd, &[mat(true, &b)], &xh, cols as u32, n_tok, rg, ks, tt, None).unwrap());
-                    assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("mmh T{n_tok} rg{rg} ks{ks} tt{tt} {what}"));
+            for (vtag, w_var) in variants {
+                // One-token GEMV.
+                for rph in [4u32, 8, 16] {
+                    let (a, b) = (c.zeros(rows * 4), c.zeros(rows * 4));
+                    c.run(|cmd| c.k.gemv_wide(cmd, &[mat_with(&wv, false, &a)], &xv, cols as u32, rph).unwrap());
+                    c.run(|cmd| c.k.gemv_wide(cmd, &[mat_with(w_var, true, &b)], &xv, cols as u32, rph).unwrap());
+                    assert_bits_eq(&read_f32(&b, rows), &read_f32(&a, rows), &format!("{vtag} gemv_wide rph{rph} {what}"));
                 }
-                let nk = 2u32;
-                if Qwen4QuantKernels::mmh_can_split(&mat(false, &xh), nk) {
-                    let parts = c.zeros(Qwen4QuantKernels::mmh_split_bytes(rows as u32, n_tok, nk));
+                for n_tok in [1u32, 2] {
+                    let n = rows * n_tok as usize;
                     let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
-                    c.run(|cmd| c.k.mmh_multi(cmd, &[mat(false, &a)], &xh, cols as u32, n_tok, 1, 4, 1, Some((&parts, nk))).unwrap());
-                    c.run(|cmd| c.k.mmh_multi(cmd, &[mat(true, &b)], &xh, cols as u32, n_tok, 1, 4, 1, Some((&parts, nk))).unwrap());
-                    assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("mmh split{nk} T{n_tok} {what}"));
+                    c.run(|cmd| c.k.gemv_multi(cmd, &[mat_with(&wv, false, &a)], &xv, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
+                    c.run(|cmd| c.k.gemv_multi(cmd, &[mat_with(w_var, true, &b)], &xv, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
+                    assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("{vtag} gemv_multi T{n_tok} {what}"));
+                }
+                // MMA windows (including RT=1 and RT=2 HQ half path).
+                for (n_tok, nr, rt, half) in [(3u32, 4u32, 1u32, false), (8, 4, 1, true), (9, 4, 2, true), (16, 4, 2, true), (20, 4, 2, false), (70, 2, 8, false)] {
+                    let n = rows * n_tok as usize;
+                    let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
+                    c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat_with(&wv, false, &a)], &xv, cols as u32, n_tok, nr, rt, 4, half).unwrap());
+                    c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat_with(w_var, true, &b)], &xv, cols as u32, n_tok, nr, rt, 4, half).unwrap());
+                    assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("{vtag} mma T{n_tok} nr{nr} rt{rt} half{half} {what}"));
+                }
+                // Verify RT=2 HQ MMA is bit-exact with RT=1 HQ MMA on tokens 0..16!
+                {
+                    let n_tok = 16u32;
+                    let n = rows * n_tok as usize;
+                    let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
+                    c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat_with(w_var, true, &a)], &xv, cols as u32, n_tok, 4, 1, 4, true).unwrap());
+                    c.run(|cmd| c.k.mma_multi_tiled(cmd, &[mat_with(w_var, true, &b)], &xv, cols as u32, n_tok, 4, 2, 4, true).unwrap());
+                    assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("{vtag} mma HQ rt2 vs rt1 T16 {what}"));
+                }
+                // Half-staged GEMM, with and without column chunks.
+                for n_tok in [70u32, 129] {
+                    let n = rows * n_tok as usize;
+                    let xh = c.zeros(Qwen4QuantKernels::mmh_halves(cols as u32, n_tok) * 2);
+                    c.run(|cmd| c.k.to_half(cmd, &xv, &xh, cols as u32, n_tok).unwrap());
+                    for (rg, ks, tt) in [(2u32, 4u32, 1u32), (1, 8, 2)] {
+                        if !Qwen4QuantKernels::mmh_cols_ok(ty, cols as u32, ks) {
+                            continue;
+                        }
+                        let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
+                        c.run(|cmd| c.k.mmh_multi(cmd, &[mat_with(&wv, false, &a)], &xh, cols as u32, n_tok, rg, ks, tt, None).unwrap());
+                        c.run(|cmd| c.k.mmh_multi(cmd, &[mat_with(w_var, true, &b)], &xh, cols as u32, n_tok, rg, ks, tt, None).unwrap());
+                        assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("{vtag} mmh T{n_tok} rg{rg} ks{ks} tt{tt} {what}"));
+                    }
+                    let nk = 2u32;
+                    if Qwen4QuantKernels::mmh_can_split(&mat_with(&wv, false, &xh), nk) {
+                        let parts = c.zeros(Qwen4QuantKernels::mmh_split_bytes(rows as u32, n_tok, nk));
+                        let (a, b) = (c.zeros(n * 4), c.zeros(n * 4));
+                        c.run(|cmd| c.k.mmh_multi(cmd, &[mat_with(&wv, false, &a)], &xh, cols as u32, n_tok, 1, 4, 1, Some((&parts, nk))).unwrap());
+                        c.run(|cmd| c.k.mmh_multi(cmd, &[mat_with(w_var, true, &b)], &xh, cols as u32, n_tok, 1, 4, 1, Some((&parts, nk))).unwrap());
+                        assert_bits_eq(&read_f32(&b, n), &read_f32(&a, n), &format!("{vtag} mmh split{nk} T{n_tok} {what}"));
+                    }
                 }
             }
         }
     }
-    // Two interleaved types in one call (Gemma 4 31B q/k IQ2_S + v IQ3_XXS).
+    // Two interleaved types in one call (Gemma 4 31B q/k IQ2_S + v IQ3_XXS), both legacy and planar.
     let (rows, cols) = (132usize, 1024usize);
     let x = Rng::new(1702).vec(cols, 1.0);
     let xv = c.f32s(&x);
     let mut raw = Vec::new();
     let mut ilv = Vec::new();
+    let mut planar = Vec::new();
     for (i, ty) in [QuantType::IQ2S, QuantType::IQ2S, QuantType::IQ3XXS].into_iter().enumerate() {
         let w = rand_weights(ty, rows, cols, 1710 + i as u64);
         let wi = ilv_pack(ty, &w, rows, cols);
-        let (a, b) = (c.zeros(rows * 4), c.zeros(rows * 4));
+        let wp = ilv_planar_pack(ty, &w, rows, cols);
+        let (a, b, p) = (c.zeros(rows * 4), c.zeros(rows * 4), c.zeros(rows * 4));
         raw.push(Q4Mat { w: c.bytes(&w), ty, rows: rows as u32, cols: cols as u32, out: a, out_stride: rows as u32, ilv: false });
         ilv.push(Q4Mat { w: c.bytes(&wi), ty, rows: rows as u32, cols: cols as u32, out: b, out_stride: rows as u32, ilv: true });
+        planar.push(Q4Mat { w: c.bytes(&wp), ty, rows: rows as u32, cols: cols as u32, out: p, out_stride: rows as u32, ilv: true });
     }
     c.run(|cmd| c.k.gemv_wide(cmd, &raw, &xv, cols as u32, 4).unwrap());
     c.run(|cmd| c.k.gemv_wide(cmd, &ilv, &xv, cols as u32, 4).unwrap());
-    for (a, b) in raw.iter().zip(&ilv) {
-        assert_bits_eq(&read_f32(&b.out, rows), &read_f32(&a.out, rows), "gemv_wide mixed group");
+    c.run(|cmd| c.k.gemv_wide(cmd, &planar, &xv, cols as u32, 4).unwrap());
+    for ((a, b), p) in raw.iter().zip(&ilv).zip(&planar) {
+        assert_bits_eq(&read_f32(&b.out, rows), &read_f32(&a.out, rows), "gemv_wide mixed group ilv4");
+        assert_bits_eq(&read_f32(&p.out, rows), &read_f32(&a.out, rows), "gemv_wide mixed group planar");
     }
-    // Raw and interleaved matrices do not share a call.
+    // Raw, Q4qIlv4, and Q4qIlv4Planar matrices do not share a call.
     let mixed = [raw[0].clone(), ilv[1].clone()];
     assert!(c.k.gemv_wide(&CommandBatch::begin_concurrent(&c.dev, None, Some("ilv_mix")).unwrap(), &mixed, &xv, cols as u32, 4).is_err());
+    let mixed_p = [ilv[0].clone(), planar[1].clone()];
+    assert!(c.k.gemv_wide(&CommandBatch::begin_concurrent(&c.dev, None, Some("planar_mix")).unwrap(), &mixed_p, &xv, cols as u32, 4).is_err());
 }
 
 #[test]
@@ -3123,11 +3159,12 @@ fn bench_glimmer_m6() {
         let w_raw = c.bytes(&wb);
         let can_ilv = matches!(ty, QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S);
         let w_ilv = can_ilv.then(|| c.bytes(&ilv_pack(ty, &wb, rows, cols)));
+        let w_planar = can_ilv.then(|| c.bytes(&ilv_planar_pack(ty, &wb, rows, cols)));
         let y = c.zeros(rows * 128 * 4);
 
-        let mk = |ilv: bool| {
+        let mk_view = |view: &BufferView, ilv: bool| {
             [Q4Mat {
-                w: if ilv { w_ilv.as_ref().unwrap().clone() } else { w_raw.clone() },
+                w: view.clone(),
                 ty,
                 rows: rows as u32,
                 cols: cols as u32,
@@ -3136,15 +3173,18 @@ fn bench_glimmer_m6() {
                 ilv,
             }]
         };
+        let mut layouts: Vec<(&str, &BufferView, bool)> = vec![("raw", &w_raw, false)];
+        if let Some(ref v) = w_ilv {
+            layouts.push(("ilv4", v, true));
+        }
+        if let Some(ref v) = w_planar {
+            layouts.push(("planar", v, true));
+        }
 
         eprintln!("\n=== {label} ({rows}x{cols}, {:.1} MiB) ===", bytes / 1048576.0);
         // n_tok = 1
-        for ilv in [false, true] {
-            if ilv && !can_ilv {
-                continue;
-            }
-            let m = mk(ilv);
-            let tag = if ilv { "ilv" } else { "raw" };
+        for &(tag, view, ilv) in &layouts {
+            let m = mk_view(view, ilv);
             let ms_m = bench_time(&c, iters, &|cmd| {
                 c.k.gemv_multi(cmd, &m, &x_big, cols as u32, 1, &Q4Epilogue::None).unwrap();
             });
@@ -3158,7 +3198,7 @@ fn bench_glimmer_m6() {
                 c.k.gemv_wide(cmd, &m, &x_big, cols as u32, 16).unwrap();
             });
             eprintln!(
-                "  T1  {tag}: gemv_multi={ms_m:.3}ms ({:.0} GB/s)  wide4={ms_w4:.3}ms ({:.0})  wide8={ms_w8:.3}ms ({:.0})  wide16={ms_w16:.3}ms ({:.0})",
+                "  T1  {tag:<6}: gemv_multi={ms_m:.3}ms ({:.0} GB/s)  wide4={ms_w4:.3}ms ({:.0})  wide8={ms_w8:.3}ms ({:.0})  wide16={ms_w16:.3}ms ({:.0})",
                 bytes / (ms_m * 1e6),
                 bytes / (ms_w4 * 1e6),
                 bytes / (ms_w8 * 1e6),
@@ -3167,12 +3207,8 @@ fn bench_glimmer_m6() {
         }
 
         // n_tok = 8, 16, 24, 32, 64, 128
-        for ilv in [false, true] {
-            if ilv && !can_ilv {
-                continue;
-            }
-            let m = mk(ilv);
-            let tag = if ilv { "ilv" } else { "raw" };
+        for &(tag, view, ilv) in &layouts {
+            let m = mk_view(view, ilv);
             for n_tok in [8u32, 16, 24, 32, 64, 128] {
                 if n_tok > 32 && label.starts_with("dfl_") {
                     continue;
@@ -3207,7 +3243,7 @@ fn bench_glimmer_m6() {
                     f64::NAN
                 };
                 eprintln!(
-                    "  T{n_tok:<3} {tag}: small({tile_nt})={ms_sm:.3}ms  mmh141={ms_m14:.3}ms  mmh241={ms_m24:.3}ms  mmh181={ms_m18:.3}ms  mmh182={ms_m182:.3}ms"
+                    "  T{n_tok:<3} {tag:<6}: small({tile_nt})={ms_sm:.3}ms  mmh141={ms_m14:.3}ms  mmh241={ms_m24:.3}ms  mmh181={ms_m18:.3}ms  mmh182={ms_m182:.3}ms"
                 );
             }
         }
@@ -3484,14 +3520,25 @@ fn bench_glimmer_m6_small() {
     let x = c.f32s(&Rng::new(77).vec(32 * 20480, 0.5));
     let xh = c.zeros(Qwen4QuantKernels::mmh_halves(20480, 32) * 2);
 
-    for (label, ty, rows, cols, use_ilv) in [
-        ("ffn_gate_iq3s_ilv", QuantType::IQ3S, 20480usize, 6656usize, true),
-        ("ffn_gate_iq2s_ilv", QuantType::IQ2S, 20480, 6656, true),
-        ("attn_q_q4k", QuantType::Q4K, 4096, 6656, false),
-        ("dfl_fc_q40", QuantType::Q4_0, 2560, 33280, false),
+    for (label, ty, rows, cols, layout_mode) in [
+        ("ffn_gate_iq3s_ilv4", QuantType::IQ3S, 20480usize, 6656usize, 1u8),
+        ("ffn_gate_iq3s_planar", QuantType::IQ3S, 20480, 6656, 2),
+        ("ffn_gate_iq2s_ilv4", QuantType::IQ2S, 20480, 6656, 1),
+        ("ffn_gate_iq2s_planar", QuantType::IQ2S, 20480, 6656, 2),
+        ("ffn_down_iq3s_ilv4", QuantType::IQ3S, 6656, 20480, 1),
+        ("ffn_down_iq3s_planar", QuantType::IQ3S, 6656, 20480, 2),
+        ("attn_q_iq3s_planar", QuantType::IQ3S, 4096, 6656, 2),
+        ("attn_o_iq3s_planar", QuantType::IQ3S, 6656, 4096, 2),
+        ("attn_q_q4k", QuantType::Q4K, 4096, 6656, 0),
+        ("dfl_fc_q40", QuantType::Q4_0, 2560, 33280, 0),
     ] {
         let wb = rand_weights(ty, rows, cols, 101 + ty as u64);
-        let w = if use_ilv { c.bytes(&ilv_pack(ty, &wb, rows, cols)) } else { c.bytes(&wb) };
+        let w = match layout_mode {
+            1 => c.bytes(&ilv_pack(ty, &wb, rows, cols)),
+            2 => c.bytes(&ilv_planar_pack(ty, &wb, rows, cols)),
+            _ => c.bytes(&wb),
+        };
+        let use_ilv = layout_mode != 0;
         let y = c.zeros(rows * 32 * 4);
         let m = [Q4Mat {
             w: w.clone(),

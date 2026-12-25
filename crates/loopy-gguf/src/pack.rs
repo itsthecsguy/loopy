@@ -214,6 +214,24 @@ pub enum PackedLayout {
         offset: usize,
         byte_size: usize,
     },
+    /// 16-byte-aligned zero-pad planar 4-row interleaved IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S /
+    /// IQ3_XXS / IQ3_S matrix for the Qwen4 quant kernels (`FC_ILV` + `Q4Q_ILV_PLANAR`).
+    /// Group `g` (rows `4 g .. 4 g + 3`) spans `d_plane_bytes + n_blocks * (words - 1) * 16`
+    /// bytes, where `d_plane_bytes = align_up(n_blocks * 8, 16)`:
+    /// - `d_plane` (`[0 .. d_plane_bytes)`): block `b`, row `r`'s `f16` `d` sits at `b * 8 + 2 * r`
+    ///   (zero padding when `n_blocks` is even).
+    /// - `body_plane` (`[d_plane_bytes .. group_bytes)`): 16-byte-aligned interleaved 32-bit
+    ///   payload words, word `j` (`0 .. words - 1`) of block `b`, row `r` at
+    ///   `d_plane_bytes + (b * (words - 1) + j) * 16 + 4 * r`.
+    Q4qIlv4Planar {
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        words: usize,
+        d_plane_bytes: usize,
+        offset: usize,
+        byte_size: usize,
+    },
     /// Packed Inkling 2 routed IQ4_NL down expert slabs (`blk.{layer_idx}.moe_down_packed`).
     Inkling2MoeDownIq4Nl {
         layer_idx: usize,
@@ -277,6 +295,7 @@ impl PackedLayout {
             | Self::RouterF16 { byte_size, .. }
             | Self::Inkling2Bf16Mat { byte_size, .. }
             | Self::Q4qIlv4 { byte_size, .. }
+            | Self::Q4qIlv4Planar { byte_size, .. }
             | Self::Raw { byte_size, .. } => byte_size,
         }
     }
@@ -296,6 +315,7 @@ impl PackedLayout {
             | Self::RouterF16 { offset, .. }
             | Self::Inkling2Bf16Mat { offset, .. }
             | Self::Q4qIlv4 { offset, .. }
+            | Self::Q4qIlv4Planar { offset, .. }
             | Self::Raw { offset, .. } => offset,
         }
     }
@@ -867,6 +887,26 @@ impl LoopyPack {
                 }
                 Ok(out)
             }
+            PackedLayout::Q4qIlv4Planar {
+                ggml_type,
+                n_rows,
+                n_cols,
+                words,
+                offset,
+                byte_size,
+                ..
+            } => {
+                let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+                let n_blocks = n_cols / 256;
+                let packed = &data[offset..offset + byte_size];
+                let mut raw = vec![0u8; n_blocks * block_bytes];
+                let mut out = Vec::with_capacity(n_rows * n_cols);
+                for row in 0..n_rows {
+                    unpack_q4q_ilv4_planar_row(packed, block_bytes, n_blocks, words, row, &mut raw);
+                    out.extend(crate::quant::dequantize_tensor_to_f32(ggml_type, &raw, n_cols)?);
+                }
+                Ok(out)
+            }
             PackedLayout::Raw {
                 ggml_type,
                 dims,
@@ -1337,6 +1377,14 @@ enum JobKind {
         group_start: usize,
         group_count: usize,
     },
+    Q4qIlv4PlanarChunk {
+        src_offset: usize,
+        block_bytes: usize,
+        n_blocks: usize,
+        words: usize,
+        group_start: usize,
+        group_count: usize,
+    },
     RouterF16 {
         src_offset: usize,
         n_elems: usize,
@@ -1683,42 +1731,75 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
             continue;
         }
 
-        // Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> Q4qIlv4
+        // Dense IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> Q4qIlv4Planar
+        // (16-byte-aligned zero-pad planar layout when n_blocks >= 2; Q4qIlv4 when n_blocks == 1
+        // or LOOPY_PACK_LEGACY_ILV4=1).
         if let Some(words) = q4q_ilv4_words(t.ggml_type).filter(|_| q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)) {
             let n_cols = t.dims[0] as usize;
             let n_rows = t.dims[1] as usize;
             let n_blocks = n_cols / 256;
             let n_groups = n_rows / 4;
-            let group_bytes = n_blocks * words * 16;
+            let legacy = std::env::var("LOOPY_PACK_LEGACY_ILV4").is_ok_and(|v| v.trim() == "1");
+            let use_planar = !legacy && n_blocks >= 2;
+            let d_plane_bytes = q4q_ilv4_planar_d_plane_bytes(n_blocks);
+            let group_bytes = if use_planar {
+                q4q_ilv4_planar_group_bytes(n_blocks, words)
+            } else {
+                n_blocks * words * 16
+            };
             let offset = cur_off;
             let byte_size = n_groups * group_bytes;
             let chunk_groups = 1024usize;
             let mut gs = 0usize;
             while gs < n_groups {
                 let gc = (n_groups - gs).min(chunk_groups);
-                jobs.push(PlannedJob {
-                    range_start: offset + gs * group_bytes,
-                    range_end: offset + (gs + gc) * group_bytes,
-                    kind: JobKind::Q4qIlv4Chunk {
+                let kind = if use_planar {
+                    JobKind::Q4qIlv4PlanarChunk {
                         src_offset: t.byte_offset as usize,
                         block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
                         n_blocks,
                         words,
                         group_start: gs,
                         group_count: gc,
-                    },
+                    }
+                } else {
+                    JobKind::Q4qIlv4Chunk {
+                        src_offset: t.byte_offset as usize,
+                        block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
+                        n_blocks,
+                        words,
+                        group_start: gs,
+                        group_count: gc,
+                    }
+                };
+                jobs.push(PlannedJob {
+                    range_start: offset + gs * group_bytes,
+                    range_end: offset + (gs + gc) * group_bytes,
+                    kind,
                 });
                 gs += gc;
             }
             entries.push(PackedEntry {
                 name: t.name.clone(),
-                layout: PackedLayout::Q4qIlv4 {
-                    ggml_type: t.ggml_type,
-                    n_rows,
-                    n_cols,
-                    words,
-                    offset,
-                    byte_size,
+                layout: if use_planar {
+                    PackedLayout::Q4qIlv4Planar {
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        words,
+                        d_plane_bytes,
+                        offset,
+                        byte_size,
+                    }
+                } else {
+                    PackedLayout::Q4qIlv4 {
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        words,
+                        offset,
+                        byte_size,
+                    }
                 },
             });
             cur_off = offset + byte_size;
@@ -2027,6 +2108,18 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
             let row_bytes = n_blocks * block_bytes;
             let src = &gguf_data[src_offset + group_start * 4 * row_bytes..src_offset + (group_start + group_count) * 4 * row_bytes];
             pack_q4q_ilv4_groups(src, block_bytes, n_blocks, words, group_count, dst);
+        }
+        JobKind::Q4qIlv4PlanarChunk {
+            src_offset,
+            block_bytes,
+            n_blocks,
+            words,
+            group_start,
+            group_count,
+        } => {
+            let row_bytes = n_blocks * block_bytes;
+            let src = &gguf_data[src_offset + group_start * 4 * row_bytes..src_offset + (group_start + group_count) * 4 * row_bytes];
+            pack_q4q_ilv4_planar_groups(src, block_bytes, n_blocks, words, group_count, dst);
         }
         JobKind::Q6kPlaneChunk {
             src_offset,
@@ -2399,6 +2492,82 @@ pub fn unpack_q4q_ilv4_row(packed: &[u8], block_bytes: usize, n_blocks: usize, w
         for w in 1..words {
             let o = gb + w * 16 + 4 * r;
             blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)].copy_from_slice(&packed[o..o + 4]);
+        }
+    }
+}
+
+/// 16-byte-aligned size of the `d_plane` at the start of each 4-row group in `Q4qIlv4Planar`.
+pub const fn q4q_ilv4_planar_d_plane_bytes(n_blocks: usize) -> usize {
+    align_up(n_blocks * 8, 16)
+}
+
+/// Total bytes of one 4-row group in `Q4qIlv4Planar` (always a multiple of 16).
+pub const fn q4q_ilv4_planar_group_bytes(n_blocks: usize, words: usize) -> usize {
+    q4q_ilv4_planar_d_plane_bytes(n_blocks) + n_blocks * (words - 1) * 16
+}
+
+/// Packs `group_count` 4-row groups of GGUF rows (`src`, `n_blocks` blocks of `block_bytes` each
+/// per row) into `PackedLayout::Q4qIlv4Planar` order: `d_plane` (`n_blocks * 8` bytes, padded up
+/// to 16B once per group) followed by 16-byte-aligned interleaved 32-bit payload words.
+pub fn pack_q4q_ilv4_planar_groups(
+    src: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    words: usize,
+    group_count: usize,
+    dst: &mut [u8],
+) {
+    let row_bytes = n_blocks * block_bytes;
+    let body_words = words - 1;
+    let d_plane_bytes = q4q_ilv4_planar_d_plane_bytes(n_blocks);
+    let group_bytes = d_plane_bytes + n_blocks * body_words * 16;
+    debug_assert_eq!(words, 1 + (block_bytes - 2) / 4);
+    debug_assert!(dst.len() >= group_count * group_bytes);
+    for g in 0..group_count {
+        let gbase = g * group_bytes;
+        let d_end = gbase + n_blocks * 8;
+        if d_end < gbase + d_plane_bytes {
+            dst[d_end..gbase + d_plane_bytes].fill(0);
+        }
+        let bbase = gbase + d_plane_bytes;
+        for b in 0..n_blocks {
+            let db = gbase + b * 8;
+            let bb = bbase + b * body_words * 16;
+            for r in 0..4 {
+                let blk = &src[(g * 4 + r) * row_bytes + b * block_bytes..][..block_bytes];
+                dst[db + 2 * r..db + 2 * r + 2].copy_from_slice(&blk[0..2]);
+                for j in 0..body_words {
+                    let o = bb + j * 16 + 4 * r;
+                    dst[o..o + 4].copy_from_slice(&blk[2 + 4 * j..6 + 4 * j]);
+                }
+            }
+        }
+    }
+}
+
+/// Inverse of `pack_q4q_ilv4_planar_groups`: the GGUF bytes of row `row` of a `Q4qIlv4Planar` matrix.
+pub fn unpack_q4q_ilv4_planar_row(
+    packed: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    words: usize,
+    row: usize,
+    dst: &mut [u8],
+) {
+    let (g, r) = (row / 4, row % 4);
+    let body_words = words - 1;
+    let d_plane_bytes = q4q_ilv4_planar_d_plane_bytes(n_blocks);
+    let group_bytes = d_plane_bytes + n_blocks * body_words * 16;
+    let gbase = g * group_bytes;
+    let bbase = gbase + d_plane_bytes;
+    for b in 0..n_blocks {
+        let db = gbase + b * 8;
+        let bb = bbase + b * body_words * 16;
+        let blk = &mut dst[b * block_bytes..][..block_bytes];
+        blk[0..2].copy_from_slice(&packed[db + 2 * r..db + 2 * r + 2]);
+        for j in 0..body_words {
+            let o = bb + j * 16 + 4 * r;
+            blk[2 + 4 * j..6 + 4 * j].copy_from_slice(&packed[o..o + 4]);
         }
     }
 }
@@ -3976,6 +4145,45 @@ mod cache_tests {
                 let mut bad = good.clone();
                 bad[field..field + 8].copy_from_slice(&value.to_le_bytes());
                 assert!(LoopyPack::from_bytes(bad).is_err(), "field {field} value {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn q4q_ilv4_planar_roundtrip_and_zero_pad() {
+        let types = [
+            GgmlType::IQ1_S,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+        ];
+        for ty in types {
+            let words = q4q_ilv4_words(ty).unwrap();
+            let block_bytes = q4q_ilv4_block_bytes(ty);
+            for (n_rows, n_blocks) in [(12usize, 2usize), (16, 3), (8, 26)] {
+                let row_bytes = n_blocks * block_bytes;
+                let mut raw = vec![0u8; n_rows * row_bytes];
+                for (i, b) in raw.iter_mut().enumerate() {
+                    *b = ((i.wrapping_mul(131) ^ (i >> 3) ^ (ty as usize * 17)) & 0xFF) as u8;
+                }
+                let group_bytes = q4q_ilv4_planar_group_bytes(n_blocks, words);
+                assert_eq!(group_bytes % 16, 0, "{ty:?} n_blocks={n_blocks}: group_bytes not 16B aligned");
+                if n_blocks % 2 == 0 {
+                    assert_eq!((n_rows / 4) * group_bytes, raw.len(), "{ty:?} even n_blocks={n_blocks} should have 0 pad");
+                }
+                let mut packed = vec![0xAAu8; (n_rows / 4) * group_bytes];
+                pack_q4q_ilv4_planar_groups(&raw, block_bytes, n_blocks, words, n_rows / 4, &mut packed);
+                let mut unpacked = vec![0u8; row_bytes];
+                for r in 0..n_rows {
+                    unpack_q4q_ilv4_planar_row(&packed, block_bytes, n_blocks, words, r, &mut unpacked);
+                    assert_eq!(
+                        &unpacked[..],
+                        &raw[r * row_bytes..(r + 1) * row_bytes],
+                        "{ty:?} n_blocks={n_blocks} row={r} mismatch"
+                    );
+                }
             }
         }
     }
