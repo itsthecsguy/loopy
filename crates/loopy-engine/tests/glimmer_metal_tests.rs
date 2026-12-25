@@ -386,7 +386,7 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
         );
     }
 
-    // 1b. Target GQA-16 INT8 FlashAttention (8 tok/TG) vs split_q8 across modes 0 & 2 (SWA + Full).
+    // 1b. Target GQA-16 INT8 FlashAttention vs split_q8 across modes 0 & 2 (SWA + Full).
     {
         let kv_k_q8_data: Vec<i8> = (0..n_slots * kv_cap * kv_dim)
             .map(|_| (next_f() * 120.0).round() as i8)
@@ -467,7 +467,7 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
             let max_d = r.iter().zip(&f).fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
             assert!(
                 max_d < 2e-3,
-                "glm_attn_gqa16_flash8_q8 mismatch mode={mode} n={n_tok} swa={is_swa} sp={n_splits}: max_diff={max_d}"
+                "glm_attn_gqa16_flash_q8 mismatch mode={mode} n={n_tok} swa={is_swa} sp={n_splits}: max_diff={max_d}"
             );
         }
     }
@@ -597,10 +597,20 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
         };
 
         let cmd = CommandBatch::begin(&dev, None, Some("dfl_q8_ref")).unwrap();
-        dfl_ops
-            .qk_norm_rope_neox(&cmd, &inj_k_f16, &inj_k_f16, &inj_v_f16, &q_norm_v, &k_norm_v, &rope_v, &ctx_k_f16, &ctx_v_f16, qkp)
-            .unwrap();
-        cmd.memory_barrier_buffers();
+        let mut off = 0usize;
+        while off < n_ctx {
+            let cnt = (n_ctx - off).min(64);
+            let k_slice = inj_k_f16.slice(off * dkv_dim * 4, cnt * dkv_dim * 4);
+            let v_slice = inj_v_f16.slice(off * dkv_dim * 4, cnt * dkv_dim * 4);
+            let mut chunk_qkp = qkp;
+            chunk_qkp.n_tok = cnt as u32;
+            chunk_qkp.pos0 = off as u32;
+            dfl_ops
+                .qk_norm_rope_neox(&cmd, &k_slice, &k_slice, &v_slice, &q_norm_v, &k_norm_v, &rope_v, &ctx_k_f16, &ctx_v_f16, chunk_qkp)
+                .unwrap();
+            cmd.memory_barrier_buffers();
+            off += cnt;
+        }
         dfl_ops
             .block_attn(&cmd, &dq_v, &ctx_k_f16, &ctx_v_f16, &dbk_v, &dbv_v, &dpart_v, &out_f16, dp)
             .unwrap();
@@ -608,10 +618,20 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
 
         std::env::set_var("LOOPY_GLIMMER_FLASH_ATTN", "0");
         let cmd = CommandBatch::begin(&dev, None, Some("dfl_q8_split")).unwrap();
-        dfl_ops
-            .qk_norm_rope_neox_q8(&cmd, &inj_k_q8, &inj_k_q8, &inj_v_q8, &q_norm_v, &k_norm_v, &rope_v, &ctx_k_q8, &ctx_v_q8, &ctx_ks_q8, &ctx_vs_q8, qkp)
-            .unwrap();
-        cmd.memory_barrier_buffers();
+        let mut off = 0usize;
+        while off < n_ctx {
+            let cnt = (n_ctx - off).min(64);
+            let k_slice = inj_k_q8.slice(off * dkv_dim * 4, cnt * dkv_dim * 4);
+            let v_slice = inj_v_q8.slice(off * dkv_dim * 4, cnt * dkv_dim * 4);
+            let mut chunk_qkp = qkp;
+            chunk_qkp.n_tok = cnt as u32;
+            chunk_qkp.pos0 = off as u32;
+            dfl_ops
+                .qk_norm_rope_neox_q8(&cmd, &k_slice, &k_slice, &v_slice, &q_norm_v, &k_norm_v, &rope_v, &ctx_k_q8, &ctx_v_q8, &ctx_ks_q8, &ctx_vs_q8, chunk_qkp)
+                .unwrap();
+            cmd.memory_barrier_buffers();
+            off += cnt;
+        }
         dfl_ops
             .block_attn_q8(&cmd, &dq_v, &ctx_k_q8, &ctx_v_q8, &ctx_ks_q8, &ctx_vs_q8, &dbk_v, &dbv_v, &dpart_v, &out_q8_split, dp)
             .unwrap();

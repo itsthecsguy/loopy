@@ -29,8 +29,8 @@ holds the active weights (~7.74 GiB target-only / ~8.53 GiB with DFlash-2 at sta
   layers from storage.
 - **Memory diet.** Target and drafter share working scratch buffers (~26 MiB saved), SWA layers (39/52
   target + all 5 DFlash-2 layers) use ring-buffer KV caches capped to `sliding_window` with hybrid FP16
-  global / INT8 SWA KV, and single-stream KV caches grow lazily from 512 tokens on demand (-108 MiB at
-  startup).
+  global / INT8 SWA KV (and INT8 DFlash-2 context KV, saving ~20 MiB at 4K), and single-stream KV caches
+  grow lazily from 512 tokens on demand (-108 MiB at startup).
 - **Smooth UI.** On iOS, resident layer passes flush command buffers periodically so CoreAnimation can
   composite frames between chunks; streamed tokens coalesce at ~30 Hz and render plain `Text` while
   streaming, switching to full `MarkdownView` once complete.
@@ -77,7 +77,7 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
 - **Copy test report** in the menu copies the memory limit iOS gave the app, the lowest free memory,
   layer residency (`52/52 RAM · DFlash-2` or `44/52 (8 streamed)`), decode/prefill speed with per-step
   speculation ratio and draft/target latency (`ms`), heat, and whether iOS closed the app while it was
-  loading or replying. Each reply footer also shows `tok/s` (plus `· X.X×` when speculation accelerated it).
+  loading or replying. Each reply footer also shows `tok/s` (plus `· X.X tok/step` when speculation is active).
 
 ## Try the memory settings on a Mac
 

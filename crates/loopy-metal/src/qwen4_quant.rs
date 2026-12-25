@@ -423,87 +423,27 @@ pub fn ilv_words(ty: QuantType) -> Option<u32> {
     }
 }
 
-/// 16-byte-aligned size of the `d_plane` at the start of each 4-row group in `Q4qIlv4Planar`.
-pub fn ilv_planar_d_plane_bytes(cols: u32) -> usize {
-    ((cols as usize / 256) * 8).next_multiple_of(16)
-}
-
-/// Bytes per 4-row group in `Q4qIlv4Planar` (`d_plane` padded to 16B + 16B-aligned interleaved payload).
-pub fn ilv_planar_group_bytes(ty: QuantType, cols: u32) -> Option<usize> {
-    let words = ilv_words(ty)? as usize;
-    let n_blocks = (cols / 256) as usize;
-    Some(ilv_planar_d_plane_bytes(cols) + n_blocks * (words - 1) * 16)
-}
-
-/// Total bytes of a `[cols, rows]` matrix in `Q4qIlv4Planar`.
-pub fn ilv_planar_bytes(ty: QuantType, rows: u32, cols: u32) -> Option<usize> {
-    if !rows.is_multiple_of(4) || !cols.is_multiple_of(256) {
-        return None;
+/// Row stride the kernels see: in the interleaved layout a 4-row group spans 4 times this.
+fn mat_row_bytes(m: &Q4Mat) -> u32 {
+    match (m.ilv, ilv_words(m.ty)) {
+        (true, Some(w)) => (m.cols / 256) * 4 * w,
+        _ => row_bytes(m.ty, m.cols),
     }
-    Some((rows as usize / 4) * ilv_planar_group_bytes(ty, cols)?)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IlvMode {
-    Raw,
-    Ilv4,
-    Planar,
-}
-
-fn mat_ilv_mode(op: &str, m: &Q4Mat) -> Result<IlvMode, MetalError> {
-    if !m.ilv {
-        return Ok(IlvMode::Raw);
-    }
-    let Some(words) = ilv_words(m.ty) else {
-        return Err(invalid(format!("{op}: no interleaved layout for {:?} with {} rows", m.ty, m.rows)));
-    };
-    if !m.rows.is_multiple_of(4) || !m.cols.is_multiple_of(256) {
-        return Err(invalid(format!("{op}: no interleaved layout for {:?} with {}x{}", m.ty, m.rows, m.cols)));
-    }
-    let n_groups = m.rows as usize / 4;
-    let n_blocks = m.cols as usize / 256;
-    let ilv4_bytes = n_groups * n_blocks * (words as usize) * 16;
-    let planar_bytes = ilv_planar_bytes(m.ty, m.rows, m.cols).unwrap();
-    if n_blocks >= 2 && m.w.len == planar_bytes {
-        if !m.w.offset.is_multiple_of(16) {
-            return Err(invalid(format!(
-                "{op}: planar interleaved weight offset {} must be 16-byte aligned",
-                m.w.offset
-            )));
+/// Layout of a call's matrices: all raw or all interleaved (types with `ilv_words`, rows a
+/// multiple of 4).
+fn mats_ilv(op: &str, mats: &[Q4Mat]) -> Result<bool, MetalError> {
+    let ilv = mats.first().is_some_and(|m| m.ilv);
+    for m in mats {
+        if m.ilv != ilv {
+            return Err(invalid(format!("{op}: interleaved and raw matrices in one call")));
         }
-        Ok(IlvMode::Planar)
-    } else if m.w.len >= ilv4_bytes {
-        Ok(IlvMode::Ilv4)
-    } else {
-        Err(invalid(format!(
-            "{op}: interleaved weight buffer len {} matches neither Q4qIlv4Planar ({planar_bytes}) nor Q4qIlv4 ({ilv4_bytes})",
-            m.w.len
-        )))
-    }
-}
-
-/// Row stride the kernels see: in the interleaved layouts a 4-row group spans 4 times this.
-fn mat_row_bytes(m: &Q4Mat, mode: IlvMode) -> u32 {
-    match mode {
-        IlvMode::Raw => row_bytes(m.ty, m.cols),
-        IlvMode::Ilv4 => (m.cols / 256) * 4 * ilv_words(m.ty).unwrap(),
-        IlvMode::Planar => (ilv_planar_group_bytes(m.ty, m.cols).unwrap() / 4) as u32,
-    }
-}
-
-/// Layout of a call's matrices: all raw, all `Q4qIlv4`, or all `Q4qIlv4Planar`.
-fn mats_ilv(op: &str, mats: &[Q4Mat]) -> Result<IlvMode, MetalError> {
-    let Some(first) = mats.first() else {
-        return Ok(IlvMode::Raw);
-    };
-    let mode = mat_ilv_mode(op, first)?;
-    for m in &mats[1..] {
-        let mm = mat_ilv_mode(op, m)?;
-        if mm != mode {
-            return Err(invalid(format!("{op}: mixed matrix layouts ({mode:?} vs {mm:?}) in one call")));
+        if m.ilv && (ilv_words(m.ty).is_none() || !m.rows.is_multiple_of(4)) {
+            return Err(invalid(format!("{op}: no interleaved layout for {:?} with {} rows", m.ty, m.rows)));
         }
     }
-    Ok(mode)
+    Ok(ilv)
 }
 
 fn invalid(msg: String) -> MetalError {
@@ -917,7 +857,7 @@ impl Qwen4QuantKernels {
                 cols: m.cols,
                 ty: ggml_id(m.ty),
                 ks,
-                row_bytes: mat_row_bytes(m, ilv),
+                row_bytes: mat_row_bytes(m),
                 out_stride: m.out_stride,
                 tg_begin: tg,
                 tg_count: count,
@@ -943,8 +883,7 @@ impl Qwen4QuantKernels {
         let mut pk = self.key("q4q_gemv_multi", qt, qt2, key);
         pk.fp16_acc = wide;
         pk.use_softcap = pe;
-        pk.ilv = ilv != IlvMode::Raw;
-        pk.indirect_pos = ilv == IlvMode::Planar;
+        pk.ilv = ilv;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -1019,7 +958,6 @@ impl Qwen4QuantKernels {
                 return Err(invalid(format!("mma_multi: x_stride {x_stride} < cols {}", m.cols)));
             }
         }
-        let ilv = mats_ilv("mma_multi", mats)?;
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
         let mut tg = 0u32;
         for (i, m) in mats.iter().enumerate() {
@@ -1029,7 +967,7 @@ impl Qwen4QuantKernels {
                 cols: m.cols,
                 ty: ggml_id(m.ty),
                 ks: nsg,
-                row_bytes: mat_row_bytes(m, ilv),
+                row_bytes: mat_row_bytes(m),
                 out_stride: m.out_stride,
                 tg_begin: tg,
                 tg_count: count,
@@ -1038,8 +976,7 @@ impl Qwen4QuantKernels {
         }
         let mut pk = self.key("q4q_mma", qt, qt2, nr + 16 * rt);
         pk.fp16_acc = half;
-        pk.ilv = ilv != IlvMode::Raw;
-        pk.indirect_pos = ilv == IlvMode::Planar;
+        pk.ilv = mats_ilv("mma_multi", mats)?;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -1173,7 +1110,6 @@ impl Qwen4QuantKernels {
                 return Err(invalid(format!("mmh_multi: x_stride {x_stride} < cols {}", m.cols)));
             }
         }
-        let ilv = mats_ilv("mmh_multi", mats)?;
         let nk = split.map_or(1, |s| s.1);
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, k_split: nk, ..Default::default() };
         let mut tg = 0u32;
@@ -1184,7 +1120,7 @@ impl Qwen4QuantKernels {
                 cols: m.cols,
                 ty: ggml_id(m.ty),
                 ks: 0,
-                row_bytes: mat_row_bytes(m, ilv),
+                row_bytes: mat_row_bytes(m),
                 out_stride: m.out_stride,
                 tg_begin: tg,
                 tg_count: count,
@@ -1192,8 +1128,7 @@ impl Qwen4QuantKernels {
             tg += count;
         }
         let mut pk = self.key("q4q_mmh", qt, qt2, rg + 16 * ks + 256 * (tt - 1));
-        pk.ilv = ilv != IlvMode::Raw;
-        pk.indirect_pos = ilv == IlvMode::Planar;
+        pk.ilv = mats_ilv("mmh_multi", mats)?;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -1258,7 +1193,6 @@ impl Qwen4QuantKernels {
                 return Err(invalid(format!("mmh_small_multi: x_stride {x_stride} < cols {}", m.cols)));
             }
         }
-        let ilv = mats_ilv("mmh_small_multi", mats)?;
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, k_split: 1, ..Default::default() };
         let mut tg = 0u32;
         for (i, m) in mats.iter().enumerate() {
@@ -1268,7 +1202,7 @@ impl Qwen4QuantKernels {
                 cols: m.cols,
                 ty: ggml_id(m.ty),
                 ks: 0,
-                row_bytes: mat_row_bytes(m, ilv),
+                row_bytes: mat_row_bytes(m),
                 out_stride: m.out_stride,
                 tg_begin: tg,
                 tg_count: count,
@@ -1276,8 +1210,7 @@ impl Qwen4QuantKernels {
             tg += count;
         }
         let mut pk = self.key("q4q_mmh", qt, qt2, mode_id);
-        pk.ilv = ilv != IlvMode::Raw;
-        pk.indirect_pos = ilv == IlvMode::Planar;
+        pk.ilv = mats_ilv("mmh_small_multi", mats)?;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -3243,7 +3176,6 @@ impl Qwen4QuantKernels {
                 w_exact.cols
             )));
         }
-        let ilv = mat_ilv_mode("head_2stage_1b", w_exact)?;
         let m_cand = n_tg * k_tg;
         let vocab_pad = w_exact.rows.next_multiple_of(128);
         let p = Q4qHead1bParams {
@@ -3254,7 +3186,7 @@ impl Qwen4QuantKernels {
             x_stride,
             n_tg,
             k_tg,
-            row_bytes: mat_row_bytes(w_exact, ilv),
+            row_bytes: mat_row_bytes(w_exact),
             m_cand,
             top_k,
             logit_scale,
@@ -3285,8 +3217,7 @@ impl Qwen4QuantKernels {
 
         // 2. Exact quantized dot product ONLY on shortlisted candidate rows.
         let mut pk = self.key("q4q_head_refine_exact", w_exact.ty, w_exact.ty, 1);
-        pk.ilv = ilv != IlvMode::Raw;
-        pk.indirect_pos = ilv == IlvMode::Planar;
+        pk.ilv = w_exact.ilv;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, &w_exact.w);

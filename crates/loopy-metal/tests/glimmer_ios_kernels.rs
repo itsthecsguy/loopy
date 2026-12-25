@@ -96,24 +96,19 @@ fn iq2xxs_raw_and_ilv4_gemv_mma_mmh_and_head_compact() {
     let raw = make_random_iq2xxs(&mut rng, rows, cols);
     let mut packed = vec![0u8; (rows / 4) * n_blocks * words * 16];
     pack_q4q_ilv4_groups(&raw, 66, n_blocks, words, rows / 4, &mut packed);
-    let planar_gb = loopy_gguf::pack::q4q_ilv4_planar_group_bytes(n_blocks, words);
-    let mut packed_planar = vec![0u8; (rows / 4) * planar_gb];
-    loopy_gguf::pack::pack_q4q_ilv4_planar_groups(&raw, 66, n_blocks, words, rows / 4, &mut packed_planar);
-    assert_eq!(packed_planar.len(), raw.len());
 
     let w_raw_buf = dev.alloc_shared_init(&raw, Some("iq2xxs_raw")).unwrap();
     let w_ilv_buf = dev.alloc_shared_init(&packed, Some("iq2xxs_ilv")).unwrap();
-    let w_planar_buf = dev.alloc_shared_init(&packed_planar, Some("iq2xxs_planar")).unwrap();
 
-    // 1. T=1: gemv_multi (raw), gemv_multi (ilv & planar), gemv_wide(8, ilv & planar)
+    // 1. T=1: gemv_multi (raw), gemv_multi (ilv), gemv_wide(8, ilv)
     let x1 = rng.vec(cols, 1.0);
     let ref1 = cpu_gemm_f64(&raw, GgmlType::IQ2_XXS, rows, cols, &x1, 1);
     let x1_buf = dev.alloc_shared_init(&x1, None).unwrap();
 
-    let run_one = |view: loopy_metal::BufferView, ilv: bool, wide: bool| -> Vec<f32> {
+    let run_one = |ilv: bool, wide: bool| -> Vec<f32> {
         let out_buf = dev.alloc_shared_zeroed(rows * 4, None).unwrap();
         let mat = Q4Mat {
-            w: view,
+            w: if ilv { w_ilv_buf.full_view() } else { w_raw_buf.full_view() },
             ty: QuantType::IQ2XXS,
             rows: rows as u32,
             cols: cols as u32,
@@ -131,42 +126,39 @@ fn iq2xxs_raw_and_ilv4_gemv_mma_mmh_and_head_compact() {
         out_buf.read_vec::<f32>(rows)
     };
 
-    let y_raw = run_one(w_raw_buf.full_view(), false, false);
-    let y_ilv = run_one(w_ilv_buf.full_view(), true, false);
-    let y_planar = run_one(w_planar_buf.full_view(), true, false);
-    let y_wide = run_one(w_ilv_buf.full_view(), true, true);
-    let y_wide_planar = run_one(w_planar_buf.full_view(), true, true);
+    let y_raw = run_one(false, false);
+    let y_ilv = run_one(true, false);
+    let y_wide = run_one(true, true);
     for r in 0..rows {
         assert!((y_raw[r] - ref1[r]).abs() < 1e-3, "raw mismatch at {r}: {} vs {}", y_raw[r], ref1[r]);
         assert_eq!(y_raw[r].to_bits(), y_ilv[r].to_bits(), "ilv not bit-exact with raw at {r}");
-        assert_eq!(y_raw[r].to_bits(), y_planar[r].to_bits(), "planar not bit-exact with raw at {r}");
-        assert_eq!(y_wide[r].to_bits(), y_wide_planar[r].to_bits(), "planar wide not bit-exact with ilv wide at {r}");
         assert!((y_wide[r] - ref1[r]).abs() < 1e-3, "wide mismatch at {r}: {} vs {}", y_wide[r], ref1[r]);
     }
 
-    // 2. T=8 & T=16: mma_multi_tiled (ilv & planar)
-    let n_tok_mma = 16usize;
-    let x16 = rng.vec(n_tok_mma * cols, 1.0);
-    let ref16 = cpu_gemm_f64(&raw, GgmlType::IQ2_XXS, rows, cols, &x16, n_tok_mma);
-    let x16_buf = dev.alloc_shared_init(&x16, None).unwrap();
-    for (nt, rt) in [(8u32, 1u32), (16u32, 2u32)] {
-        let out_ilv = dev.alloc_shared_zeroed(nt as usize * rows * 4, None).unwrap();
-        let out_pl = dev.alloc_shared_zeroed(nt as usize * rows * 4, None).unwrap();
-        let mat_ilv = Q4Mat { w: w_ilv_buf.full_view(), ty: QuantType::IQ2XXS, rows: rows as u32, cols: cols as u32, out: out_ilv.full_view(), out_stride: rows as u32, ilv: true };
-        let mat_pl = Q4Mat { w: w_planar_buf.full_view(), ty: QuantType::IQ2XXS, rows: rows as u32, cols: cols as u32, out: out_pl.full_view(), out_stride: rows as u32, ilv: true };
-        let cmd = CommandBatch::begin(&dev, None, Some("iq2xxs_mma")).unwrap();
-        q4q.mma_multi_tiled(&cmd, &[mat_ilv], &x16_buf.full_view(), cols as u32, nt, 4, rt, 4, true).unwrap();
-        q4q.mma_multi_tiled(&cmd, &[mat_pl], &x16_buf.full_view(), cols as u32, nt, 4, rt, 4, true).unwrap();
-        cmd.commit_and_wait().unwrap();
-        let yi = out_ilv.read_vec::<f32>(nt as usize * rows);
-        let yp = out_pl.read_vec::<f32>(nt as usize * rows);
-        for i in 0..yi.len() {
-            assert_eq!(yi[i].to_bits(), yp[i].to_bits(), "iq2xxs mma T{nt} planar != ilv at {i}");
-            assert!((yi[i] - ref16[i]).abs() < 5e-2, "mma T{nt} mismatch at {i}: {} vs {}", yi[i], ref16[i]);
-        }
+    // 2. T=8: mma_multi_tiled (ilv)
+    let n_tok_mma = 8usize;
+    let x8 = rng.vec(n_tok_mma * cols, 1.0);
+    let ref8 = cpu_gemm_f64(&raw, GgmlType::IQ2_XXS, rows, cols, &x8, n_tok_mma);
+    let x8_buf = dev.alloc_shared_init(&x8, None).unwrap();
+    let out8_buf = dev.alloc_shared_zeroed(n_tok_mma * rows * 4, None).unwrap();
+    let mat8 = Q4Mat {
+        w: w_ilv_buf.full_view(),
+        ty: QuantType::IQ2XXS,
+        rows: rows as u32,
+        cols: cols as u32,
+        out: out8_buf.full_view(),
+        out_stride: rows as u32,
+        ilv: true,
+    };
+    let cmd = CommandBatch::begin(&dev, None, Some("iq2xxs_mma")).unwrap();
+    q4q.mma_multi_tiled(&cmd, &[mat8], &x8_buf.full_view(), cols as u32, n_tok_mma as u32, 4, 1, 4, true).unwrap();
+    cmd.commit_and_wait().unwrap();
+    let y8 = out8_buf.read_vec::<f32>(n_tok_mma * rows);
+    for i in 0..y8.len() {
+        assert!((y8[i] - ref8[i]).abs() < 5e-2, "mma mismatch at {i}: {} vs {}", y8[i], ref8[i]);
     }
 
-    // 3. T=32: mmh_multi (ilv & planar)
+    // 3. T=32: mmh_multi (ilv)
     let n_tok_mmh = 32usize;
     let x32 = rng.vec(n_tok_mmh * cols, 1.0);
     let ref32 = cpu_gemm_f64(&raw, GgmlType::IQ2_XXS, rows, cols, &x32, n_tok_mmh);
@@ -175,7 +167,6 @@ fn iq2xxs_raw_and_ilv4_gemv_mma_mmh_and_head_compact() {
         .alloc_private(Qwen4QuantKernels::mmh_halves(cols as u32, n_tok_mmh as u32) * 2, None)
         .unwrap();
     let out32_buf = dev.alloc_shared_zeroed(n_tok_mmh * rows * 4, None).unwrap();
-    let out32_pl = dev.alloc_shared_zeroed(n_tok_mmh * rows * 4, None).unwrap();
     let mat32 = Q4Mat {
         w: w_ilv_buf.full_view(),
         ty: QuantType::IQ2XXS,
@@ -185,25 +176,13 @@ fn iq2xxs_raw_and_ilv4_gemv_mma_mmh_and_head_compact() {
         out_stride: rows as u32,
         ilv: true,
     };
-    let mat32_pl = Q4Mat {
-        w: w_planar_buf.full_view(),
-        ty: QuantType::IQ2XXS,
-        rows: rows as u32,
-        cols: cols as u32,
-        out: out32_pl.full_view(),
-        out_stride: rows as u32,
-        ilv: true,
-    };
     let cmd = CommandBatch::begin(&dev, None, Some("iq2xxs_mmh")).unwrap();
     q4q.to_half(&cmd, &x32_buf.full_view(), &xh_buf.full_view(), cols as u32, n_tok_mmh as u32).unwrap();
     cmd.memory_barrier_buffers();
     q4q.mmh_multi(&cmd, &[mat32], &xh_buf.full_view(), cols as u32, n_tok_mmh as u32, 1, 4, 1, None).unwrap();
-    q4q.mmh_multi(&cmd, &[mat32_pl], &xh_buf.full_view(), cols as u32, n_tok_mmh as u32, 1, 4, 1, None).unwrap();
     cmd.commit_and_wait().unwrap();
     let y32 = out32_buf.read_vec::<f32>(n_tok_mmh * rows);
-    let y32p = out32_pl.read_vec::<f32>(n_tok_mmh * rows);
     for i in 0..y32.len() {
-        assert_eq!(y32[i].to_bits(), y32p[i].to_bits(), "iq2xxs mmh planar != ilv at {i}");
         assert!((y32[i] - ref32[i]).abs() < 5e-2, "mmh mismatch at {i}: {} vs {}", y32[i], ref32[i]);
     }
 
@@ -520,24 +499,19 @@ fn iq1s_raw_and_ilv4_gemv_mma_mmh() {
     }
     let mut packed = vec![0u8; (rows / 4) * n_blocks * words * 16];
     pack_q4q_ilv4_groups(&raw, 50, n_blocks, words, rows / 4, &mut packed);
-    let planar_gb = loopy_gguf::pack::q4q_ilv4_planar_group_bytes(n_blocks, words);
-    let mut packed_planar = vec![0u8; (rows / 4) * planar_gb];
-    loopy_gguf::pack::pack_q4q_ilv4_planar_groups(&raw, 50, n_blocks, words, rows / 4, &mut packed_planar);
-    assert_eq!(packed_planar.len(), raw.len());
 
     let w_raw_buf = dev.alloc_shared_init(&raw, Some("iq1s_raw")).unwrap();
     let w_ilv_buf = dev.alloc_shared_init(&packed, Some("iq1s_ilv")).unwrap();
-    let w_planar_buf = dev.alloc_shared_init(&packed_planar, Some("iq1s_planar")).unwrap();
 
-    // 1. T=1: gemv_multi (raw, ilv & planar) and gemv_wide(8, ilv & planar)
+    // 1. T=1: gemv_multi (raw & ilv) and gemv_wide(8, ilv)
     let x1 = rng.vec(cols, 1.0);
     let ref1 = cpu_gemm_f64(&raw, GgmlType::IQ1_S, rows, cols, &x1, 1);
     let x1_buf = dev.alloc_shared_init(&x1, None).unwrap();
 
-    let run_one = |view: loopy_metal::BufferView, ilv: bool, wide: bool| -> Vec<f32> {
+    let run_one = |ilv: bool, wide: bool| -> Vec<f32> {
         let out_buf = dev.alloc_shared_zeroed(rows * 4, None).unwrap();
         let mat = Q4Mat {
-            w: view,
+            w: if ilv { w_ilv_buf.full_view() } else { w_raw_buf.full_view() },
             ty: QuantType::IQ1S,
             rows: rows as u32,
             cols: cols as u32,
@@ -555,47 +529,43 @@ fn iq1s_raw_and_ilv4_gemv_mma_mmh() {
         out_buf.read_vec::<f32>(rows)
     };
 
-    let y_raw = run_one(w_raw_buf.full_view(), false, false);
-    let y_ilv = run_one(w_ilv_buf.full_view(), true, false);
-    let y_planar = run_one(w_planar_buf.full_view(), true, false);
-    let y_wide = run_one(w_ilv_buf.full_view(), true, true);
-    let y_wide_planar = run_one(w_planar_buf.full_view(), true, true);
+    let y_raw = run_one(false, false);
+    let y_ilv = run_one(true, false);
+    let y_wide = run_one(true, true);
     for r in 0..rows {
         assert!((y_raw[r] - ref1[r]).abs() < 1e-3, "iq1s raw mismatch at {r}: {} vs {}", y_raw[r], ref1[r]);
         assert_eq!(y_raw[r].to_bits(), y_ilv[r].to_bits(), "iq1s ilv not bit-exact with raw at {r}");
-        assert_eq!(y_raw[r].to_bits(), y_planar[r].to_bits(), "iq1s planar not bit-exact with raw at {r}");
-        assert_eq!(y_wide[r].to_bits(), y_wide_planar[r].to_bits(), "iq1s planar wide != ilv wide at {r}");
         assert!((y_wide[r] - ref1[r]).abs() < 1e-3, "iq1s wide mismatch at {r}: {} vs {}", y_wide[r], ref1[r]);
     }
 
-    // 2. T=8 & T=16: mma_multi_tiled (ilv & planar)
-    let x16 = rng.vec(16 * cols, 1.0);
-    let ref16 = cpu_gemm_f64(&raw, GgmlType::IQ1_S, rows, cols, &x16, 16);
-    let x16_buf = dev.alloc_shared_init(&x16, None).unwrap();
-    for (nt, rt) in [(8u32, 1u32), (16u32, 2u32)] {
-        let out_ilv = dev.alloc_shared_zeroed(nt as usize * rows * 4, None).unwrap();
-        let out_pl = dev.alloc_shared_zeroed(nt as usize * rows * 4, None).unwrap();
-        let mat_ilv = Q4Mat { w: w_ilv_buf.full_view(), ty: QuantType::IQ1S, rows: rows as u32, cols: cols as u32, out: out_ilv.full_view(), out_stride: rows as u32, ilv: true };
-        let mat_pl = Q4Mat { w: w_planar_buf.full_view(), ty: QuantType::IQ1S, rows: rows as u32, cols: cols as u32, out: out_pl.full_view(), out_stride: rows as u32, ilv: true };
-        let cmd = CommandBatch::begin(&dev, None, Some("iq1s_mma")).unwrap();
-        q4q.mma_multi_tiled(&cmd, &[mat_ilv], &x16_buf.full_view(), cols as u32, nt, 4, rt, 4, true).unwrap();
-        q4q.mma_multi_tiled(&cmd, &[mat_pl], &x16_buf.full_view(), cols as u32, nt, 4, rt, 4, true).unwrap();
-        cmd.commit_and_wait().unwrap();
-        let yi = out_ilv.read_vec::<f32>(nt as usize * rows);
-        let yp = out_pl.read_vec::<f32>(nt as usize * rows);
-        for i in 0..yi.len() {
-            assert_eq!(yi[i].to_bits(), yp[i].to_bits(), "iq1s mma T{nt} planar != ilv at {i}");
-            assert!((yi[i] - ref16[i]).abs() < 5e-3, "iq1s mma T{nt} mismatch at {i}: {} vs {}", yi[i], ref16[i]);
-        }
+    // 2. T=8: mma_multi_tiled (ilv)
+    let x8 = rng.vec(8 * cols, 1.0);
+    let ref8 = cpu_gemm_f64(&raw, GgmlType::IQ1_S, rows, cols, &x8, 8);
+    let x8_buf = dev.alloc_shared_init(&x8, None).unwrap();
+    let out8_buf = dev.alloc_shared_zeroed(8 * rows * 4, None).unwrap();
+    let mat8 = Q4Mat {
+        w: w_ilv_buf.full_view(),
+        ty: QuantType::IQ1S,
+        rows: rows as u32,
+        cols: cols as u32,
+        out: out8_buf.full_view(),
+        out_stride: rows as u32,
+        ilv: true,
+    };
+    let cmd = CommandBatch::begin(&dev, None, Some("iq1s_mma8")).unwrap();
+    q4q.mma_multi_tiled(&cmd, &[mat8], &x8_buf.full_view(), cols as u32, 8, 4, 1, 4, true).unwrap();
+    cmd.commit_and_wait().unwrap();
+    let y8 = out8_buf.read_vec::<f32>(8 * rows);
+    for i in 0..y8.len() {
+        assert!((y8[i] - ref8[i]).abs() < 5e-3, "iq1s mma8 mismatch at {i}: {} vs {}", y8[i], ref8[i]);
     }
 
-    // 3. T=32: mmh_multi prefill (ilv & planar)
+    // 3. T=32: mmh_multi prefill (ilv)
     let x32 = rng.vec(32 * cols, 1.0);
     let ref32 = cpu_gemm_f64(&raw, GgmlType::IQ1_S, rows, cols, &x32, 32);
     let x32_buf = dev.alloc_shared_init(&x32, None).unwrap();
     let xh32_buf = dev.alloc_private(Qwen4QuantKernels::mmh_halves(cols as u32, 32) * 2, None).unwrap();
     let out32_buf = dev.alloc_shared_zeroed(32 * rows * 4, None).unwrap();
-    let out32_pl = dev.alloc_shared_zeroed(32 * rows * 4, None).unwrap();
     let mat32 = Q4Mat {
         w: w_ilv_buf.full_view(),
         ty: QuantType::IQ1S,
@@ -605,25 +575,13 @@ fn iq1s_raw_and_ilv4_gemv_mma_mmh() {
         out_stride: rows as u32,
         ilv: true,
     };
-    let mat32_pl = Q4Mat {
-        w: w_planar_buf.full_view(),
-        ty: QuantType::IQ1S,
-        rows: rows as u32,
-        cols: cols as u32,
-        out: out32_pl.full_view(),
-        out_stride: rows as u32,
-        ilv: true,
-    };
     let cmd = CommandBatch::begin(&dev, None, Some("iq1s_mmh32")).unwrap();
     q4q.to_half(&cmd, &x32_buf.full_view(), &xh32_buf.full_view(), cols as u32, 32).unwrap();
     cmd.memory_barrier_buffers();
     q4q.mmh_multi(&cmd, &[mat32], &xh32_buf.full_view(), cols as u32, 32, 1, 4, 1, None).unwrap();
-    q4q.mmh_multi(&cmd, &[mat32_pl], &xh32_buf.full_view(), cols as u32, 32, 1, 4, 1, None).unwrap();
     cmd.commit_and_wait().unwrap();
     let y32 = out32_buf.read_vec::<f32>(32 * rows);
-    let y32p = out32_pl.read_vec::<f32>(32 * rows);
     for i in 0..y32.len() {
-        assert_eq!(y32[i].to_bits(), y32p[i].to_bits(), "iq1s mmh32 planar != ilv at {i}");
         assert!((y32[i] - ref32[i]).abs() < 1e-2, "iq1s mmh32 mismatch at {i}: {} vs {}", y32[i], ref32[i]);
     }
 }

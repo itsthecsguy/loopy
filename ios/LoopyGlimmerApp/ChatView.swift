@@ -169,7 +169,7 @@ private struct MessageView: View, Equatable {
                 .buttonStyle(.plain)
             if let tokS = message.tokS {
                 if let spec = message.specTokPerStep, spec > 1.2 {
-                    Text(String(format: "%.1f tok/s · %.1f×", tokS, spec))
+                    Text(String(format: "%.1f tok/s · %.1f tok/step", tokS, spec))
                 } else {
                     Text(String(format: "%.1f tok/s", tokS))
                 }

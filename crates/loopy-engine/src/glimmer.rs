@@ -4140,7 +4140,7 @@ impl MetalGlimmerEngine {
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
         // Calibrated for Apple M6 Metal (`mma_h4x4` q4q_mma_hq_body at T<=8, `mma_h4x4` at T<=16,
         // `mmh141` at T>=17, M4R 2-stage 1-bit head, GQA-16 + DFlash-2 GQA-4 FlashAttention-2).
-        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 17.5);
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 19.0);
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 7.) as usize).clamp(7, GLM_MAX_TREE - 1);
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", 31.) as usize).min(GLM_MAX_TREE - 1);
         let cut_tail_scale = tuning("LOOPY_GLIMMER_CUT_TAIL_SCALE", 1.0).clamp(0.05, 2.0);
@@ -4151,12 +4151,18 @@ impl MetalGlimmerEngine {
             // Measured Apple M6 curve: T8=113ms, T16=196ms, T24/32=355ms, T48=520ms, T64=680ms.
             TreeLatencyCurve { ms_t8: 113.0, ms: [196.0, 355.0, 355.0, 520.0, 680.0, 1000.0, 1320.0] }
         };
-        let tree_cal = TreeCalibration::from_env();
+        let mut tree_cal = TreeCalibration::from_env();
         let mut graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
         if tree_min_k <= 7 {
-            // On compact T=8 trees, keep TreeCalibration's shallow_temp (1.35) & shape_decay (0.15)
-            // (cuts verify steps across all prompts with exact parity on Q2_K_S drafter) while
-            // still filtering weak m=2..4 SAM grafts that displace higher-probability draft nodes.
+            // On compact T=8 trees, the wide-tree defaults (shallow_temp=1.35, shape_decay=0.15)
+            // over-widen depth 1-2 and increase verified tokens per reply, and weak m=2..4 SAM
+            // grafts displace higher-probability draft nodes.
+            if std::env::var("LOOPY_GLIMMER_TREE_SHALLOW_TEMP").is_err() {
+                tree_cal.shallow_temp = 0.0;
+            }
+            if std::env::var("LOOPY_GLIMMER_TREE_SHAPE_DECAY").is_err() {
+                tree_cal.shape_decay = 0.0;
+            }
             if std::env::var("LOOPY_GLIMMER_GRAFT_MIN_MATCH").is_err()
                 && std::env::var("LOOPY_GLIMMER_GRAFT_MIN_M").is_err()
             {

@@ -2209,14 +2209,6 @@ fn load_pack_quant_weight(
                 offset,
                 byte_size,
                 ..
-            }
-            | PackedLayout::Q4qIlv4Planar {
-                ggml_type,
-                n_rows,
-                n_cols,
-                offset,
-                byte_size,
-                ..
             } => {
                 let qtype = QuantType::try_from(ggml_type)?;
                 let view = pack_backing.view_range(offset, byte_size)?;

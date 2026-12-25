@@ -79,12 +79,12 @@ final class RunMonitor: ObservableObject {
         let specDetail: String
         if t.avgDraftMs > 0 {
             specDetail = String(
-                format: " (%.2f× tok/step, draft %.1f ms, target %.1f ms)",
+                format: " (%.2f tok/step, draft %.1f ms, target %.1f ms)",
                 t.specTokPerStep, t.avgDraftMs, t.avgTargetMs)
         } else if t.avgTargetMs > 0 {
             if t.specTokPerStep > 1.05 {
                 specDetail = String(
-                    format: " (%.2f× tok/step, target %.1f ms)",
+                    format: " (%.2f tok/step, target %.1f ms)",
                     t.specTokPerStep, t.avgTargetMs)
             } else {
                 specDetail = String(format: " (target %.1f ms/tok)", t.avgTargetMs)

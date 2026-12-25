@@ -168,22 +168,13 @@ impl GlimmerOps {
         mode: u32,
     ) -> u32 {
         if hd == 128 && n_kv_heads > 0 && n_heads == n_kv_heads * 16 {
-            let use_8 = mode != 1 && n_tok > 4;
-            let t_tiles = if mode == 1 {
-                n_tok
-            } else if use_8 {
-                n_tok.div_ceil(8)
-            } else {
-                1
-            };
+            let t_tiles = if mode == 1 { n_tok } else { n_tok.div_ceil(4) };
             let base_tgs = (n_kv_heads * t_tiles).max(1);
-            let no_split_tgs = if use_8 { 16 } else { 24 };
-            if base_tgs >= no_split_tgs || max_keys <= 128 {
+            if base_tgs >= 24 || max_keys <= 128 {
                 return 1;
             }
             let by_keys = max_keys.div_ceil(128);
-            let target_tgs = if use_8 { 24u32 } else { 48u32 };
-            let by_cores = target_tgs.div_ceil(base_tgs);
+            let by_cores = 48u32.div_ceil(base_tgs);
             return by_keys.min(by_cores).clamp(1, GLM_METAL_MAX_SPLITS);
         }
         Self::choose_splits(max_keys, n_tok, n_heads)
@@ -337,9 +328,7 @@ impl GlimmerOps {
             && p.n_heads == p.n_kv_heads * 16
             && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
         if use_flash {
-            let use_8 = p.mode != 1 && p.n_tok > 4;
-            let kname = if use_8 { "glm_attn_gqa16_flash8" } else { "glm_attn_gqa16_flash" };
-            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, kname))?;
+            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_gqa16_flash"))?;
             cmd.set_pipeline(&pso_f);
             cmd.set_view(0, q);
             cmd.set_view(1, kv_k);
@@ -351,14 +340,8 @@ impl GlimmerOps {
             cmd.set_view(7, gate);
             cmd.set_view(8, out);
             cmd.set_bytes(9, &p);
-            let (ty, tpg) = if use_8 {
-                (p.n_tok.div_ceil(8), 256)
-            } else if p.mode == 1 {
-                (p.n_tok, 128)
-            } else {
-                (p.n_tok.div_ceil(4), 128)
-            };
-            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [tpg, 1, 1]);
+            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(4) };
+            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
             if p.n_splits == 1 {
                 return Ok(());
             }
@@ -531,9 +514,7 @@ impl GlimmerOps {
             && p.n_heads == p.n_kv_heads * 16
             && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
         if use_flash {
-            let use_8 = p.mode != 1 && p.n_tok > 4;
-            let kname = if use_8 { "glm_attn_gqa16_flash8_q8" } else { "glm_attn_gqa16_flash_q8" };
-            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, kname))?;
+            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_gqa16_flash_q8"))?;
             cmd.set_pipeline(&pso_f);
             cmd.set_view(0, q);
             cmd.set_view(1, kv_k);
@@ -549,14 +530,8 @@ impl GlimmerOps {
             cmd.set_view(11, gate);
             cmd.set_view(12, out);
             cmd.set_bytes(13, &p);
-            let (ty, tpg) = if use_8 {
-                (p.n_tok.div_ceil(8), 256)
-            } else if p.mode == 1 {
-                (p.n_tok, 128)
-            } else {
-                (p.n_tok.div_ceil(4), 128)
-            };
-            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [tpg, 1, 1]);
+            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(4) };
+            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
             if p.n_splits == 1 {
                 return Ok(());
             }
