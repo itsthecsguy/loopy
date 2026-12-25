@@ -1874,4 +1874,8 @@ impl DFlash2Weights {
     pub fn residency(&self) -> Option<&ResidencySet> {
         self._residency.as_ref()
     }
+
+    pub fn packed_weights(&self) -> bool {
+        self._pack.is_some()
+    }
 }

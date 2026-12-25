@@ -228,6 +228,12 @@ int32_t loopy_glimmer_warm_up(LoopyGlimmerHandle* handle, char* err_buf, size_t 
 /** Clears KV cache and conversation history. */
 void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
 
+/**
+ * Thread-safe cancellation signal: aborts an in-flight prefill or decode pass at the next
+ * command-buffer boundary (~20 ms on iOS) while keeping the existing KV cache intact.
+ */
+void loopy_glimmer_cancel(LoopyGlimmerHandle* handle);
+
 /** Call from UIApplication.didReceiveMemoryWarningNotification to release temporary staging buffers. */
 void loopy_glimmer_memory_warning(LoopyGlimmerHandle* handle);
 

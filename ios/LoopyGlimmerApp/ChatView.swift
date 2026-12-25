@@ -17,7 +17,14 @@ struct ChatView: View {
                 ForEach(chat.messages) { message in
                     MessageView(
                         message: message,
-                        active: bridge.state == .replying && message.id == chat.messages.last?.id
+                        active: bridge.state == .replying && message.id == chat.messages.last?.id,
+                        canContinue: bridge.state == .ready
+                            && message.id == chat.messages.last?.id
+                            && message.note == "Paused in background.",
+                        onContinue: {
+                            chat.send("Continue from where you left off.", with: bridge)
+                            position.scrollTo(edge: .bottom)
+                        }
                     )
                     .equatable()
                 }
@@ -76,7 +83,19 @@ struct ChatView: View {
                 .padding(.vertical, 9)
                 .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 20))
             if bridge.state == .replying {
-                roundButton("stop.fill", "Stop replying") { bridge.stop() }
+                Button {
+                    bridge.stop()
+                } label: {
+                    if bridge.stopping {
+                        ProgressView().controlSize(.small).frame(width: 26, height: 26)
+                    } else {
+                        Image(systemName: "stop.fill").font(.body.bold()).frame(width: 26, height: 26)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.circle)
+                .disabled(bridge.stopping)
+                .accessibilityLabel(bridge.stopping ? "Stopping" : "Stop replying")
             } else {
                 roundButton("arrow.up", "Send", action: send)
                     .disabled(text.isEmpty || bridge.state != .ready)
@@ -105,9 +124,13 @@ private struct MessageView: View, Equatable {
     let message: Message
     /// The reply is still being written.
     let active: Bool
+    let canContinue: Bool
+    let onContinue: () -> Void
     @State private var showThinking = false
 
-    static func == (a: Self, b: Self) -> Bool { a.message == b.message && a.active == b.active }
+    static func == (a: Self, b: Self) -> Bool {
+        a.message == b.message && a.active == b.active && a.canContinue == b.canContinue
+    }
 
     var body: some View {
         if message.fromUser {
@@ -131,7 +154,15 @@ private struct MessageView: View, Equatable {
                     }
                 }
                 if let note = message.note {
-                    Text(note).font(.footnote).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Text(note).font(.footnote).foregroundStyle(.secondary)
+                        if canContinue {
+                            Button("Continue", action: onContinue)
+                                .font(.footnote.weight(.medium))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    }
                 }
                 if !active && !message.text.isEmpty { footer }
             }

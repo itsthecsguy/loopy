@@ -80,6 +80,8 @@ pub struct LoopyGlimmerHandle {
     raw_prompt: bool,
     /// Oldest chat messages that no longer fit the context.
     dropped: usize,
+    /// Lock-free cancellation flag checked at command-buffer chunk boundaries (~20 ms on iOS).
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LoopyGlimmerHandle {
@@ -158,15 +160,25 @@ impl LoopyGlimmerHandle {
             }
         };
 
+        self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let cached = self.engine.reuse_prefix(ids)?;
         let mut rest = &ids[cached..];
         let chunk = self.engine.options().max_tok;
         let t0 = std::time::Instant::now();
-        let mut cancelled = !emit(Some((String::new(), false)));
+        let mut cancelled = !emit(Some((String::new(), false)))
+            || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
         while !cancelled && rest.len() > chunk {
-            self.engine.feed(&rest[..chunk])?;
+            match self.engine.feed(&rest[..chunk]) {
+                Ok(()) => {}
+                Err(loopy_engine::EngineError::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
             rest = &rest[chunk..];
-            cancelled = !emit(Some((String::new(), false)));
+            cancelled = !emit(Some((String::new(), false)))
+                || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
         }
         let feed_secs = t0.elapsed().as_secs_f64();
 
@@ -181,16 +193,25 @@ impl LoopyGlimmerHandle {
         let mut finish = FINISH_CANCELLED;
         if !cancelled {
             let mut reply = ReplyStream::new(&self.tokenizer, self.raw_prompt);
-            let (tokens, st) = self.engine.generate_until(rest, limit, &self.stop_ids, draft_len, |tok| {
-                let go_on = emit(reply.push(tok));
+            match self.engine.generate_until(rest, limit, &self.stop_ids, draft_len, |tok| {
+                let go_on = emit(reply.push(tok))
+                    && !self.cancel.load(std::sync::atomic::Ordering::Relaxed);
                 cancelled |= !go_on;
                 go_on
-            })?;
-            emit(reply.finish());
-            stats = st;
-            if !cancelled {
-                let stopped = tokens.last().is_some_and(|t| self.stop_ids.contains(t));
-                finish = if stopped { FINISH_DONE } else { FINISH_LENGTH };
+            }) {
+                Ok((tokens, st)) => {
+                    emit(reply.finish());
+                    stats = st;
+                    if !cancelled {
+                        let stopped = tokens.last().is_some_and(|t| self.stop_ids.contains(t));
+                        finish = if stopped { FINISH_DONE } else { FINISH_LENGTH };
+                    }
+                }
+                Err(loopy_engine::EngineError::Cancelled) => {
+                    emit(reply.finish());
+                    finish = FINISH_CANCELLED;
+                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -693,13 +714,15 @@ pub unsafe extern "C" fn loopy_glimmer_create(
         None => MetalGlimmerEngine::load(device, gguf, opts, &[]),
     };
 
-    let engine = match engine {
+    let mut engine = match engine {
         Ok(e) => e,
         Err(e) => {
             write_err(err_buf, err_buf_len, &format!("failed to initialize Glimmer engine: {e}"));
             return std::ptr::null_mut();
         }
     };
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    engine.set_cancel_flag(Some(cancel.clone()));
 
     // `<|eom|>` only ends one message of the turn (reasoning), so it must not stop generation.
     let eom = tokenizer.token_to_id("<|eom|>");
@@ -723,6 +746,7 @@ pub unsafe extern "C" fn loopy_glimmer_create(
         },
         raw_prompt: c.raw_prompt != 0,
         dropped: 0,
+        cancel,
     }))
 }
 
@@ -889,6 +913,13 @@ pub unsafe extern "C" fn loopy_glimmer_reset(handle: *mut LoopyGlimmerHandle) {
     if !handle.is_null() {
         let _ = (*handle).engine.reset();
         (*handle).dropped = 0;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_cancel(handle: *mut LoopyGlimmerHandle) {
+    if !handle.is_null() {
+        (*handle).cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1099,6 +1130,38 @@ mod tests {
             let (rc, out, st) = chat(&["one"], Some(refuse));
             assert_eq!((rc, out.as_str(), st.finish_reason, st.generated_tokens), (0, "", FINISH_CANCELLED, 0));
             assert_eq!((st.spec_tok_per_step, st.avg_draft_ms, st.avg_target_ms), (0.0, 0.0, 0.0));
+
+            // Verify `loopy_glimmer_cancel` aborts generation cleanly and preserves KV cache.
+            extern "C" fn cancel_via_flag(_: *const c_char, _: bool, ud: *mut c_void) -> bool {
+                let h = ud as *mut LoopyGlimmerHandle;
+                unsafe { loopy_glimmer_cancel(h) };
+                true
+            }
+            let c_turns = [CString::new("one").unwrap(), CString::new("two").unwrap(), CString::new("three").unwrap()];
+            let c_msgs: Vec<LoopyChatMessage> = c_turns
+                .iter()
+                .enumerate()
+                .map(|(i, t)| LoopyChatMessage { from_user: i % 2 == 0, text: t.as_ptr() })
+                .collect();
+            let mut st_cancel = LoopyGlimmerStats::default();
+            let mut c_err = [0 as c_char; 512];
+            let rc_cancel = loopy_glimmer_chat(
+                h,
+                c_msgs.as_ptr(),
+                c_msgs.len(),
+                8,
+                Some(cancel_via_flag),
+                h.cast::<c_void>(),
+                &mut st_cancel,
+                c_err.as_mut_ptr(),
+                c_err.len(),
+            );
+            assert_eq!((rc_cancel, st_cancel.finish_reason), (0, FINISH_CANCELLED));
+            assert!(st_cancel.cached_tokens > 0, "expected KV reuse before cancel");
+            let (rc_after, _, st_after) = chat(&["one", "two", "three"], Some(collect));
+            assert_eq!(rc_after, 0);
+            assert_ne!(st_after.finish_reason, FINISH_CANCELLED);
+            assert!(st_after.cached_tokens > 0, "KV cache must survive loopy_glimmer_cancel");
 
             let long = "word ".repeat(20);
             let mut turns = vec![long.as_str(); 5];

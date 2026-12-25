@@ -336,10 +336,11 @@ impl DiskHeadRowCache {
 
         let row_bytes = self.row_bytes;
         let mut raw = vec![0u8; n_misses * row_bytes];
+        let max_workers = if cfg!(target_os = "ios") { 4 } else { 6 };
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 6)
+            .clamp(1, max_workers)
             .min(n_misses);
         let chunk_rows = n_misses.div_ceil(n_threads);
         let mut first_err: Option<EngineError> = None;
@@ -538,6 +539,7 @@ pub struct MetalGlimmerEngine {
     mma_nsg: u32,
     thermal_tree_cap: usize,
     kernel_profile: String,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     diag_draft_head_secs: std::cell::Cell<f64>,
     diag_target_head_secs: std::cell::Cell<f64>,
     diag_head_misses: std::cell::Cell<usize>,
@@ -722,7 +724,7 @@ impl MetalGlimmerEngine {
             std::env::var("LOOPY_GLIMMER_HEAD_CACHE_ROWS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(if cfg!(target_os = "ios") { 32768 } else { 8192 })
+                .unwrap_or(8192)
         } else {
             0
         };
@@ -1088,7 +1090,7 @@ impl MetalGlimmerEngine {
                 let sel_cache_cap = std::env::var("LOOPY_GLIMMER_SEL_CACHE_ROWS")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(if cfg!(target_os = "ios") { 65536 } else { 4096 });
+                    .unwrap_or(if cfg!(target_os = "ios") { 8192 } else { 4096 });
                 let selector_prev_cache = RefCell::new(DiskHeadRowCache::new(
                     sel_prev_row_bytes,
                     if sel_prev_row_bytes > 0 { sel_cache_cap } else { 0 },
@@ -1176,6 +1178,7 @@ impl MetalGlimmerEngine {
             mma_nsg,
             thermal_tree_cap: GLM_MAX_TREE - 1,
             kernel_profile: String::new(),
+            cancel_flag: None,
             diag_draft_head_secs: std::cell::Cell::new(0.0),
             diag_target_head_secs: std::cell::Cell::new(0.0),
             diag_head_misses: std::cell::Cell::new(0),
@@ -1189,6 +1192,37 @@ impl MetalGlimmerEngine {
 
     pub fn kernel_profile(&self) -> &str {
         &self.kernel_profile
+    }
+
+    pub fn set_cancel_flag(&mut self, flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel_flag = flag;
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// True when both target and drafter GPU weight footprints fit inside `recommendedMaxWorkingSetSize`
+    /// together, so both residency sets can be co-attached to every command buffer without cross-eviction.
+    fn residency_sets_fit_together(&self) -> bool {
+        let Some(dfl) = self.drafter.as_ref() else {
+            return false;
+        };
+        let ws = self.weights.device().recommended_max_working_set_size();
+        ws == 0 || (self.weights.gpu_bytes() + dfl.weights.gpu_bytes() <= ws)
+    }
+
+    fn begin_target_cmd(&self, label: &str) -> Result<CommandBatch<'_>> {
+        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some(label))?;
+        if self.residency_sets_fit_together() {
+            if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
+                cmd.add_residency_set(dfl_rs);
+            }
+        }
+        Ok(cmd)
     }
 
     /// Microbenchmarks Layer 0 FFN projections at `T=8` across `mma4`, `mma2`, `mmh_small`, and
@@ -1303,12 +1337,36 @@ impl MetalGlimmerEngine {
         if !explicit {
             self.mat_mode = winner.to_string();
         }
+        // Also measure one warm T=8 drafter pass with the winning kernel + pack status.
+        let dfl_str = if let Some(dfl) = self.drafter.as_ref() {
+            let dpack = if dfl.weights.packed_weights() { "y" } else { "n" };
+            let nb = dfl.weights.config().block_size.min(8);
+            let run_dfl = || -> Result<f64> {
+                let t0 = Instant::now();
+                let mut cmd = self.begin_drafter_cmd("glm_dfl_probe")?;
+                self.encode_draft_lattice(&mut cmd, nb, 0, 0)?;
+                cmd.commit_and_wait()?;
+                Ok(t0.elapsed().as_secs_f64() * 1e3)
+            };
+            let _ = run_dfl();
+            let dms = match (run_dfl(), run_dfl()) {
+                (Ok(a), Ok(b)) => Some(a.min(b)),
+                (Ok(a), Err(_)) | (Err(_), Ok(a)) => Some(a),
+                _ => None,
+            };
+            match dms {
+                Some(ms) => format!(", dfl8 {ms:.1} ms, dpack {dpack}"),
+                None => format!(", dpack {dpack}"),
+            }
+        } else {
+            String::new()
+        };
         let io_str = match io1_ms {
-            Some(ms) => format!(", io1 {ms:.1}"),
+            Some(ms) => format!(", io1 {ms:.1} ms"),
             None => String::new(),
         };
         self.kernel_profile = format!(
-            "T8(L0 FFN): mma4 {mma4_ms:.1}, mma2 {mma2_ms:.1}, mmh8 {mmh8_ms:.1}, gemv8 {gemv8_ms:.1} (T1 {t1_ms:.1}{io_str} ms) -> {}",
+            "T8(L0 FFN): mma4 {mma4_ms:.1}, mma2 {mma2_ms:.1}, mmh8 {mmh8_ms:.1}, gemv8 {gemv8_ms:.1} (T1 {t1_ms:.1} ms{io_str}{dfl_str}) -> {}",
             self.mat_mode
         );
         Ok(self.kernel_profile.clone())
@@ -2167,6 +2225,10 @@ impl MetalGlimmerEngine {
         let pos0 = self.slot_seq_len[slot] as u32;
         let act_q = act_code(self.opts.act);
 
+        if self.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+
         Self::write_embeddings_to_buf(
             self.weights.gguf(),
             &self.weights.token_embd,
@@ -2176,7 +2238,7 @@ impl MetalGlimmerEngine {
             &self.scratch.x,
         )?;
 
-        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_fwd"))?;
+        let mut cmd = self.begin_target_cmd("glm_fwd")?;
         let x_v = full_view(&self.scratch.x);
         let h_v = full_view(&self.scratch.h);
         let xh_v = full_view(&self.scratch.xh);
@@ -2218,9 +2280,9 @@ impl MetalGlimmerEngine {
         }
 
         // 1. Resident layers 0 .. n_res
-        // On iOS, split resident layers across back-to-back async command buffers (18 layers for
-        // decode/verify `n_tok <= 16`, 9 layers for prefill `n_tok > 16`) so CoreAnimation / UIKit
-        // can preempt the GPU for 120 FPS UI frames with minimal CB overhead.
+        // On iOS, split resident layers across small back-to-back async command buffers (4 layers
+        // for decode/verify `n_tok <= 16`, 3 layers for prefill `n_tok > 16`) so CoreAnimation can
+        // preempt the GPU smoothly (~18 ms slices) and Stop/background cancellation takes effect fast.
         let cb_chunk: usize = {
             static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
             let override_val = *CHUNK.get_or_init(|| {
@@ -2231,10 +2293,19 @@ impl MetalGlimmerEngine {
             match override_val {
                 Some(v) => v,
                 None if cfg!(target_os = "ios") => {
-                    if n <= 16 { 18 } else { 9 }
+                    if n <= 16 { 4 } else { 3 }
                 }
                 None => 0,
             }
+        };
+        let mut hw_in_flight = if let Some(st) = self.weights.streamer() {
+            if st.has_hw_io() {
+                st.layers.len().min(2)
+            } else {
+                0
+            }
+        } else {
+            0
         };
         for il in 0..n_res {
             let next_norm = (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
@@ -2255,6 +2326,17 @@ impl MetalGlimmerEngine {
                 n_taps,
             )?;
             if cb_chunk > 0 && (il + 1).is_multiple_of(cb_chunk) && il + 1 < n_res {
+                if self.is_cancelled() {
+                    if hw_in_flight > 0 {
+                        if let Some(io_ev) = self.weights.streamer().and_then(|s| s.io_done_event()) {
+                            for &v in &hw_io_vals[..hw_in_flight] {
+                                cmd.encode_wait_event(io_ev, v)?;
+                            }
+                        }
+                    }
+                    cmd.commit_and_wait()?;
+                    return Err(EngineError::Cancelled);
+                }
                 cmd.flush_async("glm_chunk")?;
             }
         }
@@ -2269,15 +2351,29 @@ impl MetalGlimmerEngine {
                 // overlaps with resident layers).
                 if n_u32 >= 64 {
                     cmd.commit_and_wait()?;
-                    cmd = CommandBatch::begin(
-                        self.weights.device(),
-                        self.weights.residency(),
-                        Some("glm_stream_pf"),
-                    )?;
+                    if self.is_cancelled() {
+                        if hw_in_flight > 0 {
+                            let mut drain = CommandBatch::begin(self.weights.device(), None, Some("glm_cancel_drain"))?;
+                            let io_ev = st.io_done_event().unwrap();
+                            for &v in &hw_io_vals[..hw_in_flight] {
+                                drain.encode_wait_event(io_ev, v)?;
+                            }
+                            drain.commit_and_wait()?;
+                        }
+                        return Err(EngineError::Cancelled);
+                    }
+                    cmd = self.begin_target_cmd("glm_stream_pf")?;
                 }
                 let io_ev = st.io_done_event().unwrap();
                 let free_ev = st.slot_free_event().unwrap();
                 for s in 0..ns {
+                    if self.is_cancelled() {
+                        for &v in &hw_io_vals[s..hw_in_flight] {
+                            cmd.encode_wait_event(io_ev, v)?;
+                        }
+                        cmd.commit_and_wait()?;
+                        return Err(EngineError::Cancelled);
+                    }
                     let il = n_res + s;
                     let buf_slot = s & 1;
                     cmd.encode_wait_event(io_ev, hw_io_vals[s])?;
@@ -2303,21 +2399,19 @@ impl MetalGlimmerEngine {
                     cmd.encode_signal_event(free_ev, hw_free_vals[s])?;
                     if n_u32 >= 64 {
                         cmd.commit_and_wait()?;
-                        if s + 2 < ns {
+                        if s + 2 < ns && !self.is_cancelled() {
                             st.enqueue_hw_load(s + 2, buf_slot, Some(hw_free_vals[s]), hw_io_vals[s + 2]);
+                            hw_in_flight = (s + 3).min(ns);
                         }
-                        cmd = CommandBatch::begin(
-                            self.weights.device(),
-                            self.weights.residency(),
-                            Some("glm_stream_pf_next"),
-                        )?;
+                        cmd = self.begin_target_cmd("glm_stream_pf_next")?;
                     } else {
                         // Commit this streamed layer's CB asynchronously (zero CPU wait) so
                         // `free_ev` becomes visible to `MTLIOCommandQueue` before a later CB waits on
                         // `io_ev` (avoids intra-CB event cycles while keeping full DMA/GPU overlap).
                         cmd.flush_async("glm_stream_next")?;
-                        if s + 2 < ns {
+                        if s + 2 < ns && !self.is_cancelled() {
                             st.enqueue_hw_load(s + 2, buf_slot, Some(hw_free_vals[s]), hw_io_vals[s + 2]);
+                            hw_in_flight = (s + 3).min(ns);
                         }
                     }
                 }
@@ -2325,17 +2419,16 @@ impl MetalGlimmerEngine {
                 // CPU pread / slice-copy fallback (e.g. synthetic in-memory GGUFs or paravirtual VM).
                 cmd.commit_and_wait()?;
                 for s in 0..ns {
+                    if self.is_cancelled() {
+                        return Err(EngineError::Cancelled);
+                    }
                     let il = n_res + s;
                     let buf_slot = s & 1;
                     st.load_layer_cpu(self.weights.gguf(), self.weights.pack(), s, buf_slot)?;
                     let layer_views = st.layer_views(s, buf_slot);
                     let next_norm =
                         (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
-                    let lcmd = CommandBatch::begin(
-                        self.weights.device(),
-                        self.weights.residency(),
-                        Some("glm_stream_layer"),
-                    )?;
+                    let lcmd = self.begin_target_cmd("glm_stream_layer")?;
                     self.encode_target_layer(
                         &lcmd,
                         il,
@@ -2354,11 +2447,7 @@ impl MetalGlimmerEngine {
                     )?;
                     lcmd.commit_and_wait()?;
                 }
-                cmd = CommandBatch::begin(
-                    self.weights.device(),
-                    self.weights.residency(),
-                    Some("glm_fwd_tail"),
-                )?;
+                cmd = self.begin_target_cmd("glm_fwd_tail")?;
             }
         }
 
@@ -2659,10 +2748,11 @@ impl MetalGlimmerEngine {
 
         let mut out_tok = vec![u32::MAX; n_tok * k_want];
         let mut out_val = vec![f32::NEG_INFINITY; n_tok * k_want];
+        let max_workers = if cfg!(target_os = "ios") { 4 } else { 6 };
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 6);
+            .clamp(1, max_workers);
 
         if n_tok >= 2 {
             type TokenRefineRow = (usize, Vec<u32>, Vec<f32>);
@@ -3027,12 +3117,14 @@ impl MetalGlimmerEngine {
     }
 
     /// Starts a command batch for drafter / tree-commit work.
-    /// When the LM head is disk-backed (`output_1b` is included in `dfl.weights.residency()`),
-    /// these command buffers never touch target layer weights, so omitting `self.weights.residency()`
-    /// avoids exceeding iOS's GPU working set limit (`8.00 GiB` on iPhone 17 Pro).
+    /// When both target and drafter fit inside the device working set (e.g. `44/52 + DFlash-2`
+    /// = 7.72 GiB <= 8.00 GiB on iPhone 17 Pro), co-attach both residency sets so iOS Metal never
+    /// cross-evicts target weights during drafting or drafter weights during target passes.
+    /// When total exceeds the working set (e.g. `52/52 + DFlash-2` = 8.53 GiB on 8 GiB iPhone)
+    /// and the head is disk-backed, only bind `dfl.weights.residency()` (which includes `output_1b`).
     fn begin_drafter_cmd(&self, label: &str) -> Result<CommandBatch<'_>> {
         let dfl_rs = self.drafter.as_ref().and_then(|d| d.weights.residency());
-        if self.weights.output_disk_backed {
+        if self.weights.output_disk_backed && !self.residency_sets_fit_together() {
             Ok(CommandBatch::begin(self.weights.device(), dfl_rs, Some(label))?)
         } else {
             let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some(label))?;
@@ -3372,7 +3464,7 @@ impl MetalGlimmerEngine {
     /// into `cmd`, using `n_ctx_eff` context tokens and RoPE position `rope_pos0`.
     fn encode_draft_lattice(
         &self,
-        cmd: &CommandBatch<'_>,
+        cmd: &mut CommandBatch<'_>,
         n_block: usize,
         n_ctx_eff: u32,
         rope_pos0: u32,
@@ -3782,6 +3874,9 @@ impl MetalGlimmerEngine {
                 },
             )?;
             cmd.memory_barrier_buffers();
+            if cfg!(target_os = "ios") && il == 2 && il + 1 < dcfg.n_layers {
+                cmd.flush_async("dfl_chunk")?;
+            }
         }
 
         // Final output norm on slots 1..n_block (skipping slot 0!)
@@ -4082,8 +4177,8 @@ impl MetalGlimmerEngine {
             (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
         };
         self.write_drafter_anchor(anchor, n_block)?;
-        let cmd = self.begin_drafter_cmd("dfl_draft")?;
-        self.encode_draft_lattice(&cmd, n_block, n_ctx, n_ctx)?;
+        let mut cmd = self.begin_drafter_cmd("dfl_draft")?;
+        self.encode_draft_lattice(&mut cmd, n_block, n_ctx, n_ctx)?;
         cmd.commit_and_wait()?;
         self.finish_draft_lattice(anchor, n_block)
     }
@@ -4105,8 +4200,8 @@ impl MetalGlimmerEngine {
             (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
         };
         self.write_drafter_anchor(spine_leaf, n_block)?;
-        let cmd = self.begin_drafter_cmd("dfl_chain")?;
-        self.encode_draft_lattice(&cmd, n_block, n_ctx, n_ctx + pos_offset as u32)?;
+        let mut cmd = self.begin_drafter_cmd("dfl_chain")?;
+        self.encode_draft_lattice(&mut cmd, n_block, n_ctx, n_ctx + pos_offset as u32)?;
         cmd.commit_and_wait()?;
         self.finish_draft_lattice(spine_leaf, n_block)
     }
@@ -4137,7 +4232,7 @@ impl MetalGlimmerEngine {
             self.write_drafter_anchor(next_anchor, nb)?;
         }
 
-        let cmd = self.begin_drafter_cmd("glm_commit_inject_draft")?;
+        let mut cmd = self.begin_drafter_cmd("glm_commit_inject_draft")?;
         if keep_tree.is_some() {
             self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
             cmd.memory_barrier_buffers();
@@ -4149,8 +4244,12 @@ impl MetalGlimmerEngine {
         }
         let new_n_ctx = (pos0 + n_keep) as u32;
         if let Some(nb) = next_nb {
-            cmd.memory_barrier_buffers();
-            self.encode_draft_lattice(&cmd, nb, new_n_ctx, new_n_ctx)?;
+            if cfg!(target_os = "ios") {
+                cmd.flush_async("dfl_commit_to_draft")?;
+            } else {
+                cmd.memory_barrier_buffers();
+            }
+            self.encode_draft_lattice(&mut cmd, nb, new_n_ctx, new_n_ctx)?;
         }
         cmd.commit_and_wait()?;
 

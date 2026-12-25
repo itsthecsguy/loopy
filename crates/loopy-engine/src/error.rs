@@ -33,6 +33,9 @@ pub enum EngineError {
 
     #[error("unsupported model variant or operation: {0}")]
     Unsupported(String),
+
+    #[error("generation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;

@@ -131,6 +131,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     private static let maxReplyTokens: UInt32 = 2048
 
     @Published private(set) var state: State = .idle
+    @Published private(set) var stopping = false
     @Published var drafterEnabled: Bool {
         didSet { UserDefaults.standard.set(drafterEnabled, forKey: "drafterEnabled") }
     }
@@ -139,9 +140,10 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     var isWorking: Bool { state == .loading || state == .replying }
 
+    private let handleLock = NSLock()
     private var handle: OpaquePointer?
     private var current: CallbackBox?
-    private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .utility)
     private var observers: [NSObjectProtocol] = []
 
     /// Starts over with every new build, which may need less memory.
@@ -195,8 +197,12 @@ final class LoopyGlimmerBridge: ObservableObject {
         let wantDrafter = drafterEnabled && drafterPath != nil
         let first = (step == 0 && !wantDrafter) ? 1 : step
         queue.async { [self] in
-            if let old = handle { loopy_glimmer_destroy(old) }
-            handle = nil
+            let old = handleLock.withLock { () -> OpaquePointer? in
+                let h = handle
+                handle = nil
+                return h
+            }
+            if let old { loopy_glimmer_destroy(old) }
             let start = Date()
             var error = ""
             var fallbacks: [String] = []
@@ -207,7 +213,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                 let dPath = profile.useDrafter ? drafterPath : nil
                 switch create(modelPath: modelPath, drafterPath: dPath, layers: profile.layers) {
                 case .success(let h):
-                    handle = h
+                    handleLock.withLock { handle = h }
                     syncThermalState()
                     var stats = LoopyGlimmerStats()
                     loopy_glimmer_info(h, &stats)
@@ -280,10 +286,15 @@ final class LoopyGlimmerBridge: ObservableObject {
     func unload(then done: @escaping () -> Void) {
         stop()
         queue.async { [self] in
-            if let h = handle { loopy_glimmer_destroy(h) }
-            handle = nil
+            let old = handleLock.withLock { () -> OpaquePointer? in
+                let h = handle
+                handle = nil
+                return h
+            }
+            if let old { loopy_glimmer_destroy(old) }
             DispatchQueue.main.async { [self] in
                 telemetry = GlimmerTelemetry()
+                stopping = false
                 state = .idle
                 done()
             }
@@ -324,6 +335,7 @@ final class LoopyGlimmerBridge: ObservableObject {
             DispatchQueue.main.async { [self] in
                 box.flushNow()
                 current = nil
+                stopping = false
                 state = .ready
                 var result = Result()
                 if rc == 0 {
@@ -360,7 +372,14 @@ final class LoopyGlimmerBridge: ObservableObject {
         }
     }
 
-    func stop(reason: String = "Stopped.") { current?.cancel(reason: reason) }
+    func stop(reason: String = "Stopped.") {
+        guard let cur = current else { return }
+        cur.cancel(reason: reason)
+        stopping = true
+        handleLock.withLock {
+            if let h = handle { loopy_glimmer_cancel(h) }
+        }
+    }
 
     func newChat() {
         queue.async { [self] in
