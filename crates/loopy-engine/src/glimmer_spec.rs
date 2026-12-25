@@ -46,6 +46,14 @@ pub struct GlimmerRunStats {
     pub lookup_accepted: usize,
     /// Tokens in target passes of speculative steps, the anchors included.
     pub pass_tokens: usize,
+    /// CPU disk-head + selector refinement time inside drafter passes (part of `draft_secs`).
+    pub draft_head_secs: f64,
+    /// CPU disk-head refinement time inside target passes (part of `target_secs`).
+    pub target_head_secs: f64,
+    /// Total `output.weight` row cache misses (`pread`s) during decode.
+    pub head_cache_misses: usize,
+    /// Total DFlash-2 selector (`prev` + `next`) row cache misses (`pread`s) during decode.
+    pub selector_cache_misses: usize,
 }
 
 impl GlimmerRunStats {

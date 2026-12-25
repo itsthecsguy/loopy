@@ -58,6 +58,18 @@ typedef struct LoopyGlimmerStats {
     double avg_draft_ms;
     /** Mean target forward pass latency per decode step in milliseconds. */
     double avg_target_ms;
+    /** Mean tokens verified per speculative target step (0 when plain decode). */
+    double avg_verify_tokens;
+    /** Mean CPU disk-head + selector refinement latency per speculative step in milliseconds. */
+    double avg_draft_head_ms;
+    /** Mean CPU disk-head refinement latency per decode step in milliseconds. */
+    double avg_target_head_ms;
+    /** Total `output.weight` disk row cache misses during the last reply. */
+    uint32_t head_cache_misses;
+    /** Total DFlash-2 selector disk row cache misses during the last reply. */
+    uint32_t selector_cache_misses;
+    /** 1 = MTLIOCommandQueue hardware DMA streaming is active, 0 = CPU fallback or all resident. */
+    uint8_t hw_io_streaming;
 } LoopyGlimmerStats;
 
 typedef struct LoopyChatMessage {

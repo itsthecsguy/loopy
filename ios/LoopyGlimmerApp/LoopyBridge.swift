@@ -20,6 +20,12 @@ struct GlimmerTelemetry {
     var specTokPerStep: Double = 0
     var avgDraftMs: Double = 0
     var avgTargetMs: Double = 0
+    var avgVerifyTokens: Double = 0
+    var avgDraftHeadMs: Double = 0
+    var avgTargetHeadMs: Double = 0
+    var headCacheMisses = 0
+    var selectorCacheMisses = 0
+    var hwIoStreaming = false
     var memoryStep = 0
     var loadFallback: String?
 }
@@ -218,6 +224,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                             packedWeights: stats.packed_weights != 0,
                             hasDrafter: hasDfl,
                             loadSeconds: Date().timeIntervalSince(start),
+                            hwIoStreaming: stats.hw_io_streaming != 0,
                             memoryStep: self.step,
                             loadFallback: fallbackText)
                         state = .ready
@@ -323,6 +330,11 @@ final class LoopyGlimmerBridge: ObservableObject {
                     telemetry.specTokPerStep = stats.spec_tok_per_step
                     telemetry.avgDraftMs = stats.avg_draft_ms
                     telemetry.avgTargetMs = stats.avg_target_ms
+                    telemetry.avgVerifyTokens = stats.avg_verify_tokens
+                    telemetry.avgDraftHeadMs = stats.avg_draft_head_ms
+                    telemetry.avgTargetHeadMs = stats.avg_target_head_ms
+                    telemetry.headCacheMisses = Int(stats.head_cache_misses)
+                    telemetry.selectorCacheMisses = Int(stats.selector_cache_misses)
                     if stats.generated_tokens > 1 {
                         result.tokS = stats.decode_tok_s
                         if stats.spec_tok_per_step > 1.2 {

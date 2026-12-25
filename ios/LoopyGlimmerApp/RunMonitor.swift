@@ -78,21 +78,27 @@ final class RunMonitor: ObservableObject {
         } else if t.streamedLayers == 0 {
             layerDesc = "\(t.residentLayers)/\(totalLayers) RAM"
         } else {
-            layerDesc = "\(t.residentLayers)/\(totalLayers) (\(t.streamedLayers) streamed)"
+            let ioTag = t.hwIoStreaming ? "HW IO" : "CPU IO"
+            layerDesc = "\(t.residentLayers)/\(totalLayers) (\(t.streamedLayers) streamed, \(ioTag))"
         }
         let modeDesc = t.hasDrafter ? "\(layerDesc) · DFlash-2" : layerDesc
         let specDetail: String
         if t.avgDraftMs > 0 {
             specDetail = String(
-                format: " (%.2f tok/step, draft %.1f ms, target %.1f ms)",
-                t.specTokPerStep, t.avgDraftMs, t.avgTargetMs)
+                format: " (%.2f tok/step, T=%.1f, draft %.1f ms [head %.1f], target %.1f ms [head %.1f], misses %d/%d)",
+                t.specTokPerStep, t.avgVerifyTokens,
+                t.avgDraftMs, t.avgDraftHeadMs,
+                t.avgTargetMs, t.avgTargetHeadMs,
+                t.headCacheMisses, t.selectorCacheMisses)
         } else if t.avgTargetMs > 0 {
             if t.specTokPerStep > 1.05 {
                 specDetail = String(
-                    format: " (%.2f tok/step, target %.1f ms)",
-                    t.specTokPerStep, t.avgTargetMs)
+                    format: " (%.2f tok/step, T=%.1f, target %.1f ms [head %.1f], misses %d)",
+                    t.specTokPerStep, t.avgVerifyTokens, t.avgTargetMs, t.avgTargetHeadMs, t.headCacheMisses)
             } else {
-                specDetail = String(format: " (target %.1f ms/tok)", t.avgTargetMs)
+                specDetail = String(
+                    format: " (target %.1f ms/tok [head %.1f], misses %d)",
+                    t.avgTargetMs, t.avgTargetHeadMs, t.headCacheMisses)
             }
         } else {
             specDetail = ""

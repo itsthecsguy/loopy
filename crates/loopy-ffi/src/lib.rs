@@ -50,6 +50,12 @@ pub struct LoopyGlimmerStats {
     pub spec_tok_per_step: f64,
     pub avg_draft_ms: f64,
     pub avg_target_ms: f64,
+    pub avg_verify_tokens: f64,
+    pub avg_draft_head_ms: f64,
+    pub avg_target_head_ms: f64,
+    pub head_cache_misses: u32,
+    pub selector_cache_misses: u32,
+    pub hw_io_streaming: u8,
 }
 
 const FINISH_DONE: u32 = 0;
@@ -164,7 +170,13 @@ impl LoopyGlimmerHandle {
         }
         let feed_secs = t0.elapsed().as_secs_f64();
 
-        let draft_len = self.engine.max_draft();
+        // On iOS (6-core A19 Pro), cap draft_len at 7 (n_block=8) so both DFlash-2 and target
+        // stay on the RT=1 deferred-scale MMA path and halve disk-head / selector refinement rows.
+        let draft_len = if cfg!(target_os = "ios") {
+            self.engine.max_draft().min(7)
+        } else {
+            self.engine.max_draft()
+        };
         let mut stats = GlimmerRunStats::default();
         let mut finish = FINISH_CANCELLED;
         if !cancelled {
@@ -213,6 +225,23 @@ impl LoopyGlimmerHandle {
             } else {
                 0.0
             };
+            st.avg_verify_tokens = if stats.spec.steps > 0 {
+                stats.pass_tokens as f64 / stats.spec.steps as f64
+            } else {
+                0.0
+            };
+            st.avg_draft_head_ms = if stats.spec.steps > 0 {
+                (stats.draft_head_secs * 1e3) / stats.spec.steps as f64
+            } else {
+                0.0
+            };
+            st.avg_target_head_ms = if total_steps > 0 {
+                (stats.target_head_secs * 1e3) / total_steps as f64
+            } else {
+                0.0
+            };
+            st.head_cache_misses = stats.head_cache_misses.min(u32::MAX as usize) as u32;
+            st.selector_cache_misses = stats.selector_cache_misses.min(u32::MAX as usize) as u32;
         }
         Ok(())
     }
@@ -720,6 +749,7 @@ pub unsafe extern "C" fn loopy_glimmer_info(
     st.kv_q8 = u8::from(h.engine.kv_q8_enabled());
     st.head_disk_refine = u8::from(h.engine.head_disk_refine_enabled());
     st.packed_weights = u8::from(h.engine.packed_weights());
+    st.hw_io_streaming = u8::from(h.engine.hw_io_streaming());
 }
 
 #[no_mangle]
