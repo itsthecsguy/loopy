@@ -158,6 +158,21 @@ fn full_view(buf: &Arc<MetalBuffer>) -> BufferView {
     BufferView { buffer: buf.clone(), offset: 0, len: buf.len() }
 }
 
+fn thermal_tree_nodes(is_ios: bool, streamed: bool, level: u32) -> usize {
+    let base = if is_ios {
+        7
+    } else if streamed {
+        31
+    } else {
+        15
+    };
+    match level {
+        0 | 1 => base.min(GLM_MAX_TREE - 1),
+        2 => 8.min(base),
+        _ => 4.min(base),
+    }
+}
+
 fn sub_view(buf: &Arc<MetalBuffer>, byte_offset: usize, byte_len: usize) -> BufferView {
     BufferView { buffer: buf.clone(), offset: byte_offset, len: byte_len }
 }
@@ -1236,16 +1251,12 @@ impl MetalGlimmerEngine {
     }
 
     /// Adjusts speculative draft width for iOS `ProcessInfo.thermalState`:
-    /// - `0` (nominal) / `1` (fair): restore full tree width
-    /// - `2` (serious): cap tree nodes at 8 to hold steady thermals
+    /// - `0` (nominal) / `1` (fair): restore full tree width (7 on iOS to stay on RT=1 T=8)
+    /// - `2` (serious): cap tree nodes at 8 (or 7 on iOS) to hold steady thermals
     /// - `3` (critical): cap tree nodes at 4
     pub fn set_thermal_level(&mut self, level: u32) {
-        let base = if self.weights.has_streamed_layers() { 31 } else { 15 };
-        self.opts.tree_nodes = match level {
-            0 | 1 => base.min(GLM_MAX_TREE - 1),
-            2 => 8.min(base),
-            _ => 4.min(base),
-        };
+        self.opts.tree_nodes =
+            thermal_tree_nodes(cfg!(target_os = "ios"), self.weights.has_streamed_layers(), level);
     }
 
     /// Runs a window of tokens on slot 0 and keeps the full logits buffer valid for `last_logits`.
@@ -4985,5 +4996,18 @@ mod tests {
         let (staged3, misses3) = cache.load_parallel(&rows3, &fill).unwrap();
         assert_eq!(misses3, 41);
         check(&cache, &staged3, &rows3);
+    }
+
+    #[test]
+    fn thermal_tree_nodes_preserves_ios_t8_cap() {
+        assert_eq!(thermal_tree_nodes(true, true, 0), 7);
+        assert_eq!(thermal_tree_nodes(true, false, 0), 7);
+        assert_eq!(thermal_tree_nodes(true, true, 1), 7);
+        assert_eq!(thermal_tree_nodes(true, true, 2), 7);
+        assert_eq!(thermal_tree_nodes(true, true, 3), 4);
+        assert_eq!(thermal_tree_nodes(false, true, 0), 31);
+        assert_eq!(thermal_tree_nodes(false, false, 0), 15);
+        assert_eq!(thermal_tree_nodes(false, true, 2), 8);
+        assert_eq!(thermal_tree_nodes(false, false, 3), 4);
     }
 }
