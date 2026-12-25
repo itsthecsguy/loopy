@@ -536,6 +536,8 @@ pub struct MetalGlimmerEngine {
     tree_depth: Vec<u8>,
     mat_mode: String,
     mma_nsg: u32,
+    thermal_tree_cap: usize,
+    kernel_profile: String,
     diag_draft_head_secs: std::cell::Cell<f64>,
     diag_target_head_secs: std::cell::Cell<f64>,
     diag_head_misses: std::cell::Cell<usize>,
@@ -1172,6 +1174,8 @@ impl MetalGlimmerEngine {
             tree_depth: Vec::new(),
             mat_mode,
             mma_nsg,
+            thermal_tree_cap: GLM_MAX_TREE - 1,
+            kernel_profile: String::new(),
             diag_draft_head_secs: std::cell::Cell::new(0.0),
             diag_target_head_secs: std::cell::Cell::new(0.0),
             diag_head_misses: std::cell::Cell::new(0),
@@ -1181,6 +1185,133 @@ impl MetalGlimmerEngine {
 
     pub fn hw_io_streaming(&self) -> bool {
         self.weights.streamer().is_some_and(|s| s.has_hw_io())
+    }
+
+    pub fn kernel_profile(&self) -> &str {
+        &self.kernel_profile
+    }
+
+    /// Microbenchmarks Layer 0 FFN projections at `T=8` across `mma4`, `mma2`, `mmh_small`, and
+    /// `gemv_small` (plus `T=1` and 1 streamed-layer HW IO read when streaming) and selects the
+    /// fastest small-batch kernel for this GPU unless `LOOPY_GLIMMER_METAL_MODE` was explicitly set.
+    pub fn autotune_small_batch_kernel(&mut self) -> Result<String> {
+        if self.weights.layers.is_empty() || self.opts.max_tok < 8 {
+            return Ok(String::new());
+        }
+        let l0 = &self.weights.layers[0];
+        if !l0.ffn_gate.cols.is_multiple_of(256)
+            || !l0.ffn_up.cols.is_multiple_of(256)
+            || !l0.ffn_down.cols.is_multiple_of(256)
+        {
+            return Ok(String::new());
+        }
+        let cfg = self.weights.config().clone();
+        let d = cfg.hidden_size as u32;
+        let ff = cfg.ff_dim as u32;
+        let h_v = full_view(&self.scratch.h);
+        let xh_v = full_view(&self.scratch.xh);
+        let gate_v = self.scratch.ff_gate.clone();
+        let up_v = self.scratch.ff_up.clone();
+        let x_v = full_view(&self.scratch.x);
+
+        let bench_mode = |mode: &str, n_tok: u32| -> Result<f64> {
+            let run_once = || -> Result<f64> {
+                let t0 = Instant::now();
+                let cmd = CommandBatch::begin(
+                    self.weights.device(),
+                    self.weights.residency(),
+                    Some("glm_autotune"),
+                )?;
+                Self::dispatch_mats(
+                    &self.q4q,
+                    &self.ink2q,
+                    &cmd,
+                    &[
+                        (&l0.ffn_gate, gate_v.clone(), ff),
+                        (&l0.ffn_up, up_v.clone(), ff),
+                    ],
+                    &h_v,
+                    Some(&xh_v),
+                    d,
+                    n_tok,
+                    mode,
+                    self.mma_nsg,
+                )?;
+                cmd.memory_barrier_buffers();
+                Self::dispatch_mats(
+                    &self.q4q,
+                    &self.ink2q,
+                    &cmd,
+                    &[(&l0.ffn_down, x_v.clone(), d)],
+                    &gate_v,
+                    Some(&xh_v),
+                    ff,
+                    n_tok,
+                    mode,
+                    self.mma_nsg,
+                )?;
+                cmd.commit_and_wait()?;
+                Ok(t0.elapsed().as_secs_f64() * 1e3)
+            };
+            let _ = run_once()?; // warm up pipeline & caches
+            let a = run_once()?;
+            let b = run_once()?;
+            Ok(a.min(b))
+        };
+
+        let t1_ms = bench_mode("auto", 1)?;
+        let mma4_ms = bench_mode("auto", 8)?;
+        let mma2_ms = bench_mode("mma2", 8)?;
+        let mmh8_ms = bench_mode("mmh_small", 8)?;
+        let gemv8_ms = bench_mode("gemv_small", 8)?;
+
+        // If hardware streaming is active, also time one single streamed layer DMA.
+        let io1_ms = if let Some(st) = self.weights.streamer() {
+            if st.has_hw_io() && !st.layers.is_empty() {
+                let io_ev = st.io_done_event().unwrap();
+                let run_io = || -> Result<f64> {
+                    let v = st.next_event_value();
+                    let t0 = Instant::now();
+                    st.enqueue_hw_load(0, 0, None, v);
+                    let mut cmd = CommandBatch::begin(self.weights.device(), None, Some("glm_io_probe"))?;
+                    cmd.encode_wait_event(io_ev, v)?;
+                    cmd.commit_and_wait()?;
+                    Ok(t0.elapsed().as_secs_f64() * 1e3)
+                };
+                let _ = run_io();
+                run_io().ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let candidates = [
+            ("auto", mma4_ms),
+            ("mma2", mma2_ms),
+            ("mmh_small", mmh8_ms),
+            ("gemv_small", gemv8_ms),
+        ];
+        let (winner, _) = candidates
+            .iter()
+            .copied()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or(("auto", mma4_ms));
+
+        let explicit = std::env::var("LOOPY_GLIMMER_METAL_MODE").is_ok();
+        if !explicit {
+            self.mat_mode = winner.to_string();
+        }
+        let io_str = match io1_ms {
+            Some(ms) => format!(", io1 {ms:.1}"),
+            None => String::new(),
+        };
+        self.kernel_profile = format!(
+            "T8(L0 FFN): mma4 {mma4_ms:.1}, mma2 {mma2_ms:.1}, mmh8 {mmh8_ms:.1}, gemv8 {gemv8_ms:.1} (T1 {t1_ms:.1}{io_str} ms) -> {}",
+            self.mat_mode
+        );
+        Ok(self.kernel_profile.clone())
     }
 
     pub fn config(&self) -> &GlimmerConfig {
@@ -1255,8 +1386,9 @@ impl MetalGlimmerEngine {
     /// - `2` (serious): cap tree nodes at 8 (or 7 on iOS) to hold steady thermals
     /// - `3` (critical): cap tree nodes at 4
     pub fn set_thermal_level(&mut self, level: u32) {
-        self.opts.tree_nodes =
-            thermal_tree_nodes(cfg!(target_os = "ios"), self.weights.has_streamed_layers(), level);
+        let nodes = thermal_tree_nodes(cfg!(target_os = "ios"), self.weights.has_streamed_layers(), level);
+        self.opts.tree_nodes = nodes;
+        self.thermal_tree_cap = if level >= 2 { nodes } else { GLM_MAX_TREE - 1 };
     }
 
     /// Runs a window of tokens on slot 0 and keeps the full logits buffer valid for `last_logits`.
@@ -1477,6 +1609,8 @@ impl MetalGlimmerEngine {
                 32u32
             } else if mat_mode == "mmh_small" {
                 2u32
+            } else if mat_mode == "gemv_small" {
+                9u32
             } else {
                 17u32
             };
@@ -1490,7 +1624,7 @@ impl MetalGlimmerEngine {
                     .iter()
                     .all(|m| Qwen4QuantKernels::mmh_supports(m.ty) && Qwen4QuantKernels::mmh_cols_ok(m.ty, m.cols, 4));
 
-            if n_tok == 1 || mat_mode == "gemv" {
+            if n_tok == 1 || mat_mode == "gemv" || (mat_mode == "gemv_small" && n_tok <= 8) {
                 if n_tok == 1 && ilv0 {
                     let wide_r = if cfg!(target_os = "ios") { 4 } else { 8 };
                     q4q.gemv_wide(cmd, &group, x, x_stride, wide_r)?;
@@ -1501,11 +1635,17 @@ impl MetalGlimmerEngine {
                 }
             } else if n_tok == 2 && mat_mode != "mmh_small" && mat_mode != "mma_f16" {
                 q4q.gemv_multi(cmd, &group, x, x_stride, n_tok, &Q4Epilogue::None)?;
-            } else if n_tok <= 16 && cols_256 && mat_mode != "mmh_small" && mat_mode != "gemm_pf" {
+            } else if n_tok <= 16
+                && cols_256
+                && mat_mode != "mmh_small"
+                && mat_mode != "gemv_small"
+                && mat_mode != "gemm_pf"
+            {
+                let nr = if mat_mode == "mma2" { 2 } else { 4 };
                 if n_tok <= 8 {
-                    q4q.mma_multi_tiled(cmd, &group, x, x_stride, n_tok, 4, 1, mma_nsg, true)?;
+                    q4q.mma_multi_tiled(cmd, &group, x, x_stride, n_tok, nr, 1, mma_nsg, true)?;
                 } else {
-                    q4q.mma_multi_tiled(cmd, &group, x, x_stride, n_tok, 4, 2, mma_nsg, true)?;
+                    q4q.mma_multi_tiled(cmd, &group, x, x_stride, n_tok, nr, 2, mma_nsg, true)?;
                 }
             } else if can_mmh {
                 let xhv = xh.unwrap();
@@ -1516,7 +1656,7 @@ impl MetalGlimmerEngine {
                 }
                 if n_tok <= 8 && mat_mode == "mmh_small" {
                     q4q.mmh_small_multi(cmd, &group, xhv, x_stride, n_tok, 8)?;
-                } else if n_tok <= 16 && mat_mode == "mmh_small" {
+                } else if n_tok <= 16 && (mat_mode == "mmh_small" || mat_mode == "gemv_small") {
                     q4q.mmh_small_multi(cmd, &group, xhv, x_stride, n_tok, 16)?;
                 } else {
                     q4q.mmh_multi(cmd, &group, xhv, x_stride, n_tok, 1, 4, 1, None)?;
@@ -4547,6 +4687,7 @@ impl MetalGlimmerEngine {
                 } else {
                     self.opts.tree_nodes
                 }
+                .min(self.thermal_tree_cap)
                 .min(room)
                 .min(GLM_MAX_TREE - 1)
                 .min(self.scratch.max_head_tok - 1);

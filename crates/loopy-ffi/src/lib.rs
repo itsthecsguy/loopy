@@ -753,6 +753,24 @@ pub unsafe extern "C" fn loopy_glimmer_info(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_kernel_profile(
+    handle: *const LoopyGlimmerHandle,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    if handle.is_null() || out_buf.is_null() || out_len == 0 {
+        return 0;
+    }
+    let prof = (*handle).engine.kernel_profile();
+    if prof.is_empty() {
+        *out_buf = 0;
+        return 0;
+    }
+    write_err(out_buf, out_len, prof);
+    prof.len().min(out_len.saturating_sub(1)) as i32
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_generate(
     handle: *mut LoopyGlimmerHandle,
     prompt_utf8: *const c_char,
@@ -807,6 +825,11 @@ pub unsafe extern "C" fn loopy_glimmer_warm_up(
         return -1;
     }
     let h = &mut *handle;
+    if cfg!(target_os = "ios")
+        || std::env::var("LOOPY_GLIMMER_AUTOTUNE").as_deref() == Ok("1")
+    {
+        let _ = h.engine.autotune_small_batch_kernel();
+    }
     let res = h.chat_ids(&[], false).and_then(|ids| {
         let run = h.engine.reset().and_then(|()| {
             let tok = h.engine.prefill(&ids)?;

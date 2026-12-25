@@ -181,6 +181,12 @@ void loopy_glimmer_destroy(LoopyGlimmerHandle* handle);
 void loopy_glimmer_info(const LoopyGlimmerHandle* handle, LoopyGlimmerStats* out_stats);
 
 /**
+ * Copies the startup kernel autotune summary string (if any) into `out_buf` (NUL-terminated).
+ * Returns the length written, or 0 if no profile was recorded.
+ */
+int32_t loopy_glimmer_kernel_profile(const LoopyGlimmerHandle* handle, char* out_buf, size_t out_len);
+
+/**
  * Answers `prompt_utf8` as a new single-turn conversation, invoking `on_token` for each decoded UTF-8
  * chunk. `max_new_tokens` counts thinking and answer, and is capped to the context left after the
  * prompt. Returns 0 on success, non-zero on error.

@@ -117,6 +117,7 @@ final class RunMonitor: ObservableObject {
             "Heat: \(thermal)",
             "Status: \(state)",
         ]
+        if let kp = t.kernelProfile, !kp.isEmpty { lines.append("Kernel: \(kp)") }
         if let fb = t.loadFallback { lines.append("Fallback: \(fb)") }
         if let lastCrash { lines.append("Previous run closed \(lastCrash)") }
         return lines.joined(separator: "\n")

@@ -26,6 +26,7 @@ struct GlimmerTelemetry {
     var headCacheMisses = 0
     var selectorCacheMisses = 0
     var hwIoStreaming = false
+    var kernelProfile: String?
     var memoryStep = 0
     var loadFallback: String?
 }
@@ -211,6 +212,9 @@ final class LoopyGlimmerBridge: ObservableObject {
                     var stats = LoopyGlimmerStats()
                     loopy_glimmer_info(h, &stats)
                     let hasDfl = loopy_glimmer_has_drafter(h)
+                    var kbuf = [CChar](repeating: 0, count: 256)
+                    let klen = loopy_glimmer_kernel_profile(h, &kbuf, kbuf.count)
+                    let kprof = klen > 0 ? String(cString: kbuf) : nil
                     let fallbackText = fallbacks.isEmpty ? nil : fallbacks.joined(separator: "; ")
                     DispatchQueue.main.async { [self] in
                         // Preserve step 0 if we only skipped it because the drafter wasn't downloaded yet.
@@ -225,6 +229,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                             hasDrafter: hasDfl,
                             loadSeconds: Date().timeIntervalSince(start),
                             hwIoStreaming: stats.hw_io_streaming != 0,
+                            kernelProfile: kprof,
                             memoryStep: self.step,
                             loadFallback: fallbackText)
                         state = .ready
