@@ -268,4 +268,117 @@ impl GlimmerDFlash2Ops {
         cmd.dispatch_threadgroups([p.top_k, p.top_k, p.n_slots], [32, 1, 1]);
         Ok(())
     }
+
+    pub fn qk_norm_rope_neox_q8(
+        &self,
+        cmd: &CommandBatch<'_>,
+        q: &BufferView,
+        k: &BufferView,
+        v: &BufferView,
+        q_norm: &BufferView,
+        k_norm: &BufferView,
+        rope_freq: &BufferView,
+        ctx_k: &BufferView,
+        ctx_v: &BufferView,
+        ctx_ks: &BufferView,
+        ctx_vs: &BufferView,
+        p: DflQkRopeParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerDFlash2, "dfl_qk_norm_rope_neox_q8"))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, q);
+        cmd.set_view(1, k);
+        cmd.set_view(2, v);
+        cmd.set_view(3, q_norm);
+        cmd.set_view(4, k_norm);
+        cmd.set_view(5, rope_freq);
+        cmd.set_view(6, ctx_k);
+        cmd.set_view(7, ctx_v);
+        cmd.set_view(8, ctx_ks);
+        cmd.set_view(9, ctx_vs);
+        cmd.set_bytes(10, &p);
+        let nh = if p.inject_mode != 0 { p.n_kv_heads } else { p.n_heads + p.n_kv_heads };
+        cmd.dispatch_threadgroups([nh, p.n_tok, 1], [32, 1, 1]);
+        Ok(())
+    }
+
+    pub fn block_attn_q8(
+        &self,
+        cmd: &CommandBatch<'_>,
+        q: &BufferView,
+        ctx_k: &BufferView,
+        ctx_v: &BufferView,
+        ctx_ks: &BufferView,
+        ctx_vs: &BufferView,
+        blk_k: &BufferView,
+        blk_v: &BufferView,
+        partials: &BufferView,
+        out: &BufferView,
+        mut p: DflBlockAttnParams,
+    ) -> Result<(), MetalError> {
+        let gqa = if p.n_kv_heads > 0 && p.n_heads.is_multiple_of(p.n_kv_heads) {
+            p.n_heads / p.n_kv_heads
+        } else {
+            0
+        };
+        let use_flash = p.hd == 128
+            && matches!(gqa, 2 | 4)
+            && p.n_block <= 16
+            && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
+        if use_flash {
+            let ty = if gqa == 4 { p.n_block.div_ceil(8) } else { 1 };
+            let total_k = p.n_ctx + p.n_block;
+            p.n_splits = total_k
+                .div_ceil(128)
+                .min(48u32.div_ceil((p.n_kv_heads * ty).max(1)))
+                .clamp(1, crate::glimmer_ops::GLM_METAL_MAX_SPLITS);
+            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerDFlash2, "dfl_block_attn_flash_q8"))?;
+            cmd.set_pipeline(&pso_f);
+            cmd.set_view(0, q);
+            cmd.set_view(1, ctx_k);
+            cmd.set_view(2, ctx_v);
+            cmd.set_view(3, ctx_ks);
+            cmd.set_view(4, ctx_vs);
+            cmd.set_view(5, blk_k);
+            cmd.set_view(6, blk_v);
+            cmd.set_view(7, partials);
+            cmd.set_view(8, out);
+            cmd.set_bytes(9, &p);
+            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
+            if p.n_splits == 1 {
+                return Ok(());
+            }
+            cmd.memory_barrier_buffers();
+            let pso_m = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerDFlash2, "dfl_block_attn_merge"))?;
+            cmd.set_pipeline(&pso_m);
+            cmd.set_view(0, partials);
+            cmd.set_view(1, out);
+            cmd.set_bytes(2, &p);
+            cmd.dispatch_threadgroups([p.n_heads, p.n_block, 1], [32, 1, 1]);
+            return Ok(());
+        }
+
+        let pso_s = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerDFlash2, "dfl_block_attn_split_q8"))?;
+        cmd.set_pipeline(&pso_s);
+        cmd.set_view(0, q);
+        cmd.set_view(1, ctx_k);
+        cmd.set_view(2, ctx_v);
+        cmd.set_view(3, ctx_ks);
+        cmd.set_view(4, ctx_vs);
+        cmd.set_view(5, blk_k);
+        cmd.set_view(6, blk_v);
+        cmd.set_view(7, partials);
+        cmd.set_bytes(8, &p);
+        cmd.dispatch_threadgroups([p.n_heads, p.n_block, p.n_splits], [32, 1, 1]);
+
+        cmd.memory_barrier_buffers();
+
+        let pso_m = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerDFlash2, "dfl_block_attn_merge"))?;
+        cmd.set_pipeline(&pso_m);
+        cmd.set_view(0, partials);
+        cmd.set_view(1, out);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([p.n_heads, p.n_block, 1], [32, 1, 1]);
+        Ok(())
+    }
 }

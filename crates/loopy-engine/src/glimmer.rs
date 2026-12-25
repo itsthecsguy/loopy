@@ -356,9 +356,12 @@ struct MetalDFlash2State {
     ctx_cap: usize,
     ctx_cap_layer: Vec<usize>,
     ctx_max_cap_layer: Vec<usize>,
-    // Context KV cache [n_layers] of [ctx_cap_layer[il] * kv_dim] f16
+    ctx_kv_q8: bool,
+    // Context KV cache [n_layers] of [ctx_cap_layer[il] * kv_dim] f16 (or i8 when ctx_kv_q8)
     ctx_k: Vec<Arc<MetalBuffer>>,
     ctx_v: Vec<Arc<MetalBuffer>>,
+    ctx_ks: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [ctx_cap_layer[il] * n_kv_heads] f16
+    ctx_vs: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [ctx_cap_layer[il] * n_kv_heads] f16
     // Working buffers (aliased into TargetScratch whenever lifetimes are disjoint & large enough)
     rope_freq: Arc<MetalBuffer>,
     tap_gather: BufferView,         // [GLM_TREE_DEPTH][fc_in] f32 (pre-allocated gather scratch)
@@ -748,10 +751,22 @@ impl MetalGlimmerEngine {
                 let dk_dim = dcfg.kv_dim();
                 let dq_dim = dcfg.q_dim();
                 let ctx_cap = opts.ctx_len + nb;
+                let dfl_kv_q8 = match std::env::var("LOOPY_GLIMMER_DFL_KV_Q8")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                {
+                    Some("1" | "true" | "TRUE" | "on") => true,
+                    Some("0" | "false" | "FALSE" | "off") => false,
+                    _ => opts.kv_q8,
+                };
+                let dfl_kv_eb = if dfl_kv_q8 { 1usize } else { 2usize };
                 let mut ctx_max_cap_layer = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_cap_layer = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_k = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_v = Vec::with_capacity(dcfg.n_layers);
+                let mut ctx_ks = Vec::with_capacity(dcfg.n_layers);
+                let mut ctx_vs = Vec::with_capacity(dcfg.n_layers);
                 for il in 0..dcfg.n_layers {
                     let is_swa = dcfg.layer_is_swa.get(il).copied().unwrap_or(false);
                     let swa_ring = dcfg.sliding_window + nb.max(mt);
@@ -763,8 +778,15 @@ impl MetalGlimmerEngine {
                     let cap_l = if kv_eager { max_l } else { max_l.min(kv_init_cap) };
                     ctx_max_cap_layer.push(max_l);
                     ctx_cap_layer.push(cap_l);
-                    ctx_k.push(da_priv(cap_l * dk_dim, 2, &format!("dfl_ctx_k_{il}"))?);
-                    ctx_v.push(da_priv(cap_l * dk_dim, 2, &format!("dfl_ctx_v_{il}"))?);
+                    ctx_k.push(da_priv(cap_l * dk_dim, dfl_kv_eb, &format!("dfl_ctx_k_{il}"))?);
+                    ctx_v.push(da_priv(cap_l * dk_dim, dfl_kv_eb, &format!("dfl_ctx_v_{il}"))?);
+                    if dfl_kv_q8 {
+                        ctx_ks.push(Some(da_priv(cap_l * dcfg.n_kv_heads, 2, &format!("dfl_ctx_ks_{il}"))?));
+                        ctx_vs.push(Some(da_priv(cap_l * dcfg.n_kv_heads, 2, &format!("dfl_ctx_vs_{il}"))?));
+                    } else {
+                        ctx_ks.push(None);
+                        ctx_vs.push(None);
+                    }
                 }
 
                 let mut mask_embd = vec![0.0f32; d];
@@ -967,8 +989,11 @@ impl MetalGlimmerEngine {
                     out_unary: da_shared(n_slots * top_k, 4, "dfl_unary")?,
                     sel_gate: da_shared(n_slots * dcfg.selector_rank, 4, "dfl_sel_gate")?,
                     _scratch_backing,
+                    ctx_kv_q8: dfl_kv_q8,
                     ctx_k,
                     ctx_v,
+                    ctx_ks,
+                    ctx_vs,
                     mask_embd,
                     selector_prev_cache,
                     selector_next_cache,
@@ -2253,7 +2278,7 @@ impl MetalGlimmerEngine {
                 std::env::var("LOOPY_GLIMMER_HEAD_TOPM")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(if cfg!(target_os = "ios") { 32 } else { 64 })
+                    .unwrap_or(if cfg!(target_os = "ios") { 48 } else { 64 })
             })
         } else {
             static DRAFTER_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2261,7 +2286,7 @@ impl MetalGlimmerEngine {
                 std::env::var("LOOPY_GLIMMER_DRAFTER_HEAD_TOPM")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(if cfg!(target_os = "ios") { 24 } else { 48 })
+                    .unwrap_or(48)
             })
         }
         .max(k_want * 2)
@@ -2506,11 +2531,15 @@ impl MetalGlimmerEngine {
             return Ok(());
         }
         let dk_dim = dfl.weights.config().kv_dim();
+        let dkv_heads = dfl.weights.config().n_kv_heads;
+        let eb = if dfl.ctx_kv_q8 { 1usize } else { 2usize };
         let n_ctx = dfl.n_ctx;
         let device = self.weights.device();
 
         let mut new_k: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
         let mut new_v: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
+        let mut new_ks: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
+        let mut new_vs: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
         let mut new_caps: Vec<usize> = dfl.ctx_cap_layer.clone();
         for il in 0..n_layers {
             let cur = dfl.ctx_cap_layer[il];
@@ -2520,19 +2549,34 @@ impl MetalGlimmerEngine {
             }
             let target = needed_pos.min(max_c);
             let grown = (cur * 2).max(target.next_power_of_two()).min(max_c);
-            let bytes = (grown * dk_dim * 2).next_multiple_of(16);
+            let bytes = (grown * dk_dim * eb).next_multiple_of(16);
             new_k[il] = Some(device.alloc_private(bytes, Some(&format!("dfl_ctx_k_{il}")))?);
             new_v[il] = Some(device.alloc_private(bytes, Some(&format!("dfl_ctx_v_{il}")))?);
+            if dfl.ctx_kv_q8 {
+                let sc_bytes = (grown * dkv_heads * 2).next_multiple_of(16);
+                new_ks[il] = Some(device.alloc_private(sc_bytes, Some(&format!("dfl_ctx_ks_{il}")))?);
+                new_vs[il] = Some(device.alloc_private(sc_bytes, Some(&format!("dfl_ctx_vs_{il}")))?);
+            }
             new_caps[il] = grown;
         }
 
         if n_ctx > 0 {
-            let copy_bytes = n_ctx * dk_dim * 2;
+            let copy_bytes = n_ctx * dk_dim * eb;
+            let copy_sc = n_ctx * dkv_heads * 2;
             let mut copies: Vec<(&MetalBuffer, &MetalBuffer, usize)> = Vec::new();
             for il in 0..n_layers {
                 if let (Some(nk), Some(nv)) = (new_k[il].as_deref(), new_v[il].as_deref()) {
                     copies.push((dfl.ctx_k[il].as_ref(), nk, copy_bytes));
                     copies.push((dfl.ctx_v[il].as_ref(), nv, copy_bytes));
+                    if let (Some(nks), Some(nvs), Some(oks), Some(ovs)) = (
+                        new_ks[il].as_deref(),
+                        new_vs[il].as_deref(),
+                        dfl.ctx_ks[il].as_deref(),
+                        dfl.ctx_vs[il].as_deref(),
+                    ) {
+                        copies.push((oks, nks, copy_sc));
+                        copies.push((ovs, nvs, copy_sc));
+                    }
                 }
             }
             device.copy_buffers(&copies)?;
@@ -2545,6 +2589,14 @@ impl MetalGlimmerEngine {
                 dfl.total_bytes = dfl.total_bytes + new_bytes - old_bytes;
                 dfl.ctx_k[il] = nk;
                 dfl.ctx_v[il] = nv;
+                if let (Some(nks), Some(nvs)) = (new_ks[il].take(), new_vs[il].take()) {
+                    let old_sc = dfl.ctx_ks[il].as_ref().map_or(0, |b| b.len())
+                        + dfl.ctx_vs[il].as_ref().map_or(0, |b| b.len());
+                    let new_sc = nks.len() + nvs.len();
+                    dfl.total_bytes = dfl.total_bytes + new_sc - old_sc;
+                    dfl.ctx_ks[il] = Some(nks);
+                    dfl.ctx_vs[il] = Some(nvs);
+                }
                 dfl.ctx_cap_layer[il] = new_caps[il];
             }
         }
@@ -2695,7 +2747,10 @@ impl MetalGlimmerEngine {
         self.ensure_drafter_kv_capacity(pos0 + n_keep)?;
         self.scratch.keep.write_slice(0, keep);
 
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_tree_commit"))?;
+        let mut cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_tree_commit"))?;
+        if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
+            cmd.add_residency_set(dfl_rs);
+        }
         self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
         if self.drafter.is_some() {
             cmd.memory_barrier_buffers();
@@ -2890,30 +2945,48 @@ impl MetalGlimmerEngine {
                 )?;
                 cmd.memory_barrier_buffers();
 
-                dfl.dfl_ops.qk_norm_rope_neox(
-                    cmd,
-                    &k_v,
-                    &k_v,
-                    &v_v,
-                    &dl.k_norm,
-                    &dl.k_norm,
-                    &rope_v,
-                    &full_view(&dfl.ctx_k[il]),
-                    &full_view(&dfl.ctx_v[il]),
-                    DflQkRopeParams {
-                        n_tok: cnt_u32,
-                        n_heads: dcfg.n_heads as u32,
-                        n_kv_heads: dcfg.n_kv_heads as u32,
-                        hd: dcfg.head_dim as u32,
-                        rope_dim: dcfg.rope_dim as u32,
-                        pos0: (pos0 + off) as u32,
-                        kv_dim,
-                        inject_mode: 1,
-                        eps: dcfg.rms_norm_eps,
-                        ctx_cap: dfl.ctx_cap_layer[il] as u32,
-                        ..Default::default()
-                    },
-                )?;
+                let qk_p = DflQkRopeParams {
+                    n_tok: cnt_u32,
+                    n_heads: dcfg.n_heads as u32,
+                    n_kv_heads: dcfg.n_kv_heads as u32,
+                    hd: dcfg.head_dim as u32,
+                    rope_dim: dcfg.rope_dim as u32,
+                    pos0: (pos0 + off) as u32,
+                    kv_dim,
+                    inject_mode: 1,
+                    eps: dcfg.rms_norm_eps,
+                    ctx_cap: dfl.ctx_cap_layer[il] as u32,
+                    ..Default::default()
+                };
+                if dfl.ctx_kv_q8 {
+                    dfl.dfl_ops.qk_norm_rope_neox_q8(
+                        cmd,
+                        &k_v,
+                        &k_v,
+                        &v_v,
+                        &dl.k_norm,
+                        &dl.k_norm,
+                        &rope_v,
+                        &full_view(&dfl.ctx_k[il]),
+                        &full_view(&dfl.ctx_v[il]),
+                        &full_view(dfl.ctx_ks[il].as_ref().unwrap()),
+                        &full_view(dfl.ctx_vs[il].as_ref().unwrap()),
+                        qk_p,
+                    )?;
+                } else {
+                    dfl.dfl_ops.qk_norm_rope_neox(
+                        cmd,
+                        &k_v,
+                        &k_v,
+                        &v_v,
+                        &dl.k_norm,
+                        &dl.k_norm,
+                        &rope_v,
+                        &full_view(&dfl.ctx_k[il]),
+                        &full_view(&dfl.ctx_v[il]),
+                        qk_p,
+                    )?;
+                }
                 cmd.memory_barrier_buffers();
             }
             off += cnt;
@@ -3133,56 +3206,93 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
-            dfl.dfl_ops.qk_norm_rope_neox(
-                cmd,
-                &q_v,
-                &k_v,
-                &v_v,
-                &dl.q_norm,
-                &dl.k_norm,
-                &rope_v,
-                &full_view(&dfl.ctx_k[il]),
-                &full_view(&dfl.ctx_v[il]),
-                DflQkRopeParams {
-                    n_tok: nb_u32,
-                    n_heads: dcfg.n_heads as u32,
-                    n_kv_heads: dcfg.n_kv_heads as u32,
-                    hd: dcfg.head_dim as u32,
-                    rope_dim: dcfg.rope_dim as u32,
-                    pos0: rope_pos0,
-                    kv_dim,
-                    inject_mode: 0,
-                    eps: dcfg.rms_norm_eps,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
+            let blk_qk_p = DflQkRopeParams {
+                n_tok: nb_u32,
+                n_heads: dcfg.n_heads as u32,
+                n_kv_heads: dcfg.n_kv_heads as u32,
+                hd: dcfg.head_dim as u32,
+                rope_dim: dcfg.rope_dim as u32,
+                pos0: rope_pos0,
+                kv_dim,
+                inject_mode: 0,
+                eps: dcfg.rms_norm_eps,
+                ..Default::default()
+            };
+            let blk_attn_p = DflBlockAttnParams {
+                n_ctx: n_ctx_eff,
+                n_block: nb_u32,
+                n_heads: dcfg.n_heads as u32,
+                n_kv_heads: dcfg.n_kv_heads as u32,
+                hd: dcfg.head_dim as u32,
+                kv_dim,
+                sliding_window: dcfg.sliding_window as u32,
+                is_swa,
+                n_splits,
+                scale: attn_scale,
+                ctx_cap: dfl.ctx_cap_layer[il] as u32,
+                ..Default::default()
+            };
+            if dfl.ctx_kv_q8 {
+                let ctx_ks_v = full_view(dfl.ctx_ks[il].as_ref().unwrap());
+                let ctx_vs_v = full_view(dfl.ctx_vs[il].as_ref().unwrap());
+                dfl.dfl_ops.qk_norm_rope_neox_q8(
+                    cmd,
+                    &q_v,
+                    &k_v,
+                    &v_v,
+                    &dl.q_norm,
+                    &dl.k_norm,
+                    &rope_v,
+                    &full_view(&dfl.ctx_k[il]),
+                    &full_view(&dfl.ctx_v[il]),
+                    &ctx_ks_v,
+                    &ctx_vs_v,
+                    blk_qk_p,
+                )?;
+                cmd.memory_barrier_buffers();
 
-            // 3. Non-causal block attention over [ctx_k/v || blk_k/v]
-            dfl.dfl_ops.block_attn(
-                cmd,
-                &q_v,
-                &full_view(&dfl.ctx_k[il]),
-                &full_view(&dfl.ctx_v[il]),
-                &k_v,
-                &v_v,
-                &attn_part_v,
-                &attn_out_v,
-                DflBlockAttnParams {
-                    n_ctx: n_ctx_eff,
-                    n_block: nb_u32,
-                    n_heads: dcfg.n_heads as u32,
-                    n_kv_heads: dcfg.n_kv_heads as u32,
-                    hd: dcfg.head_dim as u32,
-                    kv_dim,
-                    sliding_window: dcfg.sliding_window as u32,
-                    is_swa,
-                    n_splits,
-                    scale: attn_scale,
-                    ctx_cap: dfl.ctx_cap_layer[il] as u32,
-                    ..Default::default()
-                },
-            )?;
+                // 3. Non-causal block attention over [ctx_k/v (INT8) || blk_k/v (F32)]
+                dfl.dfl_ops.block_attn_q8(
+                    cmd,
+                    &q_v,
+                    &full_view(&dfl.ctx_k[il]),
+                    &full_view(&dfl.ctx_v[il]),
+                    &ctx_ks_v,
+                    &ctx_vs_v,
+                    &k_v,
+                    &v_v,
+                    &attn_part_v,
+                    &attn_out_v,
+                    blk_attn_p,
+                )?;
+            } else {
+                dfl.dfl_ops.qk_norm_rope_neox(
+                    cmd,
+                    &q_v,
+                    &k_v,
+                    &v_v,
+                    &dl.q_norm,
+                    &dl.k_norm,
+                    &rope_v,
+                    &full_view(&dfl.ctx_k[il]),
+                    &full_view(&dfl.ctx_v[il]),
+                    blk_qk_p,
+                )?;
+                cmd.memory_barrier_buffers();
+
+                // 3. Non-causal block attention over [ctx_k/v || blk_k/v]
+                dfl.dfl_ops.block_attn(
+                    cmd,
+                    &q_v,
+                    &full_view(&dfl.ctx_k[il]),
+                    &full_view(&dfl.ctx_v[il]),
+                    &k_v,
+                    &v_v,
+                    &attn_part_v,
+                    &attn_out_v,
+                    blk_attn_p,
+                )?;
+            }
             if act_q != 0 {
                 cmd.memory_barrier_buffers();
                 self.ops.fake_quant(
@@ -4030,7 +4140,7 @@ impl MetalGlimmerEngine {
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
         // Calibrated for Apple M6 Metal (`mma_h4x4` q4q_mma_hq_body at T<=8, `mma_h4x4` at T<=16,
         // `mmh141` at T>=17, M4R 2-stage 1-bit head, GQA-16 + DFlash-2 GQA-4 FlashAttention-2).
-        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 19.0);
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", 17.5);
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 7.) as usize).clamp(7, GLM_MAX_TREE - 1);
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", 31.) as usize).min(GLM_MAX_TREE - 1);
         let cut_tail_scale = tuning("LOOPY_GLIMMER_CUT_TAIL_SCALE", 1.0).clamp(0.05, 2.0);
@@ -4041,19 +4151,15 @@ impl MetalGlimmerEngine {
             // Measured Apple M6 curve: T8=113ms, T16=196ms, T24/32=355ms, T48=520ms, T64=680ms.
             TreeLatencyCurve { ms_t8: 113.0, ms: [196.0, 355.0, 355.0, 520.0, 680.0, 1000.0, 1320.0] }
         };
-        let mut tree_cal = TreeCalibration::from_env();
+        let tree_cal = TreeCalibration::from_env();
         let mut graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
         if tree_min_k <= 7 {
-            // On M6 where adaptive_tree_cut frequently picks T=8 (k=7), the 5090 wide-tree defaults
-            // (shallow_temp=1.35, shape_decay=0.15) over-widen depth 1-2 and starve depths 4-7,
-            // and weak m=2..4 SAM grafts displace higher-probability draft nodes.
-            if std::env::var("LOOPY_GLIMMER_TREE_SHALLOW_TEMP").is_err() {
-                tree_cal.shallow_temp = 0.0;
-            }
-            if std::env::var("LOOPY_GLIMMER_TREE_SHAPE_DECAY").is_err() {
-                tree_cal.shape_decay = 0.0;
-            }
-            if std::env::var("LOOPY_GLIMMER_GRAFT_MIN_M").is_err() {
+            // On compact T=8 trees, keep TreeCalibration's shallow_temp (1.35) & shape_decay (0.15)
+            // (cuts verify steps across all prompts with exact parity on Q2_K_S drafter) while
+            // still filtering weak m=2..4 SAM grafts that displace higher-probability draft nodes.
+            if std::env::var("LOOPY_GLIMMER_GRAFT_MIN_MATCH").is_err()
+                && std::env::var("LOOPY_GLIMMER_GRAFT_MIN_M").is_err()
+            {
                 graft_cfg.min_match = graft_cfg.min_match.max(5);
             }
             if std::env::var("LOOPY_GLIMMER_GRAFT_BIGRAM").is_err() {

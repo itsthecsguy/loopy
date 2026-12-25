@@ -339,8 +339,10 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
     let scale = 1.0f32 / (hd as f32).sqrt();
     for &(mode, n_tok, pos0, is_swa, sw, n_splits) in &[
         (0u32, 1u32, 180u32, 0u32, 128u32, 1u32),
+        (0, 8, 200, 0, 128, 1),
         (0, 11, 200, 1, 128, 1),
         (0, 11, 200, 0, 128, 4),
+        (0, 16, 200, 1, 128, 2),
         (1, 4, 0, 1, 128, 1),
         (1, 4, 0, 0, 128, 4),
         (2, 13, 190, 0, 128, 1),
@@ -382,6 +384,92 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
             max_d < 2e-3,
             "glm_attn_gqa16_flash mismatch mode={mode} n={n_tok} swa={is_swa} sp={n_splits}: max_diff={max_d}"
         );
+    }
+
+    // 1b. Target GQA-16 INT8 FlashAttention (8 tok/TG) vs split_q8 across modes 0 & 2 (SWA + Full).
+    {
+        let kv_k_q8_data: Vec<i8> = (0..n_slots * kv_cap * kv_dim)
+            .map(|_| (next_f() * 120.0).round() as i8)
+            .collect();
+        let kv_v_q8_data: Vec<i8> = (0..n_slots * kv_cap * kv_dim)
+            .map(|_| (next_f() * 120.0).round() as i8)
+            .collect();
+        let kv_ks_data: Vec<u16> = (0..n_slots * kv_cap * n_kv)
+            .map(|_| half::f16::from_f32(0.004 + next_f().abs() * 0.003).to_bits())
+            .collect();
+        let kv_vs_data: Vec<u16> = (0..n_slots * kv_cap * n_kv)
+            .map(|_| half::f16::from_f32(0.004 + next_f().abs() * 0.003).to_bits())
+            .collect();
+        let nk_q8_data: Vec<i8> = (0..max_tok * kv_dim)
+            .map(|_| (next_f() * 120.0).round() as i8)
+            .collect();
+        let nv_q8_data: Vec<i8> = (0..max_tok * kv_dim)
+            .map(|_| (next_f() * 120.0).round() as i8)
+            .collect();
+        let nks_data: Vec<u16> = (0..max_tok * n_kv)
+            .map(|_| half::f16::from_f32(0.004 + next_f().abs() * 0.003).to_bits())
+            .collect();
+        let nvs_data: Vec<u16> = (0..max_tok * n_kv)
+            .map(|_| half::f16::from_f32(0.004 + next_f().abs() * 0.003).to_bits())
+            .collect();
+
+        let kv_kq_v = dev.alloc_shared_init(&kv_k_q8_data, None).unwrap().full_view();
+        let kv_vq_v = dev.alloc_shared_init(&kv_v_q8_data, None).unwrap().full_view();
+        let kv_ks_v = dev.alloc_shared_init(&kv_ks_data, None).unwrap().full_view();
+        let kv_vs_v = dev.alloc_shared_init(&kv_vs_data, None).unwrap().full_view();
+        let nkq_v = dev.alloc_shared_init(&nk_q8_data, None).unwrap().full_view();
+        let nvq_v = dev.alloc_shared_init(&nv_q8_data, None).unwrap().full_view();
+        let nks_v = dev.alloc_shared_init(&nks_data, None).unwrap().full_view();
+        let nvs_v = dev.alloc_shared_init(&nvs_data, None).unwrap().full_view();
+
+        for &(mode, n_tok, pos0, is_swa, sw, n_splits) in &[
+            (0u32, 8u32, 200u32, 0u32, 128u32, 1u32),
+            (0, 16, 200, 1, 128, 4),
+            (2, 13, 190, 0, 128, 1),
+            (2, 13, 190, 1, 128, 4),
+        ] {
+            let p = GlmAttnParams {
+                n_tok,
+                n_heads: n_heads as u32,
+                n_kv_heads: n_kv as u32,
+                hd: hd as u32,
+                q_stride: q_dim as u32,
+                gate_stride: q_dim as u32,
+                out_stride: q_dim as u32,
+                kv_dim: kv_dim as u32,
+                kv_slot_stride: (kv_cap * kv_dim) as u32,
+                pos0,
+                slot0: 0,
+                sliding_window: sw,
+                is_swa,
+                mode,
+                n_splits,
+                scale,
+            };
+            std::env::set_var("LOOPY_GLIMMER_FLASH_ATTN", "0");
+            let cmd = CommandBatch::begin(&dev, None, Some("attn_q8_ref")).unwrap();
+            ops.attn_gated_q8(
+                &cmd, &q_v, &kv_kq_v, &kv_vq_v, &kv_ks_v, &kv_vs_v, &nkq_v, &nvq_v, &nks_v, &nvs_v,
+                &tree_meta_v, &part_v, &g_v, &out_ref_v, p,
+            ).unwrap();
+            cmd.commit_and_wait().unwrap();
+
+            std::env::remove_var("LOOPY_GLIMMER_FLASH_ATTN");
+            let cmd = CommandBatch::begin(&dev, None, Some("attn_q8_fl8")).unwrap();
+            ops.attn_gated_q8(
+                &cmd, &q_v, &kv_kq_v, &kv_vq_v, &kv_ks_v, &kv_vs_v, &nkq_v, &nvq_v, &nks_v, &nvs_v,
+                &tree_meta_v, &part_v, &g_v, &out_fl_v, p,
+            ).unwrap();
+            cmd.commit_and_wait().unwrap();
+
+            let r = out_ref_v.buffer.read_vec::<f32>(n_tok as usize * q_dim);
+            let f = out_fl_v.buffer.read_vec::<f32>(n_tok as usize * q_dim);
+            let max_d = r.iter().zip(&f).fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_d < 2e-3,
+                "glm_attn_gqa16_flash8_q8 mismatch mode={mode} n={n_tok} swa={is_swa} sp={n_splits}: max_diff={max_d}"
+            );
+        }
     }
 
     // 2. DFlash-2 GQA-2 and GQA-4 FlashAttention (hd=128) for n_block=8 & 16 (SWA + Full).
@@ -430,5 +518,131 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
                 "dfl_block_attn_flash mismatch dh={dh} dkv={dkv} n_block={n_block} swa={is_swa}: max_diff={max_d}"
             );
         }
+    }
+
+    // 3. DFlash-2 INT8 KV (`dfl_qk_norm_rope_neox_q8`, `dfl_block_attn_split_q8`,
+    //    `dfl_block_attn_flash_q8`) parity vs FP16 reference including SWA ring wrap!
+    {
+        use loopy_metal::glimmer_dflash2::DflQkRopeParams;
+        let (dh, dkv) = (32usize, 8usize);
+        let dq_dim = dh * hd;
+        let dkv_dim = dkv * hd;
+        let n_ctx = 190usize;
+        let ctx_cap = 160usize; // forces ring-buffer wrap for SWA!
+        let n_block = 16usize;
+
+        let inj_k_data: Vec<f32> = (0..n_ctx * dkv_dim).map(|_| next_f()).collect();
+        let inj_v_data: Vec<f32> = (0..n_ctx * dkv_dim).map(|_| next_f()).collect();
+        let q_norm_data: Vec<f32> = (0..hd).map(|i| 0.8 + 0.002 * i as f32).collect();
+        let k_norm_data: Vec<f32> = (0..hd).map(|i| 0.9 + 0.002 * i as f32).collect();
+        let rope_data: Vec<f32> = (0..hd / 2)
+            .map(|i| (500_000.0f64).powf(-2.0 * (i as f64) / (hd as f64)) as f32)
+            .collect();
+        let dq_data: Vec<f32> = (0..n_block * dq_dim).map(|_| next_f() * 0.5).collect();
+        let dbk_data: Vec<f32> = (0..n_block * dkv_dim).map(|_| next_f() * 0.5).collect();
+        let dbv_data: Vec<f32> = (0..n_block * dkv_dim).map(|_| next_f() * 0.5).collect();
+
+        let q_norm_v = dev.alloc_shared_init(&q_norm_data, None).unwrap().full_view();
+        let k_norm_v = dev.alloc_shared_init(&k_norm_data, None).unwrap().full_view();
+        let rope_v = dev.alloc_shared_init(&rope_data, None).unwrap().full_view();
+        let dq_v = dev.alloc_shared_init(&dq_data, None).unwrap().full_view();
+        let dbk_v = dev.alloc_shared_init(&dbk_data, None).unwrap().full_view();
+        let dbv_v = dev.alloc_shared_init(&dbv_data, None).unwrap().full_view();
+        let dpart_v = dev
+            .alloc_shared_zeroed(GlimmerOps::attn_partial_floats(n_block, dh, hd) * 4, None)
+            .unwrap()
+            .full_view();
+
+        let inj_k_f16 = dev.alloc_shared_init(&inj_k_data, None).unwrap().full_view();
+        let inj_v_f16 = dev.alloc_shared_init(&inj_v_data, None).unwrap().full_view();
+        let ctx_k_f16 = dev.alloc_private(ctx_cap * dkv_dim * 2, None).unwrap().full_view();
+        let ctx_v_f16 = dev.alloc_private(ctx_cap * dkv_dim * 2, None).unwrap().full_view();
+        let out_f16 = dev.alloc_shared_zeroed(n_block * dq_dim * 4, None).unwrap().full_view();
+
+        let inj_k_q8 = dev.alloc_shared_init(&inj_k_data, None).unwrap().full_view();
+        let inj_v_q8 = dev.alloc_shared_init(&inj_v_data, None).unwrap().full_view();
+        let ctx_k_q8 = dev.alloc_private(ctx_cap * dkv_dim, None).unwrap().full_view();
+        let ctx_v_q8 = dev.alloc_private(ctx_cap * dkv_dim, None).unwrap().full_view();
+        let ctx_ks_q8 = dev.alloc_private(ctx_cap * dkv * 2, None).unwrap().full_view();
+        let ctx_vs_q8 = dev.alloc_private(ctx_cap * dkv * 2, None).unwrap().full_view();
+        let out_q8_split = dev.alloc_shared_zeroed(n_block * dq_dim * 4, None).unwrap().full_view();
+        let out_q8_flash = dev.alloc_shared_zeroed(n_block * dq_dim * 4, None).unwrap().full_view();
+
+        let qkp = DflQkRopeParams {
+            n_tok: n_ctx as u32,
+            n_heads: dh as u32,
+            n_kv_heads: dkv as u32,
+            hd: hd as u32,
+            rope_dim: hd as u32,
+            pos0: 0,
+            kv_dim: dkv_dim as u32,
+            inject_mode: 1,
+            eps: 1e-5,
+            ctx_cap: ctx_cap as u32,
+            ..Default::default()
+        };
+        let dp = DflBlockAttnParams {
+            n_block: n_block as u32,
+            n_ctx: n_ctx as u32,
+            n_heads: dh as u32,
+            n_kv_heads: dkv as u32,
+            hd: hd as u32,
+            kv_dim: dkv_dim as u32,
+            sliding_window: 128,
+            is_swa: 1,
+            n_splits: 2,
+            scale,
+            ctx_cap: ctx_cap as u32,
+            _pad1: 0,
+        };
+
+        let cmd = CommandBatch::begin(&dev, None, Some("dfl_q8_ref")).unwrap();
+        dfl_ops
+            .qk_norm_rope_neox(&cmd, &inj_k_f16, &inj_k_f16, &inj_v_f16, &q_norm_v, &k_norm_v, &rope_v, &ctx_k_f16, &ctx_v_f16, qkp)
+            .unwrap();
+        cmd.memory_barrier_buffers();
+        dfl_ops
+            .block_attn(&cmd, &dq_v, &ctx_k_f16, &ctx_v_f16, &dbk_v, &dbv_v, &dpart_v, &out_f16, dp)
+            .unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        std::env::set_var("LOOPY_GLIMMER_FLASH_ATTN", "0");
+        let cmd = CommandBatch::begin(&dev, None, Some("dfl_q8_split")).unwrap();
+        dfl_ops
+            .qk_norm_rope_neox_q8(&cmd, &inj_k_q8, &inj_k_q8, &inj_v_q8, &q_norm_v, &k_norm_v, &rope_v, &ctx_k_q8, &ctx_v_q8, &ctx_ks_q8, &ctx_vs_q8, qkp)
+            .unwrap();
+        cmd.memory_barrier_buffers();
+        dfl_ops
+            .block_attn_q8(&cmd, &dq_v, &ctx_k_q8, &ctx_v_q8, &ctx_ks_q8, &ctx_vs_q8, &dbk_v, &dbv_v, &dpart_v, &out_q8_split, dp)
+            .unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        std::env::remove_var("LOOPY_GLIMMER_FLASH_ATTN");
+        let cmd = CommandBatch::begin(&dev, None, Some("dfl_q8_flash")).unwrap();
+        dfl_ops
+            .block_attn_q8(&cmd, &dq_v, &ctx_k_q8, &ctx_v_q8, &ctx_ks_q8, &ctx_vs_q8, &dbk_v, &dbv_v, &dpart_v, &out_q8_flash, dp)
+            .unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        let yf = out_f16.buffer.read_vec::<f32>(n_block * dq_dim);
+        let ys = out_q8_split.buffer.read_vec::<f32>(n_block * dq_dim);
+        let yfl = out_q8_flash.buffer.read_vec::<f32>(n_block * dq_dim);
+
+        let split_vs_flash = ys.iter().zip(&yfl).fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            split_vs_flash < 2e-3,
+            "dfl_block_attn_flash_q8 vs split_q8 mismatch: max_diff={split_vs_flash}"
+        );
+
+        let (mut dot, mut nf, mut nq, mut max_err) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+        for (&a, &b) in yf.iter().zip(&yfl) {
+            dot += (a as f64) * (b as f64);
+            nf += (a as f64) * (a as f64);
+            nq += (b as f64) * (b as f64);
+            max_err = max_err.max((a - b).abs());
+        }
+        let cos = dot / (nf.sqrt() * nq.sqrt());
+        assert!(cos > 0.9995, "DFlash-2 INT8 KV cosine {cos:.6} too low (max_err={max_err})");
+        assert!(max_err < 2e-2, "DFlash-2 INT8 KV max_err {max_err} too large");
     }
 }
