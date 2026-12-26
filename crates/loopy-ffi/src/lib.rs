@@ -1162,6 +1162,9 @@ pub unsafe extern "C" fn loopy_glimmer_set_thermal_state(
 mod tests {
     use super::*;
 
+    /// `LoopyGlimmerConfig::pack_dir` ends up in an environment variable, which all tests share.
+    static PACK_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn reply(raw: &str, raw_mode: bool) -> (String, String) {
         let gguf = GgufFile::from_bytes(build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
         let tok = Tokenizer::from_gguf(&gguf).unwrap();
@@ -1569,9 +1572,12 @@ mod tests {
             let (rc, reused, second) = chat(&["one", "two", "three"], Some(collect));
             assert_eq!(rc, 0);
             assert!(second.cached_tokens > warm, "the first turn must be reused");
-            loopy_glimmer_reset(h);
+            (*h).engine.reset().unwrap();
             let (_, fresh, st) = chat(&["one", "two", "three"], Some(collect));
             assert_eq!((st.cached_tokens, &fresh), (0, &reused), "reuse must not change the answer");
+            loopy_glimmer_reset(h);
+            let (_, again, st) = chat(&["one", "two", "three"], Some(collect));
+            assert_eq!((st.cached_tokens, &again), (warm, &reused), "a new chat keeps the system prompt");
 
             let (rc, out, st) = chat(&["one"], Some(refuse));
             assert_eq!((rc, out.as_str(), st.finish_reason, st.generated_tokens), (0, "", FINISH_CANCELLED, 0));
@@ -1713,6 +1719,7 @@ mod tests {
 
     #[test]
     fn slim_prepare_halves_disk_and_matches_full_gguf() {
+        let _only_one = PACK_DIR.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("loopy_ffi_slim_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1829,6 +1836,7 @@ mod tests {
 
     #[test]
     fn migrate_build4_legacy_slim_and_lpack_in_place() {
+        let _only_one = PACK_DIR.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("loopy_ffi_migrate_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
