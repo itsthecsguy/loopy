@@ -70,7 +70,16 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
 - Uses Muse Glimmer's chat format with low reasoning strength (`reasoning_strength` in
   `LoopyGlimmerConfig`). The thinking is folded away above each answer. A reply is capped at 2048 tokens,
   thinking included.
-- Reuses the context of earlier turns. When a chat outgrows the 4K context, its oldest turns are left out.
+- Reuses the context of earlier turns, and the system prompt after **New chat**. When a chat outgrows the 4K
+  context, its oldest turns are left out. If one message is so long that hardly anything would remain, the middle
+  of that message is left out instead.
+- Keeps what the model has read of the chat in one file (about 110 MB for a 4K chat), so that the chat goes on
+  without being read again after iOS closed the app. The file is written a few seconds after a reply and when the
+  app goes to the background. The cache directory is excluded from backups and uses the saved chat's file
+  protection. **New chat** clears the conversation and cache. Deleting the model files also deletes the cache
+  and leaves the conversation intact. The app checks the model, settings, app version and all messages from
+  the saved request before reusing its date or shortened text. Saving skips the write if it would leave less
+  than 500 MiB free.
 - Memory ladder: tries all 52 layers + DFlash-2, then 52 layers target-only (with SAM lookup), then 44, 36,
   and 28 resident layers. DFlash-2 can also be toggled from the **⋯** menu.
 - Stops replying when it goes to the background, where iOS does not allow GPU work.

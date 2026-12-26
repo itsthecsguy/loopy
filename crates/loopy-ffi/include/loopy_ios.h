@@ -208,8 +208,10 @@ int32_t loopy_glimmer_generate(
 
 /**
  * Answers the last message of a conversation, oldest message first. The part of the context shared with the
- * previous call is reused. When the conversation outgrows the context, its oldest turns are left out; call
- * `loopy_glimmer_reset` before starting a different one. Otherwise like `loopy_glimmer_generate`.
+ * previous call is reused. When the conversation outgrows the context, its oldest turns are left out. If that
+ * would leave almost nothing because one message is very long, the middle of that message is left out instead.
+ * The date in the system prompt is the local date of the first call; it stays until `loopy_glimmer_reset`,
+ * which must be called before starting a different conversation. Otherwise like `loopy_glimmer_generate`.
  */
 int32_t loopy_glimmer_chat(
     LoopyGlimmerHandle* handle,
@@ -229,8 +231,35 @@ int32_t loopy_glimmer_chat(
  */
 int32_t loopy_glimmer_warm_up(LoopyGlimmerHandle* handle, char* err_buf, size_t err_buf_len);
 
-/** Clears KV cache and conversation history. */
+/**
+ * Starts a new conversation: forgets the messages and their KV cache. The system prompt stays in the KV cache
+ * if it is still complete there, so that the first reply does not have to read it again. Also deletes the
+ * context file.
+ */
 void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
+
+/**
+ * Optional, after loading: keeps the KV cache of the conversation in the file `path`, so that a chat goes on
+ * without being read again after the app was closed. The first `loopy_glimmer_chat` uses the file if it was
+ * written by the same `app_version` with the same model and settings, is undamaged and belongs to these
+ * messages. The roles and text of every message in the saved request must match, including dropped turns.
+ * Later turns may be appended. Otherwise the messages are read as usual. Use a private directory and reserve
+ * both `path` and `path.part` for this cache. Both can contain chat data. Changing paths discards any pending
+ * save. NULL turns this off and leaves the file alone.
+ */
+void loopy_glimmer_set_context_file(LoopyGlimmerHandle* handle, const char* path, const char* app_version);
+
+/**
+ * Writes the context file after a `loopy_glimmer_chat`, about 44 KB per token up to 2,100 tokens and 13 KB per
+ * token after that. Needs no GPU, so it may run in the background. The old file is kept until the new one is
+ * complete. `keep_going` runs before every piece of at most 1 MiB; `false` stops the save.
+ * Returns 0 if saved, 1 if there is nothing new or useful to save or the disk is nearly full, 2 if stopped,
+ * negative on error. Like all calls without "thread-safe" it must not run at the same time as another one.
+ */
+int32_t loopy_glimmer_save_context(LoopyGlimmerHandle* handle, LoopyProgressCallback keep_going, void* user_data);
+
+/** Copies what happened to the context file last into `out_buf`, for a test report. Holds no part of the chat. */
+void loopy_glimmer_context_report(const LoopyGlimmerHandle* handle, char* out_buf, size_t out_len);
 
 /**
  * Thread-safe cancellation signal: aborts an in-flight prefill or decode pass at the next
