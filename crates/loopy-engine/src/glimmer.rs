@@ -559,6 +559,14 @@ pub struct MetalGlimmerEngine {
     diag_target_io_ms: std::cell::Cell<f64>,
 }
 
+/// Result of `MetalGlimmerEngine::autotune_small_batch_kernel`.
+#[derive(Clone, Debug)]
+pub struct KernelChoice {
+    mat_mode: String,
+    mma_nsg: u32,
+    profile: String,
+}
+
 /// Passes counted by `take_verify_median_ms`: the usual size on a phone, early in a chat.
 const VERIFY_TOKENS: usize = 8;
 const VERIFY_MAX_CONTEXT: usize = 1024;
@@ -1535,14 +1543,18 @@ impl MetalGlimmerEngine {
     }
 
     /// The kernels `autotune_small_batch_kernel` picked, for a second engine on the same device.
-    pub fn kernel_choice(&self) -> (String, u32, String) {
-        (self.mat_mode.clone(), self.mma_nsg, self.kernel_profile.clone())
+    pub fn kernel_choice(&self) -> KernelChoice {
+        KernelChoice {
+            mat_mode: self.mat_mode.clone(),
+            mma_nsg: self.mma_nsg,
+            profile: self.kernel_profile.clone(),
+        }
     }
 
-    pub fn set_kernel_choice(&mut self, (mat_mode, mma_nsg, kernel_profile): (String, u32, String)) {
-        self.mat_mode = mat_mode;
-        self.mma_nsg = mma_nsg;
-        self.kernel_profile = kernel_profile;
+    pub fn set_kernel_choice(&mut self, k: KernelChoice) {
+        self.mat_mode = k.mat_mode;
+        self.mma_nsg = k.mma_nsg;
+        self.kernel_profile = k.profile;
     }
 
     /// Adjusts speculative draft width for iOS `ProcessInfo.thermalState`:

@@ -7,6 +7,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Arc;
 
 use loopy_core::GlimmerConfig;
+use loopy_engine::glimmer::KernelChoice;
 use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, Setups, StepTime, MIN_AVAILABLE_BYTES};
 use loopy_engine::glimmer_residency::gpu_limit;
 use loopy_engine::{
@@ -812,7 +813,7 @@ struct PhoneSetups<'a> {
     state: &'a std::path::Path,
     on_trial: &'a mut dyn FnMut(),
     /// What the first engine found out. Saves time, and both setups are timed with the same kernel.
-    kernel: Option<(String, u32, String)>,
+    kernel: Option<KernelChoice>,
 }
 
 impl Setups for PhoneSetups<'_> {
