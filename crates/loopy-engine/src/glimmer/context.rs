@@ -1,0 +1,441 @@
+//! Keeps the slot 0 context (tokens and KV) in a file, so that a chat need not be read again after the
+//! app was closed. Reading the KV back gives the same bits as before; anything that does not fit this
+//! model, these options and this file format is refused before the engine is touched.
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::ops::Range;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+
+use loopy_gguf::LoopyPack;
+
+use super::*;
+
+const MAGIC: &[u8; 8] = b"LOOPYCTX";
+/// Change this when the file or the meaning of the KV entries changes.
+const FORMAT: u32 = 1;
+/// Positions kept below the window, as in a ring of the normal size, so that the next prompt may differ
+/// in its last few tokens.
+const SLACK: usize = GLM_MAX_TREE;
+/// Free space that saving must leave on the disk.
+const FREE_DISK_RESERVE: u64 = 500 << 20;
+/// Largest piece written or read between two calls of `keep_going`.
+const PIECE: usize = 1 << 20;
+const MAX_HEAD: usize = 1 << 20;
+
+/// A file from `save_context` whose start was read and fits the engine.
+pub struct SavedContext {
+    file: File,
+    tokens: Vec<u32>,
+    note: Vec<u8>,
+    swa_start: usize,
+    window: usize,
+}
+
+impl SavedContext {
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Tokens of `prompt` that `reuse_prefix` would keep after `restore_context`.
+    pub fn reusable(&self, prompt: &[u32]) -> usize {
+        let common = self.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let common = common.min(prompt.len().saturating_sub(1));
+        if common.saturating_sub(self.window) < self.swa_start { 0 } else { common }
+    }
+
+    /// What the caller passed to `save_context`.
+    pub fn note(&self) -> &[u8] {
+        &self.note
+    }
+}
+
+/// One KV buffer: bytes per position, positions it holds and the part of them that is saved.
+struct Section<'a> {
+    buf: &'a MetalBuffer,
+    row: usize,
+    cap: usize,
+    keep: Range<usize>,
+}
+
+impl Section<'_> {
+    fn bytes(&self) -> usize {
+        self.keep.len() * self.row
+    }
+
+    /// Runs `f` over the saved bytes in the order of their positions and returns their checksum.
+    /// `then_sum` is for reading, where the bytes only exist after `f`.
+    fn each(&self, seed: u64, mut f: impl FnMut(&mut [u8]) -> Result<()>, then_sum: bool) -> Result<u64> {
+        let mut sum = Checksum::new(seed);
+        let rows = (PIECE / self.row).max(1);
+        for (at, _, n) in ring_runs(self.cap, usize::MAX, self.keep.clone()) {
+            for first in (at..at + n).step_by(rows) {
+                let len = rows.min(at + n - first) * self.row;
+                assert!(first * self.row + len <= self.buf.len());
+                // Safety: a shared buffer of at least this length, and no GPU work is in flight: every
+                // pass of the engine waits for its command buffers.
+                let piece = unsafe { std::slice::from_raw_parts_mut(self.buf.contents_ptr().add(first * self.row), len) };
+                if !then_sum {
+                    sum.add(piece);
+                }
+                f(piece)?;
+                if then_sum {
+                    sum.add(piece);
+                }
+            }
+        }
+        Ok(sum.finish())
+    }
+}
+
+/// The buffers of one layer: K, V and, if these are INT8, their FP16 scales.
+fn layer_sections(
+    bufs: [Option<&Arc<MetalBuffer>>; 4],
+    kv_dim: usize,
+    heads: usize,
+    cap: usize,
+    keep: Range<usize>,
+) -> impl Iterator<Item = Section<'_>> {
+    let kv_row = if bufs[2].is_some() { kv_dim } else { 2 * kv_dim };
+    let rows = [kv_row, kv_row, 2 * heads, 2 * heads];
+    bufs.into_iter().zip(rows).filter_map(move |(buf, row)| Some(Section { buf: buf?, row, cap, keep: keep.clone() }))
+}
+
+/// Finds damaged files. It is no protection against somebody who changes the file on purpose.
+struct Checksum {
+    lanes: [u64; 4],
+    len: u64,
+    /// The last `len % 32` bytes, which wait for a full block.
+    rest: [u8; 32],
+}
+
+impl Checksum {
+    fn new(seed: u64) -> Self {
+        let lanes = [1, 2, 3, 4].map(|i| (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(i * 13));
+        Self { lanes, len: 0, rest: [0; 32] }
+    }
+
+    fn block(&mut self, block: &[u8; 32]) {
+        for (lane, word) in self.lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane = (*lane ^ u64::from_le_bytes(*word)).wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(29);
+        }
+    }
+
+    /// Where the data is cut does not matter: rings of another size wrap at another place.
+    fn add(&mut self, mut bytes: &[u8]) {
+        let held = self.len as usize % 32;
+        self.len += bytes.len() as u64;
+        if held > 0 {
+            let (first, more) = bytes.split_at(bytes.len().min(32 - held));
+            self.rest[held..held + first.len()].copy_from_slice(first);
+            if held + first.len() < 32 {
+                return;
+            }
+            self.block(&{ self.rest });
+            bytes = more;
+        }
+        let (blocks, rest) = bytes.as_chunks::<32>();
+        for block in blocks {
+            self.block(block);
+        }
+        self.rest[..rest.len()].copy_from_slice(rest);
+    }
+
+    fn finish(mut self) -> u64 {
+        let held = self.len as usize % 32;
+        self.rest[held..].fill(0);
+        self.block(&{ self.rest });
+        self.lanes.iter().fold(self.len, |h, &l| (h ^ l ^ (l >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB).rotate_left(27))
+    }
+}
+
+fn io_err(what: &str, e: std::io::Error) -> EngineError {
+    EngineError::InvalidArgument(format!("{what}: {e}"))
+}
+
+fn refuse<T>(why: &str) -> Result<T> {
+    Err(EngineError::InvalidArgument(format!("saved context not used: {why}")))
+}
+
+/// Keeps this large file out of the page cache, where it would push out the weights.
+fn no_cache(file: &File) {
+    // Safety: only sets a flag on an open descriptor. It is a hint, so a failure does not matter.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+}
+
+fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // Safety: `path` is NUL-terminated and `st` is written before it is read.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut st) == 0).then(|| st.f_bavail as u64 * st.f_frsize)
+    }
+}
+
+/// The unfinished file next to `path`.
+fn part_path(path: &Path) -> PathBuf {
+    path.with_extension("part")
+}
+
+/// Deletes what is left if saving to `path` was cut off.
+pub fn remove_unfinished_context(path: &Path) {
+    let _ = std::fs::remove_file(part_path(path));
+}
+
+/// Deletes a saved context, finished or not.
+pub fn remove_saved_context(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    remove_unfinished_context(path);
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend((bytes.len() as u32).to_le_bytes());
+    out.extend(bytes);
+}
+
+fn take<'a>(at: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (len, rest) = at.split_first_chunk::<4>()?;
+    let (bytes, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+    *at = rest;
+    Some(bytes)
+}
+
+impl MetalGlimmerEngine {
+    /// Everything that gives the saved target KV its meaning.
+    fn context_identity(&self, app_version: &str) -> Vec<u8> {
+        let cfg = self.weights.config();
+        let mut id = Vec::new();
+        put(&mut id, app_version.as_bytes());
+        put(&mut id, env!("CARGO_PKG_VERSION").as_bytes());
+        put(&mut id, &LoopyPack::effective_fingerprint(self.weights.gguf()));
+        for n in [self.opts.ctx_len, cfg.n_layers, cfg.kv_dim(), cfg.n_kv_heads, cfg.sliding_window] {
+            id.extend((n as u64).to_le_bytes());
+        }
+        id.extend(self.scratch.kv_q8_layer.iter().zip(&cfg.layer_is_swa).map(|(&q8, &swa)| q8 as u8 + 2 * swa as u8));
+        id
+    }
+
+    fn drafter_identity(&self) -> Vec<u8> {
+        let mut id = Vec::new();
+        if let Some(d) = &self.drafter {
+            let cfg = d.weights.config();
+            put(&mut id, &LoopyPack::effective_fingerprint(d.weights.gguf()));
+            for n in [cfg.n_layers, cfg.kv_dim(), cfg.n_kv_heads, cfg.sliding_window, d.ctx_kv_q8 as usize] {
+                id.extend((n as u64).to_le_bytes());
+            }
+        }
+        id
+    }
+
+    /// The saved KV of `n` positions, target first. Sliding-window layers start at `swa_start`.
+    fn context_sections(&self, n: usize, swa_start: usize, drafter: bool) -> Vec<Section<'_>> {
+        let (cfg, sc) = (self.weights.config(), &self.scratch);
+        let mut out = Vec::new();
+        for il in 0..cfg.n_layers {
+            let start = if cfg.layer_is_swa[il] { swa_start } else { 0 };
+            let bufs = [Some(&sc.kv_k[il]), Some(&sc.kv_v[il]), sc.kv_ks[il].as_ref(), sc.kv_vs[il].as_ref()];
+            out.extend(layer_sections(bufs, cfg.kv_dim(), cfg.n_kv_heads, sc.kv_cap_layer[il], start..n));
+        }
+        if let Some(d) = self.drafter.as_ref().filter(|_| drafter) {
+            let cfg = d.weights.config();
+            for il in 0..cfg.n_layers {
+                let bufs = [Some(&d.ctx_k[il]), Some(&d.ctx_v[il]), d.ctx_ks[il].as_ref(), d.ctx_vs[il].as_ref()];
+                out.extend(layer_sections(bufs, cfg.kv_dim(), cfg.n_kv_heads, d.ctx_cap_layer[il], swa_start..n));
+            }
+        }
+        out
+    }
+
+    /// Sliding window that the target and the drafter share, or the context length without one.
+    fn context_window(&self) -> Option<usize> {
+        let all = |w: usize| if w == 0 { self.opts.ctx_len } else { w };
+        let window = all(self.weights.config().sliding_window);
+        let same = self.drafter.as_ref().is_none_or(|d| all(d.weights.config().sliding_window) == window);
+        (same && self.opts.shared_kv && self.max_batch == 1).then_some(window)
+    }
+
+    /// Writes the first `keep` positions of the context to `path`, with `note` for the caller. The old
+    /// file is only replaced by a complete one. Returns the size, or `None` if there is nothing to save,
+    /// the sliding-window layers no longer hold what the next turn needs, or the disk is nearly full.
+    ///
+    /// Needs no GPU, so it also works in the background. `keep_going(done, total)` runs before every
+    /// piece of at most 1 MiB; returning `false` ends with `EngineError::Cancelled`.
+    pub fn save_context(
+        &self,
+        path: &Path,
+        keep: usize,
+        app_version: &str,
+        note: &[u8],
+        mut keep_going: impl FnMut(u64, u64) -> bool,
+    ) -> Result<Option<u64>> {
+        let Some(window) = self.context_window() else { return Ok(None) };
+        let ends = [Some(self.slot_seq_len[0]), Some(self.history.len()), self.drafter.as_ref().map(|d| d.n_ctx)];
+        let n = ends.into_iter().flatten().fold(keep, usize::min);
+        let low = self.kv_low.max(self.drafter.as_ref().map_or(0, |d| d.ctx_low));
+        if n == 0 || low > n.saturating_sub(window) {
+            return Ok(None);
+        }
+        let swa_start = low.max(n.saturating_sub(window + SLACK));
+        let sections = self.context_sections(n, swa_start, true);
+
+        let mut head = Vec::new();
+        put(&mut head, &self.context_identity(app_version));
+        put(&mut head, &self.drafter_identity());
+        put(&mut head, note);
+        head.extend((swa_start as u32).to_le_bytes());
+        head.extend(self.history[..n].iter().flat_map(|t| t.to_le_bytes()));
+        let mut start = Vec::with_capacity(head.len() + 32);
+        start.extend(MAGIC);
+        start.extend(FORMAT.to_le_bytes());
+        put(&mut start, &head);
+        let mut sum = Checksum::new(0);
+        sum.add(&start);
+        start.extend(sum.finish().to_le_bytes());
+
+        let total = (start.len() + sections.iter().map(|s| s.bytes() + 8).sum::<usize>()) as u64;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        if head.len() > MAX_HEAD || free_disk_bytes(dir).is_some_and(|free| free < total + FREE_DISK_RESERVE) {
+            return Ok(None);
+        }
+
+        let part = part_path(path);
+        let write = |keep_going: &mut dyn FnMut(u64, u64) -> bool| -> Result<()> {
+            let io = |e| io_err("could not save the context", e);
+            let mut file = File::create(&part).map_err(io)?;
+            no_cache(&file);
+            let mut done = start.len() as u64;
+            file.write_all(&start).map_err(io)?;
+            for (i, s) in sections.iter().enumerate() {
+                let piece = |bytes: &mut [u8]| {
+                    if !keep_going(done, total) {
+                        return Err(EngineError::Cancelled);
+                    }
+                    done += bytes.len() as u64;
+                    file.write_all(bytes).map_err(io)
+                };
+                let sum = s.each(i as u64 + 1, piece, false)?;
+                file.write_all(&sum.to_le_bytes()).map_err(io)?;
+                done += 8;
+            }
+            // Without a flush to the disk: the checksums find a file that a power cut left incomplete.
+            std::fs::rename(&part, path).map_err(io)
+        };
+        let res = write(&mut keep_going);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        res.map(|()| Some(total))
+    }
+
+    /// Reads the start of a file from `save_context`. `Ok(None)` if there is none, an error if it does not
+    /// fit this engine or is damaged. The engine is not changed.
+    pub fn open_context(&self, path: &Path, app_version: &str) -> Result<Option<SavedContext>> {
+        let Some(window) = self.context_window() else { return Ok(None) };
+        let mut file = match File::open(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            file => file.map_err(|e| io_err("could not open the saved context", e))?,
+        };
+        no_cache(&file);
+        let mut start = vec![0u8; 16];
+        if file.read_exact(&mut start).is_err() || &start[..8] != MAGIC {
+            return refuse("not a context file");
+        }
+        if start[8..12] != FORMAT.to_le_bytes() {
+            return refuse("other file format");
+        }
+        let head_len = u32::from_le_bytes(start[12..16].try_into().unwrap()) as usize;
+        if head_len > MAX_HEAD {
+            return refuse("damaged");
+        }
+        start.resize(16 + head_len, 0);
+        let mut sum = [0u8; 8];
+        if file.read_exact(&mut start[16..]).and_then(|()| file.read_exact(&mut sum)).is_err() {
+            return refuse("too short");
+        }
+        let mut want = Checksum::new(0);
+        want.add(&start);
+        if want.finish().to_le_bytes() != sum {
+            return refuse("damaged");
+        }
+        let mut at = &start[16..];
+        let (Some(identity), Some(drafter), Some(note)) = (take(&mut at), take(&mut at), take(&mut at)) else {
+            return refuse("damaged");
+        };
+        if identity != self.context_identity(app_version) {
+            return refuse("other model, settings or app version");
+        }
+        // A context that was read without the drafter has nothing for it to draft from.
+        if self.drafter.is_some() && drafter != self.drafter_identity() {
+            return refuse("other drafter");
+        }
+        let words: Vec<u32> = at.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        let Some((&swa_start, tokens)) = words.split_first() else { return refuse("damaged") };
+        let (swa_start, n) = (swa_start as usize, tokens.len());
+        if n == 0 || n > self.opts.ctx_len || swa_start > n.saturating_sub(window) || n - swa_start > window + SLACK {
+            return refuse("damaged");
+        }
+        let has_drafter = !drafter.is_empty();
+        let kv: usize = self.context_sections(n, swa_start, self.drafter.is_some()).iter().map(|s| s.bytes() + 8).sum();
+        let (size, want) = (file.metadata().map_or(0, |m| m.len()), (start.len() + 8 + kv) as u64);
+        // The part of a drafter that is not loaded now stays unread.
+        if size < want || (size > want && (self.drafter.is_some() || !has_drafter)) {
+            return refuse("wrong size");
+        }
+        Ok(Some(SavedContext { file, tokens: tokens.to_vec(), note: note.to_vec(), swa_start, window }))
+    }
+
+    /// Replaces the context with a saved one. After an error the context is empty.
+    pub fn restore_context(&mut self, saved: SavedContext) -> Result<()> {
+        self.reset_all_slots();
+        let n = saved.tokens.len();
+        self.ensure_kv_capacity(n)?;
+        let mut file = &saved.file;
+        for (i, s) in self.context_sections(n, saved.swa_start, true).iter().enumerate() {
+            let io = |e| io_err("could not read the saved context", e);
+            let got = s.each(i as u64 + 1, |bytes| file.read_exact(bytes).map_err(io), true)?;
+            let mut want = [0u8; 8];
+            file.read_exact(&mut want).map_err(io)?;
+            if got.to_le_bytes() != want {
+                return refuse("damaged");
+            }
+        }
+        self.slot_seq_len[0] = n;
+        self.history = saved.tokens;
+        self.kv_low = saved.swa_start;
+        if let Some(d) = self.drafter.as_mut() {
+            d.n_ctx = n;
+            d.ctx_low = saved.swa_start;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_does_not_depend_on_the_cuts() {
+        let data: Vec<u8> = (0..500u32).map(|i| (i * 7 + i / 9) as u8).collect();
+        let sum = |cuts: &[usize], data: &[u8]| {
+            let (mut sum, mut at) = (Checksum::new(3), 0);
+            for &c in cuts.iter().chain([&data.len()]) {
+                sum.add(&data[at..c]);
+                at = c;
+            }
+            sum.finish()
+        };
+        let want = sum(&[], &data);
+        for cuts in [&[4][..], &[32, 64], &[1, 2, 3, 40, 41, 100, 100, 497], &[31, 33, 480]] {
+            assert_eq!(sum(cuts, &data), want, "{cuts:?}");
+        }
+        for i in 0..data.len() {
+            let mut bad = data.clone();
+            bad[i] ^= 1;
+            assert_ne!(sum(&[], &bad), want);
+        }
+        assert_ne!(sum(&[], &data[..499]), want);
+        assert_ne!(sum(&[], &[&data[..], &[0]].concat()), want);
+    }
+}

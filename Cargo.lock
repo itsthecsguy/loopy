@@ -424,6 +424,7 @@ name = "loopy-engine"
 version = "0.2.0"
 dependencies = [
  "half",
+ "libc",
  "loopy-core",
  "loopy-cuda",
  "loopy-gguf",

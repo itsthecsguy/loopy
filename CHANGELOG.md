@@ -8,6 +8,7 @@ All notable changes to loopy live in this file.
 
 - Muse Glimmer 1.5 30B on CUDA for `loopy run` and `loopy bench`, with its DFlash-2 drafter, draft trees and a copy lookup for repeated text. On one RTX 5090 it decodes at 335.0 tok/s over 120 public prompts, 1.44x `llama.cpp` with the same drafter, and its drafted output equals plain greedy output on all 120. See [the benchmarks](BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090).
 - A benchmark summary table on the README front page with the best result for each model and its speedup over `llama.cpp` and Ollama.
+- The iOS sample app goes on with a chat after iOS closed it without reading it again: the KV cache of the chat is kept in one protected file that is left out of backups and deleted with the chat.
 
 ### Changed
 

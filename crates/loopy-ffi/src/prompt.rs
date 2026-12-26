@@ -72,6 +72,34 @@ impl ChatPrompt {
         self.date = None;
     }
 
+    /// What `fit` decided so far for this conversation, for `restore_state`.
+    pub(crate) fn state(&self) -> Vec<u8> {
+        let mut out = format!("{} {}", self.date.as_deref().unwrap_or("-"), self.dropped);
+        for c in &self.cuts {
+            out += &format!(" {} {} {}", c.index, c.head, c.tail);
+        }
+        out.into_bytes()
+    }
+
+    /// Goes on with a conversation from `state`. Changes nothing and returns `false` if it is not valid.
+    pub(crate) fn restore_state(&mut self, state: &[u8]) -> bool {
+        let parse = || {
+            let mut words = std::str::from_utf8(state).ok()?.split(' ');
+            let date = words.next().filter(|&d| d != "-").map(String::from);
+            let numbers = words.map(|w| w.parse().ok()).collect::<Option<Vec<usize>>>()?;
+            let (&dropped, cuts) = numbers.split_first()?;
+            let (cuts, rest) = cuts.as_chunks::<3>();
+            let cuts = cuts.iter().map(|&[index, head, tail]| Cut { index, head, tail }).collect();
+            rest.is_empty().then_some((date, dropped, cuts))
+        };
+        let state = parse();
+        let valid = state.is_some();
+        if let Some(state) = state {
+            (self.date, self.dropped, self.cuts) = state;
+        }
+        valid
+    }
+
     pub(crate) fn encode(&self, text: &str) -> Result<Vec<u32>> {
         match self.tokenizer.encode(text, self.tokenizer.add_bos_token()) {
             Ok(ids) if !ids.is_empty() => Ok(ids),

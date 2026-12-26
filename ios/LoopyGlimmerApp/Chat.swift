@@ -24,6 +24,8 @@ final class Chat: ObservableObject {
         if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Message].self, from: data) {
             messages = saved
         }
+        // The app may have been closed between the two parts of `New chat`.
+        if messages.isEmpty { ContextFile.delete() }
     }
 
     func send(_ text: String, with bridge: LoopyGlimmerBridge) {

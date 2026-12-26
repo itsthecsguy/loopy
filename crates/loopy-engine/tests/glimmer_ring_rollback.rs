@@ -1,9 +1,11 @@
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 //! Taking the slot 0 context back, stopping in the middle of a pass and resizing the sliding-window
-//! rings must give the same logits and drafts as reading the same tokens into an empty context.
+//! rings must give the same logits and drafts as reading the same tokens into an empty context. A context
+//! that was saved to a file and read back must give the same bits.
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use loopy_engine::{GlimmerHeadMode, GlimmerMetalOptions, MetalGlimmerEngine};
+use loopy_engine::{remove_saved_context, EngineError, GlimmerHeadMode, GlimmerMetalOptions, MetalGlimmerEngine};
 use loopy_gguf::synthetic::{build_mini_dflash2_gguf, build_mini_glimmer_gguf, MiniDFlash2Spec, MiniGlimmerSpec};
 use loopy_gguf::GgufFile;
 use loopy_metal::MetalDevice;
@@ -22,20 +24,33 @@ fn serial() -> MutexGuard<'static, ()> {
     guard
 }
 
-fn engine(ring_rollback: usize, kv_q8: bool) -> MetalGlimmerEngine {
-    let spec = MiniGlimmerSpec { sliding_window: WINDOW, context_length: 1024, ..Default::default() };
-    let dspec = MiniDFlash2Spec { sliding_window: WINDOW, ..Default::default() };
-    let g = Arc::new(GgufFile::from_bytes(build_mini_glimmer_gguf(&spec)).unwrap());
-    let d = Arc::new(GgufFile::from_bytes(build_mini_dflash2_gguf(&dspec)).unwrap());
-    let opts = GlimmerMetalOptions {
+fn options(ring_rollback: usize, kv_q8: bool) -> GlimmerMetalOptions {
+    GlimmerMetalOptions {
         ctx_len: CTX,
         max_tok: PASS,
         head_disk_refine: false,
         kv_q8,
         ring_rollback,
         ..Default::default()
-    };
-    MetalGlimmerEngine::load_with_drafter(MetalDevice::system_default().unwrap(), g, d, opts).unwrap()
+    }
+}
+
+fn engine(ring_rollback: usize, kv_q8: bool) -> MetalGlimmerEngine {
+    engine_with(options(ring_rollback, kv_q8), true, 0)
+}
+
+fn engine_with(opts: GlimmerMetalOptions, drafter: bool, seed: u64) -> MetalGlimmerEngine {
+    let mut spec = MiniGlimmerSpec { sliding_window: WINDOW, context_length: 1024, ..Default::default() };
+    spec.seed += seed;
+    let dspec = MiniDFlash2Spec { sliding_window: WINDOW, ..Default::default() };
+    let g = Arc::new(GgufFile::from_bytes(build_mini_glimmer_gguf(&spec)).unwrap());
+    let d = Arc::new(GgufFile::from_bytes(build_mini_dflash2_gguf(&dspec)).unwrap());
+    let device = MetalDevice::system_default().unwrap();
+    if drafter {
+        MetalGlimmerEngine::load_with_drafter(device, g, d, opts).unwrap()
+    } else {
+        MetalGlimmerEngine::load(device, g, opts, &[]).unwrap()
+    }
 }
 
 fn ids(n: usize) -> Vec<u32> {
@@ -186,4 +201,215 @@ fn memory_warning_shrinks_the_rings_without_losing_the_context() {
     turn(&mut a, &ids[..WINDOW / 4]);
     turn(&mut a, &ids[..300]);
     assert!(a.ring_capacity() > SHORT);
+}
+
+fn shared(ring_rollback: usize, kv_q8: bool, drafter: bool) -> MetalGlimmerEngine {
+    engine_with(GlimmerMetalOptions { shared_kv: true, ..options(ring_rollback, kv_q8) }, drafter, 0)
+}
+
+/// Path for a test's context file, without one from an earlier run.
+fn context_path(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("loopy_ctx_{}_{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chat.ctx");
+    remove_saved_context(&path);
+    path
+}
+
+fn save(e: &MetalGlimmerEngine, path: &std::path::Path, keep: usize) -> Option<u64> {
+    let size = e.save_context(path, keep, "1", b"note", |_, _| true).unwrap();
+    assert!(size.is_none_or(|n| n == std::fs::metadata(path).unwrap().len()));
+    assert!(!path.with_extension("part").exists());
+    size
+}
+
+/// Why the file is refused. The engine must stay usable with the context it has.
+fn refusal(e: &mut MetalGlimmerEngine, path: &std::path::Path, version: &str) -> String {
+    let before = e.token_history().to_vec();
+    match e.open_context(path, version) {
+        Err(why) => {
+            assert_eq!(e.token_history(), before);
+            why.to_string()
+        }
+        Ok(saved) => {
+            let why = e.restore_context(saved.expect("a file")).unwrap_err().to_string();
+            assert_eq!((e.seq_len(), e.token_history().len()), (0, 0), "nothing half read may stay");
+            why
+        }
+    }
+}
+
+/// The next turn without a drafter: reused length and logits.
+fn plain_turn(e: &mut MetalGlimmerEngine, prompt: &[u32]) -> (usize, Vec<f32>) {
+    let cached = e.reuse_prefix(prompt).unwrap();
+    let (body, last) = prompt[cached..].split_at(prompt.len() - cached - 1);
+    feed(e, body);
+    e.prefill(last).unwrap();
+    (cached, e.last_logits(0).unwrap())
+}
+
+#[test]
+fn a_restored_context_gives_the_same_bits() {
+    let _g = serial();
+    let ids = ids(500);
+    let path = context_path("bits");
+    // Below the window, just past it, wrapped once and wrapped often.
+    for n in [40, 70, 150, 300, 420] {
+        for (rollback, q8) in [(0, true), (0, false), (CTX, true), (CTX, false)] {
+            let mut a = shared(rollback, q8, true);
+            feed(&mut a, &ids[..n + 30]);
+            // The reply behind the prompt is taken back like at the start of a turn.
+            let keep = if rollback > 0 { n } else { n + 30 };
+            let size = save(&a, &path, keep).unwrap();
+            assert_eq!(a.seq_len(), n + 30, "saving changes nothing");
+            a.truncate(keep).unwrap();
+            let next: Vec<u32> = ids[..keep].iter().copied().chain([30, 31, 32, 33, 34]).collect();
+            let want = turn(&mut a, &next);
+            assert_eq!(want.0, keep);
+            // The ring size is no part of the file.
+            for new_rollback in [0, CTX] {
+                let mut b = shared(new_rollback, q8, true);
+                let saved = b.open_context(&path, "1").unwrap().unwrap();
+                assert_eq!((saved.tokens(), saved.note()), (&ids[..keep], &b"note"[..]));
+                assert_eq!(saved.reusable(&next), keep);
+                b.restore_context(saved).unwrap();
+                let what = format!("{keep} tokens, {size} bytes, rollback {rollback} -> {new_rollback}, q8 {q8}");
+                assert!(turn(&mut b, &next) == want, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_context_survives_a_drafter_toggle() {
+    let _g = serial();
+    let ids = ids(400);
+    let next: Vec<u32> = ids[..300].iter().copied().chain([30, 31, 32]).collect();
+    let path = context_path("toggle");
+    let mut with = shared(CTX, true, true);
+    feed(&mut with, &ids[..330]);
+    save(&with, &path, 300).unwrap();
+    with.truncate(300).unwrap();
+
+    // Switched off: the target part of the file is used.
+    let mut without = shared(CTX, true, false);
+    let saved = without.open_context(&path, "1").unwrap().unwrap();
+    without.restore_context(saved).unwrap();
+    assert!(plain_turn(&mut without, &next) == plain_turn(&mut with, &next));
+
+    // A prompt that leaves the saved text early is read again, one that leaves it at the end is not.
+    for (n, reused) in [(100, 0), (290, 290)] {
+        let other: Vec<u32> = ids[..n].iter().copied().chain([40, 41]).collect();
+        let saved = without.open_context(&path, "1").unwrap().unwrap();
+        assert_eq!(saved.reusable(&other), reused);
+        without.restore_context(saved).unwrap();
+        assert_eq!(without.reuse_prefix(&other).unwrap(), reused);
+    }
+    let saved = without.open_context(&path, "1").unwrap().unwrap();
+    without.restore_context(saved).unwrap();
+
+    // Switched on: the drafter never saw these tokens, so they are read again.
+    save(&without, &path, 300).unwrap();
+    let why = refusal(&mut shared(CTX, true, true), &path, "1");
+    assert!(why.contains("drafter"), "{why}");
+}
+
+#[test]
+fn a_context_file_that_does_not_fit_is_refused() {
+    let _g = serial();
+    let ids = ids(300);
+    let path = context_path("refuse");
+    let mut a = shared(CTX, true, true);
+    assert!(a.open_context(&path, "1").unwrap().is_none(), "no file");
+    feed(&mut a, &ids);
+    save(&a, &path, 250).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let opts = || GlimmerMetalOptions { shared_kv: true, ..options(CTX, true) };
+
+    let mut others = [
+        engine_with(opts(), true, 1),
+        engine_with(GlimmerMetalOptions { ctx_len: 256, ..opts() }, true, 0),
+        engine_with(GlimmerMetalOptions { kv_q8: false, ..opts() }, true, 0),
+    ];
+    for e in &mut others {
+        let why = refusal(e, &path, "1");
+        assert!(why.contains("other model, settings"), "{why}");
+    }
+    assert!(refusal(&mut a, &path, "2").contains("app version"));
+
+    let mut b = shared(CTX, true, true);
+    // A flipped bit and a cut anywhere: in the magic, the tokens, the KV and the last checksum.
+    let places = (0..16).chain((16..good.len()).step_by(good.len() / 60)).chain([good.len() - 9, good.len() - 1]);
+    for at in places {
+        let mut bad = good.clone();
+        bad[at] ^= 4;
+        std::fs::write(&path, &bad).unwrap();
+        refusal(&mut b, &path, "1");
+        std::fs::write(&path, &good[..at]).unwrap();
+        refusal(&mut b, &path, "1");
+    }
+    std::fs::write(&path, [&good[..], b"x"].concat()).unwrap();
+    assert!(refusal(&mut b, &path, "1").contains("size"));
+    // Two KV pieces of the same size in each other's place.
+    let row = good.len() / 2;
+    let mut bad = good.clone();
+    bad.copy_within(row..row + 64, row + 64);
+    std::fs::write(&path, &bad).unwrap();
+    refusal(&mut b, &path, "1");
+
+    std::fs::write(&path, &good).unwrap();
+    let saved = b.open_context(&path, "1").unwrap().unwrap();
+    b.restore_context(saved).unwrap();
+    a.truncate(250).unwrap();
+    assert!(turn(&mut b, &ids[..280]) == turn(&mut a, &ids[..280]), "usable after all that");
+}
+
+#[test]
+fn a_stopped_save_keeps_the_old_file() {
+    let _g = serial();
+    let ids = ids(300);
+    let path = context_path("stop");
+    let mut a = shared(CTX, true, true);
+    assert_eq!(save(&a, &path, 100), None, "nothing to save");
+    feed(&mut a, &ids[..100]);
+    save(&a, &path, 100).unwrap();
+    feed(&mut a, &ids[100..]);
+    for pieces in [0, 1, 7] {
+        let mut left = pieces;
+        let res = a.save_context(&path, 300, "1", b"", |_, _| {
+            left -= 1;
+            left >= 0
+        });
+        assert!(matches!(res, Err(EngineError::Cancelled)));
+        assert!(!path.with_extension("part").exists());
+        assert_eq!(a.open_context(&path, "1").unwrap().unwrap().tokens(), &ids[..100]);
+    }
+    // Not writable: an error, and the old file stays.
+    std::fs::create_dir(path.with_extension("part")).unwrap();
+    assert!(a.save_context(&path, 300, "1", b"", |_, _| true).is_err());
+    std::fs::remove_dir(path.with_extension("part")).unwrap();
+    assert_eq!(a.open_context(&path, "1").unwrap().unwrap().tokens(), &ids[..100]);
+
+    // Short rings that have lost what the prompt needs are not saved.
+    let mut short = shared(0, true, true);
+    feed(&mut short, &ids);
+    assert_eq!(save(&short, &path, 100), None);
+    assert!(save(&short, &path, 290).is_some());
+    assert_eq!(engine(CTX, true).save_context(&path, 100, "1", b"", |_, _| true).unwrap(), None, "GPU-only KV");
+}
+
+#[test]
+fn a_context_is_restored_into_short_rings_after_a_memory_warning() {
+    let _g = serial();
+    let ids = ids(400);
+    let path = context_path("warning");
+    let (mut a, mut b) = (shared(CTX, true, true), shared(CTX, true, true));
+    feed(&mut a, &ids[..330]);
+    save(&a, &path, 300).unwrap();
+    a.truncate(300).unwrap();
+    b.handle_memory_warning();
+    let saved = b.open_context(&path, "1").unwrap().unwrap();
+    b.restore_context(saved).unwrap();
+    assert_eq!(b.ring_capacity(), SHORT);
+    assert!(turn(&mut b, &ids[..340]) == turn(&mut a, &ids[..340]));
 }

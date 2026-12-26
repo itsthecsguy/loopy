@@ -29,6 +29,9 @@ use loopy_metal::inkling2_quant::Inkling2QuantKernels;
 use loopy_metal::qwen4_quant::{Q4Epilogue, Q4Mat, Qwen4QuantKernels};
 use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice, PipelineCache};
 
+mod context;
+pub use context::{remove_saved_context, remove_unfinished_context, SavedContext};
+
 use crate::error::{EngineError, Result};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
@@ -65,6 +68,8 @@ pub struct GlimmerMetalOptions {
     /// Extra positions the sliding-window rings may keep once a context outgrows the window, so that
     /// `reuse_prefix` can take back a long reply. 0 (default) keeps window + one pass.
     pub ring_rollback: usize,
+    /// Lets the CPU read and write the KV, which `save_context` and `restore_context` need. Default `false`.
+    pub shared_kv: bool,
     /// Optional cap on GPU resident weight bytes (`None` = auto from `os_proc_available_memory`
     /// on iOS or `LOOPY_MEM_BUDGET_MB` env). Layers beyond this cap stream via `MTLIOCommandQueue`.
     pub max_resident_bytes: Option<usize>,
@@ -89,6 +94,7 @@ impl Default for GlimmerMetalOptions {
             kv_q8: cfg!(target_os = "ios"),
             kv_q8_hybrid: true,
             ring_rollback: 0,
+            shared_kv: false,
             max_resident_bytes: None,
             resident_layers_override: None,
         }
@@ -145,6 +151,7 @@ impl GlimmerMetalOptions {
             kv_q8,
             kv_q8_hybrid,
             ring_rollback: num("LOOPY_GLIMMER_RING_ROLLBACK", d.ring_rollback),
+            shared_kv: flag("LOOPY_GLIMMER_SHARED_KV", d.shared_kv),
             max_resident_bytes: None,
             resident_layers_override,
         }
@@ -536,11 +543,17 @@ impl MetalDFlash2State {
 /// Memory that must stay free after the SWA rings are made longer.
 const LONG_RING_RESERVE_BYTES: usize = 256 << 20;
 
+/// Memory for KV entries, private to the GPU unless the CPU has to reach it.
+fn alloc_kv(device: &MetalDevice, shared: bool, bytes: usize, label: &str) -> Result<Arc<MetalBuffer>> {
+    Ok(if shared { device.alloc_shared(bytes, Some(label))? } else { device.alloc_private(bytes, Some(label))? })
+}
+
 /// Moves the positions `keep` of a ring of `old_cap` rows into new buffers of `new_cap` rows. `bufs`
 /// are the buffers of one layer with their bytes per row; they only change when everything worked.
 /// Returns the bytes before and after.
 fn resize_ring(
     device: &MetalDevice,
+    shared: bool,
     label: &str,
     bufs: Vec<(&mut Arc<MetalBuffer>, usize)>,
     old_cap: usize,
@@ -549,7 +562,7 @@ fn resize_ring(
 ) -> Result<(usize, usize)> {
     let mut fresh = Vec::with_capacity(bufs.len());
     for (_, row) in &bufs {
-        fresh.push(device.alloc_private((new_cap * row).next_multiple_of(16), Some(label))?);
+        fresh.push(alloc_kv(device, shared, (new_cap * row).next_multiple_of(16), label)?);
     }
     let mut copies = Vec::new();
     for ((old, row), new) in bufs.iter().zip(&fresh) {
@@ -726,6 +739,11 @@ impl MetalGlimmerEngine {
             total_bytes.set(total_bytes.get() + bytes);
             Ok(device.alloc_private(bytes, Some(label))?)
         };
+        let kv_buf = |elems: usize, elem_bytes: usize, label: &str| -> Result<Arc<MetalBuffer>> {
+            let bytes = (elems.max(1) * elem_bytes).next_multiple_of(16);
+            total_bytes.set(total_bytes.get() + bytes);
+            alloc_kv(&device, opts.shared_kv, bytes, label)
+        };
         let alloc_shared = |elems: usize, elem_bytes: usize, label: &str| -> Result<Arc<MetalBuffer>> {
             let bytes = (elems.max(1) * elem_bytes).next_multiple_of(16);
             total_bytes.set(total_bytes.get() + bytes);
@@ -872,13 +890,13 @@ impl MetalGlimmerEngine {
             let cap = kv_cap_layer[il];
             let kv_layer_elems = max_batch * cap * kv_dim;
             let kv_scale_elems = max_batch * cap * cfg.n_kv_heads;
-            kv_k.push(alloc_priv(kv_layer_elems, eb, &format!("glm_kv_k_{il}"))?);
-            kv_v.push(alloc_priv(kv_layer_elems, eb, &format!("glm_kv_v_{il}"))?);
+            kv_k.push(kv_buf(kv_layer_elems, eb, &format!("glm_kv_k_{il}"))?);
+            kv_v.push(kv_buf(kv_layer_elems, eb, &format!("glm_kv_v_{il}"))?);
             node_k.push(alloc_priv(node_layer_elems, eb, &format!("glm_node_k_{il}"))?);
             node_v.push(alloc_priv(node_layer_elems, eb, &format!("glm_node_v_{il}"))?);
             if kv_q8_layer[il] {
-                kv_ks.push(Some(alloc_priv(kv_scale_elems, 2, &format!("glm_kv_ks_{il}"))?));
-                kv_vs.push(Some(alloc_priv(kv_scale_elems, 2, &format!("glm_kv_vs_{il}"))?));
+                kv_ks.push(Some(kv_buf(kv_scale_elems, 2, &format!("glm_kv_ks_{il}"))?));
+                kv_vs.push(Some(kv_buf(kv_scale_elems, 2, &format!("glm_kv_vs_{il}"))?));
                 node_ks.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_node_ks_{il}"))?));
                 node_vs.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_node_vs_{il}"))?));
             } else {
@@ -953,6 +971,11 @@ impl MetalGlimmerEngine {
                     d_bytes.set(d_bytes.get() + bytes);
                     Ok(device.alloc_private(bytes, Some(label))?)
                 };
+                let da_kv = |elems: usize, eb: usize, label: &str| -> Result<Arc<MetalBuffer>> {
+                    let bytes = (elems.max(1) * eb).next_multiple_of(16);
+                    d_bytes.set(d_bytes.get() + bytes);
+                    alloc_kv(&device, opts.shared_kv, bytes, label)
+                };
                 let da_shared = |elems: usize, eb: usize, label: &str| -> Result<Arc<MetalBuffer>> {
                     let bytes = (elems.max(1) * eb).next_multiple_of(16);
                     d_bytes.set(d_bytes.get() + bytes);
@@ -994,11 +1017,11 @@ impl MetalGlimmerEngine {
                     ctx_max_cap_layer.push(max_l);
                     ctx_long_cap_layer.push(if max_batch == 1 { (max_l + opts.ring_rollback).min(ctx_cap) } else { max_l });
                     ctx_cap_layer.push(cap_l);
-                    ctx_k.push(da_priv(cap_l * dk_dim, dfl_kv_eb, &format!("dfl_ctx_k_{il}"))?);
-                    ctx_v.push(da_priv(cap_l * dk_dim, dfl_kv_eb, &format!("dfl_ctx_v_{il}"))?);
+                    ctx_k.push(da_kv(cap_l * dk_dim, dfl_kv_eb, &format!("dfl_ctx_k_{il}"))?);
+                    ctx_v.push(da_kv(cap_l * dk_dim, dfl_kv_eb, &format!("dfl_ctx_v_{il}"))?);
                     if dfl_kv_q8 {
-                        ctx_ks.push(Some(da_priv(cap_l * dcfg.n_kv_heads, 2, &format!("dfl_ctx_ks_{il}"))?));
-                        ctx_vs.push(Some(da_priv(cap_l * dcfg.n_kv_heads, 2, &format!("dfl_ctx_vs_{il}"))?));
+                        ctx_ks.push(Some(da_kv(cap_l * dcfg.n_kv_heads, 2, &format!("dfl_ctx_ks_{il}"))?));
+                        ctx_vs.push(Some(da_kv(cap_l * dcfg.n_kv_heads, 2, &format!("dfl_ctx_vs_{il}"))?));
                     } else {
                         ctx_ks.push(None);
                         ctx_vs.push(None);
@@ -3020,7 +3043,7 @@ impl MetalGlimmerEngine {
         bufs.extend(sc.kv_ks[il].as_mut().map(|b| (b, heads * 2)));
         bufs.extend(sc.kv_vs[il].as_mut().map(|b| (b, heads * 2)));
         let keep = low.max(end.saturating_sub(cap))..end;
-        let (old, new) = resize_ring(self.weights.device(), &format!("glm_kv_{il}"), bufs, sc.kv_cap_layer[il], cap, keep)?;
+        let (old, new) = resize_ring(self.weights.device(), self.opts.shared_kv, &format!("glm_kv_{il}"), bufs, sc.kv_cap_layer[il], cap, keep)?;
         sc.total_bytes = sc.total_bytes + new - old;
         sc.kv_cap_layer[il] = cap;
         sc.kv_slot_stride[il] = (cap * kv_dim) as u32;
@@ -3040,7 +3063,7 @@ impl MetalGlimmerEngine {
         bufs.extend(d.ctx_vs[il].as_mut().map(|b| (b, heads * 2)));
         let first = d.n_ctx.saturating_sub(cap);
         let keep = d.ctx_low.max(first).min(d.n_ctx)..d.n_ctx;
-        let (old, new) = resize_ring(self.weights.device(), &format!("dfl_ctx_{il}"), bufs, d.ctx_cap_layer[il], cap, keep)?;
+        let (old, new) = resize_ring(self.weights.device(), self.opts.shared_kv, &format!("dfl_ctx_{il}"), bufs, d.ctx_cap_layer[il], cap, keep)?;
         d.total_bytes = d.total_bytes + new - old;
         d.ctx_cap_layer[il] = cap;
         d.ctx_low = d.ctx_low.max(first);

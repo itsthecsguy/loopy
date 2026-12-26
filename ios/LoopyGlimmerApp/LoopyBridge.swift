@@ -31,6 +31,8 @@ struct GlimmerTelemetry {
     var kernelProfile: String?
     var memoryStep = 0
     var loadFallback: String?
+    /// What happened to the saved context last.
+    var context = ""
 }
 
 /// Runs the engine on its own queue. Everything else here is used on the main thread.
@@ -108,6 +110,14 @@ final class LoopyGlimmerBridge: ObservableObject {
         }
     }
 
+    /// Stops a save from another thread.
+    private final class SaveJob {
+        private let lock = NSLock()
+        private var stopped = false
+        var isStopped: Bool { lock.withLock { stopped } }
+        func stop() { lock.withLock { stopped = true } }
+    }
+
     private struct LoadProfile {
         let layers: Int32
         let useDrafter: Bool
@@ -145,6 +155,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     private let handleLock = NSLock()
     private var handle: OpaquePointer?
     private var current: CallbackBox?
+    private var saveJob: SaveJob?
     private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .default)
     private var observers: [NSObjectProtocol] = []
 
@@ -281,12 +292,16 @@ final class LoopyGlimmerBridge: ObservableObject {
             loopy_glimmer_destroy(h)
             return .failure(LoadError(message: String(cString: err)))
         }
+        if let path = ContextFile.path() {
+            loopy_glimmer_set_context_file(h, path, Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
+        }
         return .success(h)
     }
 
     /// Frees the model, then calls `done`.
     func unload(then done: @escaping () -> Void) {
         stop()
+        saveContext()
         queue.async { [self] in
             let old = handleLock.withLock { () -> OpaquePointer? in
                 let h = handle
@@ -313,6 +328,8 @@ final class LoopyGlimmerBridge: ObservableObject {
     ) {
         guard state == .ready else { return onDone(Result(note: "The model is not ready.")) }
         state = .replying
+        // This turn changes the context, so a save of the last one would only delay it.
+        saveJob?.stop()
         let box = CallbackBox(onPiece)
         current = box
 
@@ -333,12 +350,17 @@ final class LoopyGlimmerBridge: ObservableObject {
                     return true
                 },
                 Unmanaged.passUnretained(box).toOpaque(), &stats, &err, err.count)
+            let context = contextReport()
 
             DispatchQueue.main.async { [self] in
                 box.flushNow()
                 current = nil
                 stopping = false
                 state = .ready
+                telemetry.context = context
+                // Not at once: a quick next message would stop the save anyway. In the background
+                // `enterBackground` has asked for it already.
+                if !inBackground { saveContext(after: 3) }
                 var result = Result()
                 if rc == 0 {
                     if stats.generated_tokens > 0 {
@@ -388,9 +410,61 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     func newChat() {
+        saveJob?.stop()
         queue.async { [self] in
             if let h = handle { loopy_glimmer_reset(h) }
+            ContextFile.delete()
         }
+    }
+
+    // MARK: Saving the context
+
+    /// iOS lets no app use the GPU in the background and often closes one this large there. So this stops the
+    /// reply and keeps what the model has read of the chat, which needs no GPU.
+    @MainActor func enterBackground() {
+        inBackground = true
+        stop(reason: "Paused in background.")
+        // Nothing to save while loading, and no reason to go on with that in the background.
+        guard state == .ready || state == .replying else { return }
+        var task = UIBackgroundTaskIdentifier.invalid
+        let end: @MainActor () -> Void = {
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = UIApplication.shared.beginBackgroundTask { [weak self] in
+            self?.saveJob?.stop()
+            end()
+        }
+        saveContext { end() }
+    }
+
+    /// Runs after the work already on the queue, or later. `done` is called in any case.
+    private func saveContext(after delay: TimeInterval? = nil, then done: @escaping @MainActor () -> Void = {}) {
+        saveJob?.stop()
+        let job = SaveJob()
+        saveJob = job
+        let work = { [self] in
+            if let h = handle, !job.isStopped {
+                let saved = loopy_glimmer_save_context(
+                    h, { _, _, user in !Unmanaged<SaveJob>.fromOpaque(user!).takeUnretainedValue().isStopped },
+                    Unmanaged.passUnretained(job).toOpaque())
+                let context = contextReport()
+                if saved != 1 { DispatchQueue.main.async { [self] in telemetry.context = context } }
+            }
+            DispatchQueue.main.async { done() }
+        }
+        if let delay {
+            queue.asyncAfter(deadline: .now() + delay, execute: work)
+        } else {
+            queue.async(execute: work)
+        }
+    }
+
+    /// Only on the engine's queue.
+    private func contextReport() -> String {
+        var text = [CChar](repeating: 0, count: 256)
+        loopy_glimmer_context_report(handle, &text, text.count)
+        return String(cString: text)
     }
 
     // MARK: Phone state
