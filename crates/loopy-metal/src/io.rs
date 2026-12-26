@@ -112,6 +112,11 @@ impl EventChain {
         true
     }
 
+    /// Error of the command buffer that signals `value`, if it failed.
+    pub fn failure(&self, value: u64) -> Option<String> {
+        self.inner.failed.lock().unwrap().iter().find(|(v, _)| *v == value).map(|(_, e)| e.clone())
+    }
+
     /// Records a failure of the command buffer that signals `value`.
     pub fn fail(&self, value: u64, error: &str) {
         self.inner.failed.lock().unwrap().push((value, error.into()));
