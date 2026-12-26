@@ -85,6 +85,12 @@ impl MetalDevice {
         self.recommended_max_working_set
     }
 
+    /// Bytes of all Metal resources this app holds right now, mapped weight files included.
+    #[inline]
+    pub fn current_allocated_size(&self) -> usize {
+        self.raw.currentAllocatedSize()
+    }
+
     #[inline]
     pub fn page_size(&self) -> usize {
         self.page_size

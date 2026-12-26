@@ -229,6 +229,20 @@ int32_t loopy_glimmer_chat(
  */
 int32_t loopy_glimmer_warm_up(LoopyGlimmerHandle* handle, char* err_buf, size_t err_buf_len);
 
+/**
+ * Measurements for the test report, taken once in the idle time after a reply (at most about 3 s of GPU
+ * and storage work). Keeps the conversation. `loopy_glimmer_cancel` from another thread ends it at the
+ * next command buffer. Returns 1 when everything was measured, 0 when it ended early.
+ */
+int32_t loopy_glimmer_probe(LoopyGlimmerHandle* handle);
+
+/**
+ * Writes all measurements so far as plain text into `out_buf` (NUL-terminated, cut to `out_len`): time
+ * per target pass, memory, page-ins and the probes. Contains no chat text. Returns the full length, or 0
+ * when measuring is off (it is on by default on iOS only, see `LOOPY_GLIMMER_DIAG`).
+ */
+size_t loopy_glimmer_diagnostics(const LoopyGlimmerHandle* handle, char* out_buf, size_t out_len);
+
 /** Clears KV cache and conversation history. */
 void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
 

@@ -27,13 +27,16 @@ use loopy_metal::glimmer_ops::{
 };
 use loopy_metal::inkling2_quant::Inkling2QuantKernels;
 use loopy_metal::qwen4_quant::{Q4Epilogue, Q4Mat, Qwen4QuantKernels};
-use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice, PipelineCache};
+use loopy_metal::{BufferView, CommandBatch, CommandTiming, MetalBuffer, MetalDevice, PipelineCache};
 
 use crate::error::{EngineError, Result};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
     DFlash2Weights, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
 };
+
+#[path = "glimmer_diag.rs"]
+mod diag;
 
 /// Load and run options of [`MetalGlimmerEngine`].
 #[derive(Clone, Debug)]
@@ -547,6 +550,7 @@ pub struct MetalGlimmerEngine {
     diag_target_split_steps: std::cell::Cell<usize>,
     diag_target_res_ms: std::cell::Cell<f64>,
     diag_target_io_ms: std::cell::Cell<f64>,
+    diag: diag::Diag,
 }
 
 impl MetalGlimmerEngine {
@@ -1189,6 +1193,7 @@ impl MetalGlimmerEngine {
             diag_target_split_steps: std::cell::Cell::new(0),
             diag_target_res_ms: std::cell::Cell::new(0.0),
             diag_target_io_ms: std::cell::Cell::new(0.0),
+            diag: diag::Diag::from_env(),
         })
     }
 
@@ -1209,6 +1214,7 @@ impl MetalGlimmerEngine {
         self.cancel_flag
             .as_ref()
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+            || self.diag.past_deadline()
     }
 
     /// True when both target and drafter GPU weight footprints fit inside `recommendedMaxWorkingSetSize`
@@ -1227,6 +1233,9 @@ impl MetalGlimmerEngine {
             if let Some(dfl_rs) = self.drafter.as_ref().and_then(|d| d.weights.residency()) {
                 cmd.add_residency_set(dfl_rs);
             }
+        }
+        if self.diag.trace.is_active() {
+            cmd.set_trace(&self.diag.trace);
         }
         Ok(cmd)
     }
@@ -1248,61 +1257,20 @@ impl MetalGlimmerEngine {
         {
             return Ok(String::new());
         }
-        let cfg = self.weights.config().clone();
-        let d = cfg.hidden_size as u32;
-        let ff = cfg.ff_dim as u32;
-        let h_v = full_view(&self.scratch.h);
-        let xh_v = full_view(&self.scratch.xh);
-        let gate_v = self.scratch.ff_gate.clone();
-        let up_v = self.scratch.ff_up.clone();
-        let x_v = full_view(&self.scratch.x);
 
-        let bench_mode = |mode: &str, n_tok: u32, nsg: u32| -> Result<f64> {
-            let run_once = || -> Result<f64> {
-                let t0 = Instant::now();
-                let cmd = CommandBatch::begin(
-                    self.weights.device(),
-                    self.weights.residency(),
-                    Some("glm_autotune"),
-                )?;
-                Self::dispatch_mats(
-                    &self.q4q,
-                    &self.ink2q,
-                    &cmd,
-                    &[
-                        (&lm.ffn_gate, gate_v.clone(), ff),
-                        (&lm.ffn_up, up_v.clone(), ff),
-                    ],
-                    &h_v,
-                    Some(&xh_v),
-                    d,
-                    n_tok,
-                    mode,
-                    nsg,
-                )?;
-                cmd.memory_barrier_buffers();
-                Self::dispatch_mats(
-                    &self.q4q,
-                    &self.ink2q,
-                    &cmd,
-                    &[(&lm.ffn_down, x_v.clone(), d)],
-                    &gate_v,
-                    Some(&xh_v),
-                    ff,
-                    n_tok,
-                    mode,
-                    nsg,
-                )?;
-                cmd.commit_and_wait()?;
-                Ok(t0.elapsed().as_secs_f64() * 1e3)
-            };
-            let _ = run_once()?; // warm up pipeline & caches
+        // `(first run, median of three warm runs)`
+        let bench_pair = |mode: &str, n_tok: u32, nsg: u32| -> Result<(CommandTiming, CommandTiming)> {
+            let run_once = || self.ffn_probe(mode, n_tok, nsg);
+            let first = run_once()?; // warm up pipeline & caches
             let mut ts = [run_once()?, run_once()?, run_once()?];
-            ts.sort_by(f64::total_cmp);
-            Ok(ts[1])
+            ts.sort_by(|a, b| a.wall_ms.total_cmp(&b.wall_ms));
+            Ok((first, ts[1]))
         };
+        let bench_mode = |mode, n_tok, nsg| bench_pair(mode, n_tok, nsg).map(|t| t.1.wall_ms);
 
-        let t1_ms = bench_mode("auto", 1, self.mma_nsg)?;
+        let t1 = bench_pair("auto", 1, self.mma_nsg)?;
+        self.diag.load_ffn.set(Some(t1));
+        let t1_ms = t1.1.wall_ms;
         let m4_4 = bench_mode("auto", 8, 4)?;
         let m2_4 = bench_mode("mma2", 8, 4)?;
         let m4_2 = bench_mode("auto", 8, 2)?;
@@ -1311,23 +1279,9 @@ impl MetalGlimmerEngine {
         let gemv8_ms = bench_mode("gemv_small", 8, 4)?;
 
         // If hardware streaming is active, also time one single streamed layer DMA.
-        let io1_ms = if let Some(st) = self.weights.streamer() {
-            if st.has_hw_io() && !st.layers.is_empty() {
-                let io_ev = st.io_done_event().unwrap();
-                let run_io = || -> Result<f64> {
-                    let v = st.next_event_value();
-                    let t0 = Instant::now();
-                    st.enqueue_hw_load(0, 0, None, v);
-                    let mut cmd = CommandBatch::begin(self.weights.device(), None, Some("glm_io_probe"))?;
-                    cmd.encode_wait_event(io_ev, v)?;
-                    cmd.commit_and_wait()?;
-                    Ok(t0.elapsed().as_secs_f64() * 1e3)
-                };
-                let _ = run_io();
-                run_io().ok()
-            } else {
-                None
-            }
+        let io1_ms = if self.weights.streamer().is_some_and(|st| st.has_hw_io() && !st.layers.is_empty()) {
+            let _ = self.io_probe(0);
+            self.io_probe(0).ok()
         } else {
             None
         };
@@ -1858,7 +1812,14 @@ impl MetalGlimmerEngine {
         max_keys_hint: u32,
         capture_taps: bool,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false)
+        let before = self.diag.begin_pass();
+        let head_secs = self.diag_target_head_secs.get();
+        let res = self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false);
+        if let Some(before) = before {
+            let head_ms = (self.diag_target_head_secs.get() - head_secs) * 1e3;
+            self.diag.end_pass(before, tokens.len(), head_ms, res.is_ok());
+        }
+        res
     }
 
     /// Encodes a single transformer layer `il` (either resident or staged in `layer`) into `cmd`.
@@ -2218,6 +2179,7 @@ impl MetalGlimmerEngine {
             )?;
         }
         cmd.memory_barrier_buffers();
+        self.diag.trace.layer_encoded(il);
         Ok(())
     }
 
@@ -2305,7 +2267,7 @@ impl MetalGlimmerEngine {
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
             });
-            match override_val {
+            match self.diag.trace_chunk().or(override_val) {
                 Some(v) => v,
                 None if cfg!(target_os = "ios") => {
                     if n <= 16 { 8 } else { 4 }
@@ -4444,6 +4406,7 @@ impl MetalGlimmerEngine {
         self.diag_target_split_steps.set(0);
         self.diag_target_res_ms.set(0.0);
         self.diag_target_io_ms.set(0.0);
+        self.diag.decode_begins();
         let has_drafter = self.drafter.is_some() && draft_len > 0;
         let max_d = draft_len.min(self.max_draft());
 

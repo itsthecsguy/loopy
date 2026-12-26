@@ -50,13 +50,7 @@ final class RunMonitor: ObservableObject {
     private func sample(persist: Bool) {
         freeGiB = Self.available()
         lowestGiB = min(lowestGiB, freeGiB)
-        switch ProcessInfo.processInfo.thermalState {
-        case .nominal: thermal = "nominal"
-        case .fair: thermal = "fair"
-        case .serious: thermal = "serious"
-        case .critical: thermal = "critical"
-        @unknown default: thermal = "unknown"
-        }
+        thermal = ProcessInfo.processInfo.heat
         if persist, let stage {
             UserDefaults.standard.set(
                 String(format: "while %@, %.2f GiB free, heat %@", stage, freeGiB, thermal), forKey: Self.key)
@@ -120,9 +114,12 @@ final class RunMonitor: ObservableObject {
             String(format: "Last reply: %.1f tok/s%@, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
                    t.decodeTokS, specDetail, t.generatedTokens, t.prefillTokS, t.promptTokens, t.cachedTokens),
             "Drafter: \(drafterStatus), enabled \(drafterEnabled ? "yes" : "no"), step \(t.memoryStep)",
-            "Heat: \(thermal)",
+            "Heat: \(ProcessInfo.processInfo.heat), low power mode \(ProcessInfo.processInfo.isLowPowerModeEnabled ? "on" : "off")"
+                + (t.replyHeat.map { ", last reply \($0)" } ?? ""),
             "Status: \(state)",
         ]
+        // Where the time of a pass goes comes first, right after the version and the device.
+        if !t.diagnostics.isEmpty { lines.insert(t.diagnostics, at: 2) }
         if let kp = t.kernelProfile, !kp.isEmpty { lines.append("Kernel: \(kp)") }
         if let fb = t.loadFallback { lines.append("Fallback: \(fb)") }
         if let lastCrash { lines.append("Previous run closed \(lastCrash)") }
@@ -143,4 +140,19 @@ final class RunMonitor: ObservableObject {
         uname(&info)
         return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }()
+}
+
+extension ProcessInfo {
+    /// Thermal state, with a note when low power mode slows the phone down.
+    var heat: String {
+        let state: String
+        switch thermalState {
+        case .nominal: state = "nominal"
+        case .fair: state = "fair"
+        case .serious: state = "serious"
+        case .critical: state = "critical"
+        @unknown default: state = "unknown"
+        }
+        return isLowPowerModeEnabled ? state + " (low power)" : state
+    }
 }
