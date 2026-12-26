@@ -18,6 +18,7 @@ use std::sync::Arc;
 use crate::buffer::BufferView;
 use crate::command::CommandBatch;
 use crate::error::MetalError;
+use crate::q4q_nax::NaxQuant;
 use crate::pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};
 
 /// Token group of the n-token kernels. Weights are read once per group of `Q4Q_NT` tokens.
@@ -394,7 +395,7 @@ pub fn grid_bytes(ty: QuantType) -> usize {
 /// Threadgroup bytes of the half-float table `q4q_load_hgrid` fills: 8 per uint grid word for
 /// IQ3_S and 16 for IQ3_XXS, a 2 KB value table plus 2 bytes per grid entry for the IQ2 types,
 /// 2 KB for Q3_K. IQ1_S decodes directly from `constant q4q_iq1s_grid` (0 KB TG memory).
-fn hgrid_bytes(ty: QuantType) -> usize {
+pub(crate) fn hgrid_bytes(ty: QuantType) -> usize {
     match ty {
         QuantType::IQ2XXS => 2048 + 2 * 256,
         QuantType::IQ2XS => 2048 + 2 * 512,
@@ -424,7 +425,7 @@ pub fn ilv_words(ty: QuantType) -> Option<u32> {
 }
 
 /// Row stride the kernels see: in the interleaved layout a 4-row group spans 4 times this.
-fn mat_row_bytes(m: &Q4Mat) -> u32 {
+pub(crate) fn mat_row_bytes(m: &Q4Mat) -> u32 {
     match (m.ilv, ilv_words(m.ty)) {
         (true, Some(w)) => (m.cols / 256) * 4 * w,
         _ => row_bytes(m.ty, m.cols),
@@ -593,6 +594,8 @@ pub struct Qwen4QuantKernels {
     /// Whether callers should split the columns of few-row matrices on `mmh_multi`
     /// (`LOOPY_Q4Q_MMH_SPLIT=0` turns it off).
     pub half_split: bool,
+    /// Neural accelerator kernels for windows of 9 tokens and more, if the engine checked them.
+    pub nax: Option<Arc<NaxQuant>>,
     dev_grid: BufferView,
 }
 
@@ -636,7 +639,7 @@ impl Qwen4QuantKernels {
         }
         let half_prefill = !std::env::var("LOOPY_Q4Q_PREFILL_F32").is_ok_and(|v| v.trim() == "1");
         let half_split = !std::env::var("LOOPY_Q4Q_MMH_SPLIT").is_ok_and(|v| v.trim() == "0");
-        Ok(Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, half_prefill, half_split, dev_grid })
+        Ok(Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, half_prefill, half_split, nax: None, dev_grid })
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {

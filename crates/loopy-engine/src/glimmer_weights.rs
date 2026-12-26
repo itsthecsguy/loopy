@@ -1752,6 +1752,15 @@ impl GlimmerWeights {
         self._pack.as_deref()
     }
 
+    /// `(type, interleaved)` of the layer matrices, resident and streamed.
+    pub(crate) fn layer_mat_types(&self) -> Vec<(QuantType, bool)> {
+        let resident = self.layers.iter().flat_map(|l| {
+            [&l.wq, &l.wk, &l.wv, &l.w_gate, &l.wo, &l.ffn_gate, &l.ffn_up, &l.ffn_down].map(|m| (m.ty, m.ilv))
+        });
+        let streamed = self.streamer.iter().flat_map(|s| &s.layers).flat_map(|l| l.all_mats().map(|m| (m.ty, m.ilv)));
+        distinct(resident.chain(streamed))
+    }
+
     pub fn n_resident_layers(&self) -> usize {
         self.layers.len()
     }
@@ -1829,6 +1838,27 @@ impl GlimmerWeights {
         }
         out
     }
+}
+
+/// Without repeats, in order of first use.
+fn distinct(types: impl Iterator<Item = (QuantType, bool)>) -> Vec<(QuantType, bool)> {
+    let mut out = vec![];
+    for t in types {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// What [`GlimmerWeights::layer_mat_types`] will most likely be for these files, before any weight
+/// is loaded: a `.lpack` interleaves every type it can.
+pub(crate) fn guess_mat_types(ggufs: &[&GgufFile]) -> Vec<(QuantType, bool)> {
+    let packed = resolve_glimmer_pack(ggufs[0]).is_some();
+    distinct(ggufs.iter().flat_map(|g| g.tensors()).filter(|t| t.name.starts_with("blk.") && t.dims[1] > 1).filter_map(|t| {
+        let ty = QuantType::try_from(t.ggml_type).ok()?;
+        Some((ty, packed && loopy_gguf::q4q_ilv4_words(t.ggml_type).is_some()))
+    }))
 }
 
 impl DFlash2Weights {
@@ -1974,5 +2004,13 @@ impl DFlash2Weights {
 
     pub fn packed_weights(&self) -> bool {
         self._pack.is_some()
+    }
+
+    /// `(type, interleaved)` of the matrices the GPU multiplies.
+    pub(crate) fn mat_types(&self) -> Vec<(QuantType, bool)> {
+        let layers = self.layers.iter().flat_map(|l| {
+            [&l.wq, &l.wk, &l.wv, &l.wo, &l.gate, &l.up, &l.down, &l.attn_conv_proj, &l.ffn_conv_proj]
+        });
+        distinct([&self.fc, &self.selector_hidden].into_iter().chain(layers).map(|m| (m.ty, m.ilv)))
     }
 }

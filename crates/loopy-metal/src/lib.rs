@@ -14,6 +14,8 @@ pub mod sysmem;
 pub mod qwen4_ops;
 /// Qwen4 weight kernels (agent QUANT). See docs/qwen4_metal_port.md.
 pub mod qwen4_quant;
+/// Dense quantized matmuls on the GPU neural accelerators (Apple10 and later).
+pub mod q4q_nax;
 /// Inkling 2 non-weight kernels.
 pub mod inkling2_ops;
 /// Inkling 2 weight kernels.

@@ -6,6 +6,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use loopy_metal::sysmem::{self, MemSnapshot, PageIns};
+use loopy_metal::qwen4_quant::Qwen4QuantKernels;
 use loopy_metal::{BufferView, CommandBatch, CommandTiming, LayerSpan, PassSplit, PassTrace};
 
 use super::{full_view, MetalGlimmerEngine};
@@ -400,13 +401,13 @@ impl MetalGlimmerEngine {
             if self.is_cancelled() {
                 return Ok(false);
             }
-            p.ffn.push((name, self.ffn_probe("auto", 1, self.mma_nsg)?));
+            p.ffn.push((name, self.ffn_probe(&self.q4q, "auto", 1, self.mma_nsg)?));
         }
         self.trace_full_pass(p)?;
         if self.is_cancelled() {
             return Ok(false);
         }
-        p.ffn.push(("after full pass", self.ffn_probe("auto", 1, self.mma_nsg)?));
+        p.ffn.push(("after full pass", self.ffn_probe(&self.q4q, "auto", 1, self.mma_nsg)?));
         self.storage_probe(p)
     }
 
@@ -492,6 +493,14 @@ impl MetalGlimmerEngine {
         let when = if self.diag.n_replies.get() == 0 { "warm-up" } else { "last reply" };
         write_passes(&mut out, when, &self.diag.passes.borrow(), streamed, self.gpu_allocated(), gpu_limit);
         let _ = writeln!(out, "GPU kernel: {}/{}", self.mat_mode, self.mma_nsg);
+        if let Some((tile, reg)) = self.q4q.nax.as_ref().map(|n| n.n_types()) {
+            let (check, wait) = self.nax_check_ms;
+            let _ = writeln!(
+                out,
+                "Neural accelerators: {tile}/{reg} weight types, also at T=8: {}, check {check:.0} ms, loading waited {wait:.0} ms for it",
+                if self.q4q.nax.as_ref().is_some_and(|n| n.short_windows()) { "yes" } else { "no" },
+            );
+        }
         write_memory(&mut out, &self.diag.mem.borrow());
         write_probes(&mut out, self.diag.load_ffn.get(), self.diag.probes.borrow().as_ref(), self.weights.layers.len() / 2);
         out.truncate(out.trim_end().len());
@@ -512,7 +521,7 @@ impl MetalGlimmerEngine {
     }
 
     /// Runs the FFN projections of the middle resident layer once on whatever is in the scratch buffers.
-    pub(super) fn ffn_probe(&self, mode: &str, n_tok: u32, nsg: u32) -> Result<CommandTiming> {
+    pub(super) fn ffn_probe(&self, q4q: &Qwen4QuantKernels, mode: &str, n_tok: u32, nsg: u32) -> Result<CommandTiming> {
         let lm = &self.weights.layers[self.weights.layers.len() / 2];
         let cfg = self.weights.config();
         let (d, ff) = (cfg.hidden_size as u32, cfg.ff_dim as u32);
@@ -521,10 +530,10 @@ impl MetalGlimmerEngine {
         let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_autotune"))?;
         let ups = [(&lm.ffn_gate, gate_v.clone(), ff), (&lm.ffn_up, up_v.clone(), ff)];
         let h_v = full_view(&self.scratch.h);
-        Self::dispatch_mats(&self.q4q, &self.ink2q, &cmd, &ups, &h_v, Some(&xh_v), d, n_tok, mode, nsg)?;
+        Self::dispatch_mats(q4q, &self.ink2q, &cmd, &ups, &h_v, Some(&xh_v), d, n_tok, mode, nsg)?;
         cmd.memory_barrier_buffers();
         let down = [(&lm.ffn_down, full_view(&self.scratch.x), d)];
-        Self::dispatch_mats(&self.q4q, &self.ink2q, &cmd, &down, gate_v, Some(&xh_v), ff, n_tok, mode, nsg)?;
+        Self::dispatch_mats(q4q, &self.ink2q, &cmd, &down, gate_v, Some(&xh_v), ff, n_tok, mode, nsg)?;
         Ok(cmd.commit_and_wait()?.0)
     }
 }

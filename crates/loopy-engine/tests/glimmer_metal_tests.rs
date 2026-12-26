@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use loopy_core::{greedy_argmax, CpuDFlash2Drafter, CpuGlimmerModel, GlimmerActQuant};
-use loopy_engine::{Device, GlimmerHeadMode, GlimmerMetalOptions, MetalGlimmerEngine};
+use loopy_engine::{Device, GlimmerHeadMode, GlimmerMetalOptions, GlimmerNax, MetalGlimmerEngine};
 use loopy_gguf::{
     build_mini_dflash2_gguf, build_mini_glimmer_gguf, GgufFile, MiniDFlash2Spec, MiniGlimmerSpec,
 };
@@ -665,4 +665,85 @@ fn flash_attn_gqa16_and_dfl_match_split_exact() {
         assert!(cos > 0.9995, "DFlash-2 INT8 KV cosine {cos:.6} too low (max_err={max_err})");
         assert!(max_err < 2e-2, "DFlash-2 INT8 KV max_err {max_err} too large");
     }
+}
+
+/// Prompt windows on the neural accelerators give the numbers of the usual kernels up to
+/// rounding, and switching them off gives exactly the usual numbers. Without accelerators all
+/// engines are the same.
+#[test]
+fn nax_windows_match_the_usual_kernels() {
+    let gguf = target_gguf();
+    let toks = test_tokens(170, MiniGlimmerSpec::default().vocab_size, 23);
+    let load = |nax| {
+        let o = GlimmerMetalOptions { nax, ..opts(GlimmerActQuant::None, 80) };
+        MetalGlimmerEngine::load(Device::system_default().unwrap(), gguf.clone(), o, &[]).unwrap()
+    };
+    // Windows of the register kernel, the tile kernel, both, and today's kernels.
+    let run = |e: &mut MetalGlimmerEngine| {
+        e.reset().unwrap();
+        let (mut at, mut out) = (0, vec![]);
+        for n in [12usize, 16, 5, 1, 30, 26, 80] {
+            let (tok, val) = e.forward_slot(0, &toks[at..at + n], GlimmerHeadMode::Last).unwrap();
+            out.push((tok[0], val[0]));
+            at += n;
+        }
+        out
+    };
+    let mut off = load(GlimmerNax::Off);
+    assert_eq!(off.nax_status(), Err("LOOPY_GLIMMER_NAX=0"));
+    let want = run(&mut off);
+    for nax in [GlimmerNax::Auto, GlimmerNax::TileOnly] {
+        let mut e = load(nax);
+        match e.nax_status() {
+            Ok((tile, reg)) => assert!(tile > 0 && (nax == GlimmerNax::Auto || reg == 0)),
+            Err(why) => eprintln!("no accelerators: {why}"),
+        }
+        for (i, (g, w)) in run(&mut e).iter().zip(&want).enumerate() {
+            assert!((g.1 - w.1).abs() < 0.02, "{nax:?} window {i}: {g:?} != {w:?}");
+        }
+        e.set_nax(false);
+        assert_eq!(run(&mut e), want, "{nax:?} switched off");
+    }
+}
+
+/// Trees of 16 tokens verify on the neural accelerators, plain decoding does not. Both choose the
+/// same tokens, unless the best two are closer than the rounding of the half-precision inputs.
+#[test]
+fn nax_tree_verify_matches_plain_greedy() {
+    let (tg, dg) = (target_gguf(), drafter_gguf());
+    let o = GlimmerMetalOptions { tree_nodes: 15, ..opts(GlimmerActQuant::None, 64) };
+    let mut e = MetalGlimmerEngine::load_with_drafter(Device::system_default().unwrap(), tg, dg, o).unwrap();
+    let draft = e.max_draft();
+    let mut same = 0;
+    for seed in 70..78 {
+        let prompt = test_tokens(48, MiniGlimmerSpec::default().vocab_size, seed);
+        let (plain, _) = e.bench_target(&prompt, 40, &[]).unwrap();
+        e.reset().unwrap();
+        let (spec, _) = e.generate_dflash2(&prompt, 40, &[], draft, 0.0, |_| {}).unwrap();
+        let Some(at) = plain.iter().zip(&spec).position(|(a, b)| a != b) else {
+            assert_eq!(spec, plain);
+            same += 1;
+            continue;
+        };
+        e.reset().unwrap();
+        let ctx: Vec<u32> = prompt.iter().chain(&plain[..at]).copied().collect();
+        let (last, head) = ctx.split_last().unwrap();
+        e.prefill(head).unwrap();
+        e.score_window(&[*last]).unwrap();
+        let l = e.last_logits(0).unwrap();
+        let gap = l[plain[at] as usize] - l[spec[at] as usize];
+        eprintln!("seed {seed}: token {at} differs, gap {gap}");
+        assert!(gap.abs() < 0.01, "seed {seed}: token {at} differs with a gap of {gap}");
+    }
+    eprintln!("{same}/8 identical");
+}
+
+#[test]
+fn kernel_profile_reports_long_windows() {
+    let mut e = MetalGlimmerEngine::load(Device::system_default().unwrap(), target_gguf(), opts(GlimmerActQuant::None, 64), &[]).unwrap();
+    let on = e.autotune_small_batch_kernel().unwrap();
+    assert!(on.contains(" | T16 m4 ") && on.contains(", T64 mmh "), "{on}");
+    assert!(if e.nax_status().is_ok() { on.contains(" na ") } else { on.contains(", na off: ") }, "{on}");
+    // The app reads the line into 256 bytes.
+    assert!(on.len() < 256, "{} bytes: {on}", on.len());
 }

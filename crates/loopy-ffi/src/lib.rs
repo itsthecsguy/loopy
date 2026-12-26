@@ -822,13 +822,11 @@ impl Setups for PhoneSetups<'_> {
     fn load(&mut self, setup: Setup) -> loopy_engine::Result<LoopyGlimmerHandle> {
         let mut opts = self.files.opts.clone();
         opts.resident_layers_override = Some(setup.layers);
+        opts.kernels = self.kernel.clone();
         let mut h = self.files.load(opts, setup.drafter)?;
-        match self.kernel.clone() {
-            Some(k) => h.engine.set_kernel_choice(k),
-            None => {
-                h.autotune();
-                self.kernel = Some(h.engine.kernel_choice());
-            }
+        if self.kernel.is_none() {
+            h.autotune();
+            self.kernel = Some(h.engine.kernel_choice());
         }
         let ids = h.start_ids().map_err(|(_, e)| loopy_engine::EngineError::InvalidArgument(e))?;
         h.warm_up(&ids)?;
