@@ -1124,11 +1124,15 @@ pub unsafe extern "C" fn loopy_glimmer_read_ahead(
     let Some(ids) = (*handle).prompt.rollover_prefix(chat, engine.options().ctx_len) else { return 0 };
     let chunk = engine.options().max_tok;
     let end = ids.len().min(capacity);
-    // Don't rewind a chat if there isn't even one new batch to read.
-    if stopped() || end < chunk || engine.token_history().starts_with(&ids[..=end - chunk]) {
+    let cached = engine.reusable_prefix_len(&ids);
+    // Check cancellation after comparing the tokens and rings, just before discarding any KV.
+    // A broken ring or less than one batch of new work can wait for Send.
+    if cached == 0 || end.saturating_sub(cached) < chunk || stopped() {
         return 0;
     }
-    let Ok(cached) = engine.reuse_prefix(&ids) else { return 0 };
+    if engine.truncate(cached).is_err() {
+        return 0;
+    }
     // Keep the same batch boundaries (and kernels) as a normal send, even after cancellation.
     let start = std::time::Instant::now();
     for batch in ids[cached..end].chunks_exact(chunk) {

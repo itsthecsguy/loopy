@@ -166,7 +166,10 @@ final class LoopyGlimmerBridge: ObservableObject {
     /// Set while the one-off measurements for the test report are queued or running.
     private var probing = false
     private var probed = false
-    private enum ReadAhead { case off, available, running }
+    private var mayReadAhead = false
+    private var firstEdit: ContinuousClock.Instant?
+    /// Protected by handleLock. Keep cancellation on the main thread in sync with the engine queue.
+    private enum ReadAhead { case off, queued, running }
     private var readAheadState: ReadAhead = .off
     private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .default)
     private var observers: [NSObjectProtocol] = []
@@ -456,7 +459,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                     result.note = "Something went wrong: \(String(cString: err))"
                 }
                 if rc == 0, !box.cancelled, stats.finish_reason != 2, stats.generated_tokens > 0 {
-                    readAheadState = .available
+                    mayReadAhead = true
                 }
                 onDone(result)
                 if rc == 0, stats.finish_reason != 2 { startProbes() }
@@ -480,30 +483,50 @@ final class LoopyGlimmerBridge: ObservableObject {
         }
     }
 
-    /// At most once per successful reply. No draft text goes to the model before Send.
-    func readAhead(_ turns: [(fromUser: Bool, text: String)]) {
-        guard readAheadState == .available, state == .ready, !probing, !inBackground,
-              !Self.slowedDown, turns.last?.fromUser == false, turns.count <= 1024 else { return }
+    /// Wait for another edit after 400 ms. A single tap or paste never starts the GPU.
+    /// Only collect the completed turns when needed. The draft stays in the view until Send.
+    func draftEdited(_ history: @autoclosure () -> [(fromUser: Bool, text: String)]) {
+        guard mayReadAhead, state == .ready, !probing, !inBackground, !Self.slowedDown else { return }
+        let now = ContinuousClock.now
+        guard let firstEdit else {
+            firstEdit = now
+            return
+        }
+        guard firstEdit.duration(to: now) >= .milliseconds(400) else { return }
+        mayReadAhead = false
+        let turns = history()
+        guard turns.last?.fromUser == false, turns.count <= 1024 else { return }
         // Bound the work and the extra copy even if a chat contains a very large paste.
         guard turns.reduce(0, { $0 + $1.text.utf8.count }) <= 64 * 1024 else { return }
-        readAheadState = .running
+        handleLock.withLock { readAheadState = .queued }
         queue.async { [self] in
+            let start = handleLock.withLock {
+                guard readAheadState == .queued else { return false }
+                readAheadState = .running
+                return true
+            }
+            guard start else { return }
             let texts = turns.map { strdup($0.text) }
             defer { texts.forEach { free($0) } }
             let messages = zip(turns, texts).map { LoopyChatMessage(from_user: $0.fromUser, text: $1) }
             _ = loopy_glimmer_read_ahead(handle, messages, messages.count)
-            DispatchQueue.main.async { [self] in readAheadState = .off }
+            // Finish before the queue can start the next reply, even when the main thread is busy.
+            handleLock.withLock { readAheadState = .off }
         }
     }
 
     func cancelReadAhead() {
-        if readAheadState == .running { cancelIdleWork() }
+        firstEdit = nil
+        handleLock.withLock {
+            if readAheadState == .running, let h = handle { loopy_glimmer_cancel(h) }
+            readAheadState = .off
+        }
     }
 
     private func cancelIdleWork() {
-        let running = probing || readAheadState == .running
-        readAheadState = .off
-        guard running else { return }
+        mayReadAhead = false
+        cancelReadAhead()
+        guard probing else { return }
         handleLock.withLock {
             if let h = handle { loopy_glimmer_cancel(h) }
         }

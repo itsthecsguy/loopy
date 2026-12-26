@@ -44,11 +44,15 @@ struct ChatView: View {
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollPosition($position)
         .scrollDismissesKeyboard(.interactively)
-        .task(id: composing) {
-            guard composing else { return bridge.cancelReadAhead() }
-            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-            guard !Task.isCancelled, UIApplication.shared.applicationState == .active else { return }
-            bridge.readAhead(chat.turns)
+        .task(id: composing ? draft : nil) {
+            guard !Task.isCancelled else { return }
+            guard composing, UIApplication.shared.applicationState == .active else {
+                return bridge.cancelReadAhead()
+            }
+            bridge.draftEdited(chat.turns)
+            // Another edit replaces this timer. Don't keep reading for an abandoned draft.
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            if !Task.isCancelled { bridge.cancelReadAhead() }
         }
         .onDisappear { bridge.cancelReadAhead() }
         .onChange(of: chat.messages.last?.note) { _, note in
