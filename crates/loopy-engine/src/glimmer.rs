@@ -544,6 +544,9 @@ pub struct MetalGlimmerEngine {
     diag_target_head_secs: std::cell::Cell<f64>,
     diag_head_misses: std::cell::Cell<usize>,
     diag_sel_misses: std::cell::Cell<usize>,
+    diag_target_split_steps: std::cell::Cell<usize>,
+    diag_target_res_ms: std::cell::Cell<f64>,
+    diag_target_io_ms: std::cell::Cell<f64>,
 }
 
 impl MetalGlimmerEngine {
@@ -1183,6 +1186,9 @@ impl MetalGlimmerEngine {
             diag_target_head_secs: std::cell::Cell::new(0.0),
             diag_head_misses: std::cell::Cell::new(0),
             diag_sel_misses: std::cell::Cell::new(0),
+            diag_target_split_steps: std::cell::Cell::new(0),
+            diag_target_res_ms: std::cell::Cell::new(0.0),
+            diag_target_io_ms: std::cell::Cell::new(0.0),
         })
     }
 
@@ -1227,15 +1233,18 @@ impl MetalGlimmerEngine {
 
     /// Microbenchmarks Layer 0 FFN projections at `T=8` across `mma4`, `mma2`, `mmh_small`, and
     /// `gemv_small` (plus `T=1` and 1 streamed-layer HW IO read when streaming) and selects the
-    /// fastest small-batch kernel for this GPU unless `LOOPY_GLIMMER_METAL_MODE` was explicitly set.
+    /// Microbenchmarks a heavy mid-model layer's FFN projections at `T=8` across `(nr, nsg)` MMA
+    /// variants, `mmh_small`, and `gemv_small` (plus `T=1`, 1 streamed-layer HW IO read, and warm
+    /// `T=8` DFlash-2) and selects the fastest kernel for this GPU unless overridden by env vars.
     pub fn autotune_small_batch_kernel(&mut self) -> Result<String> {
         if self.weights.layers.is_empty() || self.opts.max_tok < 8 {
             return Ok(String::new());
         }
-        let l0 = &self.weights.layers[0];
-        if !l0.ffn_gate.cols.is_multiple_of(256)
-            || !l0.ffn_up.cols.is_multiple_of(256)
-            || !l0.ffn_down.cols.is_multiple_of(256)
+        let l_idx = self.weights.layers.len() / 2;
+        let lm = &self.weights.layers[l_idx];
+        if !lm.ffn_gate.cols.is_multiple_of(256)
+            || !lm.ffn_up.cols.is_multiple_of(256)
+            || !lm.ffn_down.cols.is_multiple_of(256)
         {
             return Ok(String::new());
         }
@@ -1248,7 +1257,7 @@ impl MetalGlimmerEngine {
         let up_v = self.scratch.ff_up.clone();
         let x_v = full_view(&self.scratch.x);
 
-        let bench_mode = |mode: &str, n_tok: u32| -> Result<f64> {
+        let bench_mode = |mode: &str, n_tok: u32, nsg: u32| -> Result<f64> {
             let run_once = || -> Result<f64> {
                 let t0 = Instant::now();
                 let cmd = CommandBatch::begin(
@@ -1261,43 +1270,45 @@ impl MetalGlimmerEngine {
                     &self.ink2q,
                     &cmd,
                     &[
-                        (&l0.ffn_gate, gate_v.clone(), ff),
-                        (&l0.ffn_up, up_v.clone(), ff),
+                        (&lm.ffn_gate, gate_v.clone(), ff),
+                        (&lm.ffn_up, up_v.clone(), ff),
                     ],
                     &h_v,
                     Some(&xh_v),
                     d,
                     n_tok,
                     mode,
-                    self.mma_nsg,
+                    nsg,
                 )?;
                 cmd.memory_barrier_buffers();
                 Self::dispatch_mats(
                     &self.q4q,
                     &self.ink2q,
                     &cmd,
-                    &[(&l0.ffn_down, x_v.clone(), d)],
+                    &[(&lm.ffn_down, x_v.clone(), d)],
                     &gate_v,
                     Some(&xh_v),
                     ff,
                     n_tok,
                     mode,
-                    self.mma_nsg,
+                    nsg,
                 )?;
                 cmd.commit_and_wait()?;
                 Ok(t0.elapsed().as_secs_f64() * 1e3)
             };
             let _ = run_once()?; // warm up pipeline & caches
-            let a = run_once()?;
-            let b = run_once()?;
-            Ok(a.min(b))
+            let mut ts = [run_once()?, run_once()?, run_once()?];
+            ts.sort_by(f64::total_cmp);
+            Ok(ts[1])
         };
 
-        let t1_ms = bench_mode("auto", 1)?;
-        let mma4_ms = bench_mode("auto", 8)?;
-        let mma2_ms = bench_mode("mma2", 8)?;
-        let mmh8_ms = bench_mode("mmh_small", 8)?;
-        let gemv8_ms = bench_mode("gemv_small", 8)?;
+        let t1_ms = bench_mode("auto", 1, self.mma_nsg)?;
+        let m4_4 = bench_mode("auto", 8, 4)?;
+        let m2_4 = bench_mode("mma2", 8, 4)?;
+        let m4_2 = bench_mode("auto", 8, 2)?;
+        let m2_2 = bench_mode("mma2", 8, 2)?;
+        let mmh8_ms = bench_mode("mmh_small", 8, 4)?;
+        let gemv8_ms = bench_mode("gemv_small", 8, 4)?;
 
         // If hardware streaming is active, also time one single streamed layer DMA.
         let io1_ms = if let Some(st) = self.weights.streamer() {
@@ -1322,20 +1333,24 @@ impl MetalGlimmerEngine {
         };
 
         let candidates = [
-            ("auto", mma4_ms),
-            ("mma2", mma2_ms),
-            ("mmh_small", mmh8_ms),
-            ("gemv_small", gemv8_ms),
+            ("auto", 4u32, m4_4),
+            ("mma2", 4u32, m2_4),
+            ("auto", 2u32, m4_2),
+            ("mma2", 2u32, m2_2),
+            ("mmh_small", 4u32, mmh8_ms),
+            ("gemv_small", 4u32, gemv8_ms),
         ];
-        let (winner, _) = candidates
+        let (win_mode, win_nsg, _) = candidates
             .iter()
             .copied()
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap_or(("auto", mma4_ms));
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .unwrap_or(("auto", 4, m4_4));
 
-        let explicit = std::env::var("LOOPY_GLIMMER_METAL_MODE").is_ok();
-        if !explicit {
-            self.mat_mode = winner.to_string();
+        if std::env::var("LOOPY_GLIMMER_METAL_MODE").is_err() {
+            self.mat_mode = win_mode.to_string();
+        }
+        if std::env::var("LOOPY_GLIMMER_METAL_NSG").is_err() {
+            self.mma_nsg = win_nsg;
         }
         // Also measure one warm T=8 drafter pass with the winning kernel + pack status.
         let dfl_str = if let Some(dfl) = self.drafter.as_ref() {
@@ -1366,8 +1381,8 @@ impl MetalGlimmerEngine {
             None => String::new(),
         };
         self.kernel_profile = format!(
-            "T8(L0 FFN): mma4 {mma4_ms:.1}, mma2 {mma2_ms:.1}, mmh8 {mmh8_ms:.1}, gemv8 {gemv8_ms:.1} (T1 {t1_ms:.1} ms{io_str}{dfl_str}) -> {}",
-            self.mat_mode
+            "T8(L{l_idx} FFN): m4/4 {m4_4:.1}, m2/4 {m2_4:.1}, m4/2 {m4_2:.1}, m2/2 {m2_2:.1}, mmh8 {mmh8_ms:.1}, g8 {gemv8_ms:.1} (T1 {t1_ms:.1} ms{io_str}{dfl_str}) -> {}/{}",
+            self.mat_mode, self.mma_nsg
         );
         Ok(self.kernel_profile.clone())
     }
@@ -2280,9 +2295,9 @@ impl MetalGlimmerEngine {
         }
 
         // 1. Resident layers 0 .. n_res
-        // On iOS, split resident layers across small back-to-back async command buffers (4 layers
-        // for decode/verify `n_tok <= 16`, 3 layers for prefill `n_tok > 16`) so CoreAnimation can
-        // preempt the GPU smoothly (~18 ms slices) and Stop/background cancellation takes effect fast.
+        // On iOS, split resident layers across async command buffers (8 layers for decode/verify
+        // `n_tok <= 16`, 4 layers for prefill `n_tok > 16`) so CoreAnimation can preempt the GPU
+        // smoothly while keeping command-buffer boundary overhead low.
         let cb_chunk: usize = {
             static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
             let override_val = *CHUNK.get_or_init(|| {
@@ -2293,11 +2308,20 @@ impl MetalGlimmerEngine {
             match override_val {
                 Some(v) => v,
                 None if cfg!(target_os = "ios") => {
-                    if n <= 16 { 4 } else { 3 }
+                    if n <= 16 { 8 } else { 4 }
                 }
                 None => 0,
             }
         };
+        let measure_split = if self.weights.has_streamed_layers() && mode == 2 {
+            let s_idx = self.diag_target_split_steps.get();
+            self.diag_target_split_steps.set(s_idx + 1);
+            s_idx == 1
+        } else {
+            false
+        };
+        let t_res_split = measure_split.then(Instant::now);
+        let mut t_io_split: Option<Instant> = None;
         let mut hw_in_flight = if let Some(st) = self.weights.streamer() {
             if st.has_hw_io() {
                 st.layers.len().min(2)
@@ -2348,9 +2372,14 @@ impl MetalGlimmerEngine {
                 // During large prefill chunks (n_tok >= 64), resident layers alone can run for
                 // several seconds; commit them before queuing streamed CBs so no `glm_stream_next`
                 // CB sits waiting past Apple's ~5s GPU watchdog timeout (layers 0..1 DMA still
-                // overlaps with resident layers).
-                if n_u32 >= 64 {
+                // overlaps with resident layers). Also sync once on the 2nd warm verify step to
+                // measure exact resident vs streamed wall time with zero steady-state overhead.
+                if n_u32 >= 64 || measure_split {
                     cmd.commit_and_wait()?;
+                    if let Some(t0) = t_res_split {
+                        self.diag_target_res_ms.set(t0.elapsed().as_secs_f64() * 1e3);
+                        t_io_split = Some(Instant::now());
+                    }
                     if self.is_cancelled() {
                         if hw_in_flight > 0 {
                             let mut drain = CommandBatch::begin(self.weights.device(), None, Some("glm_cancel_drain"))?;
@@ -2582,6 +2611,9 @@ impl MetalGlimmerEngine {
             }
 
             cmd.commit_and_wait()?;
+            if let Some(t0) = t_io_split {
+                self.diag_target_io_ms.set(t0.elapsed().as_secs_f64() * 1e3);
+            }
             if pending_disk_head {
                 self.refine_head_from_disk(
                     &h_v,
@@ -3874,9 +3906,6 @@ impl MetalGlimmerEngine {
                 },
             )?;
             cmd.memory_barrier_buffers();
-            if cfg!(target_os = "ios") && il == 2 && il + 1 < dcfg.n_layers {
-                cmd.flush_async("dfl_chunk")?;
-            }
         }
 
         // Final output norm on slots 1..n_block (skipping slot 0!)
@@ -4244,11 +4273,7 @@ impl MetalGlimmerEngine {
         }
         let new_n_ctx = (pos0 + n_keep) as u32;
         if let Some(nb) = next_nb {
-            if cfg!(target_os = "ios") {
-                cmd.flush_async("dfl_commit_to_draft")?;
-            } else {
-                cmd.memory_barrier_buffers();
-            }
+            cmd.memory_barrier_buffers();
             self.encode_draft_lattice(&mut cmd, nb, new_n_ctx, new_n_ctx)?;
         }
         cmd.commit_and_wait()?;
@@ -4416,6 +4441,9 @@ impl MetalGlimmerEngine {
         self.diag_target_head_secs.set(0.0);
         self.diag_head_misses.set(0);
         self.diag_sel_misses.set(0);
+        self.diag_target_split_steps.set(0);
+        self.diag_target_res_ms.set(0.0);
+        self.diag_target_io_ms.set(0.0);
         let has_drafter = self.drafter.is_some() && draft_len > 0;
         let max_d = draft_len.min(self.max_draft());
 
@@ -4516,6 +4544,8 @@ impl MetalGlimmerEngine {
             stats.target_head_secs = self.diag_target_head_secs.get();
             stats.head_cache_misses = self.diag_head_misses.get();
             stats.selector_cache_misses = self.diag_sel_misses.get();
+            stats.target_res_ms = self.diag_target_res_ms.get();
+            stats.target_io_ms = self.diag_target_io_ms.get();
             return Ok((out, stats));
         }
 
@@ -5057,6 +5087,8 @@ impl MetalGlimmerEngine {
         stats.target_head_secs = self.diag_target_head_secs.get();
         stats.head_cache_misses = self.diag_head_misses.get();
         stats.selector_cache_misses = self.diag_sel_misses.get();
+        stats.target_res_ms = self.diag_target_res_ms.get();
+        stats.target_io_ms = self.diag_target_io_ms.get();
         Ok((out, stats))
     }
 

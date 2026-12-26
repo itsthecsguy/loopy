@@ -56,6 +56,8 @@ pub struct LoopyGlimmerStats {
     pub head_cache_misses: u32,
     pub selector_cache_misses: u32,
     pub hw_io_streaming: u8,
+    pub target_res_ms: f64,
+    pub target_io_ms: f64,
 }
 
 const FINISH_DONE: u32 = 0;
@@ -263,6 +265,8 @@ impl LoopyGlimmerHandle {
             };
             st.head_cache_misses = stats.head_cache_misses.min(u32::MAX as usize) as u32;
             st.selector_cache_misses = stats.selector_cache_misses.min(u32::MAX as usize) as u32;
+            st.target_res_ms = stats.target_res_ms;
+            st.target_io_ms = stats.target_io_ms;
         }
         Ok(())
     }

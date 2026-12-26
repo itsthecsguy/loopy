@@ -70,6 +70,10 @@ typedef struct LoopyGlimmerStats {
     uint32_t selector_cache_misses;
     /** 1 = MTLIOCommandQueue hardware DMA streaming is active, 0 = CPU fallback or all resident. */
     uint8_t hw_io_streaming;
+    /** Resident-layers wall time (ms) on one warm streamed verify pass (0 when all resident). */
+    double target_res_ms;
+    /** Streamed-layers (+ head GPU) wall time (ms) on one warm streamed verify pass (0 when all resident). */
+    double target_io_ms;
 } LoopyGlimmerStats;
 
 typedef struct LoopyChatMessage {

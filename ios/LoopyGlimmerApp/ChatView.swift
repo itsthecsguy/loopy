@@ -31,11 +31,17 @@ struct ChatView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
+            .padding(.bottom, 20)
         }
         .defaultScrollAnchor(.bottom)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollPosition($position)
         .scrollDismissesKeyboard(.interactively)
+        .onChange(of: chat.messages.last?.note) { _, note in
+            if note == "Paused in background." {
+                position.scrollTo(edge: .bottom)
+            }
+        }
         .overlay {
             if chat.messages.isEmpty {
                 VStack(spacing: 6) {

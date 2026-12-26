@@ -50,6 +50,10 @@ pub struct GlimmerRunStats {
     pub draft_head_secs: f64,
     /// CPU disk-head refinement time inside target passes (part of `target_secs`).
     pub target_head_secs: f64,
+    /// Resident-layers wall time (ms) measured on one warm streamed verify pass (0 when all resident).
+    pub target_res_ms: f64,
+    /// Streamed-layers (+ head GPU) wall time (ms) measured on one warm streamed verify pass (0 when all resident).
+    pub target_io_ms: f64,
     /// Total `output.weight` row cache misses (`pread`s) during decode.
     pub head_cache_misses: usize,
     /// Total DFlash-2 selector (`prev` + `next`) row cache misses (`pread`s) during decode.

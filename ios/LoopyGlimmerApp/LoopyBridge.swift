@@ -23,6 +23,8 @@ struct GlimmerTelemetry {
     var avgVerifyTokens: Double = 0
     var avgDraftHeadMs: Double = 0
     var avgTargetHeadMs: Double = 0
+    var targetResMs: Double = 0
+    var targetIoMs: Double = 0
     var headCacheMisses = 0
     var selectorCacheMisses = 0
     var hwIoStreaming = false
@@ -143,7 +145,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     private let handleLock = NSLock()
     private var handle: OpaquePointer?
     private var current: CallbackBox?
-    private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .utility)
+    private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .default)
     private var observers: [NSObjectProtocol] = []
 
     /// Starts over with every new build, which may need less memory.
@@ -339,19 +341,23 @@ final class LoopyGlimmerBridge: ObservableObject {
                 state = .ready
                 var result = Result()
                 if rc == 0 {
-                    telemetry.prefillTokS = stats.prefill_tok_s
-                    telemetry.decodeTokS = stats.decode_tok_s
-                    telemetry.promptTokens = Int(stats.prompt_tokens)
-                    telemetry.cachedTokens = Int(stats.cached_tokens)
-                    telemetry.generatedTokens = Int(stats.generated_tokens)
-                    telemetry.specTokPerStep = stats.spec_tok_per_step
-                    telemetry.avgDraftMs = stats.avg_draft_ms
-                    telemetry.avgTargetMs = stats.avg_target_ms
-                    telemetry.avgVerifyTokens = stats.avg_verify_tokens
-                    telemetry.avgDraftHeadMs = stats.avg_draft_head_ms
-                    telemetry.avgTargetHeadMs = stats.avg_target_head_ms
-                    telemetry.headCacheMisses = Int(stats.head_cache_misses)
-                    telemetry.selectorCacheMisses = Int(stats.selector_cache_misses)
+                    if stats.generated_tokens > 0 {
+                        telemetry.prefillTokS = stats.prefill_tok_s
+                        telemetry.decodeTokS = stats.decode_tok_s
+                        telemetry.promptTokens = Int(stats.prompt_tokens)
+                        telemetry.cachedTokens = Int(stats.cached_tokens)
+                        telemetry.generatedTokens = Int(stats.generated_tokens)
+                        telemetry.specTokPerStep = stats.spec_tok_per_step
+                        telemetry.avgDraftMs = stats.avg_draft_ms
+                        telemetry.avgTargetMs = stats.avg_target_ms
+                        telemetry.avgVerifyTokens = stats.avg_verify_tokens
+                        telemetry.avgDraftHeadMs = stats.avg_draft_head_ms
+                        telemetry.avgTargetHeadMs = stats.avg_target_head_ms
+                        telemetry.targetResMs = stats.target_res_ms
+                        telemetry.targetIoMs = stats.target_io_ms
+                        telemetry.headCacheMisses = Int(stats.head_cache_misses)
+                        telemetry.selectorCacheMisses = Int(stats.selector_cache_misses)
+                    }
                     if stats.generated_tokens > 1 {
                         result.tokS = stats.decode_tok_s
                         if stats.spec_tok_per_step > 1.2 {

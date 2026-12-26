@@ -83,22 +83,28 @@ final class RunMonitor: ObservableObject {
         }
         let modeDesc = t.hasDrafter ? "\(layerDesc) · DFlash-2" : layerDesc
         let specDetail: String
+        let targetSub: String
+        if t.targetResMs > 0 {
+            targetSub = String(format: "res %.0f, io %.0f, head %.1f", t.targetResMs, t.targetIoMs, t.avgTargetHeadMs)
+        } else {
+            targetSub = String(format: "head %.1f", t.avgTargetHeadMs)
+        }
         if t.avgDraftMs > 0 {
             specDetail = String(
-                format: " (%.2f tok/step, T=%.1f, draft %.1f ms [head %.1f], target %.1f ms [head %.1f], misses %d/%d)",
+                format: " (%.2f tok/step, T=%.1f, draft %.1f ms [head %.1f], target %.1f ms [%@], misses %d/%d)",
                 t.specTokPerStep, t.avgVerifyTokens,
                 t.avgDraftMs, t.avgDraftHeadMs,
-                t.avgTargetMs, t.avgTargetHeadMs,
+                t.avgTargetMs, targetSub,
                 t.headCacheMisses, t.selectorCacheMisses)
         } else if t.avgTargetMs > 0 {
             if t.specTokPerStep > 1.05 {
                 specDetail = String(
-                    format: " (%.2f tok/step, T=%.1f, target %.1f ms [head %.1f], misses %d)",
-                    t.specTokPerStep, t.avgVerifyTokens, t.avgTargetMs, t.avgTargetHeadMs, t.headCacheMisses)
+                    format: " (%.2f tok/step, T=%.1f, target %.1f ms [%@], misses %d)",
+                    t.specTokPerStep, t.avgVerifyTokens, t.avgTargetMs, targetSub, t.headCacheMisses)
             } else {
                 specDetail = String(
-                    format: " (target %.1f ms/tok [head %.1f], misses %d)",
-                    t.avgTargetMs, t.avgTargetHeadMs, t.headCacheMisses)
+                    format: " (target %.1f ms/tok [%@], misses %d)",
+                    t.avgTargetMs, targetSub, t.headCacheMisses)
             }
         } else {
             specDetail = ""

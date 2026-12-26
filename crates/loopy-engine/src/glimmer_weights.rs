@@ -352,8 +352,23 @@ impl GlimmerLayerStreamer {
             batch.wait_event(free_ev, wf);
         }
         let dst = &self.staging[slot & 1];
-        for m in self.layers[streamed_idx].all_mats() {
-            batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset);
+        let mut spans: [(usize, usize, usize); 8] = [(0, 0, 0); 8];
+        for (i, m) in self.layers[streamed_idx].all_mats().iter().enumerate() {
+            spans[i] = (m.file_offset, m.staging_offset, m.byte_size);
+        }
+        spans.sort_by_key(|&(fo, _, _)| fo);
+        let mut i = 0usize;
+        while i < spans.len() {
+            let (fo, so, mut sz) = spans[i];
+            while i + 1 < spans.len()
+                && fo + sz == spans[i + 1].0
+                && so + sz == spans[i + 1].1
+            {
+                sz += spans[i + 1].2;
+                i += 1;
+            }
+            batch.load_buffer(dst, so, sz, file, fo);
+            i += 1;
         }
         batch.signal_event(io_ev, signal_done);
         batch.commit();
@@ -1523,18 +1538,6 @@ impl GlimmerWeights {
         if let Some(ref h1b) = output_1b {
             gpu_bytes += h1b.bytes;
         }
-        let mut res_extra: Vec<&MetalBuffer> = Vec::new();
-        if let Some(ref h1b) = output_1b {
-            res_extra.push(h1b.w_bits.buffer.as_ref());
-            res_extra.push(h1b.rnorm.buffer.as_ref());
-        }
-        let residency = make_residency(
-            &device,
-            &chunks,
-            &res_extra,
-            "glimmer_weights",
-            wopts.residency_reserve_bytes,
-        );
         let output_norm = l.f32_vec("output_norm.weight", d)?;
 
         let mut layers = Vec::with_capacity(n_resident_layers);
@@ -1637,6 +1640,23 @@ impl GlimmerWeights {
         } else {
             None
         };
+
+        let mut res_extra: Vec<&MetalBuffer> = Vec::new();
+        if let Some(ref h1b) = output_1b {
+            res_extra.push(h1b.w_bits.buffer.as_ref());
+            res_extra.push(h1b.rnorm.buffer.as_ref());
+        }
+        if let Some(ref st) = streamer {
+            res_extra.push(st.staging[0].as_ref());
+            res_extra.push(st.staging[1].as_ref());
+        }
+        let residency = make_residency(
+            &device,
+            &chunks,
+            &res_extra,
+            "glimmer_weights",
+            wopts.residency_reserve_bytes,
+        );
 
         let extra_buffers = l.extra;
 
