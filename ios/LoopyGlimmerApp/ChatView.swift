@@ -13,6 +13,8 @@ struct ChatView: View {
     /// Keeps the messages on screen in place while older ones are added above them. Only on near the top of a
     /// longer chat, because it also changes where the list rests at the bottom.
     @State private var holding = false
+    /// A finger, or the push it gave, is moving the list.
+    @State private var moving = false
     private static let page = 60
 
     private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -46,11 +48,19 @@ struct ChatView: View {
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollPosition($position)
         .onScrollPhaseChange { _, phase, scroll in
+            moving = phase != .idle
             let g = scroll.geometry
             holding = shown < chat.messages.count && g.contentOffset.y < 2 * g.containerSize.height
             // Messages added while the list is moving would jump, and so would messages added in the same
             // update that turns `holding` on.
             if holding, phase == .idle { DispatchQueue.main.async { shown += Self.page } }
+        }
+        .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y <= 1 - $0.contentInsets.top } action: { _, atTop in
+            // A tap on the status bar goes to the top without a scroll phase. It asks for the first message.
+            guard atTop, !moving, shown < chat.messages.count else { return }
+            holding = false
+            shown = chat.messages.count
+            position.scrollTo(edge: .top)
         }
         .scrollDismissesKeyboard(.interactively)
         .onChange(of: chat.messages.last?.note) { _, note in
@@ -261,7 +271,7 @@ private struct StreamingText: View {
     let text: String
 
     var body: some View {
-        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let lines = text.textLines
         // The gap that one Text would leave between its lines.
         VStack(alignment: .leading, spacing: UIFont.preferredFont(forTextStyle: .body).leading) {
             ForEach(lines.indices, id: \.self) { i in
