@@ -5,6 +5,9 @@
 //! with the safe setup and with all layers, keeps the faster one, and stores the answer. Anything that
 //! goes wrong with the bigger setup later (GPU out of memory, the system closing the app, several slow
 //! replies in a row) rules it out for good.
+//!
+//! When even the best of these is so slow that drafting may cost more than it brings, all layers without the
+//! drafter are timed too.
 
 use std::path::Path;
 
@@ -25,8 +28,21 @@ const MAX_TRIALS: u32 = 3;
 const SLOW: f64 = 1.25;
 /// Slow replies in a row after which the bigger setup is given up.
 const MAX_SLOW_REPLIES: u32 = 3;
+/// Tokens one draft and verify step brings: the mean over 37 prompts (3.09-3.71 per prompt).
+const TOKENS_PER_STEP: f64 = 3.36;
+/// ms per token without the drafter that an iPhone 17 Pro has shown with all layers. Decides together with
+/// the measured time only whether it is worth another load to measure this on the device.
+const PLAIN_MS: f64 = 280.0;
 /// Dirty memory the engine needs besides the mapped weights, with some room to spare.
 pub const MIN_AVAILABLE_BYTES: usize = 1536 << 20;
+
+/// How the model is loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setup {
+    /// Layers in RAM.
+    pub layers: usize,
+    pub drafter: bool,
+}
 
 /// Times of one setup in ms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -36,6 +52,8 @@ pub struct StepTime {
     /// Median of the target pass alone, comparable to what
     /// `MetalGlimmerEngine::take_verify_median_ms` says about a reply.
     pub target: f64,
+    /// Mean of a target pass over a single token, as without the drafter.
+    pub plain: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -47,10 +65,14 @@ pub struct MemoryChoice {
     pub base: usize,
     /// Layers to keep in RAM; `None` before the measurement.
     pub layers: Option<usize>,
+    /// Do without the drafter and keep all layers in RAM, because this was faster.
+    pub no_drafter: bool,
+    /// ms per token without the drafter, if that was measured.
+    pub plain_ms: Option<f64>,
     /// Layer counts that ran out of memory, got the app closed or became slow.
     pub failed: Vec<usize>,
-    /// The layer count loaded last, stored before loading it, so that a crash is blamed on the right one.
-    pub running: Option<usize>,
+    /// What was loaded last, stored before loading it, so that a crash is blamed on the right one.
+    pub running: Option<Setup>,
     /// Trials started so far.
     pub trials: u32,
     /// Slow replies in a row with the bigger setup.
@@ -83,13 +105,14 @@ impl MemoryChoice {
             self.failed.push(layers);
         }
         self.layers = Some(self.base);
+        self.no_drafter = false;
     }
 
-    /// Call after the system closed the app or the GPU ran out of memory. Rules out the bigger setup and
-    /// returns true if that one was in use, so the safe setup is worth a try.
+    /// Call after the system closed the app or the GPU ran out of memory. Goes back to the safe setup and
+    /// returns true if another one was in use.
     pub fn step_down(path: &Path) -> bool {
         let Some(mut c) = Self::read(path) else { return false };
-        let Some(n) = c.running.filter(|&n| n != c.base) else { return false };
+        let Some(n) = c.running.filter(|s| s.layers != c.base).map(|s| s.layers) else { return false };
         c.rule_out(n);
         c.running = None;
         // Without a stored answer the bigger setup could be tried again, so report only what is on disk.
@@ -102,7 +125,10 @@ impl MemoryChoice {
     pub fn note_reply(path: &Path, layers: usize, target_ms: f64, hot: bool) -> bool {
         let Some(mut c) = Self::read(path) else { return false };
         let safe = c.measured.iter().find(|m| m.0 == c.base).map(|m| m.1.target);
-        let (Some(safe), false, true) = (safe, hot, c.layers == Some(layers) && layers != c.base) else {
+        let in_use = c.running == Some(Setup { layers, drafter: true })
+            && c.layers == Some(layers)
+            && layers != c.base;
+        let (Some(safe), false, true) = (safe, hot, in_use) else {
             return false;
         };
         let slow_replies = if target_ms > safe * SLOW { c.slow_replies + 1 } else { 0 };
@@ -119,12 +145,16 @@ impl MemoryChoice {
 
     pub fn summary(&self) -> String {
         let mut s = match self.layers {
+            _ if self.no_drafter => "drafter turned off because it was slower, all layers in RAM".into(),
             Some(n) => format!("{n} layers in RAM"),
             None => format!("{} layers in RAM, not measured", self.base),
         };
         if !self.measured.is_empty() {
             let ms = self.measured.iter().map(|(n, t)| format!("{n}L {:.0} ms with {:.0} ms target", t.step, t.target));
             s += &format!(" ({})", ms.collect::<Vec<_>>().join(", "));
+        }
+        if let Some(ms) = self.plain_ms {
+            s += &format!(", {ms:.0} ms per token without the drafter");
         }
         if self.layers.is_none() && self.trials > 0 {
             s += &format!(", {} of {MAX_TRIALS} trials cut short", self.trials);
@@ -147,8 +177,8 @@ pub fn worth_trying(weights: usize, gpu_limit: usize) -> bool {
 /// What `load_best` needs from the engine and the app.
 pub trait Setups {
     type Engine;
-    /// Loads and warms up an engine with this many layers in RAM.
-    fn load(&mut self, layers: usize) -> Result<Self::Engine>;
+    /// Loads and warms up an engine.
+    fn load(&mut self, setup: Setup) -> Result<Self::Engine>;
     /// `false` when all layers are out of the question here, judged with the safe setup loaded.
     fn worth_trying(&self, small: &Self::Engine) -> bool;
     /// The one-time measurement starts now and takes a while.
@@ -158,13 +188,20 @@ pub trait Setups {
     fn save(&mut self, choice: &MemoryChoice) -> bool;
 }
 
-fn set_running(choice: &mut MemoryChoice, setups: &mut impl Setups, layers: usize) -> bool {
-    choice.running = Some(layers);
+fn set_running(choice: &mut MemoryChoice, setups: &mut impl Setups, setup: Setup) -> bool {
+    choice.running = Some(setup);
     setups.save(choice)
 }
 
-/// Loads the best setup: `choice.base` layers in RAM or `all`. `enough_memory` is false when only the safe
-/// setup should be used this time, `may_measure` when a first measurement has to wait (heat).
+/// Whether plain decoding could beat a setup with this time, so that it is worth another load. A single-token
+/// pass can be slower with the drafter in memory than without it, hence the known time of a phone.
+fn plain_may_win(best: StepTime) -> bool {
+    best.step > TOKENS_PER_STEP * best.plain.min(PLAIN_MS)
+}
+
+/// Loads the best setup: the drafter with `choice.base` layers in RAM or with `all`, or `all` without it.
+/// `enough_memory` is false when only the safe setup should be used this time, `may_measure` when a first
+/// measurement has to wait (heat).
 pub fn load_best<S: Setups>(
     choice: &mut MemoryChoice,
     all: usize,
@@ -173,20 +210,27 @@ pub fn load_best<S: Setups>(
     setups: &mut S,
 ) -> Result<S::Engine> {
     let base = choice.base;
+    let [safe, big] = [base, all].map(|layers| Setup { layers, drafter: true });
+    let plain = Setup { layers: all, drafter: false };
     if all <= base {
-        return setups.load(base);
+        return setups.load(safe);
     }
     let use_all = enough_memory && !choice.failed.contains(&all) && choice.layers != Some(base);
-    // Never use all layers without a mark on disk: a crash would then repeat on every launch.
-    if use_all && choice.layers == Some(all) && set_running(choice, setups, all) {
-        match setups.load(all) {
+    let known = if choice.no_drafter {
+        Some(plain)
+    } else {
+        (use_all && choice.layers == Some(all)).then_some(big)
+    };
+    // Never use anything but the safe setup without a mark on disk: a crash would then repeat on every launch.
+    if let Some(setup) = known.filter(|&s| set_running(choice, setups, s)) {
+        match setups.load(setup) {
             Err(e) if e.is_out_of_memory() => choice.rule_out(all),
             r => return r,
         }
     }
 
-    let stored = set_running(choice, setups, base);
-    let mut small = setups.load(base)?;
+    let stored = set_running(choice, setups, safe);
+    let mut small = setups.load(safe)?;
     let trial = use_all && choice.layers.is_none() && may_measure && choice.trials < MAX_TRIALS;
     if !trial || !stored || !setups.worth_trying(&small) {
         return Ok(small);
@@ -197,35 +241,55 @@ pub fn load_best<S: Setups>(
     }
     setups.trial_begins();
     let small_time = setups.measure(&mut small)?;
-    if !set_running(choice, setups, all) {
+    if !set_running(choice, setups, big) {
         return Ok(small);
     }
     drop(small);
-    let big = setups.load(all).and_then(|mut e| {
+    let load_and_measure = |setups: &mut S, setup| -> Result<(S::Engine, StepTime)> {
+        let mut e = setups.load(setup)?;
         let t = setups.measure(&mut e)?;
         Ok((e, t))
-    });
-    match big {
+    };
+    choice.measured = vec![(base, small_time)];
+    let (mut best, mut best_time, mut loaded) = (safe, small_time, None);
+    match load_and_measure(setups, big) {
         Ok((e, time)) => {
-            choice.measured = vec![(base, small_time), (all, time)];
-            let better = time.step <= small_time.step * (1.0 - MIN_GAIN);
-            choice.layers = Some(if better { all } else { base });
-            if better {
-                setups.save(choice);
-                return Ok(e);
+            choice.measured.push((all, time));
+            if time.step <= small_time.step * (1.0 - MIN_GAIN) {
+                (best, best_time, loaded) = (big, time, Some(e));
             }
-            // `e` is dropped here, before the smaller setup is loaded again.
         }
-        Err(e) => {
-            choice.measured = vec![(base, small_time)];
-            // Other errors, such as the app going to the background, do not count against it.
-            if e.is_out_of_memory() {
-                choice.rule_out(all);
+        Err(e) if e.is_out_of_memory() => choice.rule_out(all),
+        // Such as the app going to the background. Does not count against it.
+        Err(_) => {
+            set_running(choice, setups, safe);
+            return setups.load(safe);
+        }
+    }
+    if plain_may_win(best_time) && set_running(choice, setups, plain) {
+        // Two engines do not fit at the same time.
+        loaded = None;
+        match load_and_measure(setups, plain) {
+            Ok((e, time)) => {
+                choice.plain_ms = Some(time.plain);
+                if time.plain <= best_time.step / TOKENS_PER_STEP * (1.0 - MIN_GAIN) {
+                    (best, loaded) = (plain, Some(e));
+                }
+            }
+            Err(e) if e.is_out_of_memory() => {}
+            Err(_) => {
+                set_running(choice, setups, safe);
+                return setups.load(safe);
             }
         }
     }
-    set_running(choice, setups, base);
-    setups.load(base)
+    choice.layers = Some(best.layers);
+    choice.no_drafter = !best.drafter;
+    set_running(choice, setups, best);
+    match loaded {
+        Some(e) => Ok(e),
+        None => setups.load(best),
+    }
 }
 
 #[cfg(test)]
@@ -246,8 +310,15 @@ mod tests {
     }
 
     fn time(ms: f64) -> StepTime {
-        StepTime { step: ms, target: ms * 0.8 }
+        StepTime { step: ms, target: ms * 0.8, plain: ms * 0.5 }
     }
+
+    fn with_drafter(layers: usize) -> Option<Setup> {
+        Some(Setup { layers, drafter: true })
+    }
+
+    /// How the fake engine without a drafter is numbered.
+    const PLAIN: usize = 1052;
 
     /// Engines are just their layer count. Records what `load_best` does with them.
     struct Fake<L, M> {
@@ -262,13 +333,14 @@ mod tests {
 
     impl<L: Fn(usize) -> Result<usize>, M: Fn(usize) -> Result<f64>> Setups for Fake<L, M> {
         type Engine = usize;
-        fn load(&mut self, layers: usize) -> Result<usize> {
+        fn load(&mut self, setup: Setup) -> Result<usize> {
             // What a crash during this load would find on disk.
             if self.can_save {
-                assert_eq!(self.saves.last().unwrap().running, Some(layers));
+                assert_eq!(self.saves.last().unwrap().running, Some(setup));
             }
-            self.loads.push(layers);
-            (self.load)(layers)
+            let id = if setup.drafter { setup.layers } else { 1000 + setup.layers };
+            self.loads.push(id);
+            (self.load)(id)
         }
         fn worth_trying(&self, _: &usize) -> bool {
             self.worth
@@ -277,7 +349,6 @@ mod tests {
             self.trials_shown += 1;
         }
         fn measure(&mut self, e: &mut usize) -> Result<StepTime> {
-            assert_eq!(self.saves.last().unwrap().running, Some(*e));
             (self.ms)(*e).map(time)
         }
         fn save(&mut self, c: &MemoryChoice) -> bool {
@@ -308,7 +379,7 @@ mod tests {
     fn keeps_the_faster_setup_and_remembers_it() {
         let mut c = fresh();
         assert_eq!(go(&mut c, Ok, |n| Ok(if n == 52 { 130.0 } else { 400.0 })), (52, vec![44, 52]));
-        assert_eq!((c.layers, c.running), (Some(52), Some(52)));
+        assert_eq!((c.layers, c.running), (Some(52), with_drafter(52)));
         assert_eq!(go(&mut c, Ok, no_measuring), (52, vec![52]));
     }
 
@@ -357,7 +428,7 @@ mod tests {
         let mut c = MemoryChoice { layers: Some(52), ..fresh() };
         let mut f = fake(Ok, no_measuring);
         assert_eq!(load_best(&mut c, 52, false, true, &mut f).unwrap(), 44);
-        assert_eq!((f.loads, c.layers, c.running), (vec![44], Some(52), Some(44)));
+        assert_eq!((f.loads, c.layers, c.running), (vec![44], Some(52), with_drafter(44)));
     }
 
     #[test]
@@ -401,7 +472,7 @@ mod tests {
     fn a_crash_is_blamed_on_the_setup_that_ran() {
         // During the 52-layer half of the trial and in a reply later.
         for layers in [None, Some(52)] {
-            on_disk("crash", &MemoryChoice { running: Some(52), layers, ..fresh() }, |path| {
+            on_disk("crash", &MemoryChoice { running: with_drafter(52), layers, ..fresh() }, |path| {
                 assert!(MemoryChoice::step_down(path));
                 let c = MemoryChoice::load(path, "k", 44);
                 assert_eq!((c.failed, c.layers), (vec![52], Some(44)));
@@ -410,10 +481,53 @@ mod tests {
         }
         // During the 44-layer half, and with 44 layers loaded because memory was low that time.
         for layers in [None, Some(52)] {
-            let c = MemoryChoice { running: Some(44), layers, trials: 1, ..fresh() };
+            let c = MemoryChoice { running: with_drafter(44), layers, trials: 1, ..fresh() };
             on_disk("safe", &c, |path| {
                 assert!(!MemoryChoice::step_down(path));
                 assert_eq!(MemoryChoice::load(path, "k", 44), c);
+            });
+        }
+    }
+
+    #[test]
+    fn slow_drafter_is_turned_off() {
+        // As on a phone: 1400 ms per step are 417 ms per token, a plain token takes 280 ms.
+        let phone = |plain: f64| move |n| Ok(match n { PLAIN => plain * 2.0, 52 => 1400.0, _ => 1700.0 });
+        let mut c = fresh();
+        assert_eq!(go(&mut c, Ok, phone(280.0)), (PLAIN, vec![44, 52, PLAIN]));
+        assert!(c.summary().starts_with("drafter turned off because it was slower"), "{}", c.summary());
+        assert!(c.summary().ends_with(", 280 ms per token without the drafter"), "{}", c.summary());
+        assert_eq!(go(&mut c, Ok, no_measuring), (PLAIN, vec![PLAIN]));
+        // 400 ms are not clearly better than 417.
+        let mut c = fresh();
+        assert_eq!(go(&mut c, Ok, phone(400.0)), (52, vec![44, 52, PLAIN, 52]));
+        assert_eq!((c.layers, c.no_drafter, c.plain_ms), (Some(52), false, Some(400.0)));
+        assert_eq!(go(&mut c, Ok, no_measuring), (52, vec![52]));
+        // A failure keeps the best setup with the drafter.
+        let mut c = fresh();
+        let load = |n| if n == PLAIN { Err(oom()) } else { Ok(n) };
+        assert_eq!(go(&mut c, load, phone(280.0)), (52, vec![44, 52, PLAIN, 52]));
+        assert!(!c.no_drafter);
+        // Closed by the user while it was tried: starts over, and does not settle for a slow setup.
+        let mut c = fresh();
+        let load = |n| if n == PLAIN { Err(EngineError::Cancelled) } else { Ok(n) };
+        assert_eq!(go(&mut c, load, phone(280.0)), (44, vec![44, 52, PLAIN, 44]));
+        assert_eq!((c.layers, c.trials), (None, 1));
+        // At 450 ms per step the drafter wins by far: no extra load.
+        assert_eq!(go(&mut fresh(), Ok, |n| Ok(if n == 52 { 450.0 } else { 900.0 })), (52, vec![44, 52]));
+    }
+
+    #[test]
+    fn crash_without_the_drafter_goes_back_to_the_safe_setup() {
+        let running = Some(Setup { layers: 52, drafter: false });
+        // While it was tried and when it was in use.
+        for no_drafter in [false, true] {
+            let c = MemoryChoice { running, no_drafter, layers: Some(52), ..fresh() };
+            on_disk("plain", &c, |path| {
+                assert!(!MemoryChoice::note_reply(path, 52, 9e9, false), "not for replies without the drafter");
+                assert!(MemoryChoice::step_down(path));
+                let mut c = MemoryChoice::load(path, "k", 44);
+                assert_eq!(go(&mut c, Ok, no_measuring), (44, vec![44]));
             });
         }
     }
@@ -433,7 +547,7 @@ mod tests {
     #[test]
     fn several_slow_replies_in_a_row_rule_it_out() {
         let measured = vec![(44, time(200.0)), (52, time(140.0))]; // target passes 160 and 112 ms
-        let c = MemoryChoice { layers: Some(52), running: Some(52), measured, ..fresh() };
+        let c = MemoryChoice { layers: Some(52), running: with_drafter(52), measured, ..fresh() };
         on_disk("slow", &c, |path| {
             let note = |ms, hot| MemoryChoice::note_reply(path, 52, ms, hot);
             let slow = || MemoryChoice::read(path).unwrap().slow_replies;

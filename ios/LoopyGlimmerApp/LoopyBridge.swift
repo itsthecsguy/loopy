@@ -11,6 +11,8 @@ struct GlimmerTelemetry {
     var packedWeights = false
     /// True when the DFlash-2 speculative drafter is attached.
     var hasDrafter = false
+    /// True when the engine left the drafter out because the model was faster without it here.
+    var drafterTooSlow = false
     var loadSeconds: Double = 0
     var prefillTokS: Double = 0
     var decodeTokS: Double = 0
@@ -209,6 +211,9 @@ final class LoopyGlimmerBridge: ObservableObject {
         return loopy_glimmer_memory_choice(memoryChoicePath, &buf, buf.count) > 0 ? String(cString: buf) : nil
     }
 
+    /// Measures again on the next load.
+    func forgetMemoryChoice() { try? FileManager.default.removeItem(atPath: Self.memoryChoicePath) }
+
     /// Call after iOS closed the app. Returns false when there is nothing left to try.
     func useLessMemory() -> Bool {
         // First give up the layers beyond the safe setup, then the drafter, then more layers.
@@ -272,6 +277,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                             streamedLayers: Int(stats.n_streamed_layers),
                             packedWeights: stats.packed_weights != 0,
                             hasDrafter: hasDfl,
+                            drafterTooSlow: profile.useDrafter && !hasDfl,
                             loadSeconds: Date().timeIntervalSince(start),
                             hwIoStreaming: stats.hw_io_streaming != 0,
                             kernelProfile: kprof,
