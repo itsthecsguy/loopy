@@ -10,8 +10,9 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scene
     @State private var confirmDelete = false
     @State private var copied = false
+    @State private var switchingModel = false
 
-    private var working: Bool { store.isBusy || bridge.isWorking }
+    private var working: Bool { switchingModel || store.isBusy || bridge.isWorking }
     private var needsDrafterAttach: Bool {
         store.drafterPhase == .ready
             && bridge.drafterEnabled
@@ -29,7 +30,8 @@ struct ContentView: View {
                     SetupView(store: store)
                 }
             }
-            .navigationTitle("Loopy")
+            .disabled(switchingModel)
+            .navigationTitle(store.target == .wsp ? "Loopy · WSP IQ3" : "Loopy")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { menu }
@@ -43,7 +45,7 @@ struct ContentView: View {
                                 bridge.newChat()
                             }
                         }
-                        .disabled(chat.messages.isEmpty || bridge.state == .replying)
+                        .disabled(switchingModel || chat.messages.isEmpty || bridge.state == .replying)
                     }
                 }
             }
@@ -91,10 +93,10 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
             monitor.enter(nil)
         }
-        .confirmationDialog("Delete the model files?", isPresented: $confirmDelete, titleVisibility: .visible) {
+        .confirmationDialog("Delete \(store.target.title)?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { bridge.unload { store.deleteFiles() } }
         } message: {
-            Text("This frees about 10 GB. You will have to download the model again.")
+            Text("To use \(store.target.title) again, you’ll need to download it. Other installed models and chats stay on your phone.")
         }
     }
 
@@ -147,6 +149,17 @@ struct ContentView: View {
 
     private var menu: some View {
         Menu {
+            Button("Use \(store.target.other.title)", systemImage: "arrow.triangle.2.circlepath") {
+                guard !working, store.canSwitch else { return }
+                let next = store.target.other
+                switchingModel = true
+                bridge.unload {
+                    store.select(next)
+                    switchingModel = false
+                    copied = false
+                }
+            }
+            .disabled(working || !store.canSwitch)
             if store.phase == .ready {
                 Button(drafterMenuTitle, systemImage: "bolt.fill") {
                     switch store.drafterPhase {
@@ -171,15 +184,15 @@ struct ContentView: View {
                 .disabled(bridge.isWorking || store.drafterPhase == .preparing)
             }
             Button(copied ? "Copied" : "Copy test report", systemImage: "doc.on.doc") {
-                UIPasteboard.general.string = monitor.report(
+                UIPasteboard.general.string = "Target: \(store.target.title) · \(store.target.fileName)\n" + monitor.report(
                     telemetry: bridge.telemetry,
                     state: bridge.state,
                     drafterStatus: store.drafterStatusDescription,
                     drafterEnabled: bridge.drafterEnabled)
                 copied = true
             }
-            Button("Delete model files", systemImage: "trash", role: .destructive) { confirmDelete = true }
-                .disabled(working)
+            Button("Delete \(store.target.title)", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                .disabled(working || !store.canSwitch)
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -194,16 +207,21 @@ struct SetupView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Muse Glimmer 1.5 30B").font(.title2.bold())
+                Text("Muse Glimmer 1.5 30B · \(store.target.title)").font(.title2.bold())
                 switch store.phase {
                 case .missing:
-                    Text("Downloads 8.9 GB over Wi-Fi, converts it into a compact fast copy (~9.2 GB kept on your phone), and adds the 0.9 GB DFlash-2 accelerator.")
+                    if store.target == .wsp {
+                        Text("This experimental IQ3 model uses weight-space programming to help Glimmer finish answers. It is based on the uncensored AtomicChat model. Answers may differ from Ora.")
+                    }
+                    Text("Download \(ModelStore.gb(store.target.fileSize)) over Wi-Fi. Setup needs \(ModelStore.gb(store.target.setupSize)) free and keeps about \(ModelStore.gb(store.target.retained)). Both models share a 0.9 GB accelerator.")
                         .foregroundStyle(.secondary)
+                    Text("Switch models anytime from the ••• menu. Your chats stay on this phone.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     bigButton(store.canResume ? "Resume download" : "Download model") { store.start() }
                 case .downloading(let done, let rate):
                     progress(
-                        "Downloading", Double(done) / Double(ModelStore.fileSize),
-                        "\(ModelStore.gb(done)) of \(ModelStore.gb(ModelStore.fileSize))"
+                        "Downloading", Double(done) / Double(store.target.fileSize),
+                        "\(ModelStore.gb(done)) of \(ModelStore.gb(store.target.fileSize))"
                             + (rate > 0 ? String(format: ", %.0f MB/s", rate / 1e6) : ""))
                     Text("This continues if you leave the app. Don't swipe it closed.")
                         .font(.footnote).foregroundStyle(.secondary)

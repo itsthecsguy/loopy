@@ -124,7 +124,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     /// layers + 8 HW-DMA streamed layers + DFlash-2 (~7.66 GiB). The engine measures on the phone
     /// whether 52 layers are faster and still work (see `create`). Disabling DFlash-2 or falling back
     /// moves cleanly to Step 1 (52 layers target-only, 7.74 GiB).
-    private static let profiles: [LoadProfile] = {
+    private static let oraProfiles: [LoadProfile] = {
         let wsGiB = Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / Double(1 << 30)
         let drafterLayers: Int32 = (wsGiB > 0 && wsGiB < 8.75) ? 44 : 52
         return [
@@ -135,6 +135,19 @@ final class LoopyGlimmerBridge: ObservableObject {
             LoadProfile(layers: 28, useDrafter: false),
         ]
     }()
+    // WSP has 9.46 GB of layer weights. On an 8 GiB working set the first 36
+    // layers use 5.68 GiB, leaving room for the drafter, streaming slots and KV.
+    private static var profiles: [LoadProfile] {
+        guard ModelStore.Target.selected == .wsp else { return oraProfiles }
+        return [
+            LoadProfile(layers: 36, useDrafter: true),
+            LoadProfile(layers: 42, useDrafter: false),
+            LoadProfile(layers: 36, useDrafter: false),
+            LoadProfile(layers: 30, useDrafter: false),
+            LoadProfile(layers: 24, useDrafter: false),
+        ]
+    }
+
     /// Thinking and answer together.
     private static let maxReplyTokens: UInt32 = 2048
 
@@ -169,7 +182,9 @@ final class LoopyGlimmerBridge: ObservableObject {
     private var observers: [NSObjectProtocol] = []
 
     /// Starts over with every new build, which may need less memory.
-    private let stepKey = "layerStep.\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")"
+    private var stepKey: String {
+        "layerStep.\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "").\(ModelStore.Target.selected.rawValue)"
+    }
     private var step: Int {
         get { min(max(UserDefaults.standard.integer(forKey: stepKey), 0), Self.profiles.count - 1) }
         set { UserDefaults.standard.set(newValue, forKey: stepKey) }
@@ -199,11 +214,12 @@ final class LoopyGlimmerBridge: ObservableObject {
     // MARK: Loading
 
     /// Where the engine remembers whether all layers fit in RAM next to the drafter on this phone.
-    private static let memoryChoicePath: String = {
+    private static var memoryChoicePath: String {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("memory-choice.json").path
-    }()
+        let file = ModelStore.Target.selected == .wsp ? "memory-choice-wsp.json" : "memory-choice.json"
+        return dir.appendingPathComponent(file).path
+    }
 
     /// One line about that for the test report.
     static var memoryChoice: String? {
@@ -238,6 +254,7 @@ final class LoopyGlimmerBridge: ObservableObject {
         state = .loading
         let wantDrafter = drafterEnabled && drafterPath != nil
         let first = (step == 0 && !wantDrafter) ? 1 : step
+        let profiles = Self.profiles
         queue.async { [self] in
             let old = handleLock.withLock { () -> OpaquePointer? in
                 let h = handle
@@ -249,8 +266,8 @@ final class LoopyGlimmerBridge: ObservableObject {
             var error = ""
             var fallbacks: [String] = []
             var interrupted = false
-            for idx in first..<Self.profiles.count {
-                let profile = Self.profiles[idx]
+            for idx in first..<profiles.count {
+                let profile = profiles[idx]
                 if profile.useDrafter && !wantDrafter { continue }
                 let dPath = profile.useDrafter ? drafterPath : nil
                 switch create(modelPath: modelPath, drafterPath: dPath, layers: profile.layers) {

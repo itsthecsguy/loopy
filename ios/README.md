@@ -1,5 +1,21 @@
 # Loopy iOS: Muse Glimmer 1.5 30B (experimental)
 
+## Build 16 on TestFlight
+
+Open **••• → Use WSP IQ3 → Download model** to try [the merged WSP v4 IQ3 checkpoint](https://huggingface.co/jstarks/Muse-Glimmer-1.5-30B-Weight-Space-Programming/blob/59a53ebf63cf89ebc9b6332a69c8a6a05d0cfebe/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S_RCO-WSP-v4-Baked.gguf).
+This experimental model uses the uncensored AtomicChat base. It changes answers and may reduce
+unfinished reasoning. The 11.35 GB download requires about 23.5 GB of free space during conversion.
+Keep the app open during verification and preparation. It retains roughly 11.6 GB plus the shared
+0.9 GB drafter. Each target has its own download, packed files and memory settings.
+
+Ora remains the initial selection. Switch back with **••• → Use Ora**. Switching keeps your chats
+and both installed targets. Deleting the selected target retains the other and its drafter.
+For comparisons, start a new conversation after switching and copy the test report from the menu.
+The larger WSP weights require more layer streaming on an 8 GiB GPU working set. Phone speed and
+answer quality can differ from desktop tests.
+
+## Ora model
+
 > **Status: experimental.** Build 6 targets a 12 GB iPhone Pro with halved storage (~9.24 GB for the
 > target model, +0.93 GB for the optional DFlash-2 drafter), shared target/drafter scratch, lazy KV
 > growth, fixed Metal residency sets, cached disk-head/selector/embedding rows, speculative decoding

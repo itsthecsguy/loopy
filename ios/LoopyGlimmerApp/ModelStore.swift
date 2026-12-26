@@ -4,7 +4,7 @@ import Foundation
 
 /// Gets the target model (and optional DFlash-2 speculative drafter) onto the phone: downloads the
 /// GGUF, verifies SHA-256, builds a lean `.lpack` + `.head1b` + slim GGUF, and deletes the full
-/// GGUF so the phone keeps ~9 GB instead of ~18 GB.
+/// GGUF after conversion. Both targets can share the same drafter.
 final class ModelStore: NSObject, ObservableObject {
     enum Phase: Equatable {
         case missing
@@ -23,16 +23,40 @@ final class ModelStore: NSObject, ObservableObject {
         case failed(String)
     }
 
-    static let fileName = "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf"
-    static let slimFileName = "Muse-Glimmer-1.5-30B-Ora-2.5bpw.slim.gguf"
-    static let fileSize: Int64 = 8_878_685_888
-    static let fileSHA256 = "4d89510f733a0d9ef08eda22157f7ac7df6e1fdd0c3c3186085c9bb68a6567f8"
-    static let leanPackSize: Int64 = 8_110_000_000
-    /// Room for slim GGUF (~0.97 GB), 1-bit head (~0.17 GB), drafter (~0.93 GB), and slack.
-    static let spare: Int64 = 1_500_000_000
-    // Pinned to one commit so the downloaded file always matches the checksum above.
-    static let source = URL(string:
-        "https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF/resolve/58f7004c2a7fec4c466aa8ea4522209f01e1b626/\(fileName)")!
+    enum Target: String, CaseIterable {
+        case ora, wsp
+
+        static var selected: Target {
+            Target(rawValue: UserDefaults.standard.string(forKey: "glimmerTarget") ?? "") ?? .ora
+        }
+
+        var other: Target { self == .ora ? .wsp : .ora }
+        var title: String { self == .ora ? "Ora" : "WSP IQ3" }
+        var fileName: String {
+            self == .ora ? "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf"
+                : "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S_RCO-WSP-v4-Baked.gguf"
+        }
+        var slimFileName: String { String(fileName.dropLast(5)) + ".slim.gguf" }
+        var fileSize: Int64 { self == .ora ? 8_878_685_888 : 11_345_303_872 }
+        var fileSHA256: String {
+            self == .ora ? "4d89510f733a0d9ef08eda22157f7ac7df6e1fdd0c3c3186085c9bb68a6567f8"
+                : "e8e2b47def4ff68817aa3a04807532d5aa098a33a96b53d68b6126b062d744a2"
+        }
+        var source: URL {
+            let path = self == .ora
+                ? "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF/resolve/58f7004c2a7fec4c466aa8ea4522209f01e1b626"
+                : "jstarks/Muse-Glimmer-1.5-30B-Weight-Space-Programming/resolve/59a53ebf63cf89ebc9b6332a69c8a6a05d0cfebe"
+            return URL(string: "https://huggingface.co/\(path)/\(fileName)")!
+        }
+        var leanPackSize: Int64 { self == .ora ? 8_110_000_000 : 9_500_000_000 }
+        // Layers, embeddings, output, tokenizer and shortlist. The drafter is shared.
+        var retained: Int64 { self == .ora ? 9_260_000_000 : 11_600_000_000 }
+        var setupSize: Int64 { fileSize + retained + 500_000_000 }
+        var verifiedKey: String { self == .ora ? "verified" : "verifiedWSP" }
+        var resumeFile: String { self == .ora ? "model.resume" : "wsp.resume" }
+    }
+
+    @Published private(set) var target: Target = .selected
     static let sessionID = "loopy.model-download"
 
     // Compact DFlash-2 speculative drafter (~887 MiB, 0% accuracy loss via exact target verification).
@@ -50,8 +74,8 @@ final class ModelStore: NSObject, ObservableObject {
     var backgroundCompletion: (() -> Void)?
 
     let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    var fullModelURL: URL { folder.appendingPathComponent(Self.fileName) }
-    var slimModelURL: URL { folder.appendingPathComponent(Self.slimFileName) }
+    var fullModelURL: URL { folder.appendingPathComponent(target.fileName) }
+    var slimModelURL: URL { folder.appendingPathComponent(target.slimFileName) }
     var modelURL: URL {
         FileManager.default.fileExists(atPath: slimModelURL.path) ? slimModelURL : fullModelURL
     }
@@ -75,7 +99,8 @@ final class ModelStore: NSObject, ObservableObject {
 
     private let work = DispatchQueue(label: "loopy.model-store", qos: .userInitiated)
     private let drafterWork = DispatchQueue(label: "loopy.drafter-store", qos: .utility)
-    private let resumeURL: URL
+    private let support: URL
+    private var resumeURL: URL { support.appendingPathComponent(target.resumeFile) }
     private var task: URLSessionDownloadTask?
     private var drafterTask: URLSessionDownloadTask?
     private var speedMark = (time: Date.distantPast, bytes: Int64(0), rate: 0.0)
@@ -97,11 +122,33 @@ final class ModelStore: NSObject, ObservableObject {
     }()
 
     override init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        resumeURL = support.appendingPathComponent("model.resume")
         super.init()
         removeLeftovers()
+        restoreSelection()
+    }
+
+    var canSwitch: Bool {
+        guard !isBusy, task == nil, drafterTask == nil else { return false }
+        switch drafterPhase {
+        case .preparing, .downloading: return false
+        default: return true
+        }
+    }
+
+    /// Called after the engine has let go of the former model and the transfer queues are idle.
+    func select(_ new: Target) {
+        guard new != target, canSwitch else { return }
+        UserDefaults.standard.set(new.rawValue, forKey: "glimmerTarget")
+        target = new
+        attemptedTargetMigration = false
+        moveError = nil
+        phase = .missing
+        restoreSelection()
+    }
+
+    private func restoreSelection() {
         if hasReadySlimTarget() {
             // Remove any stale full GGUF left from an earlier build to keep storage halved.
             if FileManager.default.fileExists(atPath: fullModelURL.path) {
@@ -114,13 +161,14 @@ final class ModelStore: NSObject, ObservableObject {
                 phase = .ready
                 checkDrafter(autoPrepare: false)
             }
-        } else if fileLength(fullModelURL) == Self.fileSize {
+        } else if fileLength(fullModelURL) == target.fileSize {
             // Build 2 -> Build 3 seamless migration: rebuild lean pack + slim GGUF and delete full GGUF.
             prepareTarget()
         } else {
+            let requested = target
             session.getAllTasks { [weak self] tasks in
                 DispatchQueue.main.async {
-                    guard let self, self.task == nil,
+                    guard let self, self.target == requested, self.task == nil,
                           let running = tasks.compactMap({ $0 as? URLSessionDownloadTask }).first(where: { $0.state == .running })
                     else { return }
                     self.task = running
@@ -154,13 +202,13 @@ final class ModelStore: NSObject, ObservableObject {
             }
             return
         }
-        if fileLength(fullModelURL) == Self.fileSize {
+        if fileLength(fullModelURL) == target.fileSize {
             prepareTarget()
             return
         }
-        let need = Self.fileSize + Self.leanPackSize + Self.spare
+        let need = target.setupSize
         if let free = freeSpace(), free < need {
-            phase = .failed("Not enough storage: \(Self.gb(need)) needed during setup (\(Self.gb(Self.leanPackSize + 1_150_000_000)) kept afterward), \(Self.gb(free)) free.")
+            phase = .failed("Not enough storage: \(Self.gb(need)) needed during setup (\(Self.gb(target.retained)) kept afterward), \(Self.gb(free)) free.")
             return
         }
         try? FileManager.default.removeItem(at: fullModelURL)
@@ -168,7 +216,7 @@ final class ModelStore: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: resumeURL)
             task = session.downloadTask(withResumeData: data)
         } else {
-            task = session.downloadTask(with: Self.source)
+            task = session.downloadTask(with: target.source)
         }
         speedMark = (.distantPast, 0, 0)
         moveError = nil
@@ -180,20 +228,21 @@ final class ModelStore: NSObject, ObservableObject {
         task?.cancel(byProducingResumeData: { _ in })
     }
 
-    /// Frees all model and drafter storage. The engine must have been unloaded first.
+    /// Delete only this target. Keep the drafter while another model is installed.
     func deleteFiles() {
-        guard !isBusy else { return }
-        drafterTask?.cancel()
-        drafterTask = nil
-        for url in contents() where ["gguf", "lpack", "head1b"].contains(url.pathExtension) {
-            try? FileManager.default.removeItem(at: url)
-        }
-        try? FileManager.default.removeItem(at: resumeURL)
-        UserDefaults.standard.removeObject(forKey: "verified")
-        UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
+        guard canSwitch else { return }
+        let fm = FileManager.default
+        for url in [slimModelURL, fullModelURL, resumeURL] { try? fm.removeItem(at: url) }
+        UserDefaults.standard.removeObject(forKey: target.verifiedKey)
         attemptedTargetMigration = false
-        attemptedDrafterMigration = false
-        drafterPhase = .idle
+        let other = target.other
+        if ![other.slimFileName, other.fileName].contains(where: { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }) {
+            for url in [drafterSlimURL, fullDrafterURL] { try? fm.removeItem(at: url) }
+            UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
+            attemptedDrafterMigration = false
+            drafterPhase = .idle
+        }
+        pruneOrphanedPacks()
         phase = .missing
     }
 
@@ -316,7 +365,7 @@ final class ModelStore: NSObject, ObservableObject {
                     self.checkDrafter(autoPrepare: false)
                 }
             }
-            if let free = freeSpace(), free < Self.leanPackSize + 500_000_000 {
+            if let free = freeSpace(), free < target.leanPackSize + 500_000_000 {
                 // Tight on free space: keep using the existing slim target + pack cleanly.
                 finishReady()
                 return
@@ -354,23 +403,15 @@ final class ModelStore: NSObject, ObservableObject {
         phase = .verifying(0)
         excludeFromBackup(fullModelURL)
         work.async { [self] in
-            // If upgrading from Build 2, remove any old full-size .lpack (>8.6 GB) first so we
-            // reclaim 9 GB immediately before writing the lean pack.
-            for url in contents() where url.pathExtension == "lpack" {
-                if (fileLength(url) ?? 0) > 8_600_000_000 {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-
-            if UserDefaults.standard.string(forKey: "verified") != Self.fileSHA256 {
+            if UserDefaults.standard.string(forKey: target.verifiedKey) != target.fileSHA256 {
                 do {
-                    let sum = try sha256(of: fullModelURL, totalSize: Self.fileSize, reportProgress: true)
-                    guard sum == Self.fileSHA256 else {
+                    let sum = try sha256(of: fullModelURL, totalSize: target.fileSize, reportProgress: true)
+                    guard sum == target.fileSHA256 else {
                         try? FileManager.default.removeItem(at: fullModelURL)
                         set(.failed("The model file is damaged and was removed. Download it again."))
                         return
                     }
-                    UserDefaults.standard.set(sum, forKey: "verified")
+                    UserDefaults.standard.set(sum, forKey: target.verifiedKey)
                 } catch {
                     set(.failed("Could not read the model: \(error.localizedDescription)"))
                     return
@@ -396,7 +437,7 @@ final class ModelStore: NSObject, ObservableObject {
                 set(.failed(String(cString: err)))
                 return
             }
-            // Delete the original 8.9 GB full GGUF now that lean .lpack + .head1b + slim GGUF are synced.
+            // Delete the full GGUF now that lean .lpack + .head1b + slim GGUF are synced.
             try? FileManager.default.removeItem(at: fullModelURL)
             excludeFromBackup(slimModelURL)
             for url in contents() where ["lpack", "head1b"].contains(url.pathExtension) { excludeFromBackup(url) }
@@ -444,10 +485,13 @@ final class ModelStore: NSObject, ObservableObject {
     /// Removes any `.lpack` / `.head1b` whose fingerprint no longer matches an installed model.
     private func pruneOrphanedPacks() {
         var keep = Set<String>()
-        for url in [slimModelURL, fullModelURL, drafterSlimURL, fullDrafterURL] {
-            if let fp = packFingerprint(of: url) { keep.insert(fp) }
+        let targets = Target.allCases.flatMap { [$0.slimFileName, $0.fileName] }
+        let models = targets.map { folder.appendingPathComponent($0) } + [drafterSlimURL, fullDrafterURL]
+        for url in models where FileManager.default.fileExists(atPath: url.path) {
+            // A missing or unreadable fingerprint is never a reason to discard an installed pack.
+            guard let fp = packFingerprint(of: url) else { return }
+            keep.insert(fp)
         }
-        guard !keep.isEmpty else { return }
         for url in contents() where ["lpack", "head1b"].contains(url.pathExtension) {
             let stem = url.deletingPathExtension().lastPathComponent
             if !keep.contains(stem) {
@@ -461,7 +505,7 @@ final class ModelStore: NSObject, ObservableObject {
         if let fp = packFingerprint(of: slimModelURL) {
             return FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(fp).lpack").path)
         }
-        return contents().contains { $0.pathExtension == "lpack" && (fileLength($0) ?? 0) > 5_000_000_000 }
+        return false
     }
 
     private func hasReadySlimDrafter() -> Bool {
@@ -513,6 +557,7 @@ extension ModelStore: URLSessionDownloadDelegate {
             drafterPhase = .downloading(Double(totalBytesWritten) / Double(Self.drafterFileSize))
             return
         }
+        guard downloadTask === task else { return }
         let now = Date()
         let elapsed = now.timeIntervalSince(speedMark.time)
         guard elapsed >= 1 else { return }
@@ -538,14 +583,14 @@ extension ModelStore: URLSessionDownloadDelegate {
             return
         }
 
-        guard (200..<300).contains(status), fileLength(location) == Self.fileSize else {
+        guard (200..<300).contains(status), fileLength(location) == target.fileSize else {
             moveError = "The download failed (HTTP \(status)). Try again."
             return
         }
         do {
             try? FileManager.default.removeItem(at: fullModelURL)
             try FileManager.default.moveItem(at: location, to: fullModelURL)
-            UserDefaults.standard.removeObject(forKey: "verified")
+            UserDefaults.standard.removeObject(forKey: target.verifiedKey)
         } catch {
             moveError = "Could not save the model: \(error.localizedDescription)"
         }
