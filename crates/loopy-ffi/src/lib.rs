@@ -1717,6 +1717,15 @@ mod tests {
 
     #[test]
     fn slim_prepare_halves_disk_and_matches_full_gguf() {
+        check_slim_roundtrip(false);
+    }
+
+    #[test]
+    fn slim_q8_head_matches_full_gguf_with_drafter() {
+        check_slim_roundtrip(true);
+    }
+
+    fn check_slim_roundtrip(q8_head: bool) {
         let _only_one = PACK_DIR.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("loopy_ffi_slim_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1725,7 +1734,7 @@ mod tests {
         let slim_target = dir.join("target.slim.gguf");
         let full_draft = dir.join("draft.gguf");
         let slim_draft = dir.join("draft.slim.gguf");
-        std::fs::write(&full_target, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        std::fs::write(&full_target, build_mini_glimmer_gguf(&MiniGlimmerSpec { q8_head, ..Default::default() })).unwrap();
         std::fs::write(&full_draft, build_mini_dflash2_gguf(&MiniDFlash2Spec::default())).unwrap();
 
         let full_t_size = std::fs::metadata(&full_target).unwrap().len();
@@ -1783,6 +1792,10 @@ mod tests {
                 err.len(),
             );
             assert_eq!(rc1, 0, "prepare_slim target: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            if q8_head {
+                assert!(std::fs::read_dir(&dir).unwrap().flatten()
+                    .any(|f| f.path().extension().is_some_and(|ext| ext == "head1b")));
+            }
             let rc2 = loopy_glimmer_prepare_slim(
                 fd_c.as_ptr(),
                 dir_c.as_ptr(),
@@ -1807,6 +1820,7 @@ mod tests {
             let h_slim = loopy_glimmer_create(st_c.as_ptr(), sd_c.as_ptr(), &cfg, err.as_mut_ptr(), err.len());
             assert!(!h_slim.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
             assert!(loopy_glimmer_has_drafter(h_slim));
+            assert!((*h_slim).engine.head_disk_refine_enabled());
             let mut info = LoopyGlimmerStats::default();
             loopy_glimmer_info(h_slim, &mut info);
             assert_eq!(info.packed_weights, 1);

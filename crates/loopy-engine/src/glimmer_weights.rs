@@ -726,6 +726,13 @@ fn make_residency(
 const HEAD1B_MAGIC: [u8; 4] = *b"H1B2";
 const HEAD1B_HDR: usize = 64;
 
+// The disk path only needs Metal for the sign-bit shortlist. CPU dequantization and
+// dot_row_f32 both support Q8_0, even though the GPU-only refinement shader does not.
+// A lean pack omits output.weight, so its rows must come from the slim GGUF.
+fn supports_glimmer_head(ty: QuantType, disk_refine: bool) -> bool {
+    Qwen4QuantKernels::supports(ty) || (disk_refine && ty == QuantType::Q8_0)
+}
+
 fn build_or_load_head_1b_forced(
     device: &MetalDevice,
     gguf: &GgufFile,
@@ -740,7 +747,7 @@ fn build_or_load_head_1b_forced(
     let cols = output.cols as usize;
     if force_off
         || !cols.is_multiple_of(256)
-        || !Qwen4QuantKernels::supports(output.ty)
+        || !supports_glimmer_head(output.ty, force_enable)
         || (!force_on && vocab < 4096)
     {
         return Ok(None);
@@ -953,7 +960,7 @@ pub fn prebuild_glimmer_head_1b(gguf: &GgufFile, out_dir: &Path, fp: [u8; 16]) -
     if !cols.is_multiple_of(256)
         || QuantType::try_from(info.ggml_type)
             .ok()
-            .is_none_or(|ty| !Qwen4QuantKernels::supports(ty))
+            .is_none_or(|ty| !supports_glimmer_head(ty, true))
     {
         return Ok(());
     }
@@ -1454,7 +1461,7 @@ impl GlimmerWeights {
             && gguf
                 .tensor("output.weight")
                 .and_then(|t| QuantType::try_from(t.ggml_type).ok())
-                .is_some_and(Qwen4QuantKernels::supports);
+                .is_some_and(|ty| supports_glimmer_head(ty, true));
         let pack = resolve_glimmer_pack(&gguf);
 
         // Compute adaptive resident vs streamed layer split against available memory budget.
