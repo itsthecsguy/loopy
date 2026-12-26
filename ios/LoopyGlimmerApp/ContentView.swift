@@ -76,7 +76,7 @@ struct ContentView: View {
             bridge.inBackground = phase == .background
             if phase == .background {
                 bridge.stop(reason: "Paused in background.")
-                chat.save()
+                chat.saveBeforeLeaving()
             }
             track()
             if phase == .active, store.phase == .ready {
@@ -89,6 +89,7 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
             monitor.enter(nil)
+            chat.saveNow()
         }
         .confirmationDialog("Delete the model files?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { bridge.unload { store.deleteFiles() } }
@@ -194,6 +195,9 @@ struct SetupView: View {
                 case .missing:
                     Text("Downloads 8.9 GB over Wi-Fi, converts it into a compact fast copy (~9.2 GB kept on your phone), and adds the 0.9 GB DFlash-2 accelerator.")
                         .foregroundStyle(.secondary)
+                    if let tooSmall = store.tooLittleMemory {
+                        Label(tooSmall, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
                     bigButton(store.canResume ? "Resume download" : "Download model") { store.start() }
                 case .downloading(let done, let rate):
                     progress(

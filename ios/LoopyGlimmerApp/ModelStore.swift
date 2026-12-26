@@ -34,6 +34,10 @@ final class ModelStore: NSObject, ObservableObject {
     static let source = URL(string:
         "https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF/resolve/58f7004c2a7fec4c466aa8ea4522209f01e1b626/\(fileName)")!
     static let sessionID = "loopy.model-download"
+    /// What the engine wants free for the smallest setup the app tries, 28 of the 52 layers in memory. This is
+    /// the budget rule in `GlimmerWeights`: head and 28 layers (3.75 GiB), room to stream the rest (0.36 GiB)
+    /// and a reserve of 1400 MiB.
+    static let memoryNeeded: UInt64 = 5_886_246_144
 
     // Compact DFlash-2 speculative drafter (~887 MiB, 0% accuracy loss via exact target verification).
     static let drafterFileName = "dflash-Muse-Glimmer-1.5-30B-Q2_K_S-MIX.gguf"
@@ -73,6 +77,14 @@ final class ModelStore: NSObject, ObservableObject {
         }
     }
 
+    /// Set when this phone is unlikely to run the model, to say so before the download.
+    private(set) lazy var tooLittleMemory: String? = {
+        // The free memory iOS gives the app, or the GPU limit if that is lower. The engine uses the same number.
+        let free = loopy_ios_available_memory_bytes()
+        guard free > 0, free < Self.memoryNeeded else { return nil }
+        return "This iPhone probably has too little memory for this model. It needs \(Self.gb(Int64(Self.memoryNeeded))), and iOS gives the app \(Self.gb(Int64(free))). The model may not load, or it may be closed while answering."
+    }()
+
     private let work = DispatchQueue(label: "loopy.model-store", qos: .userInitiated)
     private let drafterWork = DispatchQueue(label: "loopy.drafter-store", qos: .utility)
     private let resumeURL: URL
@@ -110,7 +122,8 @@ final class ModelStore: NSObject, ObservableObject {
             if !attemptedTargetMigration && needsMigration(slimModelURL, isDrafter: false) {
                 migrateTarget()
             } else {
-                pruneOrphanedPacks()
+                // Reads the headers of both models again, so not on the main thread.
+                work.async { [self] in pruneOrphanedPacks() }
                 phase = .ready
                 checkDrafter(autoPrepare: false)
             }

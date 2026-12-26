@@ -158,6 +158,25 @@ fn full_view(buf: &Arc<MetalBuffer>) -> BufferView {
     BufferView { buffer: buf.clone(), offset: 0, len: buf.len() }
 }
 
+/// What the phone reports while a reply may be running on another thread. The engine reads it between two
+/// passes, because a running pass uses the caches and the tree width that these reports change.
+#[derive(Debug, Default)]
+pub struct PhoneSignals {
+    memory_warning: std::sync::atomic::AtomicBool,
+    /// Thermal level + 1, or 0 when there is nothing new.
+    thermal: std::sync::atomic::AtomicU32,
+}
+
+impl PhoneSignals {
+    pub fn memory_warning(&self) {
+        self.memory_warning.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn thermal_level(&self, level: u32) {
+        self.thermal.store(level.min(3) + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn thermal_tree_nodes(is_ios: bool, streamed: bool, level: u32) -> usize {
     let base = if is_ios {
         7
@@ -535,6 +554,7 @@ pub struct MetalGlimmerEngine {
     tree_pending_n: usize,
     tree_parents: Vec<u8>,
     tree_depth: Vec<u8>,
+    phone: Arc<PhoneSignals>,
     mat_mode: String,
     mma_nsg: u32,
     thermal_tree_cap: usize,
@@ -1177,6 +1197,7 @@ impl MetalGlimmerEngine {
             tree_pending_n: 0,
             tree_parents: Vec::new(),
             tree_depth: Vec::new(),
+            phone: Arc::default(),
             mat_mode,
             mma_nsg,
             thermal_tree_cap: GLM_MAX_TREE - 1,
@@ -1462,6 +1483,22 @@ impl MetalGlimmerEngine {
         let nodes = thermal_tree_nodes(cfg!(target_os = "ios"), self.weights.has_streamed_layers(), level);
         self.opts.tree_nodes = nodes;
         self.thermal_tree_cap = if level >= 2 { nodes } else { GLM_MAX_TREE - 1 };
+    }
+
+    /// Shared with the threads that receive the phone's reports.
+    pub fn phone_signals(&self) -> Arc<PhoneSignals> {
+        self.phone.clone()
+    }
+
+    /// Acts on new reports from the phone. Runs before every pass of a reply.
+    pub fn apply_phone_signals(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.phone.memory_warning.swap(false, Relaxed) {
+            self.handle_memory_warning();
+        }
+        if let Some(level) = self.phone.thermal.swap(0, Relaxed).checked_sub(1) {
+            self.set_thermal_level(level);
+        }
     }
 
     /// Runs a window of tokens on slot 0 and keeps the full logits buffer valid for `last_logits`.
@@ -3251,6 +3288,7 @@ impl MetalGlimmerEngine {
     /// Runs up to `max_tok` prompt tokens on slot 0 without predicting, so that a caller can check for
     /// cancellation between the chunks of a long prompt.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
+        self.apply_phone_signals();
         let pos = self.slot_seq_len[0];
         self.forward_slot(0, tokens, HeadMode::None)?;
         if self.drafter.is_some() {
@@ -4462,6 +4500,7 @@ impl MetalGlimmerEngine {
             });
             let mut cooldown = false;
             while out.len() < max_tokens && self.seq_len() < self.opts.ctx_len {
+                self.apply_phone_signals();
                 let room = (max_tokens - out.len()).min(self.opts.ctx_len - self.seq_len() - 1);
                 if let Some(ref mut sam) = sam {
                     if !cooldown && room >= 4 {
@@ -4623,6 +4662,7 @@ impl MetalGlimmerEngine {
         let mut window_buf: Vec<u32> = Vec::with_capacity(max_d + 2);
 
         while out.len() < max_tokens && self.seq_len() < self.opts.ctx_len {
+            self.apply_phone_signals();
             let room = (max_tokens - out.len()).min(self.opts.ctx_len - self.seq_len() - 1);
             if room == 0 {
                 let tt = Instant::now();

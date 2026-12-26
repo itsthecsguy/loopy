@@ -238,14 +238,24 @@ void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
  */
 void loopy_glimmer_cancel(LoopyGlimmerHandle* handle);
 
-/** Call from UIApplication.didReceiveMemoryWarningNotification to release temporary staging buffers. */
+/**
+ * Call from UIApplication.didReceiveMemoryWarningNotification to release temporary staging buffers.
+ * Thread-safe. A running reply acts on it before its next pass, see also `loopy_glimmer_apply_phone_state`.
+ */
 void loopy_glimmer_memory_warning(LoopyGlimmerHandle* handle);
 
 /**
  * Call when ProcessInfo.processInfo.thermalState changes:
  * 0 = nominal, 1 = fair, 2 = serious, 3 = critical.
+ * Thread-safe. A running reply acts on it before its next pass, see also `loopy_glimmer_apply_phone_state`.
  */
 void loopy_glimmer_set_thermal_state(LoopyGlimmerHandle* handle, uint32_t thermal_state);
+
+/**
+ * Acts on the two reports above right now, for when no reply is running. Not thread-safe: call it where
+ * the other functions of this handle are called.
+ */
+void loopy_glimmer_apply_phone_state(LoopyGlimmerHandle* handle);
 
 #ifdef __cplusplus
 }
