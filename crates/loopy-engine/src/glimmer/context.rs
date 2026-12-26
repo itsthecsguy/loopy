@@ -67,28 +67,13 @@ impl Section<'_> {
         self.keep.len() * self.row
     }
 
-    /// Runs `f` over the saved bytes in the order of their positions and returns their checksum.
-    /// `then_sum` is for reading, where the bytes only exist after `f`.
-    fn each(&self, seed: u64, mut f: impl FnMut(&mut [u8]) -> Result<()>, then_sum: bool) -> Result<u64> {
-        let mut sum = Checksum::new(seed);
-        let rows = (PIECE / self.row).max(1);
-        for (at, _, n) in ring_runs(self.cap, usize::MAX, self.keep.clone()) {
-            for first in (at..at + n).step_by(rows) {
-                let len = rows.min(at + n - first) * self.row;
-                assert!(first * self.row + len <= self.buf.len());
-                // Safety: a shared buffer of at least this length, and no GPU work is in flight: every
-                // pass of the engine waits for its command buffers.
-                let piece = unsafe { std::slice::from_raw_parts_mut(self.buf.contents_ptr().add(first * self.row), len) };
-                if !then_sum {
-                    sum.add(piece);
-                }
-                f(piece)?;
-                if then_sum {
-                    sum.add(piece);
-                }
-            }
-        }
-        Ok(sum.finish())
+    /// Byte ranges in position order. The file layout is independent of where each ring wraps.
+    fn pieces(&self) -> impl Iterator<Item = Range<usize>> {
+        let row = self.row;
+        let rows = (PIECE / row).max(1);
+        ring_runs(self.cap, usize::MAX, self.keep.clone()).into_iter().flat_map(move |(at, _, n)| {
+            (at..at + n).step_by(rows).map(move |first| first * row..(first + rows).min(at + n) * row)
+        })
     }
 }
 
@@ -321,15 +306,19 @@ impl MetalGlimmerEngine {
             let mut done = start.len() as u64;
             file.write_all(&start).map_err(io)?;
             for (i, s) in sections.iter().enumerate() {
-                let piece = |bytes: &mut [u8]| {
+                let mut sum = Checksum::new(i as u64 + 1);
+                for range in s.pieces() {
                     if !keep_going(done, total) {
                         return Err(EngineError::Cancelled);
                     }
+                    // Safety: context_window requires shared KV and all GPU writes have completed.
+                    // Another save from the callback may read this buffer too.
+                    let bytes = &unsafe { s.buf.as_slice::<u8>() }[range];
+                    sum.add(bytes);
+                    file.write_all(bytes).map_err(io)?;
                     done += bytes.len() as u64;
-                    file.write_all(bytes).map_err(io)
-                };
-                let sum = s.each(i as u64 + 1, piece, false)?;
-                file.write_all(&sum.to_le_bytes()).map_err(io)?;
+                }
+                file.write_all(&sum.finish().to_le_bytes()).map_err(io)?;
                 done += 8;
             }
             // Without a flush to the disk: the checksums find a file that a power cut left incomplete.
@@ -429,10 +418,18 @@ impl MetalGlimmerEngine {
         let mut file = &saved.file;
         for (i, s) in self.context_sections(n, saved.swa_start, true).iter().enumerate() {
             let io = |e| io_err("could not read the saved context", e);
-            let got = s.each(i as u64 + 1, |bytes| file.read_exact(bytes).map_err(io), true)?;
+            let mut sum = Checksum::new(i as u64 + 1);
+            for range in s.pieces() {
+                assert!(range.end <= s.buf.len());
+                // Safety: only restore holds the engine mutably. These shared KV buffers
+                // have no GPU work in flight and no other reader during the restore.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(s.buf.contents_ptr().add(range.start), range.len()) };
+                file.read_exact(bytes).map_err(io)?;
+                sum.add(bytes);
+            }
             let mut want = [0u8; 8];
             file.read_exact(&mut want).map_err(io)?;
-            if got.to_le_bytes() != want {
+            if sum.finish().to_le_bytes() != want {
                 return refuse("damaged");
             }
         }

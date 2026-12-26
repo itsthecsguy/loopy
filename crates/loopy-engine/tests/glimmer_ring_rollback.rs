@@ -428,6 +428,27 @@ fn a_part_suffix_or_link_cannot_overwrite_the_live_file() {
 }
 
 #[test]
+fn a_progress_callback_can_save_the_same_context_to_another_file() {
+    let _g = serial();
+    let mut e = shared(0, true, true);
+    feed(&mut e, &ids(300));
+    let outer = context_path("outer");
+    let inner = context_path("inner");
+    let mut nested = false;
+    e.save_context(&outer, 300, "1", b"note", |_, _| {
+        if !nested {
+            nested = true;
+            save(&e, &inner, 300).unwrap();
+        }
+        true
+    }).unwrap().unwrap();
+    assert!(nested);
+    assert_eq!(std::fs::read(&outer).unwrap(), std::fs::read(&inner).unwrap());
+    remove_saved_context(&inner);
+    remove_saved_context(&outer);
+}
+
+#[test]
 fn a_stopped_save_keeps_the_old_file() {
     let _g = serial();
     let ids = ids(300);
