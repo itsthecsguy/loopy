@@ -515,6 +515,27 @@ mod tests {
     #[ignore = "benchmark, needs the real model for its vocabulary"]
     fn time_fit() {
         let mut p = real().expect("no Muse Glimmer model in the cache");
+        // Many short messages, different in every round.
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for n in [101, 1001, 3001] {
+            for round in 1..=3 {
+                let chat: Vec<Msg> = (0..n)
+                    .map(|i| {
+                        let bytes = 1 + rng.below(1500);
+                        (if i % 2 == 0 { ChatRole::User } else { ChatRole::Assistant }, rng.text(bytes))
+                    })
+                    .collect();
+                let t = Instant::now();
+                let (dropped, old) = reference(&p, &chat, 0, 4096);
+                let old_ms = t.elapsed().as_secs_f64() * 1e3;
+                (p.dropped, p.cuts) = (0, Vec::new());
+                let t = Instant::now();
+                let new = p.fit(&refs(&chat), 4096).unwrap();
+                let new_ms = t.elapsed().as_secs_f64() * 1e3;
+                println!("{n} short messages, round {round}: {old_ms:.2} -> {new_ms:.2} ms, {} tokens", new.len());
+                assert_eq!((p.dropped, new), (dropped, old));
+            }
+        }
         let body = "The packing list has three parts. First, take water; then a map, e.g. 1:25,000.\nlet x = f(a, b);\n";
         for (n, bytes) in [(11, 6_600), (601, 1 << 20), (5001, 1 << 20), (601, 10 << 20), (5001, 10 << 20)] {
             let text = body.repeat(bytes / n / body.len() + 1)[..bytes / n].to_string();
