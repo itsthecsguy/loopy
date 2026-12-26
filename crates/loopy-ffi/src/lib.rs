@@ -735,6 +735,11 @@ impl GlimmerFiles {
         }
         opts.head_disk_refine = c.head_disk_refine != 0;
         opts.kv_q8 = c.kv_q8 != 0;
+        // Every chat turn takes back the previous reply to drop its thinking. Without room for that in
+        // the sliding-window rings, long chats are read again from the start.
+        if std::env::var_os("LOOPY_GLIMMER_RING_ROLLBACK").is_none() {
+            opts.ring_rollback = opts.ctx_len;
+        }
         if c.max_resident_mb > 0 {
             opts.max_resident_bytes = Some((c.max_resident_mb as usize) << 20);
         }
@@ -1488,6 +1493,47 @@ mod tests {
         assert_eq!(run(true, &mut trials), (4, answer));
         assert_eq!(trials, 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_chat_longer_than_the_window_keeps_its_context() {
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_long_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_path = |name: &str| CString::new(dir.join(name).to_str().unwrap()).unwrap();
+        let (model, draft, state) = (c_path("t.gguf"), c_path("d.gguf"), c_path("choice.json"));
+        let spec = MiniGlimmerSpec { sliding_window: 64, ..Default::default() };
+        let dspec = MiniDFlash2Spec { sliding_window: 64, ..Default::default() };
+        std::fs::write(dir.join("t.gguf"), build_mini_glimmer_gguf(&spec)).unwrap();
+        std::fs::write(dir.join("d.gguf"), build_mini_dflash2_gguf(&dspec)).unwrap();
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 2048;
+        cfg.resident_layers_override = 4;
+        let mut err = [0 as c_char; 512];
+        // Loaded directly, with the one-time measurement and with the remembered choice.
+        for how in ["plain", "trial", "remembered"] {
+            let null = std::ptr::null_mut();
+            let (m, d, e, n) = (model.as_ptr(), draft.as_ptr(), err.as_mut_ptr(), err.len());
+            let h = match how {
+                "plain" => unsafe { loopy_glimmer_create(m, std::ptr::null(), &cfg, e, n) },
+                _ => unsafe { loopy_glimmer_create_measured(m, d, &cfg, state.as_ptr(), true, None, null, e, n) },
+            };
+            assert!(!h.is_null(), "{how}: {}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+            let mut chat = |turns: &[&CStr], max: u32| unsafe {
+                let msgs: Vec<LoopyChatMessage> =
+                    turns.iter().enumerate().map(|(i, t)| LoopyChatMessage { from_user: i % 2 == 0, text: t.as_ptr() }).collect();
+                let mut st = LoopyGlimmerStats::default();
+                assert_eq!(loopy_glimmer_chat(h, msgs.as_ptr(), msgs.len(), max, None, null, &mut st, err.as_mut_ptr(), err.len()), 0);
+                st
+            };
+            let long = CString::new("word ".repeat(40)).unwrap();
+            let first = chat(&[&long], 8);
+            // This drops more than the 64 spare positions of a normal ring.
+            let next = chat(&[c"one"], 8);
+            assert!(first.prompt_tokens > next.prompt_tokens + 100, "{} {}", first.prompt_tokens, next.prompt_tokens);
+            assert!(next.cached_tokens + 30 > next.prompt_tokens, "{how}: {} of {}", next.cached_tokens, next.prompt_tokens);
+            unsafe { loopy_glimmer_destroy(h) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
