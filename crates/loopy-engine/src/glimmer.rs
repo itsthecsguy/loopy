@@ -62,6 +62,9 @@ pub struct GlimmerMetalOptions {
     /// FP16 and quantize only the 39 local sliding-window layers to INT8 (+26 MiB at 4K for
     /// near-FP16 long-context fidelity). Default `true` when `kv_q8` is enabled.
     pub kv_q8_hybrid: bool,
+    /// Extra positions the sliding-window rings may keep once a context outgrows the window, so that
+    /// `reuse_prefix` can take back a long reply. 0 (default) keeps window + one pass.
+    pub ring_rollback: usize,
     /// Optional cap on GPU resident weight bytes (`None` = auto from `os_proc_available_memory`
     /// on iOS or `LOOPY_MEM_BUDGET_MB` env). Layers beyond this cap stream via `MTLIOCommandQueue`.
     pub max_resident_bytes: Option<usize>,
@@ -85,6 +88,7 @@ impl Default for GlimmerMetalOptions {
             head_disk_refine: cfg!(target_os = "ios"),
             kv_q8: cfg!(target_os = "ios"),
             kv_q8_hybrid: true,
+            ring_rollback: 0,
             max_resident_bytes: None,
             resident_layers_override: None,
         }
@@ -140,6 +144,7 @@ impl GlimmerMetalOptions {
             head_disk_refine: flag("LOOPY_GLIMMER_HEAD_DISK_REFINE", d.head_disk_refine),
             kv_q8,
             kv_q8_hybrid,
+            ring_rollback: num("LOOPY_GLIMMER_RING_ROLLBACK", d.ring_rollback),
             max_resident_bytes: None,
             resident_layers_override,
         }
@@ -460,6 +465,7 @@ struct TargetScratch {
     node_vs: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [GLM_MAX_TREE * n_kv_heads] f16 (INT8 layers only)
     kv_cap_layer: Vec<usize>,               // [n_layers] currently allocated KV slots per batch slot
     kv_max_cap_layer: Vec<usize>,           // [n_layers] max KV slots per batch slot (ring-capped on SWA)
+    kv_long_cap_layer: Vec<usize>,          // [n_layers] same, with `ring_rollback` more on SWA when memory allows
     kv_slot_stride: Vec<u32>,               // [n_layers] kv_cap_layer[il] * kv_dim
     max_head_tok: usize,
     total_bytes: usize,
@@ -472,6 +478,9 @@ struct MetalDFlash2State {
     ctx_cap: usize,
     ctx_cap_layer: Vec<usize>,
     ctx_max_cap_layer: Vec<usize>,
+    ctx_long_cap_layer: Vec<usize>, // like `kv_long_cap_layer`
+    /// Lowest position the SWA rings still hold, like `MetalGlimmerEngine::kv_low`.
+    ctx_low: usize,
     ctx_kv_q8: bool,
     // Context KV cache [n_layers] of [ctx_cap_layer[il] * kv_dim] f16 (or i8 when ctx_kv_q8)
     ctx_k: Vec<Arc<MetalBuffer>>,
@@ -513,6 +522,61 @@ struct MetalDFlash2State {
     total_bytes: usize,
 }
 
+impl MetalDFlash2State {
+    /// Bytes per context position of one layer: K, V and their INT8 scales.
+    fn ctx_row_bytes(&self) -> usize {
+        let cfg = self.weights.config();
+        match self.ctx_kv_q8 {
+            true => 2 * cfg.kv_dim() + 4 * cfg.n_kv_heads,
+            false => 4 * cfg.kv_dim(),
+        }
+    }
+}
+
+/// Memory that must stay free after the SWA rings are made longer.
+const LONG_RING_RESERVE_BYTES: usize = 256 << 20;
+
+/// Moves the positions `keep` of a ring of `old_cap` rows into new buffers of `new_cap` rows. `bufs`
+/// are the buffers of one layer with their bytes per row; they only change when everything worked.
+/// Returns the bytes before and after.
+fn resize_ring(
+    device: &MetalDevice,
+    label: &str,
+    bufs: Vec<(&mut Arc<MetalBuffer>, usize)>,
+    old_cap: usize,
+    new_cap: usize,
+    keep: std::ops::Range<usize>,
+) -> Result<(usize, usize)> {
+    let mut fresh = Vec::with_capacity(bufs.len());
+    for (_, row) in &bufs {
+        fresh.push(device.alloc_private((new_cap * row).next_multiple_of(16), Some(label))?);
+    }
+    let mut copies = Vec::new();
+    for ((old, row), new) in bufs.iter().zip(&fresh) {
+        for (src, dst, n) in ring_runs(old_cap, new_cap, keep.clone()) {
+            copies.push((old.as_ref(), src * row, new.as_ref(), dst * row, n * row));
+        }
+    }
+    device.copy_regions(&copies)?;
+    let bytes = (bufs.iter().map(|(b, _)| b.len()).sum(), fresh.iter().map(|b| b.len()).sum());
+    for ((old, _), new) in bufs.into_iter().zip(fresh) {
+        *old = new;
+    }
+    Ok(bytes)
+}
+
+/// `(old_row, new_row, rows)` runs that are contiguous in both rings.
+fn ring_runs(old_cap: usize, new_cap: usize, keep: std::ops::Range<usize>) -> Vec<(usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let mut p = keep.start;
+    while p < keep.end {
+        let n = (keep.end - p).min(old_cap - p % old_cap).min(new_cap - p % new_cap);
+        runs.push((p % old_cap, p % new_cap, n));
+        p += n;
+    }
+    runs
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HeadMode {
     None,
@@ -533,6 +597,11 @@ pub struct MetalGlimmerEngine {
     slot_seq_len: Vec<usize>,
     history: Vec<u32>,
     tree_pending_n: usize,
+    /// Lowest slot 0 position whose entry is still intact in every SWA ring. A pass overwrites the
+    /// entry `cap` positions back even when its tokens are rejected, cancelled or rolled back later.
+    kv_low: usize,
+    /// Set by a memory warning or a failed allocation: no longer rings until a context fits the window again.
+    memory_low: bool,
     tree_parents: Vec<u8>,
     tree_depth: Vec<u8>,
     mat_mode: String,
@@ -764,6 +833,12 @@ impl MetalGlimmerEngine {
         let kv_max_cap_layer: Vec<usize> = (0..cfg.n_layers)
             .map(|il| if cfg.layer_is_swa[il] { swa_ring_cap } else { opts.ctx_len })
             .collect();
+        let kv_long_cap_layer: Vec<usize> = (0..cfg.n_layers)
+            .map(|il| match cfg.layer_is_swa[il] && cfg.sliding_window > 0 && max_batch == 1 {
+                true => (swa_ring_cap + opts.ring_rollback).min(opts.ctx_len),
+                false => kv_max_cap_layer[il],
+            })
+            .collect();
         // Single-stream lazy KV growth: start at 512 tokens (~26 MiB total target+drafter KV vs
         // ~134 MiB eager at ctx=4096) and double on demand via a single GPU blit copy before any
         // layer wraps. Opt out with `LOOPY_GLIMMER_KV_EAGER=1` or override initial cap via
@@ -854,6 +929,7 @@ impl MetalGlimmerEngine {
             node_vs,
             kv_cap_layer,
             kv_max_cap_layer,
+            kv_long_cap_layer,
             kv_slot_stride,
             max_head_tok,
             total_bytes: total_bytes.get(),
@@ -900,6 +976,7 @@ impl MetalGlimmerEngine {
                 };
                 let dfl_kv_eb = if dfl_kv_q8 { 1usize } else { 2usize };
                 let mut ctx_max_cap_layer = Vec::with_capacity(dcfg.n_layers);
+                let mut ctx_long_cap_layer = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_cap_layer = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_k = Vec::with_capacity(dcfg.n_layers);
                 let mut ctx_v = Vec::with_capacity(dcfg.n_layers);
@@ -915,6 +992,7 @@ impl MetalGlimmerEngine {
                     };
                     let cap_l = if kv_eager { max_l } else { max_l.min(kv_init_cap) };
                     ctx_max_cap_layer.push(max_l);
+                    ctx_long_cap_layer.push(if max_batch == 1 { (max_l + opts.ring_rollback).min(ctx_cap) } else { max_l });
                     ctx_cap_layer.push(cap_l);
                     ctx_k.push(da_priv(cap_l * dk_dim, dfl_kv_eb, &format!("dfl_ctx_k_{il}"))?);
                     ctx_v.push(da_priv(cap_l * dk_dim, dfl_kv_eb, &format!("dfl_ctx_v_{il}"))?);
@@ -1145,6 +1223,8 @@ impl MetalGlimmerEngine {
                     ctx_cap,
                     ctx_cap_layer,
                     ctx_max_cap_layer,
+                    ctx_long_cap_layer,
+                    ctx_low: 0,
                     total_bytes: d_bytes.get(),
                 };
                 Some(dfl_state)
@@ -1175,6 +1255,8 @@ impl MetalGlimmerEngine {
             slot_seq_len: vec![0; max_batch],
             history: Vec::new(),
             tree_pending_n: 0,
+            kv_low: 0,
+            memory_low: false,
             tree_parents: Vec::new(),
             tree_depth: Vec::new(),
             mat_mode,
@@ -1444,8 +1526,13 @@ impl MetalGlimmerEngine {
 
     /// Responds to iOS `didReceiveMemoryWarning`: clears temporary CPU caches (e.g. disk-head,
     /// token embedding, and drafter selector row caches) back to minimal footprint while
-    /// preserving active KV history.
+    /// preserving active KV history. Longer rings go back to their normal size.
     pub fn handle_memory_warning(&mut self) {
+        self.memory_low = true;
+        if let Err(e) = self.shrink_long_rings() {
+            // The larger rings stay valid, so the context is still usable.
+            eprintln!("[loopy] could not shrink the KV rings: {e}");
+        }
         self.scratch.head_row_cache.borrow_mut().clear();
         self.scratch.embd_row_cache.borrow_mut().clear();
         if let Some(dfl) = self.drafter.as_ref() {
@@ -1486,7 +1573,8 @@ impl MetalGlimmerEngine {
                 .alloc_private(need_part, Some("glm_pval_full"))?;
         }
         let max_k = (self.slot_seq_len[0] + tokens.len()) as u32;
-        self.ensure_target_kv_capacity(self.slot_seq_len[0] + tokens.len())?;
+        self.ensure_kv_capacity(self.slot_seq_len[0] + tokens.len())?;
+        self.note_target_write(self.slot_seq_len[0] + tokens.len());
         let capture_taps = !self.tap_layers.is_empty();
         let (ot, _) = self.run_target_pass_inner(tokens, 0, 0, HeadMode::All, max_k, capture_taps, true)?;
         self.slot_seq_len[0] += tokens.len();
@@ -1528,27 +1616,18 @@ impl MetalGlimmerEngine {
         while common < max_keep && self.history[common] == prompt[common] {
             common += 1;
         }
-        // If SWA ring-buffer KV wrapped past `kv_cap` and `common` rewinds far enough that
-        // positions `[common - sliding_window .. common]` were overwritten, rebuild cleanly.
-        let cfg = self.weights.config();
-        let swa_ring_broken = cfg.sliding_window > 0
-            && self.scratch.kv_cap_layer.iter().enumerate().any(|(il, &cap)| {
-                cfg.layer_is_swa[il]
-                    && self.slot_seq_len[0] > cap
-                    && common < self.slot_seq_len[0]
-                    && common.saturating_sub(cfg.sliding_window) < self.slot_seq_len[0] - cap
-            });
-        let dfl_ring_broken = self.drafter.as_ref().is_some_and(|dfl| {
-            let dcfg = dfl.weights.config();
-            dcfg.sliding_window > 0
-                && dfl.ctx_cap_layer.iter().enumerate().any(|(il, &cap)| {
-                    dcfg.layer_is_swa.get(il).copied().unwrap_or(false)
-                        && dfl.n_ctx > cap
-                        && common < dfl.n_ctx
-                        && common.saturating_sub(dcfg.sliding_window) < dfl.n_ctx - cap
-                })
-        });
-        if common == 0 || swa_ring_broken || dfl_ring_broken {
+        if prompt.len() <= self.weights.config().sliding_window {
+            self.memory_low = false;
+        }
+        // The next token attends to the `sliding_window` positions up to its own. If a ring no longer
+        // holds all of them, rebuild cleanly.
+        let first_key = |window: usize| if window > 0 { common.saturating_sub(window) } else { 0 };
+        let ring_broken = first_key(self.weights.config().sliding_window) < self.kv_low
+            || self
+                .drafter
+                .as_ref()
+                .is_some_and(|d| first_key(d.weights.config().sliding_window) < d.ctx_low);
+        if common == 0 || ring_broken {
             self.reset()?;
             return Ok(0);
         }
@@ -1584,7 +1663,9 @@ impl MetalGlimmerEngine {
         if slot == 0 {
             self.history.clear();
             self.tree_pending_n = 0;
+            self.kv_low = 0;
             if let Some(d) = self.drafter.as_mut() {
+                d.ctx_low = 0;
                 d.n_ctx = 0;
             }
         }
@@ -1595,7 +1676,9 @@ impl MetalGlimmerEngine {
         self.slot_seq_len.fill(0);
         self.history.clear();
         self.tree_pending_n = 0;
+        self.kv_low = 0;
         if let Some(d) = self.drafter.as_mut() {
+            d.ctx_low = 0;
             d.n_ctx = 0;
         }
     }
@@ -2837,182 +2920,158 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
-    /// Grows single-stream target KV cache buffers on demand (before `needed_pos` exceeds the
-    /// currently allocated capacity and before any SWA layer wraps).
-    fn ensure_target_kv_capacity(&mut self, needed_pos: usize) -> Result<()> {
+    /// Grows the single-stream target and drafter KV buffers on demand, before `needed_pos` exceeds
+    /// their capacity. SWA rings stop at window + one pass, or go on to `ring_rollback` more when
+    /// there is memory for it. Copies keep the context.
+    fn ensure_kv_capacity(&mut self, needed_pos: usize) -> Result<()> {
         if self.max_batch != 1 {
             return Ok(());
         }
-        let need_grow = (0..self.scratch.kv_cap_layer.len()).any(|il| {
-            let cur = self.scratch.kv_cap_layer[il];
-            let max_c = self.scratch.kv_max_cap_layer[il];
-            needed_pos > cur && cur < max_c
-        });
-        if !need_grow {
-            return Ok(());
-        }
-        let cfg = self.weights.config();
-        let kv_dim = cfg.kv_dim();
-        let n_kv_heads = cfg.n_kv_heads;
-        let seq_len = self.slot_seq_len[0];
-        let device = self.weights.device();
-
-        let mut new_kv_k: Vec<Option<Arc<MetalBuffer>>> = vec![None; cfg.n_layers];
-        let mut new_kv_v: Vec<Option<Arc<MetalBuffer>>> = vec![None; cfg.n_layers];
-        let mut new_kv_ks: Vec<Option<Arc<MetalBuffer>>> = vec![None; cfg.n_layers];
-        let mut new_kv_vs: Vec<Option<Arc<MetalBuffer>>> = vec![None; cfg.n_layers];
-        let mut new_caps: Vec<usize> = self.scratch.kv_cap_layer.clone();
-
-        for il in 0..cfg.n_layers {
-            let cur = self.scratch.kv_cap_layer[il];
-            let max_c = self.scratch.kv_max_cap_layer[il];
-            if needed_pos <= cur || cur >= max_c {
-                continue;
+        let grown = |cur: usize, max: usize| -> usize {
+            if needed_pos <= cur || cur >= max {
+                return cur;
             }
-            let target = needed_pos.min(max_c);
-            let grown = (cur * 2).max(target.next_power_of_two()).min(max_c);
-            let eb = if self.scratch.kv_q8_layer[il] { 1usize } else { 2usize };
-            let kv_bytes = (grown * kv_dim * eb).next_multiple_of(16);
-            new_kv_k[il] = Some(device.alloc_private(kv_bytes, Some(&format!("glm_kv_k_{il}")))?);
-            new_kv_v[il] = Some(device.alloc_private(kv_bytes, Some(&format!("glm_kv_v_{il}")))?);
-            if self.scratch.kv_q8_layer[il] {
-                let sc_bytes = (grown * n_kv_heads * 2).next_multiple_of(16);
-                new_kv_ks[il] = Some(device.alloc_private(sc_bytes, Some(&format!("glm_kv_ks_{il}")))?);
-                new_kv_vs[il] = Some(device.alloc_private(sc_bytes, Some(&format!("glm_kv_vs_{il}")))?);
+            (cur * 2).max(needed_pos.min(max).next_power_of_two()).min(max)
+        };
+        // Bytes the longer rings would add, 0 when no ring has to pass its normal size.
+        let mut long_bytes = 0usize;
+        let mut add = |cur: usize, max: usize, long: usize, row_bytes: usize| {
+            let g = grown(cur, long);
+            if g > cur && g > max {
+                long_bytes += g * row_bytes;
             }
-            new_caps[il] = grown;
+        };
+        for il in 0..self.scratch.kv_cap_layer.len() {
+            let sc = &self.scratch;
+            add(sc.kv_cap_layer[il], sc.kv_max_cap_layer[il], sc.kv_long_cap_layer[il], self.kv_row_bytes(il));
         }
+        if let Some(d) = self.drafter.as_ref() {
+            for il in 0..d.ctx_cap_layer.len() {
+                add(d.ctx_cap_layer[il], d.ctx_max_cap_layer[il], d.ctx_long_cap_layer[il], d.ctx_row_bytes());
+            }
+        }
+        let mut long = long_bytes > 0
+            && !self.memory_low
+            && self.weights.device().memory_headroom_bytes() >= long_bytes + LONG_RING_RESERVE_BYTES;
 
-        if seq_len > 0 {
-            let mut copies: Vec<(&MetalBuffer, &MetalBuffer, usize)> = Vec::new();
-            for il in 0..cfg.n_layers {
-                if let (Some(nk), Some(nv)) = (new_kv_k[il].as_deref(), new_kv_v[il].as_deref()) {
-                    let eb = if self.scratch.kv_q8_layer[il] { 1usize } else { 2usize };
-                    let copy_kv = seq_len * kv_dim * eb;
-                    copies.push((self.scratch.kv_k[il].as_ref(), nk, copy_kv));
-                    copies.push((self.scratch.kv_v[il].as_ref(), nv, copy_kv));
-                    if let (Some(nks), Some(nvs), Some(oks), Some(ovs)) = (
-                        new_kv_ks[il].as_deref(),
-                        new_kv_vs[il].as_deref(),
-                        self.scratch.kv_ks[il].as_deref(),
-                        self.scratch.kv_vs[il].as_deref(),
-                    ) {
-                        let copy_sc = seq_len * n_kv_heads * 2;
-                        copies.push((oks, nks, copy_sc));
-                        copies.push((ovs, nvs, copy_sc));
-                    }
+        for il in 0..self.scratch.kv_cap_layer.len() {
+            let sc = &self.scratch;
+            let (cur, max, long_max) = (sc.kv_cap_layer[il], sc.kv_max_cap_layer[il], sc.kv_long_cap_layer[il]);
+            if long && grown(cur, long_max) > cur {
+                match self.resize_target_ring(il, grown(cur, long_max)) {
+                    Ok(()) => continue,
+                    Err(_) => (long, self.memory_low) = (false, true),
                 }
             }
-            device.copy_buffers(&copies)?;
+            if grown(cur, max) > cur {
+                self.resize_target_ring(il, grown(cur, max))?;
+            }
         }
-
-        for il in 0..cfg.n_layers {
-            if let (Some(nk), Some(nv)) = (new_kv_k[il].take(), new_kv_v[il].take()) {
-                let old_bytes = self.scratch.kv_k[il].len() + self.scratch.kv_v[il].len();
-                let new_bytes = nk.len() + nv.len();
-                self.scratch.total_bytes = self.scratch.total_bytes + new_bytes - old_bytes;
-                self.scratch.kv_k[il] = nk;
-                self.scratch.kv_v[il] = nv;
-                if let (Some(nks), Some(nvs)) = (new_kv_ks[il].take(), new_kv_vs[il].take()) {
-                    let old_sc = self.scratch.kv_ks[il].as_ref().map_or(0, |b| b.len())
-                        + self.scratch.kv_vs[il].as_ref().map_or(0, |b| b.len());
-                    let new_sc = nks.len() + nvs.len();
-                    self.scratch.total_bytes = self.scratch.total_bytes + new_sc - old_sc;
-                    self.scratch.kv_ks[il] = Some(nks);
-                    self.scratch.kv_vs[il] = Some(nvs);
+        for il in 0..self.drafter.as_ref().map_or(0, |d| d.ctx_cap_layer.len()) {
+            let d = self.drafter.as_ref().unwrap();
+            let (cur, max, long_max) = (d.ctx_cap_layer[il], d.ctx_max_cap_layer[il], d.ctx_long_cap_layer[il]);
+            if long && grown(cur, long_max) > cur {
+                match self.resize_drafter_ring(il, grown(cur, long_max)) {
+                    Ok(()) => continue,
+                    Err(_) => (long, self.memory_low) = (false, true),
                 }
-                self.scratch.kv_cap_layer[il] = new_caps[il];
-                self.scratch.kv_slot_stride[il] = (new_caps[il] * kv_dim) as u32;
+            }
+            if grown(cur, max) > cur {
+                self.resize_drafter_ring(il, grown(cur, max))?;
             }
         }
         Ok(())
     }
 
-    /// Grows DFlash-2 drafter KV cache buffers on demand before `needed_pos` exceeds capacity.
-    fn ensure_drafter_kv_capacity(&mut self, needed_pos: usize) -> Result<()> {
-        let Some(dfl) = self.drafter.as_mut() else {
-            return Ok(());
-        };
-        let n_layers = dfl.ctx_cap_layer.len();
-        let need_grow = (0..n_layers).any(|il| {
-            let cur = dfl.ctx_cap_layer[il];
-            let max_c = dfl.ctx_max_cap_layer[il];
-            needed_pos > cur && cur < max_c
-        });
-        if !need_grow {
-            return Ok(());
-        }
-        let dk_dim = dfl.weights.config().kv_dim();
-        let dkv_heads = dfl.weights.config().n_kv_heads;
-        let eb = if dfl.ctx_kv_q8 { 1usize } else { 2usize };
-        let n_ctx = dfl.n_ctx;
-        let device = self.weights.device();
-
-        let mut new_k: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
-        let mut new_v: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
-        let mut new_ks: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
-        let mut new_vs: Vec<Option<Arc<MetalBuffer>>> = vec![None; n_layers];
-        let mut new_caps: Vec<usize> = dfl.ctx_cap_layer.clone();
-        for il in 0..n_layers {
-            let cur = dfl.ctx_cap_layer[il];
-            let max_c = dfl.ctx_max_cap_layer[il];
-            if needed_pos <= cur || cur >= max_c {
-                continue;
+    /// Returns rings longer than their normal size to it, keeping the newest positions.
+    fn shrink_long_rings(&mut self) -> Result<()> {
+        for il in 0..self.scratch.kv_cap_layer.len() {
+            if self.scratch.kv_cap_layer[il] > self.scratch.kv_max_cap_layer[il] {
+                self.resize_target_ring(il, self.scratch.kv_max_cap_layer[il])?;
             }
-            let target = needed_pos.min(max_c);
-            let grown = (cur * 2).max(target.next_power_of_two()).min(max_c);
-            let bytes = (grown * dk_dim * eb).next_multiple_of(16);
-            new_k[il] = Some(device.alloc_private(bytes, Some(&format!("dfl_ctx_k_{il}")))?);
-            new_v[il] = Some(device.alloc_private(bytes, Some(&format!("dfl_ctx_v_{il}")))?);
-            if dfl.ctx_kv_q8 {
-                let sc_bytes = (grown * dkv_heads * 2).next_multiple_of(16);
-                new_ks[il] = Some(device.alloc_private(sc_bytes, Some(&format!("dfl_ctx_ks_{il}")))?);
-                new_vs[il] = Some(device.alloc_private(sc_bytes, Some(&format!("dfl_ctx_vs_{il}")))?);
-            }
-            new_caps[il] = grown;
         }
-
-        if n_ctx > 0 {
-            let copy_bytes = n_ctx * dk_dim * eb;
-            let copy_sc = n_ctx * dkv_heads * 2;
-            let mut copies: Vec<(&MetalBuffer, &MetalBuffer, usize)> = Vec::new();
-            for il in 0..n_layers {
-                if let (Some(nk), Some(nv)) = (new_k[il].as_deref(), new_v[il].as_deref()) {
-                    copies.push((dfl.ctx_k[il].as_ref(), nk, copy_bytes));
-                    copies.push((dfl.ctx_v[il].as_ref(), nv, copy_bytes));
-                    if let (Some(nks), Some(nvs), Some(oks), Some(ovs)) = (
-                        new_ks[il].as_deref(),
-                        new_vs[il].as_deref(),
-                        dfl.ctx_ks[il].as_deref(),
-                        dfl.ctx_vs[il].as_deref(),
-                    ) {
-                        copies.push((oks, nks, copy_sc));
-                        copies.push((ovs, nvs, copy_sc));
-                    }
-                }
-            }
-            device.copy_buffers(&copies)?;
-        }
-
-        for il in 0..n_layers {
-            if let (Some(nk), Some(nv)) = (new_k[il].take(), new_v[il].take()) {
-                let old_bytes = dfl.ctx_k[il].len() + dfl.ctx_v[il].len();
-                let new_bytes = nk.len() + nv.len();
-                dfl.total_bytes = dfl.total_bytes + new_bytes - old_bytes;
-                dfl.ctx_k[il] = nk;
-                dfl.ctx_v[il] = nv;
-                if let (Some(nks), Some(nvs)) = (new_ks[il].take(), new_vs[il].take()) {
-                    let old_sc = dfl.ctx_ks[il].as_ref().map_or(0, |b| b.len())
-                        + dfl.ctx_vs[il].as_ref().map_or(0, |b| b.len());
-                    let new_sc = nks.len() + nvs.len();
-                    dfl.total_bytes = dfl.total_bytes + new_sc - old_sc;
-                    dfl.ctx_ks[il] = Some(nks);
-                    dfl.ctx_vs[il] = Some(nvs);
-                }
-                dfl.ctx_cap_layer[il] = new_caps[il];
+        for il in 0..self.drafter.as_ref().map_or(0, |d| d.ctx_cap_layer.len()) {
+            let d = self.drafter.as_ref().unwrap();
+            if d.ctx_cap_layer[il] > d.ctx_max_cap_layer[il] {
+                self.resize_drafter_ring(il, d.ctx_max_cap_layer[il])?;
             }
         }
         Ok(())
+    }
+
+    /// Bytes per position of target layer `il`: K, V and their INT8 scales.
+    fn kv_row_bytes(&self, il: usize) -> usize {
+        let cfg = self.weights.config();
+        match self.scratch.kv_q8_layer[il] {
+            true => 2 * cfg.kv_dim() + 4 * cfg.n_kv_heads,
+            false => 4 * cfg.kv_dim(),
+        }
+    }
+
+    fn resize_target_ring(&mut self, il: usize, cap: usize) -> Result<()> {
+        let cfg = self.weights.config();
+        let (kv_dim, heads, is_swa) = (cfg.kv_dim(), cfg.n_kv_heads, cfg.layer_is_swa[il]);
+        let end = self.slot_seq_len[0];
+        let low = if is_swa { self.kv_low } else { 0 };
+        let sc = &mut self.scratch;
+        let eb = if sc.kv_q8_layer[il] { 1 } else { 2 };
+        let mut bufs = vec![(&mut sc.kv_k[il], kv_dim * eb), (&mut sc.kv_v[il], kv_dim * eb)];
+        bufs.extend(sc.kv_ks[il].as_mut().map(|b| (b, heads * 2)));
+        bufs.extend(sc.kv_vs[il].as_mut().map(|b| (b, heads * 2)));
+        let keep = low.max(end.saturating_sub(cap))..end;
+        let (old, new) = resize_ring(self.weights.device(), &format!("glm_kv_{il}"), bufs, sc.kv_cap_layer[il], cap, keep)?;
+        sc.total_bytes = sc.total_bytes + new - old;
+        sc.kv_cap_layer[il] = cap;
+        sc.kv_slot_stride[il] = (cap * kv_dim) as u32;
+        if is_swa {
+            self.kv_low = self.kv_low.max(end.saturating_sub(cap));
+        }
+        Ok(())
+    }
+
+    fn resize_drafter_ring(&mut self, il: usize, cap: usize) -> Result<()> {
+        let Some(d) = self.drafter.as_mut() else { return Ok(()) };
+        let dcfg = d.weights.config();
+        let (kv_dim, heads) = (dcfg.kv_dim(), dcfg.n_kv_heads);
+        let eb = if d.ctx_kv_q8 { 1 } else { 2 };
+        let mut bufs = vec![(&mut d.ctx_k[il], kv_dim * eb), (&mut d.ctx_v[il], kv_dim * eb)];
+        bufs.extend(d.ctx_ks[il].as_mut().map(|b| (b, heads * 2)));
+        bufs.extend(d.ctx_vs[il].as_mut().map(|b| (b, heads * 2)));
+        let first = d.n_ctx.saturating_sub(cap);
+        let keep = d.ctx_low.max(first).min(d.n_ctx)..d.n_ctx;
+        let (old, new) = resize_ring(self.weights.device(), &format!("dfl_ctx_{il}"), bufs, d.ctx_cap_layer[il], cap, keep)?;
+        d.total_bytes = d.total_bytes + new - old;
+        d.ctx_cap_layer[il] = cap;
+        d.ctx_low = d.ctx_low.max(first);
+        Ok(())
+    }
+
+    /// Records that slot 0 entries below `end` are about to be written, whether or not they are kept.
+    fn note_target_write(&mut self, end: usize) {
+        let cfg = self.weights.config();
+        if cfg.sliding_window == 0 {
+            return;
+        }
+        let caps = self.scratch.kv_cap_layer.iter().zip(&cfg.layer_is_swa);
+        if let Some(cap) = caps.filter(|(_, &swa)| swa).map(|(&c, _)| c).min() {
+            self.kv_low = self.kv_low.max(end.saturating_sub(cap));
+        }
+    }
+
+    /// `note_target_write` for the drafter context.
+    fn note_drafter_write(&mut self, end: usize) {
+        if let Some(d) = self.drafter.as_mut() {
+            if let (Some(&cap), true) = (d.ctx_cap_layer.iter().min(), end <= d.ctx_cap) {
+                d.ctx_low = d.ctx_low.max(end.saturating_sub(cap));
+            }
+        }
+    }
+
+    /// Positions the smallest SWA ring of slot 0 can hold (the context length without SWA layers).
+    pub fn ring_capacity(&self) -> usize {
+        let swa = &self.weights.config().layer_is_swa;
+        let caps = self.scratch.kv_cap_layer.iter().zip(swa).filter(|(_, &s)| s).map(|(&c, _)| c);
+        caps.min().unwrap_or(self.opts.ctx_len)
     }
 
     /// Forward `tokens` into slot `slot` (contiguous, advancing `slot_seq_len[slot]`).
@@ -3032,7 +3091,8 @@ impl MetalGlimmerEngine {
             )));
         }
         if slot == 0 {
-            self.ensure_target_kv_capacity(self.slot_seq_len[0] + tokens.len())?;
+            self.ensure_kv_capacity(self.slot_seq_len[0] + tokens.len())?;
+            self.note_target_write(self.slot_seq_len[0] + tokens.len());
         }
         let max_k = (self.slot_seq_len[slot] + tokens.len()) as u32;
         let capture_taps = slot == 0 && !self.tap_layers.is_empty();
@@ -3174,8 +3234,9 @@ impl MetalGlimmerEngine {
         }
         let n_keep = keep.len();
         let pos0 = self.slot_seq_len[0];
-        self.ensure_target_kv_capacity(pos0 + n_keep)?;
-        self.ensure_drafter_kv_capacity(pos0 + n_keep)?;
+        self.ensure_kv_capacity(pos0 + n_keep)?;
+        self.note_target_write(pos0 + n_keep);
+        self.note_drafter_write(pos0 + n_keep);
         self.scratch.keep.write_slice(0, keep);
 
         let cmd = self.begin_drafter_cmd("glm_tree_commit")?;
@@ -3230,6 +3291,9 @@ impl MetalGlimmerEngine {
                     pos + 1,
                     self.opts.ctx_len
                 )));
+            }
+            if sl == 0 {
+                self.note_target_write(pos + 1);
             }
             slots_u32[i] = sl as u32;
             pos_u32[i] = pos as u32;
@@ -3482,7 +3546,8 @@ impl MetalGlimmerEngine {
         if n == 0 || pos0 + n > ctx_cap {
             return Ok(());
         }
-        self.ensure_drafter_kv_capacity(pos0 + n)?;
+        self.ensure_kv_capacity(pos0 + n)?;
+        self.note_drafter_write(pos0 + n);
         let cmd = self.begin_drafter_cmd("dfl_inject")?;
         self.encode_inject_drafter_from(&cmd, &full_view(&self.scratch.taps), n, pos0)?;
         cmd.commit_and_wait()?;
@@ -4247,11 +4312,12 @@ impl MetalGlimmerEngine {
         next_n_block: Option<usize>,
     ) -> Result<Option<(Vec<u32>, Vec<f32>, Vec<f32>, usize)>> {
         let n_keep = accepted_tokens.len();
+        self.ensure_kv_capacity(pos0 + n_keep)?;
         if let Some(keep) = keep_tree {
-            self.ensure_target_kv_capacity(pos0 + n_keep)?;
             self.scratch.keep.write_slice(0, keep);
+            self.note_target_write(pos0 + n_keep);
         }
-        self.ensure_drafter_kv_capacity(pos0 + n_keep)?;
+        self.note_drafter_write(pos0 + n_keep);
         let next_nb = next_n_block.and_then(|nb| {
             self.drafter
                 .as_ref()
@@ -5281,5 +5347,18 @@ mod tests {
         assert_eq!(thermal_tree_nodes(false, false, 0), 15);
         assert_eq!(thermal_tree_nodes(false, true, 2), 8);
         assert_eq!(thermal_tree_nodes(false, false, 3), 4);
+    }
+
+    #[test]
+    fn ring_runs_move_every_kept_position() {
+        for (old, new, keep) in [(4, 8, 0..4), (6, 16, 9..15), (16, 6, 9..15), (6, 6, 5..11), (5, 7, 20..25), (8, 8, 3..3)] {
+            let mut from = vec![usize::MAX; old];
+            keep.clone().for_each(|p| from[p % old] = p);
+            let mut to = vec![usize::MAX; new];
+            for (s, d, n) in ring_runs(old, new, keep.clone()) {
+                to[d..d + n].copy_from_slice(&from[s..s + n]);
+            }
+            assert!(keep.clone().all(|p| to[p % new] == p), "{old} -> {new}, {keep:?}");
+        }
     }
 }
