@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 
 /// Gets the target model (and optional DFlash-2 speculative drafter) onto the phone: downloads the
-/// GGUF, verifies SHA-256, builds a lean `.lpack` + `.head1b` + slim GGUF, and deletes the full
+/// GGUF in ranges checked by SHA-256, builds a lean `.lpack` + `.head1b` + slim GGUF, and deletes the full
 /// GGUF so the phone keeps ~9 GB instead of ~18 GB.
 final class ModelStore: NSObject, ObservableObject {
     enum Phase: Equatable {
@@ -13,6 +13,7 @@ final class ModelStore: NSObject, ObservableObject {
         case preparing(Double)
         case ready
         case failed(String)
+        case deleting
     }
 
     enum DrafterPhase: Equatable {
@@ -46,8 +47,6 @@ final class ModelStore: NSObject, ObservableObject {
 
     @Published private(set) var phase: Phase = .missing
     @Published private(set) var drafterPhase: DrafterPhase = .idle
-    /// Set by the app delegate while iOS wakes the app for download events.
-    var backgroundCompletion: (() -> Void)?
 
     let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     var fullModelURL: URL { folder.appendingPathComponent(Self.fileName) }
@@ -75,32 +74,31 @@ final class ModelStore: NSObject, ObservableObject {
 
     private let work = DispatchQueue(label: "loopy.model-store", qos: .userInitiated)
     private let drafterWork = DispatchQueue(label: "loopy.drafter-store", qos: .utility)
-    private let resumeURL: URL
-    private var task: URLSessionDownloadTask?
-    private var drafterTask: URLSessionDownloadTask?
+    private let targetDownload: RangeDownload
+    private let drafterDownload: RangeDownload
     private var speedMark = (time: Date.distantPast, bytes: Int64(0), rate: 0.0)
-    private var moveError: String?
+    /// The target model has been loaded once, so packing the drafter no longer competes with that for memory.
+    private var mayPrepareDrafter = false
     private var attemptedTargetMigration = false
     private var attemptedDrafterMigration = false
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionID)
-        config.allowsCellularAccess = false
-        config.isDiscretionary = false
-        config.sessionSendsLaunchEvents = true
-        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
-    }()
-    private lazy var drafterSession: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.allowsCellularAccess = false
-        config.waitsForConnectivity = true
-        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
-    }()
+    /// Set by `deleteFiles()`. It is only replaced once `work` and `drafterWork` have stopped.
+    private var stop = StopFlag()
 
     override init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        resumeURL = support.appendingPathComponent("model.resume")
+        targetDownload = RangeDownload(
+            source: Self.source, destination: folder.appendingPathComponent(Self.fileName),
+            hashes: .bundled(Self.fileName, size: Self.fileSize, sha256: Self.fileSHA256),
+            sessionID: Self.sessionID, qos: .userInitiated,
+            legacyResume: support.appendingPathComponent("model.resume"))
+        drafterDownload = RangeDownload(
+            source: Self.drafterSource, destination: folder.appendingPathComponent(Self.drafterFileName),
+            hashes: .bundled(Self.drafterFileName, size: Self.drafterFileSize, sha256: Self.drafterFileSHA256),
+            sessionID: Self.drafterSessionID, qos: .utility)
         super.init()
+        targetDownload.onEvent = { [unowned self] in targetEvent($0) }
+        drafterDownload.onEvent = { [unowned self] in drafterEvent($0) }
         removeLeftovers()
         if hasReadySlimTarget() {
             // Remove any stale full GGUF left from an earlier build to keep storage halved.
@@ -117,27 +115,29 @@ final class ModelStore: NSObject, ObservableObject {
         } else if fileLength(fullModelURL) == Self.fileSize {
             // Build 2 -> Build 3 seamless migration: rebuild lean pack + slim GGUF and delete full GGUF.
             prepareTarget()
-        } else {
-            session.getAllTasks { [weak self] tasks in
-                DispatchQueue.main.async {
-                    guard let self, self.task == nil,
-                          let running = tasks.compactMap({ $0 as? URLSessionDownloadTask }).first(where: { $0.state == .running })
-                    else { return }
-                    self.task = running
-                    self.phase = .downloading(done: running.countOfBytesReceived, bytesPerSecond: 0)
-                }
-            }
+        } else if targetDownload.isWanted {
+            phase = .downloading(done: targetDownload.bytesOnDisk, bytesPerSecond: 0)
         }
+        if drafterDownload.isWanted, drafterPhase == .idle { drafterPhase = .downloading(drafterFraction) }
     }
 
     var isBusy: Bool {
         switch phase {
-        case .downloading, .verifying, .preparing: return true
+        case .downloading, .verifying, .preparing, .deleting: return true
         case .missing, .ready, .failed: return false
         }
     }
 
-    var canResume: Bool { FileManager.default.fileExists(atPath: resumeURL.path) }
+    var canResume: Bool { targetDownload.canResume }
+
+    /// iOS woke the app because transfers of one of the two sessions ended.
+    func handleBackgroundEvents(_ sessionID: String, _ completion: @escaping () -> Void) {
+        switch sessionID {
+        case Self.sessionID: targetDownload.handleBackgroundEvents(completion)
+        case Self.drafterSessionID: drafterDownload.handleBackgroundEvents(completion)
+        default: completion()
+        }
+    }
 
     // MARK: Target actions
 
@@ -158,62 +158,73 @@ final class ModelStore: NSObject, ObservableObject {
             prepareTarget()
             return
         }
-        let need = Self.fileSize + Self.leanPackSize + Self.spare
+        let need = Self.fileSize + Self.leanPackSize + Self.spare - targetDownload.bytesOnDisk
         if let free = freeSpace(), free < need {
             phase = .failed("Not enough storage: \(Self.gb(need)) needed during setup (\(Self.gb(Self.leanPackSize + 1_150_000_000)) kept afterward), \(Self.gb(free)) free.")
             return
         }
         try? FileManager.default.removeItem(at: fullModelURL)
-        if let data = try? Data(contentsOf: resumeURL) {
-            try? FileManager.default.removeItem(at: resumeURL)
-            task = session.downloadTask(withResumeData: data)
-        } else {
-            task = session.downloadTask(with: Self.source)
-        }
         speedMark = (.distantPast, 0, 0)
-        moveError = nil
-        phase = .downloading(done: 0, bytesPerSecond: 0)
-        task?.resume()
+        phase = .downloading(done: targetDownload.bytesOnDisk, bytesPerSecond: 0)
+        targetDownload.start()
     }
 
     func pauseDownload() {
-        task?.cancel(byProducingResumeData: { _ in })
+        targetDownload.pause()
     }
 
-    /// Frees all model and drafter storage. The engine must have been unloaded first.
+    /// Frees all model and drafter storage, whatever is going on. The engine must have been unloaded first.
     func deleteFiles() {
-        guard !isBusy else { return }
-        drafterTask?.cancel()
-        drafterTask = nil
-        for url in contents() where ["gguf", "lpack", "head1b"].contains(url.pathExtension) {
-            try? FileManager.default.removeItem(at: url)
+        guard phase != .deleting else { return }
+        stop.set()
+        phase = .deleting
+        targetDownload.discard()
+        drafterDownload.discard()
+        work.async { [self] in
+            // Checking and packing stop at their next block. Deleting after that leaves nothing behind.
+            drafterWork.sync {}
+            removeLeftovers()
+            for url in contents() where ["gguf", "lpack", "head1b"].contains(url.pathExtension) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            DispatchQueue.main.async { [self] in
+                UserDefaults.standard.removeObject(forKey: "verified")
+                UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
+                attemptedTargetMigration = false
+                attemptedDrafterMigration = false
+                stop = StopFlag()
+                drafterPhase = .idle
+                phase = .missing
+            }
         }
-        try? FileManager.default.removeItem(at: resumeURL)
-        UserDefaults.standard.removeObject(forKey: "verified")
-        UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
-        attemptedTargetMigration = false
-        attemptedDrafterMigration = false
-        drafterPhase = .idle
-        phase = .missing
     }
 
     // MARK: Drafter download & slim prepare (non-blocking background speedup)
 
     func ensureDrafter() {
         guard phase == .ready else { return }
+        mayPrepareDrafter = true
         checkDrafter(autoPrepare: true)
         switch drafterPhase {
         case .idle, .failed: break
         case .downloading, .preparing, .ready: return
         }
-        if let free = freeSpace(), free < Self.drafterFileSize * 2 + 500_000_000 {
+        if let free = freeSpace(), free < Self.drafterFileSize * 2 + 500_000_000 - drafterDownload.bytesOnDisk {
             drafterPhase = .failed("Not enough free storage for the 0.9 GB fast drafter.")
             return
         }
         try? FileManager.default.removeItem(at: fullDrafterURL)
-        drafterPhase = .downloading(0)
-        drafterTask = drafterSession.downloadTask(with: Self.drafterSource)
-        drafterTask?.resume()
+        drafterPhase = .downloading(drafterFraction)
+        drafterDownload.start()
+    }
+
+    /// Deletes what there is of the drafter download and starts over. The model stays.
+    func restartDrafter() {
+        guard phase == .ready, drafterPhase != .preparing, drafterPhase != .ready else { return }
+        drafterDownload.discard()
+        try? FileManager.default.removeItem(at: fullDrafterURL)
+        drafterPhase = .idle
+        ensureDrafter()
     }
 
     private func checkDrafter(autoPrepare: Bool) {
@@ -249,9 +260,14 @@ final class ModelStore: NSObject, ObservableObject {
                 return
             }
             var err = [CChar](repeating: 0, count: 512)
+            let me = Unmanaged.passUnretained(self).toOpaque()
             let rc = loopy_glimmer_migrate_slim(
                 drafterSlimURL.path, folder.path, true,
-                nil, nil, &err, err.count)
+                { _, _, user in
+                    guard let user else { return true }
+                    return !Unmanaged<ModelStore>.fromOpaque(user).takeUnretainedValue().stop.isSet
+                },
+                me, &err, err.count)
             guard rc == 0 else {
                 removeLeftovers()
                 if hasReadySlimDrafter() {
@@ -277,8 +293,12 @@ final class ModelStore: NSObject, ObservableObject {
                 do {
                     let sum = try sha256(of: fullDrafterURL, totalSize: Self.drafterFileSize, reportProgress: false)
                     guard sum == Self.drafterFileSHA256 else {
-                        try? FileManager.default.removeItem(at: fullDrafterURL)
-                        DispatchQueue.main.async { self.drafterPhase = .failed("Drafter download damaged.") }
+                        DispatchQueue.main.async {
+                            guard self.phase != .deleting else { return }
+                            self.drafterDownload.adopt(self.fullDrafterURL)
+                            self.drafterPhase = .downloading(0)
+                            self.drafterDownload.start()
+                        }
                         return
                     }
                     UserDefaults.standard.set(sum, forKey: "verifiedDrafter")
@@ -288,9 +308,14 @@ final class ModelStore: NSObject, ObservableObject {
                 }
             }
             var err = [CChar](repeating: 0, count: 512)
+            let me = Unmanaged.passUnretained(self).toOpaque()
             let rc = loopy_glimmer_prepare_slim(
                 fullDrafterURL.path, folder.path, drafterSlimURL.path, true,
-                nil, nil, &err, err.count)
+                { _, _, user in
+                    guard let user else { return true }
+                    return !Unmanaged<ModelStore>.fromOpaque(user).takeUnretainedValue().stop.isSet
+                },
+                me, &err, err.count)
             guard rc == 0 else {
                 let msg = String(cString: err)
                 DispatchQueue.main.async { self.drafterPhase = .failed(msg) }
@@ -312,6 +337,7 @@ final class ModelStore: NSObject, ObservableObject {
         work.async { [self] in
             let finishReady = {
                 DispatchQueue.main.async {
+                    guard self.phase != .deleting else { return }
                     self.phase = .ready
                     self.checkDrafter(autoPrepare: false)
                 }
@@ -332,7 +358,7 @@ final class ModelStore: NSObject, ObservableObject {
                     DispatchQueue.main.async {
                         if case .preparing(let old) = store.phase, fraction > old { store.phase = .preparing(fraction) }
                     }
-                    return true
+                    return !store.stop.isSet
                 },
                 me, &err, err.count)
             guard rc == 0 else {
@@ -366,8 +392,13 @@ final class ModelStore: NSObject, ObservableObject {
                 do {
                     let sum = try sha256(of: fullModelURL, totalSize: Self.fileSize, reportProgress: true)
                     guard sum == Self.fileSHA256 else {
-                        try? FileManager.default.removeItem(at: fullModelURL)
-                        set(.failed("The model file is damaged and was removed. Download it again."))
+                        // Keep the good ranges and download only the damaged ones again.
+                        DispatchQueue.main.async {
+                            guard self.phase != .deleting else { return }
+                            self.targetDownload.adopt(self.fullModelURL)
+                            self.phase = .downloading(done: 0, bytesPerSecond: 0)
+                            self.targetDownload.start()
+                        }
                         return
                     }
                     UserDefaults.standard.set(sum, forKey: "verified")
@@ -389,7 +420,7 @@ final class ModelStore: NSObject, ObservableObject {
                     DispatchQueue.main.async {
                         if case .preparing(let old) = store.phase, fraction > old { store.phase = .preparing(fraction) }
                     }
-                    return true
+                    return !store.stop.isSet
                 },
                 me, &err, err.count)
             guard rc == 0 else {
@@ -406,7 +437,9 @@ final class ModelStore: NSObject, ObservableObject {
     }
 
     private func set(_ new: Phase) {
-        DispatchQueue.main.async { self.phase = new }
+        DispatchQueue.main.async {
+            if self.phase != .deleting { self.phase = new }
+        }
     }
 
     private func sha256(of url: URL, totalSize: Int64, reportProgress: Bool) throws -> String {
@@ -415,6 +448,7 @@ final class ModelStore: NSObject, ObservableObject {
         var hash = SHA256()
         var done: Int64 = 0
         while true {
+            try stop.check()
             let more = try autoreleasepool { () -> Bool in
                 guard let chunk = try file.read(upToCount: 16 << 20), !chunk.isEmpty else { return false }
                 hash.update(data: chunk)
@@ -504,87 +538,42 @@ final class ModelStore: NSObject, ObservableObject {
     static func gb(_ bytes: Int64) -> String { String(format: "%.1f GB", Double(bytes) / 1e9) }
 }
 
-extension ModelStore: URLSessionDownloadDelegate {
-    func urlSession(
-        _ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
-    ) {
-        if downloadTask === drafterTask {
-            drafterPhase = .downloading(Double(totalBytesWritten) / Double(Self.drafterFileSize))
-            return
-        }
-        let now = Date()
-        let elapsed = now.timeIntervalSince(speedMark.time)
-        guard elapsed >= 1 else { return }
-        if speedMark.bytes > 0 { speedMark.rate = Double(totalBytesWritten - speedMark.bytes) / elapsed }
-        speedMark = (now, totalBytesWritten, max(0, speedMark.rate))
-        phase = .downloading(done: totalBytesWritten, bytesPerSecond: speedMark.rate)
-    }
+// MARK: Download events
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        if downloadTask === drafterTask {
-            guard (200..<300).contains(status), fileLength(location) == Self.drafterFileSize else {
-                drafterPhase = .failed("Drafter download failed (HTTP \(status)).")
-                return
-            }
-            do {
-                try? FileManager.default.removeItem(at: fullDrafterURL)
-                try FileManager.default.moveItem(at: location, to: fullDrafterURL)
-                UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
-            } catch {
-                drafterPhase = .failed("Could not save drafter: \(error.localizedDescription)")
-            }
-            return
-        }
+private extension ModelStore {
+    var drafterFraction: Double { Double(drafterDownload.bytesOnDisk) / Double(Self.drafterFileSize) }
 
-        guard (200..<300).contains(status), fileLength(location) == Self.fileSize else {
-            moveError = "The download failed (HTTP \(status)). Try again."
-            return
-        }
-        do {
-            try? FileManager.default.removeItem(at: fullModelURL)
-            try FileManager.default.moveItem(at: location, to: fullModelURL)
-            UserDefaults.standard.removeObject(forKey: "verified")
-        } catch {
-            moveError = "Could not save the model: \(error.localizedDescription)"
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if task === drafterTask {
-            self.drafterTask = nil
-            if let error = error as NSError? {
-                if error.code != NSURLErrorCancelled {
-                    drafterPhase = .failed("Drafter download stopped: \(error.localizedDescription)")
-                } else {
-                    drafterPhase = .idle
-                }
-            } else if fileLength(fullDrafterURL) == Self.drafterFileSize {
-                prepareDrafter()
-            }
-            return
-        }
-
-        self.task = nil
-        if let error = error as NSError? {
-            if let data = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
-                try? data.write(to: resumeURL)
-            }
-            phase = error.code == NSURLErrorCancelled
-                ? .missing
-                : .failed("Download stopped: \(error.localizedDescription)")
-        } else if let moveError {
-            phase = .failed(moveError)
-        } else {
+    func targetEvent(_ event: RangeDownload.Event) {
+        switch event {
+        case .progress(let done):
+            let now = Date()
+            let elapsed = now.timeIntervalSince(speedMark.time)
+            guard elapsed >= 1 else { return }
+            if speedMark.bytes > 0 { speedMark.rate = Double(done - speedMark.bytes) / elapsed }
+            speedMark = (now, done, max(0, speedMark.rate))
+            phase = .downloading(done: done, bytesPerSecond: speedMark.rate)
+        case .paused:
+            phase = .missing
+        case .failed(let message):
+            phase = .failed(message)
+        case .finished:
+            // Every range was hashed as stored, so the whole file needs no second pass.
+            UserDefaults.standard.set(Self.fileSHA256, forKey: "verified")
             prepareTarget()
         }
     }
 
-    #if os(iOS)
-    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        backgroundCompletion?()
-        backgroundCompletion = nil
+    func drafterEvent(_ event: RangeDownload.Event) {
+        switch event {
+        case .progress:
+            drafterPhase = .downloading(drafterFraction)
+        case .paused:
+            drafterPhase = .idle
+        case .failed(let message):
+            drafterPhase = .failed(message)
+        case .finished:
+            UserDefaults.standard.set(Self.drafterFileSHA256, forKey: "verifiedDrafter")
+            if mayPrepareDrafter { prepareDrafter() } else { drafterPhase = .idle }
+        }
     }
-    #endif
 }

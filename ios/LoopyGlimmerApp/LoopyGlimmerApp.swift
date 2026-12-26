@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
-        store.backgroundCompletion = completionHandler
+        store.handleBackgroundEvents(identifier, completionHandler)
     }
 }
 
