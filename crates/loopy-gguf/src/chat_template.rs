@@ -870,35 +870,31 @@ pub fn format_glimmer_chat_with(
     out.push_str("<|eot|>");
 
     for msg in rest {
-        match msg.role {
-            ChatRole::System => {
-                out.push_str("<|start|>system<|message|>");
-                out.push_str(&glimmer_esc(&msg.content));
-            }
-            ChatRole::Developer => {
-                out.push_str("<|start|>developer<|message|>");
-                out.push_str(&glimmer_esc(&msg.content));
-            }
-            ChatRole::User => {
-                out.push_str("<|start|>user<|message|>");
-                out.push_str(&glimmer_esc(&msg.content));
-            }
-            ChatRole::Tool => {
-                out.push_str("<|start|>tool tool<|message|><tool_output name=\"tool\">\n");
-                out.push_str(&glimmer_esc(&msg.content));
-                out.push_str("\n</tool_output>");
-            }
-            ChatRole::Assistant | ChatRole::Model => {
-                out.push_str("<|start|>assistant to=user<|message|>");
-                out.push_str(&glimmer_esc(&split_glimmer_response(&msg.content).1));
-            }
-        }
-        out.push_str("<|eot|>");
+        out.push_str(&format_glimmer_message(msg.role, &msg.content));
     }
     if opts.add_generation_prompt {
         out.push_str("<|start|>assistant");
     }
     out
+}
+
+/// One message after the system block of a Muse Glimmer chat. It starts and ends with a special token, so
+/// its tokens do not depend on the messages around it.
+pub fn format_glimmer_message(role: ChatRole, content: &str) -> String {
+    let (open, text, close) = match role {
+        ChatRole::System => ("<|start|>system<|message|>", glimmer_esc(content), "<|eot|>"),
+        ChatRole::Developer => ("<|start|>developer<|message|>", glimmer_esc(content), "<|eot|>"),
+        ChatRole::User => ("<|start|>user<|message|>", glimmer_esc(content), "<|eot|>"),
+        ChatRole::Tool => (
+            "<|start|>tool tool<|message|><tool_output name=\"tool\">\n",
+            glimmer_esc(content),
+            "\n</tool_output><|eot|>",
+        ),
+        ChatRole::Assistant | ChatRole::Model => {
+            ("<|start|>assistant to=user<|message|>", glimmer_esc(&split_glimmer_response(content).1), "<|eot|>")
+        }
+    };
+    [open, &text, close].concat()
 }
 
 /// Splits raw Muse Glimmer assistant output into `(reasoning, content)`.

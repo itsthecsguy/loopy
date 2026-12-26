@@ -70,7 +70,9 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
 - Uses Muse Glimmer's chat format with low reasoning strength (`reasoning_strength` in
   `LoopyGlimmerConfig`). The thinking is folded away above each answer. A reply is capped at 2048 tokens,
   thinking included.
-- Reuses the context of earlier turns. When a chat outgrows the 4K context, its oldest turns are left out.
+- Reuses the context of earlier turns, and the system prompt after **New chat**. When a chat outgrows the 4K
+  context, its oldest turns are left out. If one message is so long that hardly anything would remain, the middle
+  of that message is left out instead.
 - Memory ladder: DFlash-2 with 44 layers in RAM or all 52 (see below), then 52 layers target-only (with SAM
   lookup), then 44, 36, and 28 resident layers. DFlash-2 can also be toggled from the **⋯** menu.
 - All 52 layers and DFlash-2 are a little above the 8 GiB GPU limit of a 12 GB iPhone. The first load
