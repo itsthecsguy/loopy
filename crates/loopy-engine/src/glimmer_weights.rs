@@ -23,8 +23,8 @@ use loopy_gguf::{
 use loopy_metal::inkling2_quant::{Ink2Mat, Ink2ScaleView};
 use loopy_metal::qwen4_quant::{Q4Mat, Q4Weight, Qwen4QuantKernels};
 use loopy_metal::{
-    align_down, align_up, BufferView, MetalBuffer, MetalDevice, MetalIoFileHandle, MetalIoQueue,
-    MetalSharedEvent, PipelineCache, QuantType, ResidencySet,
+    align_down, align_up, BufferView, CommandBatch, EventChain, MetalBuffer, MetalDevice,
+    MetalIoFileHandle, MetalIoQueue, MetalSharedEvent, PipelineCache, QuantType, ResidencySet,
 };
 use memmap2::Mmap;
 
@@ -278,6 +278,26 @@ impl StreamedLayerSpec {
     }
 }
 
+const STREAM_WAIT_MS: u64 = 30_000;
+
+/// Faults that tests can ask for. All zero in normal use.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct StreamTestFaults {
+    /// Fail this many of the next loads and leave the old bytes in their staging buffers.
+    pub fail_loads: Cell<u32>,
+    /// Fail this many of the next streamed command buffers. They never signal `slot_free_event`.
+    pub fail_gpu: Cell<u32>,
+}
+
+impl StreamTestFaults {
+    fn take(count: &Cell<u32>) -> bool {
+        let n = count.get();
+        count.set(n.saturating_sub(1));
+        n > 0
+    }
+}
+
 /// Double-buffered async layer streamer (`MTLIOCommandQueue` + `MTLSharedEvent`, with automatic
 /// CPU `pread` fallback when `MTLIOCommandQueue` is unavailable).
 pub struct GlimmerLayerStreamer {
@@ -289,6 +309,13 @@ pub struct GlimmerLayerStreamer {
     io_done_ev: Option<MetalSharedEvent>,
     slot_free_ev: Option<MetalSharedEvent>,
     ev_counter: Cell<u64>,
+    io_chain: EventChain,
+    gpu_chain: EventChain,
+    /// Event values of the last load in `io_chain` and the last command buffer in `gpu_chain`.
+    last_io: Cell<u64>,
+    last_free: Cell<u64>,
+    #[doc(hidden)]
+    pub test_faults: StreamTestFaults,
     use_pack_file: bool,
     pub staging_bytes: usize,
 }
@@ -362,11 +389,72 @@ impl GlimmerLayerStreamer {
             batch.wait_event(free_ev, wf);
         }
         let dst = &self.staging[slot & 1];
+        let mut skew = 0;
+        if StreamTestFaults::take(&self.test_faults.fail_loads) {
+            // Reads nothing and reports it, like a device that went away.
+            self.io_chain.fail(signal_done, "injected");
+            skew = 1usize << 40;
+        }
         for m in self.layers[streamed_idx].all_mats() {
-            batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset);
+            batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset + skew);
         }
         batch.signal_event(io_ev, signal_done);
-        batch.commit();
+        batch.commit_chained(io_ev, signal_done, &self.io_chain);
+        self.last_io.set(signal_done);
+    }
+
+    /// Commits `cmd`, which used a staging buffer last, and signals `slot_free_event = free` when the
+    /// GPU is done with it.
+    pub fn flush_streamed(&self, cmd: &mut CommandBatch<'_>, free: u64) -> Result<()> {
+        let free_ev = self.slot_free_ev.as_ref().expect("hardware streaming");
+        if StreamTestFaults::take(&self.test_faults.fail_gpu) {
+            self.gpu_chain.fail(free, "injected");
+        } else {
+            cmd.encode_signal_event(free_ev, free)?;
+        }
+        cmd.flush_async_chained("glm_stream_next", free_ev, free, &self.gpu_chain)?;
+        self.last_free.set(free);
+        Ok(())
+    }
+
+    /// Forgets errors of an earlier pass. Call it before the first load, while the GPU is idle.
+    pub fn begin_pass(&self) {
+        self.io_chain.clear_failures();
+        self.gpu_chain.clear_failures();
+    }
+
+    /// Error of a finished pass, if one of its loads or streamed command buffers failed.
+    pub fn check_pass(&self) -> Result<()> {
+        if !self.io_chain.wait_completed(self.last_io.get(), STREAM_WAIT_MS)
+            || !self.gpu_chain.wait_completed(self.last_free.get(), STREAM_WAIT_MS)
+        {
+            return Err(EngineError::Unsupported("streamed layer timed out".into()));
+        }
+        if self.io_file.as_ref().is_some_and(|f| f.is_truncated()) {
+            return Err(EngineError::Unsupported("streamed layer read failed: the weight file got shorter".into()));
+        }
+        if let Some(e) = self.io_chain.any_failure() {
+            return Err(EngineError::Unsupported(format!("streamed layer read failed: {e}")));
+        }
+        match self.gpu_chain.any_failure() {
+            Some(e) => Err(EngineError::Unsupported(format!("streamed layer failed on the GPU: {e}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Brings the two queues back to a known state after a failed pass: lets every queued load run and
+    /// waits for them. Returns whether a load had failed.
+    pub fn recover(&self, device: &MetalDevice) -> bool {
+        let Some(free_ev) = &self.slot_free_ev else {
+            return false;
+        };
+        free_ev.signal_at_least(self.ev_counter.get());
+        self.io_chain.wait_completed(self.last_io.get(), STREAM_WAIT_MS);
+        // The queue is serial, so this returns after every command buffer of the failed pass. One of
+        // them may have signalled a lower value in the meantime.
+        let _ = CommandBatch::begin(device, None, Some("glm_stream_recover")).map(CommandBatch::commit_and_wait);
+        free_ev.signal_at_least(self.ev_counter.get());
+        self.io_chain.any_failure().is_some()
     }
 
     /// Synchronous fallback loader (uses `pread` when backed by a file, else slice copy) when
@@ -1629,6 +1717,11 @@ impl GlimmerWeights {
                 io_done_ev,
                 slot_free_ev,
                 ev_counter: Cell::new(0),
+                io_chain: EventChain::default(),
+                gpu_chain: EventChain::default(),
+                last_io: Cell::new(0),
+                last_free: Cell::new(0),
+                test_faults: StreamTestFaults::default(),
                 use_pack_file,
                 staging_bytes,
             })

@@ -1,10 +1,11 @@
 #![cfg(any(target_os = "macos", target_os = "ios"))]
 //! An app loads its model again whenever a setting changes. Streaming engines of one process share a
 //! Metal I/O queue, so loading, cancelling and dropping one must leave the queue usable for the others.
+//! The same goes for reads and command buffers that fail.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use loopy_engine::{EngineError, GlimmerMetalOptions, MetalGlimmerEngine};
 use loopy_gguf::synthetic::{build_mini_glimmer_gguf, MiniGlimmerSpec, MINI_GLIMMER_BOS};
@@ -101,4 +102,50 @@ fn two_engines_stream_at_the_same_time() {
             });
         }
     });
+}
+
+#[test]
+fn stream_errors_are_reported_and_the_next_reply_is_right() {
+    let fx = Fixture::new("errors");
+    let want = reply(&mut fx.engine(8));
+    let mut e = fx.engine(3);
+    assert!(e.hw_io_streaming());
+    assert_eq!(reply(&mut e), want);
+    let failed_reply = |e: &mut MetalGlimmerEngine| {
+        e.reset().unwrap();
+        e.generate_greedy(&[MINI_GLIMMER_BOS, 65, 66, 67, 68], 16, &[], |_| {}).unwrap_err().to_string()
+    };
+
+    // One bad read is read again.
+    for _ in 0..3 {
+        e.stream_test_faults().unwrap().fail_loads.set(1);
+        assert_eq!(reply(&mut e), want);
+    }
+    // Storage that stays broken is an error, not a hang and not a wrong reply.
+    e.stream_test_faults().unwrap().fail_loads.set(u32::MAX);
+    let err = failed_reply(&mut e);
+    assert!(err.contains("streamed layer read failed"), "{err}");
+    e.stream_test_faults().unwrap().fail_loads.set(0);
+    assert_eq!(reply(&mut e), want, "after read errors");
+
+    // A command buffer that iOS rejects, for example in the background, never signals the read that
+    // waits for it. That must not hold up this engine or another one on the same queue.
+    let mut other = fx.engine(3);
+    assert_eq!(reply(&mut other), want);
+    for n_bad in [1, 2, u32::MAX] {
+        e.stream_test_faults().unwrap().fail_gpu.set(n_bad);
+        let t0 = Instant::now();
+        let err = failed_reply(&mut e);
+        assert!(err.contains("failed on the GPU"), "{err}");
+        assert_eq!(reply(&mut other), want, "other engine after a GPU error");
+        e.stream_test_faults().unwrap().fail_gpu.set(0);
+        assert_eq!(reply(&mut e), want, "after a GPU error");
+        assert!(t0.elapsed() < Duration::from_millis(2500), "held up for {:?}", t0.elapsed());
+    }
+
+    // Metal does not report a read past the end of the file. The old bytes must not become a reply.
+    let f = std::fs::OpenOptions::new().write(true).open(&fx.path).unwrap();
+    f.set_len(f.metadata().unwrap().len() - 1).unwrap();
+    let err = failed_reply(&mut e);
+    assert!(err.contains("got shorter"), "{err}");
 }
