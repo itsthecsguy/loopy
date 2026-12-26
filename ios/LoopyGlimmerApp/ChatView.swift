@@ -5,11 +5,18 @@ struct ChatView: View {
     @ObservedObject var chat: Chat
     @ObservedObject var bridge: LoopyGlimmerBridge
     let retry: () -> Void
+    @Environment(\.scenePhase) private var scene
     @State private var draft = ""
     @State private var position = ScrollPosition(edge: .bottom)
     @FocusState private var typing: Bool
 
     private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    // Start only when someone is typing a follow-up. A paste can change which turns fit.
+    private var composing: Bool {
+        scene == .active && bridge.state == .ready && typing && draft.utf8.count <= 128
+            && !text.isEmpty && chat.messages.count <= 1024
+    }
 
     var body: some View {
         ScrollView {
@@ -37,6 +44,13 @@ struct ChatView: View {
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollPosition($position)
         .scrollDismissesKeyboard(.interactively)
+        .task(id: composing) {
+            guard composing else { return bridge.cancelReadAhead() }
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            guard !Task.isCancelled, UIApplication.shared.applicationState == .active else { return }
+            bridge.readAhead(chat.turns)
+        }
+        .onDisappear { bridge.cancelReadAhead() }
         .onChange(of: chat.messages.last?.note) { _, note in
             if note == "Paused in background." {
                 position.scrollTo(edge: .bottom)

@@ -1079,21 +1079,72 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
         write_err(err_buf, err_buf_len, "handle or messages missing");
         return -1;
     }
-    let mut chat = Vec::with_capacity(n_messages);
-    for m in std::slice::from_raw_parts(messages, n_messages) {
-        let Some(text) = cstr_to_str(m.text) else {
-            write_err(err_buf, err_buf_len, "message text is null or invalid UTF-8");
-            return -2;
-        };
-        let role = if m.from_user { ChatRole::User } else { ChatRole::Assistant };
-        chat.push((role, text));
-    }
+    let Some(chat) = chat_messages(std::slice::from_raw_parts(messages, n_messages)) else {
+        write_err(err_buf, err_buf_len, "message text is null or invalid UTF-8");
+        return -2;
+    };
     let h = &mut *handle;
     let res = h
         .prompt
         .fit(&chat, h.engine.options().ctx_len)
         .and_then(|ids| h.run(&ids, max_new_tokens, on_token, user_data, out_stats));
     finish_call(res, err_buf, err_buf_len)
+}
+
+unsafe fn chat_messages(messages: &[LoopyChatMessage]) -> Option<Vec<(ChatRole, &str)>> {
+    messages.iter().map(|m| {
+        let role = if m.from_user { ChatRole::User } else { ChatRole::Assistant };
+        Some((role, cstr_to_str(m.text)?))
+    }).collect()
+}
+
+/// Optional idle work after a reply. The only result kept is ordinary KV history. On send,
+/// `run_inner` checks the common token prefix and ring coverage against the real `fit` result.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_read_ahead(
+    handle: *mut LoopyGlimmerHandle,
+    messages: *const LoopyChatMessage,
+    n_messages: usize,
+) -> usize {
+    if handle.is_null() || messages.is_null() || !(2..=1024).contains(&n_messages) {
+        return 0;
+    }
+    // Don't clear a cancellation that arrived while waiting for the engine queue.
+    let cancel = &(*handle).cancel;
+    let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let engine = &mut (*handle).engine;
+    let capacity = engine.idle_prefill_capacity();
+    if capacity == 0 || stopped() {
+        return 0;
+    }
+    let Some(chat) = chat_messages(std::slice::from_raw_parts(messages, n_messages)) else { return 0 };
+    if chat.iter().map(|(_, s)| s.len()).sum::<usize>() > 64 * 1024 {
+        return 0;
+    }
+    let Some(ids) = (*handle).prompt.rollover_prefix(chat, engine.options().ctx_len) else { return 0 };
+    let chunk = engine.options().max_tok;
+    let end = ids.len().min(capacity);
+    // Don't rewind a chat if there isn't even one new batch to read.
+    if stopped() || end < chunk || engine.token_history().starts_with(&ids[..=end - chunk]) {
+        return 0;
+    }
+    let Ok(cached) = engine.reuse_prefix(&ids) else { return 0 };
+    // Keep the same batch boundaries (and kernels) as a normal send, even after cancellation.
+    let start = std::time::Instant::now();
+    for batch in ids[cached..end].chunks_exact(chunk) {
+        if stopped() || start.elapsed().as_secs() >= 15 {
+            break;
+        }
+        match engine.feed(batch) {
+            Ok(()) => {}
+            Err(loopy_engine::EngineError::Cancelled) => break,
+            Err(_) => {
+                let _ = engine.reset();
+                return 0;
+            }
+        }
+    }
+    engine.seq_len() - cached
 }
 
 /// Runs the one-off probes for the test report. Returns 1 when all ran, 0 when `loopy_glimmer_cancel`
@@ -1710,9 +1761,61 @@ mod tests {
             unsafe { loopy_glimmer_reset(h) };
             assert_eq!(seq_len(), day1.cached_tokens as usize);
             assert_eq!(ask(&["one"]).0, first);
+            check_read_ahead(h, ask);
             unsafe { loopy_glimmer_destroy(h) };
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exercise the same 4K chat with and without a drafter.
+    fn check_read_ahead(h: *mut LoopyGlimmerHandle, ask: impl Fn(&[&str]) -> (String, LoopyGlimmerStats)) {
+        let (old, recent) = ("x".repeat(1900), "y".repeat(1050));
+        let mut turns = ["first", &old, "second", &recent, "why?"];
+        let texts: Vec<_> = turns[..4].iter().map(|s| CString::new(*s).unwrap()).collect();
+        let history: Vec<_> = texts.iter().enumerate()
+            .map(|(i, t)| LoopyChatMessage { from_user: i % 2 == 0, text: t.as_ptr() })
+            .collect();
+        let prepare = || unsafe { loopy_glimmer_read_ahead(h, history.as_ptr(), history.len()) };
+        let reset = || unsafe { loopy_glimmer_reset(h) };
+        let tokens = || unsafe { (*h).engine.token_history().to_vec() };
+        let bytes = || unsafe { (*h).engine.device_bytes().unwrap() };
+
+        let longer = "z".repeat(1300);
+        for question in ["why?", &longer] {
+            turns[4] = question;
+            reset();
+            ask(&turns[..3]);
+            let (answer, normal) = ask(&turns);
+            let expected = tokens();
+            reset();
+            ask(&turns[..3]);
+            let before = bytes();
+            let read = prepare();
+            assert!(read > 0 && read.is_multiple_of(64));
+            assert_eq!(bytes(), before);
+            let prefix = tokens();
+            let (again, actual) = ask(&turns);
+            assert_eq!((actual.prompt_tokens, again), (normal.prompt_tokens, answer));
+            assert_eq!(tokens(), expected);
+            let common = prefix.iter().zip(&expected).take_while(|(a, b)| a == b).count();
+            assert_eq!(actual.cached_tokens as usize, common);
+            assert_eq!(prefix.len() == common, question == "why?");
+        }
+
+        reset();
+        ask(&turns[..3]);
+        let before = tokens();
+        unsafe { loopy_glimmer_cancel(h) };
+        assert_eq!(prepare(), 0);
+        assert_eq!(tokens(), before);
+        assert_ne!(ask(&turns[..3]).1.finish_reason, FINISH_CANCELLED);
+        assert!(prepare() > 0);
+        reset();
+        assert_eq!(prepare(), 0);
+        let system = tokens().len();
+        assert_eq!(ask(&["another conversation"]).1.cached_tokens as usize, system);
+        unsafe { loopy_glimmer_memory_warning(h) };
+        assert_eq!(prepare(), 0);
     }
 
     #[test]

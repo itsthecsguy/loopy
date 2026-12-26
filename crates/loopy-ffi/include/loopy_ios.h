@@ -276,6 +276,14 @@ int32_t loopy_glimmer_chat(
 );
 
 /**
+ * Optional idle work after a reply, on the same serial queue as chat. Pass the conversation including
+ * the completed answer, without the next question. Returns the number of tokens read, possibly zero.
+ * Cancel with loopy_glimmer_cancel before sending, resetting, unloading or leaving the foreground.
+ * The next chat call still takes the full conversation and chooses the prompt itself.
+ */
+size_t loopy_glimmer_read_ahead(LoopyGlimmerHandle* handle, const LoopyChatMessage* messages, size_t n_messages);
+
+/**
  * Optional, after loading: runs the start of every conversation once. The first reply is faster, and a model
  * that does not fit fails here. Returns 0 on success, non-zero on error.
  */

@@ -26,9 +26,13 @@ final class Chat: ObservableObject {
         }
     }
 
+    var turns: [(fromUser: Bool, text: String)] {
+        messages.filter { !$0.text.isEmpty }.map { (fromUser: $0.fromUser, text: $0.text) }
+    }
+
     func send(_ text: String, with bridge: LoopyGlimmerBridge) {
         messages.append(Message(fromUser: true, text: text))
-        let turns = messages.filter { !$0.text.isEmpty }.map { (fromUser: $0.fromUser, text: $0.text) }
+        let turns = self.turns
         let reply = Message(fromUser: false)
         messages.append(reply)
         save()

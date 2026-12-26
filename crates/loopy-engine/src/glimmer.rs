@@ -3366,6 +3366,18 @@ impl MetalGlimmerEngine {
         caps.min().unwrap_or(self.opts.ctx_len)
     }
 
+    /// How far an idle prefill can go without growing or wrapping any target or drafter KV buffer.
+    pub fn idle_prefill_capacity(&self) -> usize {
+        if !self.active || self.memory_low {
+            return 0;
+        }
+        self.scratch.kv_cap_layer.iter()
+            .chain(self.drafter.iter().flat_map(|d| &d.ctx_cap_layer))
+            .copied()
+            .min()
+            .unwrap_or(0)
+    }
+
     /// Forward `tokens` into slot `slot` (contiguous, advancing `slot_seq_len[slot]`).
     pub fn forward_slot(&mut self, slot: usize, tokens: &[u32], head: HeadMode) -> Result<(Vec<u32>, Vec<f32>)> {
         if slot >= self.max_batch || tokens.is_empty() || tokens.len() > self.opts.max_tok {
