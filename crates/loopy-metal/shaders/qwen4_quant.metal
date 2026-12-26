@@ -14,6 +14,9 @@
 //     token t of a T-token call is bitwise equal to a 1-token call on the same input.
 // All multiply-adds that matter are written as explicit fma() or as separate statements, and the
 // suite compiles with MTLMathModeSafe, so nothing is contracted behind our back.
+//
+// LOOPY_DECODE_ONLY leaves the grids and block decoders and drops every kernel, for
+// shaders/q4q_nax.metal, which decodes the same blocks for the neural accelerators.
 
 #define Q4T_F32    0u
 #define Q4T_Q4_0   2u
@@ -818,6 +821,7 @@ inline uint2 q4q_grid_ld2(constant uint* g, uint gi) { return *(constant uint2*)
 inline uint2 q4q_grid_ld2(threadgroup const uint* g, uint gi) { return *(threadgroup const uint2*)(g + 2u * gi); }
 inline uint2 q4q_grid_ld2(device const uint* g, uint gi) { return *(device const uint2*)(g + 2u * gi); }
 
+#ifndef LOOPY_DECODE_ONLY
 kernel void q4q_init_dev_grids(device uint* dst [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
     if (tid < 1024u) {
         dst[tid] = q4q_iq2xs_grid[tid];
@@ -827,6 +831,7 @@ kernel void q4q_init_dev_grids(device uint* dst [[buffer(0)]], uint tid [[thread
         dst[tid] = q4q_iq3xxs_grid[tid - 3072u];
     }
 }
+#endif  // LOOPY_DECODE_ONLY
 
 inline uint q4q_ld32(device const uchar* p) {
     device const ushort* u = (device const ushort*)p;
@@ -1480,6 +1485,7 @@ inline float q4q_partial(thread const Q4qW& w, float4 x0, float4 x1, float4 x2, 
     }
 }
 
+#ifndef LOOPY_DECODE_ONLY
 // ============================================================================
 // Activation sources. q4q_xld(xs, t, k) returns elements k..k+3 of token t of the group.
 // ============================================================================
@@ -1832,6 +1838,8 @@ kernel void q4q_gemv_multi(
 // FC_N_TOK = NR + 16 * RT. threadgroup(1) holds nsg * NR * RT * 64 floats.
 // ============================================================================
 
+#endif  // LOOPY_DECODE_ONLY
+
 inline uint q4q_mma_fm(uint l) { return ((l >> 2) & 4u) + ((l >> 1) & 3u); }
 inline uint q4q_mma_fn(uint l) { return ((l >> 2) & 2u) * 2u + (l & 1u) * 2u; }
 
@@ -1853,6 +1861,7 @@ inline void q4q_w16(thread const Q4qW& w, thread float4* v) {
 
 #define Q4Q_UNROLL _Pragma("clang loop unroll(full)")
 
+#ifndef LOOPY_DECODE_ONLY
 template <uint QT, uint NR, uint RT, typename S, typename GP>
 inline void q4q_mma_body(
     device const uchar* w, device const float* x, device float* o,
@@ -1979,6 +1988,8 @@ inline void q4q_mma_body(
 // A dispatch of few long threadgroups leaves the GPU part idle while the last ones finish, and
 // shorter threadgroups cut that tail.
 // ============================================================================
+
+#endif  // LOOPY_DECODE_ONLY
 
 // The 16 weights of slice `sub` rounded to halves.
 template <uint QT>
@@ -2117,6 +2128,7 @@ inline void q4q_decode_hq(device const uchar* blk, uint sub, Q4qHGrid grid, thre
     }
 }
 
+#ifndef LOOPY_DECODE_ONLY
 // Fast deferred-scale integer-half MMA for IQ* / Q6_K (`FC_FP16_ACC && q4q_hq_defer<QT>() && RT <= 4`).
 // Decodes directly from `hgrid` into `half4` via `q4q_decode_hq` (zero float decode, zero per-weight
 // scale multiply, zero f32->f16 casts) and multiplies by `q4q_hq_scale` once per 256-column block!
@@ -2256,6 +2268,7 @@ kernel void q4q_mma(
 #undef Q4Q_MMA_CALL
 #undef Q4Q_MMA_NT
 }
+#endif  // LOOPY_DECODE_ONLY
 
 // Types the GEMV and MMA kernels of this suite do not decode. The half-staged kernels take them,
 // 32-weight blocks rounded to f16: Q8_0 (34 bytes) and IQ4_NL (18 bytes).
@@ -2316,6 +2329,7 @@ inline void q4q_x_decode(device const uchar* rp, uint sl, Q4qHGrid grid, thread 
     }
 }
 
+#ifndef LOOPY_DECODE_ONLY
 template <uint QT, uint RG, uint KS, uint TT>
 inline void q4q_mmh_body(
     device const uchar* w, device const half* xh, device float* o,
@@ -7688,3 +7702,4 @@ kernel void q4q_head_select_topk(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+#endif  // LOOPY_DECODE_ONLY

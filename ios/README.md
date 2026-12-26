@@ -49,6 +49,8 @@ Requires macOS, full Xcode 16 or later and Rust with the iPhone target (`rustup 
 `ios/build_engine.sh` compiles `libloopy_ffi.a` and bundles the four precompiled Metal 3.2
 `.metallib` libraries into the app (requires Apple's Metal Toolchain:
 `xcodebuild -downloadComponent MetalToolchain`), so the iPhone skips on-device shader compilation.
+With Xcode 26.2 or later it also adds two libraries for the GPU neural accelerators of the A19 and
+later. An older Xcode skips them with a warning, and the app then uses the other kernels.
 `ios/build_ios.sh` is only needed to package `LoopyEngine.xcframework` for another app.
 
 ## Getting the model onto the phone
@@ -78,6 +80,23 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
   layer residency (`52/52 RAM · DFlash-2` or `44/52 (8 streamed)`), decode/prefill speed with per-step
   speculation ratio and draft/target latency (`ms`), heat, and whether iOS closed the app while it was
   loading or replying. Each reply footer also shows `tok/s` (plus `· X.X tok/step` when speculation is active).
+
+## GPU neural accelerators
+
+On an A19 or later with iOS 26, prompts are read on the neural accelerators inside the GPU cores.
+While the weights load, the engine multiplies a small matrix of each weight type on them and compares
+the result with the CPU. A type that fails, an older phone or an older iOS uses the usual kernels.
+The kernel line of the test report shows both times (`m4` / `mmh` against `na`), or `na off` and the
+reason. iOS 26.0 and 26.1 have one of the two kernels, for windows of 17 tokens and more.
+
+If the app closes during the accelerator check, it skips the check on the next launch and
+uses the usual kernels. It retries once on the following launch. A second interruption
+disables the accelerators until the app build or OS version changes. The kernel line shows
+the reason. If the app cannot write the marker in Application Support, it skips the check.
+The marker is cleared when the check returns, including a normal failure.
+
+`LOOPY_GLIMMER_NAX=0` in the scheme's environment turns them off, `LOOPY_GLIMMER_NAX=tile` keeps only
+the iOS 26.0 kernel. Both also work with `loopy` on a Mac with an M5 or later and macOS 26.
 
 ## Try the memory settings on a Mac
 
