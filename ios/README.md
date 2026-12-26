@@ -57,10 +57,15 @@ Tap **Download model**. The app:
 
 1. downloads `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf` (8.9 GB, Wi-Fi only) from
    [oracomputing on Hugging Face](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF),
-   also while it is in the background,
-2. checks it against a fixed SHA-256,
+   also while it is in the background. It asks for ranges, so a dropped connection, an expired link or
+   closing the app costs one range at most, not the whole file,
+2. checks every 64 MiB against a SHA-256 in `LoopyGlimmerApp/range-hashes.json` after writing it, and
+   downloads only a damaged part again,
 3. builds the lean `.lpack` + `.head1b` + `.slim.gguf` and deletes the 8.9 GB full GGUF (~9.2 GB kept),
-4. downloads and slims the 0.9 GB DFlash-2 drafter in the background (~10.1 GB total).
+4. downloads the 0.9 GB DFlash-2 drafter the same way and slims it (~10.1 GB total).
+
+A new model file needs new entries in `range-hashes.json`: its size, its SHA-256 and the SHA-256 of every
+`chunk` bytes. The app stops at launch if they do not match the constants in `ModelStore.swift`.
 
 First-time setup needs about 18.5 GB free transiently while converting, dropping to ~9.2–10.1 GB afterward.
 
