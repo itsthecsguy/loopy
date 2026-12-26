@@ -109,6 +109,12 @@ the result with the CPU. A type that fails, an older phone or an older iOS uses 
 The kernel line of the test report shows both times (`m4` / `mmh` against `na`), or `na off` and the
 reason. iOS 26.0 and 26.1 have one of the two kernels, for windows of 17 tokens and more.
 
+If the app closes during the accelerator check, it skips the check on the next launch and
+uses the usual kernels. It retries once on the following launch. A second interruption
+disables the accelerators until the app build or OS version changes. The kernel line shows
+the reason. If the app cannot write the marker in Application Support, it skips the check.
+The marker is cleared when the check returns, including a normal failure.
+
 `LOOPY_GLIMMER_NAX=0` in the scheme's environment turns them off, `LOOPY_GLIMMER_NAX=tile` keeps only
 the iOS 26.0 kernel. Both also work with `loopy` on a Mac with an M5 or later and macOS 26.
 

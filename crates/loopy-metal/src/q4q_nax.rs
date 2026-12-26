@@ -8,6 +8,9 @@
 //! OS, older GPU, library missing from the build, compile error, wrong numbers) leaves the caller
 //! on the kernels of `Qwen4QuantKernels`.
 
+#[cfg(any(target_os = "ios", test))]
+mod probe;
+
 use std::sync::Arc;
 
 use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLGPUFamily};
@@ -80,7 +83,8 @@ impl NaxQuant {
 
     /// Why this process cannot use the accelerators at all, before any library is loaded.
     fn blocked(device: &MetalDevice) -> Option<&'static str> {
-        if !cfg!(all(target_arch = "aarch64", not(target_env = "sim"), not(target_abi = "sim"))) {
+        // The simulator ABI is set on arm64 throughout our supported Rust versions.
+        if !cfg!(all(target_arch = "aarch64", not(target_abi = "sim"))) {
             return Some("not an Apple silicon device");
         }
         if !objc2::available!(macos = 26.0, ios = 26.0) {
@@ -121,6 +125,21 @@ impl NaxQuant {
     /// Loads the kernels for every `(type, interleaved)` that was not checked before, and runs
     /// them once. Types that fail stay on the other kernels.
     pub fn check_weights(&mut self, weights: &[(QuantType, bool)]) {
+        // Arm only around actual pipeline compilation and numeric checks. Slow
+        // model loads and memory trials outside this window leave no marker.
+        #[cfg(target_os = "ios")]
+        let _probe = {
+            if !weights.iter().any(|w| Self::supports(w.0) && !self.checked.contains(w)) {
+                return;
+            }
+            match probe::begin() {
+                Ok(guard) => guard,
+                Err(why) => {
+                    self.why = why.into();
+                    return;
+                }
+            }
+        };
         for &w in weights {
             if !Self::supports(w.0) || self.checked.contains(&w) {
                 continue;
