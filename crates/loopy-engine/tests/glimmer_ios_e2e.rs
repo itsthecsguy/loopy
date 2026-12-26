@@ -2,14 +2,16 @@
 //! End-to-end Metal verification of iPhone 17/18 Pro features on a disk-backed Muse Glimmer 1.5
 //! GGUF (+ DFlash-2 drafter):
 //! - Disk-backed Stage-2 LM head refine (`head_disk_refine = true`) -> exact parity vs in-RAM 2-stage
-//! - Adaptive `MTLIOCommandQueue` double-buffered layer streaming -> exact parity vs all-resident
+//! - Adaptive `MTLIOCommandQueue` layer streaming -> exact parity vs all-resident
 //! - Per-head INT8 KV cache (`kv_q8 = true`) -> exact parity + half KV RAM
 //! - Combined iOS mode + DFlash-2 speculative decoding + memory warning + thermal state hooks
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use loopy_engine::{GlimmerMetalOptions, MetalGlimmerEngine};
+use loopy_engine::{EngineError, GlimmerMetalOptions, MetalGlimmerEngine};
 use loopy_gguf::synthetic::{
     build_mini_dflash2_gguf, build_mini_glimmer_gguf, MiniDFlash2Spec, MiniGlimmerSpec,
     MINI_GLIMMER_BOS,
@@ -185,4 +187,162 @@ fn glimmer_ios_disk_head_mtlio_streaming_and_kv_q8_parity() {
 
     let _ = std::fs::remove_file(&model_path);
     let _ = std::fs::remove_file(&draft_path);
+}
+
+struct StreamFixture {
+    dev: MetalDevice,
+    gguf: Arc<GgufFile>,
+    dgguf: Arc<GgufFile>,
+    paths: [std::path::PathBuf; 2],
+}
+
+impl StreamFixture {
+    fn new(tag: &str) -> Self {
+        let spec = MiniGlimmerSpec {
+            n_layers: 8,
+            layer_is_swa: vec![true, true, true, false, true, true, true, false],
+            ..MiniGlimmerSpec::default()
+        };
+        let model = write_temp_gguf(&format!("{tag}_t"), &build_mini_glimmer_gguf(&spec));
+        let drafter = write_temp_gguf(&format!("{tag}_d"), &build_mini_dflash2_gguf(&MiniDFlash2Spec::default()));
+        Self {
+            dev: MetalDevice::system_default().expect("Metal device"),
+            gguf: Arc::new(GgufFile::open(&model).unwrap()),
+            dgguf: Arc::new(GgufFile::open(&drafter).unwrap()),
+            paths: [model, drafter],
+        }
+    }
+
+    fn engine(&self, resident: usize, overlap: bool, drafter: bool) -> MetalGlimmerEngine {
+        let opts = GlimmerMetalOptions {
+            ctx_len: 256,
+            max_tok: 64,
+            resident_layers_override: Some(resident),
+            stream_overlap: overlap,
+            ..GlimmerMetalOptions::default()
+        };
+        let (dev, gguf) = (self.dev.clone(), self.gguf.clone());
+        let mut e = if drafter {
+            MetalGlimmerEngine::load_with_drafter(dev, gguf, self.dgguf.clone(), opts).unwrap()
+        } else {
+            MetalGlimmerEngine::load(dev, gguf, opts, &[]).unwrap()
+        };
+        // One kernel for every pass width, so that replies can be compared bit for bit.
+        e.set_mat_mode("gemv");
+        e
+    }
+}
+
+impl Drop for StreamFixture {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn reply(e: &mut MetalGlimmerEngine, prompt: &[u32]) -> Vec<u32> {
+    e.reset().unwrap();
+    let draft = e.max_draft();
+    e.generate_dflash2(prompt, 24, &[], draft, 0.0, |_| {}).unwrap().0
+}
+
+fn stream_prompt(n: u32) -> Vec<u32> {
+    std::iter::once(MINI_GLIMMER_BOS).chain((1..n).map(|i| 65 + i * 7 % 60)).collect()
+}
+
+#[test]
+fn glimmer_stream_order_keeps_replies_identical() {
+    let fx = StreamFixture::new("order");
+    // The 64-token prompt takes the big-prefill path that waits after each streamed layer.
+    let prompts = [stream_prompt(8), stream_prompt(64)];
+    let replies = |e: &mut MetalGlimmerEngine| prompts.each_ref().map(|p| [reply(e, p), reply(e, p)]);
+    // More than 8 streaming engines in one process, which hung when each had its own I/O queue.
+    for drafter in [false, true] {
+        let want = replies(&mut fx.engine(8, true, drafter));
+        for resident in 0..8 {
+            for overlap in [true, false] {
+                let mut e = fx.engine(resident, overlap, drafter);
+                let ns = 8 - resident;
+                let layers: Vec<usize> = if overlap {
+                    (0..ns).map(|s| (s + 1) * 8 / ns - 1).collect()
+                } else {
+                    (resident..8).collect()
+                };
+                assert_eq!(e.streamed_layers(), layers);
+                assert_eq!(replies(&mut e), want, "resident={resident} overlap={overlap} drafter={drafter}");
+            }
+        }
+    }
+}
+
+#[test]
+fn glimmer_stream_cancel_leaves_a_usable_engine() {
+    let fx = StreamFixture::new("cancel");
+    let prompt = stream_prompt(8);
+    for (overlap, drafter) in [(true, true), (true, false), (false, true)] {
+        let want = reply(&mut fx.engine(8, true, drafter), &prompt);
+        let mut e = fx.engine(3, overlap, drafter);
+        let flag = Arc::new(AtomicBool::new(false));
+        e.set_cancel_flag(Some(flag.clone()));
+        for i in 0..60u64 {
+            let canceller = {
+                let flag = flag.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_micros(i * 397 % 9000));
+                    flag.store(true, Ordering::Relaxed);
+                })
+            };
+            // Runs passes until one of them sees the flag, before or between its layers.
+            let err = loop {
+                e.reset().unwrap();
+                let draft = e.max_draft();
+                if let Err(err) = e.generate_dflash2(&prompt, 24, &[], draft, 0.0, |_| {}) {
+                    break err;
+                }
+            };
+            assert!(matches!(err, EngineError::Cancelled), "{err}");
+            canceller.join().unwrap();
+            flag.store(false, Ordering::Relaxed);
+            if i % 3 == 0 {
+                e.set_thermal_level((i % 4) as u32);
+                e.handle_memory_warning();
+            }
+            assert_eq!(reply(&mut e, &prompt), want, "overlap={overlap} drafter={drafter} cancel {i}");
+        }
+    }
+}
+
+#[test]
+fn glimmer_stream_read_errors_are_retried_then_reported() {
+    let fx = StreamFixture::new("fault");
+    let prompt = stream_prompt(8);
+    let want = reply(&mut fx.engine(8, true, true), &prompt);
+    for overlap in [true, false] {
+        let mut e = fx.engine(3, overlap, true);
+        assert_eq!(reply(&mut e, &prompt), want);
+        // One bad read, at the start of a pass or in a load queued for the next one.
+        for _ in 0..4 {
+            e.stream_test_faults().unwrap().fail_loads.set(1);
+            assert_eq!(reply(&mut e, &prompt), want, "overlap={overlap}");
+        }
+        // Storage that stays broken is an error, not a hang and not a wrong reply.
+        e.stream_test_faults().unwrap().fail_loads.set(u32::MAX);
+        e.reset().unwrap();
+        let draft = e.max_draft();
+        let err = e.generate_dflash2(&prompt, 24, &[], draft, 0.0, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("streamed layer read failed"), "{err}");
+        // And it recovers when the storage does.
+        e.stream_test_faults().unwrap().fail_loads.set(0);
+        assert_eq!(reply(&mut e, &prompt), want, "overlap={overlap} after errors");
+    }
+    // Metal does not report a read past the end of the file. The old bytes must not become a reply.
+    let mut e = fx.engine(3, true, true);
+    assert_eq!(reply(&mut e, &prompt), want);
+    let f = std::fs::OpenOptions::new().write(true).open(&fx.paths[0]).unwrap();
+    f.set_len(f.metadata().unwrap().len() - 1).unwrap();
+    e.reset().unwrap();
+    let draft = e.max_draft();
+    let err = e.generate_dflash2(&prompt, 24, &[], draft, 0.0, |_| {}).unwrap_err();
+    assert!(err.to_string().contains("got shorter"), "{err}");
 }

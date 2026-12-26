@@ -33,6 +33,7 @@ use crate::error::{EngineError, Result};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
     DFlash2Weights, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
+    LayerPlace,
 };
 
 /// Load and run options of [`MetalGlimmerEngine`].
@@ -67,6 +68,10 @@ pub struct GlimmerMetalOptions {
     pub max_resident_bytes: Option<usize>,
     /// Optional explicit resident layer count (`0..=n_layers`), e.g. `LOOPY_GLIMMER_RESIDENT_LAYERS`.
     pub resident_layers_override: Option<usize>,
+    /// When layers stream from storage: spread them evenly over the model and read the first ones of
+    /// the next pass ahead, while the drafter runs. `false` (`LOOPY_GLIMMER_STREAM_OVERLAP=0`)
+    /// streams the last layers and starts reading at the beginning of each pass.
+    pub stream_overlap: bool,
 }
 
 impl Default for GlimmerMetalOptions {
@@ -87,6 +92,7 @@ impl Default for GlimmerMetalOptions {
             kv_q8_hybrid: true,
             max_resident_bytes: None,
             resident_layers_override: None,
+            stream_overlap: true,
         }
     }
 }
@@ -142,6 +148,7 @@ impl GlimmerMetalOptions {
             kv_q8_hybrid,
             max_resident_bytes: None,
             resident_layers_override,
+            stream_overlap: flag("LOOPY_GLIMMER_STREAM_OVERLAP", d.stream_overlap),
         }
     }
 }
@@ -611,6 +618,7 @@ impl MetalGlimmerEngine {
                 max_resident_bytes: opts.max_resident_bytes,
                 resident_layers_override: opts.resident_layers_override,
                 residency_reserve_bytes: dfl_reserve,
+                stream_overlap: opts.stream_overlap,
             },
         )?;
         // When layers are streamed from NVMe on desktop Macs, widen DFlash-2 verify trees (T up to
@@ -1434,6 +1442,17 @@ impl MetalGlimmerEngine {
         self.weights.n_streamed_layers()
     }
 
+    /// Model layers that stream from storage, in order.
+    pub fn streamed_layers(&self) -> Vec<usize> {
+        let streamed = |&il: &usize| matches!(self.weights.places[il], LayerPlace::Streamed(_));
+        (0..self.weights.places.len()).filter(streamed).collect()
+    }
+
+    #[doc(hidden)]
+    pub fn stream_test_faults(&self) -> Option<&crate::glimmer_weights::StreamTestFaults> {
+        self.weights.streamer().map(|st| &st.test_faults)
+    }
+
     pub fn kv_q8_enabled(&self) -> bool {
         self.scratch.kv_q8
     }
@@ -2221,8 +2240,39 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
+    /// Runs one target pass. When a streamed layer could not be read the pass runs once more, since
+    /// nothing it wrote is committed yet; a second failure is returned.
     #[allow(clippy::too_many_arguments)]
     fn run_target_pass_inner(
+        &mut self,
+        tokens: &[u32],
+        slot: usize,
+        mode: u32,
+        head: HeadMode,
+        max_keys_hint: u32,
+        capture_taps: bool,
+        force_full_logits: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let mut retried = false;
+        loop {
+            let res = self.run_target_pass_once(
+                tokens, slot, mode, head, max_keys_hint, capture_taps, force_full_logits,
+            );
+            match (&res, self.weights.streamer()) {
+                (Ok(_), _) | (Err(EngineError::Cancelled), _) | (_, None) => return res,
+                (Err(_), Some(st)) => {
+                    let read_failed = st.recover(self.weights.device());
+                    if !read_failed || retried {
+                        return res;
+                    }
+                    retried = true;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_target_pass_once(
         &mut self,
         tokens: &[u32],
         slot: usize,
@@ -2270,31 +2320,6 @@ impl MetalGlimmerEngine {
         let attn_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let n_taps = self.tap_layers.len() as u32;
 
-        let n_res = self.weights.n_resident_layers();
-
-        // If hardware MTLIOCommandQueue streaming is active, kick off the first 2 streamed layers
-        // right now so NVMe DMA overlaps with all resident layers 0..n_res!
-        let mut hw_io_vals: Vec<u64> = Vec::new();
-        let mut hw_free_vals: Vec<u64> = Vec::new();
-        if let Some(st) = self.weights.streamer() {
-            if st.has_hw_io() {
-                let ns = st.layers.len();
-                hw_io_vals.reserve(ns);
-                hw_free_vals.reserve(ns);
-                for _ in 0..ns {
-                    hw_io_vals.push(st.next_event_value());
-                    hw_free_vals.push(st.next_event_value());
-                }
-                if ns > 0 {
-                    st.enqueue_hw_load(0, 0, None, hw_io_vals[0]);
-                }
-                if ns > 1 {
-                    st.enqueue_hw_load(1, 1, None, hw_io_vals[1]);
-                }
-            }
-        }
-
-        // 1. Resident layers 0 .. n_res
         // On iOS, split resident layers across async command buffers (8 layers for decode/verify
         // `n_tok <= 16`, 4 layers for prefill `n_tok > 16`) so CoreAnimation can preempt the GPU
         // smoothly while keeping command-buffer boundary overhead low.
@@ -2313,6 +2338,8 @@ impl MetalGlimmerEngine {
                 None => 0,
             }
         };
+        // On the 2nd warm verify step, wait for the GPU between resident and streamed layers to
+        // measure the wall time of both, with no cost on the other steps.
         let measure_split = if self.weights.has_streamed_layers() && mode == 2 {
             let s_idx = self.diag_target_split_steps.get();
             self.diag_target_split_steps.set(s_idx + 1);
@@ -2320,23 +2347,53 @@ impl MetalGlimmerEngine {
         } else {
             false
         };
-        let t_res_split = measure_split.then(Instant::now);
-        let mut t_io_split: Option<Instant> = None;
-        let mut hw_in_flight = if let Some(st) = self.weights.streamer() {
-            if st.has_hw_io() {
-                st.layers.len().min(2)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        for il in 0..n_res {
+        // A large prefill chunk can run for seconds. Its streamed layers wait for the GPU, so that no
+        // command buffer sits behind a read for longer than Apple's ~5 s GPU watchdog allows.
+        let big_pass = n_u32 >= 64;
+        let mut t_split = Instant::now();
+        let (mut split_res_ms, mut split_io_ms) = (0.0f64, 0.0f64);
+
+        // Reads overlap with the resident layers. Start (or find) the first ones right away.
+        let hw_stream = self.weights.streamer().filter(|st| st.has_hw_io());
+        let mut io_vals = hw_stream.map(|st| st.begin_pass()).unwrap_or_default();
+
+        let is_streamed = |il: usize| matches!(self.weights.places.get(il), Some(LayerPlace::Streamed(_)));
+        let mut in_cmd = 0usize;
+        for il in 0..cfg.n_layers {
+            let place = self.weights.places[il];
             let next_norm = (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
+            let staged;
+            let layer = match place {
+                LayerPlace::Resident(i) => &self.weights.layers[i],
+                LayerPlace::Streamed(s) => {
+                    let st = self.weights.streamer().expect("streamed layer");
+                    // Every load a committed command buffer waits for is queued already, so a pass
+                    // can stop here. The loads it leaves behind serve the next pass.
+                    if self.is_cancelled() {
+                        cmd.commit_and_wait()?;
+                        return Err(EngineError::Cancelled);
+                    }
+                    let after_resident = il > 0 && !is_streamed(il - 1);
+                    if hw_stream.is_none() || (after_resident && (big_pass || measure_split)) {
+                        cmd.commit_and_wait()?;
+                        cmd = self.begin_target_cmd("glm_stream")?;
+                        split_res_ms += t_split.elapsed().as_secs_f64() * 1e3;
+                        t_split = Instant::now();
+                    }
+                    if hw_stream.is_some() {
+                        cmd.encode_wait_event(st.io_done_event().unwrap(), io_vals[s])?;
+                    } else {
+                        // CPU pread / slice-copy fallback (synthetic GGUFs or paravirtual VM).
+                        st.load_layer_cpu(self.weights.gguf(), self.weights.pack(), s, s)?;
+                    }
+                    staged = st.layer_views(s, s);
+                    &staged
+                }
+            };
             self.encode_target_layer(
                 &cmd,
                 il,
-                &self.weights.layers[il],
+                layer,
                 next_norm,
                 &cfg,
                 n_u32,
@@ -2349,134 +2406,28 @@ impl MetalGlimmerEngine {
                 capture_taps,
                 n_taps,
             )?;
-            if cb_chunk > 0 && (il + 1).is_multiple_of(cb_chunk) && il + 1 < n_res {
+            in_cmd += 1;
+            if let LayerPlace::Streamed(s) = place {
+                let before_resident = il + 1 < cfg.n_layers && !is_streamed(il + 1);
+                let sync = big_pass || (measure_split && before_resident);
+                if let Some(st) = hw_stream {
+                    io_vals.extend(st.release_and_refill(&mut cmd, s, sync)?);
+                } else {
+                    cmd.commit_and_wait()?;
+                    cmd = self.begin_target_cmd("glm_fwd_tail")?;
+                }
+                if measure_split && before_resident {
+                    split_io_ms += t_split.elapsed().as_secs_f64() * 1e3;
+                    t_split = Instant::now();
+                }
+                in_cmd = 0;
+            } else if cb_chunk > 0 && in_cmd >= cb_chunk && il + 1 < cfg.n_layers && !is_streamed(il + 1) {
                 if self.is_cancelled() {
-                    if hw_in_flight > 0 {
-                        if let Some(io_ev) = self.weights.streamer().and_then(|s| s.io_done_event()) {
-                            for &v in &hw_io_vals[..hw_in_flight] {
-                                cmd.encode_wait_event(io_ev, v)?;
-                            }
-                        }
-                    }
                     cmd.commit_and_wait()?;
                     return Err(EngineError::Cancelled);
                 }
                 cmd.flush_async("glm_chunk")?;
-            }
-        }
-
-        // 2. Streamed layers n_res .. n_layers (double-buffered NVMe -> GPU DMA or CPU fallback)
-        if let Some(st) = self.weights.streamer() {
-            let ns = st.layers.len();
-            if st.has_hw_io() {
-                // During large prefill chunks (n_tok >= 64), resident layers alone can run for
-                // several seconds; commit them before queuing streamed CBs so no `glm_stream_next`
-                // CB sits waiting past Apple's ~5s GPU watchdog timeout (layers 0..1 DMA still
-                // overlaps with resident layers). Also sync once on the 2nd warm verify step to
-                // measure exact resident vs streamed wall time with zero steady-state overhead.
-                if n_u32 >= 64 || measure_split {
-                    cmd.commit_and_wait()?;
-                    if let Some(t0) = t_res_split {
-                        self.diag_target_res_ms.set(t0.elapsed().as_secs_f64() * 1e3);
-                        t_io_split = Some(Instant::now());
-                    }
-                    if self.is_cancelled() {
-                        if hw_in_flight > 0 {
-                            let mut drain = CommandBatch::begin(self.weights.device(), None, Some("glm_cancel_drain"))?;
-                            let io_ev = st.io_done_event().unwrap();
-                            for &v in &hw_io_vals[..hw_in_flight] {
-                                drain.encode_wait_event(io_ev, v)?;
-                            }
-                            drain.commit_and_wait()?;
-                        }
-                        return Err(EngineError::Cancelled);
-                    }
-                    cmd = self.begin_target_cmd("glm_stream_pf")?;
-                }
-                let io_ev = st.io_done_event().unwrap();
-                let free_ev = st.slot_free_event().unwrap();
-                for s in 0..ns {
-                    if self.is_cancelled() {
-                        for &v in &hw_io_vals[s..hw_in_flight] {
-                            cmd.encode_wait_event(io_ev, v)?;
-                        }
-                        cmd.commit_and_wait()?;
-                        return Err(EngineError::Cancelled);
-                    }
-                    let il = n_res + s;
-                    let buf_slot = s & 1;
-                    cmd.encode_wait_event(io_ev, hw_io_vals[s])?;
-                    let layer_views = st.layer_views(s, buf_slot);
-                    let next_norm =
-                        (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
-                    self.encode_target_layer(
-                        &cmd,
-                        il,
-                        &layer_views,
-                        next_norm,
-                        &cfg,
-                        n_u32,
-                        pos0,
-                        slot,
-                        mode,
-                        n_splits,
-                        attn_scale,
-                        act_q,
-                        capture_taps,
-                        n_taps,
-                    )?;
-                    cmd.encode_signal_event(free_ev, hw_free_vals[s])?;
-                    if n_u32 >= 64 {
-                        cmd.commit_and_wait()?;
-                        if s + 2 < ns && !self.is_cancelled() {
-                            st.enqueue_hw_load(s + 2, buf_slot, Some(hw_free_vals[s]), hw_io_vals[s + 2]);
-                            hw_in_flight = (s + 3).min(ns);
-                        }
-                        cmd = self.begin_target_cmd("glm_stream_pf_next")?;
-                    } else {
-                        // Commit this streamed layer's CB asynchronously (zero CPU wait) so
-                        // `free_ev` becomes visible to `MTLIOCommandQueue` before a later CB waits on
-                        // `io_ev` (avoids intra-CB event cycles while keeping full DMA/GPU overlap).
-                        cmd.flush_async("glm_stream_next")?;
-                        if s + 2 < ns && !self.is_cancelled() {
-                            st.enqueue_hw_load(s + 2, buf_slot, Some(hw_free_vals[s]), hw_io_vals[s + 2]);
-                            hw_in_flight = (s + 3).min(ns);
-                        }
-                    }
-                }
-            } else {
-                // CPU pread / slice-copy fallback (e.g. synthetic in-memory GGUFs or paravirtual VM).
-                cmd.commit_and_wait()?;
-                for s in 0..ns {
-                    if self.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    let il = n_res + s;
-                    let buf_slot = s & 1;
-                    st.load_layer_cpu(self.weights.gguf(), self.weights.pack(), s, buf_slot)?;
-                    let layer_views = st.layer_views(s, buf_slot);
-                    let next_norm =
-                        (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
-                    let lcmd = self.begin_target_cmd("glm_stream_layer")?;
-                    self.encode_target_layer(
-                        &lcmd,
-                        il,
-                        &layer_views,
-                        next_norm,
-                        &cfg,
-                        n_u32,
-                        pos0,
-                        slot,
-                        mode,
-                        n_splits,
-                        attn_scale,
-                        act_q,
-                        capture_taps,
-                        n_taps,
-                    )?;
-                    lcmd.commit_and_wait()?;
-                }
-                cmd = self.begin_target_cmd("glm_fwd_tail")?;
+                in_cmd = 0;
             }
         }
 
@@ -2611,8 +2562,14 @@ impl MetalGlimmerEngine {
             }
 
             cmd.commit_and_wait()?;
-            if let Some(t0) = t_io_split {
-                self.diag_target_io_ms.set(t0.elapsed().as_secs_f64() * 1e3);
+            if let Some(st) = hw_stream {
+                st.check_pass(&io_vals)?;
+            }
+            if measure_split {
+                // The last layers and the head count to the streamed part when a streamed layer ends
+                // the model, as it always does.
+                self.diag_target_res_ms.set(split_res_ms);
+                self.diag_target_io_ms.set(split_io_ms + t_split.elapsed().as_secs_f64() * 1e3);
             }
             if pending_disk_head {
                 self.refine_head_from_disk(
@@ -2629,6 +2586,9 @@ impl MetalGlimmerEngine {
             }
         } else {
             cmd.commit_and_wait()?;
+            if let Some(st) = hw_stream {
+                st.check_pass(&io_vals)?;
+            }
         }
 
         if hn == 0 {

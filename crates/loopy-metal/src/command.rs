@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::Instant;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -14,7 +15,7 @@ use objc2_metal::{
 use crate::buffer::{BufferView, MetalBuffer};
 use crate::device::{MetalDevice, ResidencySet};
 use crate::error::MetalError;
-use crate::io::MetalSharedEvent;
+use crate::io::{EventChain, MetalSharedEvent};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CommandTiming {
@@ -403,6 +404,27 @@ impl<'a> CommandBatch<'a> {
         self.cb = Some(cb);
         self.enc = Some(enc);
         Ok(())
+    }
+
+    /// `flush_async` for a command buffer that ends with `encode_signal_event(event, value)`.
+    /// Its result goes to `chain`, which also signals `value` when the buffer failed.
+    pub fn flush_async_chained(
+        &mut self,
+        label: &str,
+        event: &MetalSharedEvent,
+        value: u64,
+        chain: &EventChain,
+    ) -> Result<(), MetalError> {
+        if let Some(cb) = &self.cb {
+            let (event, chain) = (event.retained(), chain.clone());
+            let done = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // Safety: Metal passes the live command buffer that completed.
+                let error = Self::check_cb_status(unsafe { cb.as_ref() }).err().map(|e| e.to_string());
+                chain.complete(&event, value, error);
+            });
+            unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        }
+        self.flush_async(label)
     }
 
     fn check_cb_status(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
