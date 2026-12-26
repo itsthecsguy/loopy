@@ -60,7 +60,8 @@ fn residency_modes_give_the_same_tokens() {
                     assert_eq!(decode(&mut e), want, "{mode:?}, active {active}");
                 }
                 let len = e.seq_len();
-                assert!(e.measure_step().unwrap() > 0.0);
+                let t = e.measure_step().unwrap();
+                assert!(t.target > 0.0 && t.step >= t.target, "{t:?}");
                 assert_eq!(e.seq_len(), len, "measuring must leave the context alone");
                 assert_eq!(decode(&mut e), want, "{mode:?} after measuring");
             }

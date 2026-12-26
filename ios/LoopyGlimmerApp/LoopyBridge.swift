@@ -134,6 +134,8 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var stopping = false
+    /// True while the first load compares two memory setups.
+    @Published private(set) var findingSetup = false
     @Published var drafterEnabled: Bool {
         didSet { UserDefaults.standard.set(drafterEnabled, forKey: "drafterEnabled") }
     }
@@ -249,6 +251,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                     let kprof = klen > 0 ? String(cString: kbuf) : nil
                     let fallbackText = fallbacks.isEmpty ? nil : fallbacks.joined(separator: "; ")
                     DispatchQueue.main.async { [self] in
+                        findingSetup = false
                         // Preserve step 0 if we only skipped it because the drafter wasn't downloaded yet.
                         if !(self.step == 0 && !wantDrafter && idx == 1) {
                             self.step = idx
@@ -276,6 +279,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                 if interrupted { break }
             }
             DispatchQueue.main.async { [self] in
+                findingSetup = false
                 state = interrupted ? .idle : .failed("The model could not be loaded: \(error)")
             }
         }
@@ -298,7 +302,13 @@ final class LoopyGlimmerBridge: ObservableObject {
                         let hot = ProcessInfo.processInfo.thermalState.rawValue
                             >= ProcessInfo.ThermalState.serious.rawValue
                         return loopy_glimmer_create_measured(
-                            modelPath, dPtr, &cfg, Self.memoryChoicePath, !hot, &err, err.count)
+                            modelPath, dPtr, &cfg, Self.memoryChoicePath, !hot,
+                            { user in
+                                guard let user else { return }
+                                let bridge = Unmanaged<LoopyGlimmerBridge>.fromOpaque(user).takeUnretainedValue()
+                                DispatchQueue.main.async { bridge.findingSetup = true }
+                            },
+                            Unmanaged.passUnretained(self).toOpaque(), &err, err.count)
                     }
                 }
                 return loopy_glimmer_create(modelPath, nil, &cfg, &err, err.count)
@@ -342,6 +352,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     ) {
         guard state == .ready else { return onDone(Result(note: "The model is not ready.")) }
         state = .replying
+        let slowedDown = Self.slowedDown
         let box = CallbackBox(onPiece)
         current = box
 
@@ -362,6 +373,10 @@ final class LoopyGlimmerBridge: ObservableObject {
                     return true
                 },
                 Unmanaged.passUnretained(box).toOpaque(), &stats, &err, err.count)
+            if rc == 0 {
+                // Goes back to fewer layers on the next load when all of them have become slow.
+                _ = loopy_glimmer_note_reply(handle, Self.memoryChoicePath, slowedDown || Self.slowedDown)
+            }
 
             DispatchQueue.main.async { [self] in
                 box.flushNow()
@@ -427,6 +442,11 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     // MARK: Phone state
+
+    /// Whether heat or low power mode may slow the phone down right now.
+    private static var slowedDown: Bool {
+        ProcessInfo.processInfo.thermalState != .nominal || ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
 
     private func handleMemoryWarning() {
         queue.async { [weak self] in

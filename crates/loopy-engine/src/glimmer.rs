@@ -30,7 +30,7 @@ use loopy_metal::qwen4_quant::{Q4Epilogue, Q4Mat, Qwen4QuantKernels};
 use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice, PipelineCache};
 
 use crate::error::{EngineError, Result};
-use crate::glimmer_memory_choice::worth_trying;
+use crate::glimmer_memory_choice::{worth_trying, StepTime};
 use crate::glimmer_residency::{gpu_limit, ResidencyMode};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
@@ -546,6 +546,8 @@ pub struct MetalGlimmerEngine {
     thermal_tree_cap: usize,
     /// See `set_active`.
     active: bool,
+    /// See `take_verify_median_ms`.
+    verify_ms: Vec<f64>,
     kernel_profile: String,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     diag_draft_head_secs: std::cell::Cell<f64>,
@@ -556,6 +558,10 @@ pub struct MetalGlimmerEngine {
     diag_target_res_ms: std::cell::Cell<f64>,
     diag_target_io_ms: std::cell::Cell<f64>,
 }
+
+/// Passes counted by `take_verify_median_ms`: the usual size on a phone, early in a chat.
+const VERIFY_TOKENS: usize = 8;
+const VERIFY_MAX_CONTEXT: usize = 1024;
 
 impl MetalGlimmerEngine {
     pub fn load(
@@ -1190,6 +1196,7 @@ impl MetalGlimmerEngine {
             mma_nsg,
             thermal_tree_cap: GLM_MAX_TREE - 1,
             active: true,
+            verify_ms: Vec::new(),
             kernel_profile: String::new(),
             cancel_flag: None,
             diag_draft_head_secs: std::cell::Cell::new(0.0),
@@ -1491,33 +1498,51 @@ impl MetalGlimmerEngine {
         worth_trying(self.weights.all_layers_bytes() + dfl, gpu_limit(self.weights.device()))
     }
 
-    /// Mean ms of one draft and 8-token verify pass on the current context, which stays as it is.
-    /// The mean, because a setup that does not fit shows up as single very slow passes.
-    pub fn measure_step(&mut self) -> Result<f64> {
+    /// Times one draft and 8-token verify pass on the current context, which stays as it is.
+    /// The step is a mean, because a setup that does not fit shows up as single very slow passes.
+    pub fn measure_step(&mut self) -> Result<StepTime> {
         const WARM_UP: usize = 2;
         const STEPS: usize = 8;
-        let len = self.seq_len();
         let anchor = *self
             .history
             .last()
             .ok_or_else(|| EngineError::InvalidArgument("measure_step needs a context".into()))?;
-        let parents = [0u8, 0, 1, 2, 3, 4, 5, 6];
         let mut start = Instant::now();
         for i in 0..WARM_UP + STEPS {
             if i == WARM_UP {
+                self.verify_ms.clear();
                 start = Instant::now();
             }
             let mut toks = vec![anchor];
             if self.max_draft() > 0 {
                 toks.extend(self.draft(anchor, self.max_draft().min(7), 0.0)?);
             }
-            toks.resize(8, anchor);
-            self.forward_tree(&toks, &parents)?;
+            toks.resize(VERIFY_TOKENS, anchor);
+            self.forward_tree(&toks, &[0, 0, 1, 2, 3, 4, 5, 6])?;
         }
-        let ms = start.elapsed().as_secs_f64() * 1e3 / STEPS as f64;
+        let step = start.elapsed().as_secs_f64() * 1e3 / STEPS as f64;
         self.tree_pending_n = 0;
-        debug_assert_eq!(self.seq_len(), len);
-        Ok(ms)
+        let target = self.take_verify_median_ms().unwrap_or(step);
+        Ok(StepTime { step, target })
+    }
+
+    /// Median ms of the 8-token target passes since the last call or the start of the last reply, `None`
+    /// when there were too few. Passes on a long context take longer by themselves and are left out.
+    pub fn take_verify_median_ms(&mut self) -> Option<f64> {
+        let mut ms = std::mem::take(&mut self.verify_ms);
+        ms.sort_by(f64::total_cmp);
+        (ms.len() >= 8).then(|| ms[ms.len() / 2])
+    }
+
+    /// The kernels `autotune_small_batch_kernel` picked, for a second engine on the same device.
+    pub fn kernel_choice(&self) -> (String, u32, String) {
+        (self.mat_mode.clone(), self.mma_nsg, self.kernel_profile.clone())
+    }
+
+    pub fn set_kernel_choice(&mut self, (mat_mode, mma_nsg, kernel_profile): (String, u32, String)) {
+        self.mat_mode = mat_mode;
+        self.mma_nsg = mma_nsg;
+        self.kernel_profile = kernel_profile;
     }
 
     /// Adjusts speculative draft width for iOS `ProcessInfo.thermalState`:
@@ -1924,7 +1949,12 @@ impl MetalGlimmerEngine {
         max_keys_hint: u32,
         capture_taps: bool,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false)
+        let t0 = Instant::now();
+        let res = self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false);
+        if tokens.len() == VERIFY_TOKENS && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok() {
+            self.verify_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        res
     }
 
     /// Encodes a single transformer layer `il` (either resident or staged in `layer`) into `cmd`.
@@ -4519,6 +4549,7 @@ impl MetalGlimmerEngine {
         self.diag_target_head_secs.set(0.0);
         self.diag_head_misses.set(0);
         self.diag_sel_misses.set(0);
+        self.verify_ms.clear();
         self.diag_target_split_steps.set(0);
         self.diag_target_res_ms.set(0.0);
         self.diag_target_io_ms.set(0.0);

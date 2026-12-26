@@ -178,12 +178,17 @@ LoopyGlimmerHandle* loopy_glimmer_create(
     size_t err_buf_len
 );
 
+/** The one-time measurement of `loopy_glimmer_create_measured` starts. */
+typedef void (*LoopyTrialCallback)(void* user_data);
+
 /**
  * `loopy_glimmer_create` plus `loopy_glimmer_warm_up`, for a phone where all layers may or may not fit in
  * RAM next to the drafter. `cfg->resident_layers_override` is the setup known to be safe. The first load
  * times a few real passes with it and with all layers in RAM, keeps the faster one and remembers it in the
  * file `state_path` for this device and model. If the GPU runs out of memory it stays with the safe setup.
  * Pass `may_measure` = false to put the measurement off, for example while the phone is hot.
+ * `on_trial` (may be NULL) is called on the calling thread when the measurement starts. It loads the model
+ * once or twice more. If it is cut short three times, the safe setup stays.
  */
 LoopyGlimmerHandle* loopy_glimmer_create_measured(
     const char* model_path,
@@ -191,6 +196,8 @@ LoopyGlimmerHandle* loopy_glimmer_create_measured(
     const LoopyGlimmerConfig* cfg,
     const char* state_path,
     bool may_measure,
+    LoopyTrialCallback on_trial,
+    void* user_data,
     char* err_buf,
     size_t err_buf_len
 );
@@ -201,6 +208,13 @@ LoopyGlimmerHandle* loopy_glimmer_create_measured(
  * `loopy_glimmer_create_measured` is worth another try. Returns false if there was nothing to give up.
  */
 bool loopy_glimmer_memory_step_down(const char* state_path);
+
+/**
+ * Call after every reply, on the thread that ran it. `hot` = heat or low power mode may have slowed it down,
+ * so it does not count. Returns true if target passes with all layers in RAM were clearly slower than
+ * measured with the safe setup in several replies in a row: the next load then uses the safe setup.
+ */
+bool loopy_glimmer_note_reply(LoopyGlimmerHandle* handle, const char* state_path, bool hot);
 
 /** Copies one line about the remembered choice into `out_buf`. Returns its length, 0 if there is none. */
 int32_t loopy_glimmer_memory_choice(const char* state_path, char* out_buf, size_t out_len);

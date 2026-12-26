@@ -74,9 +74,10 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
 - Memory ladder: DFlash-2 with 44 layers in RAM or all 52 (see below), then 52 layers target-only (with SAM
   lookup), then 44, 36, and 28 resident layers. DFlash-2 can also be toggled from the **⋯** menu.
 - All 52 layers and DFlash-2 are a little above the 8 GiB GPU limit of a 12 GB iPhone. The first load
-  therefore times a few passes with 44 and with 52 layers, keeps the faster setup and remembers it. If the GPU
-  runs out of memory or iOS closes the app with 52 layers, it stays with 44. The "Memory choice" line of the
-  test report shows both times.
+  therefore times a few passes with 44 and with 52 layers, keeps the faster setup and remembers it. The app
+  says so while it does. If the GPU runs out of memory, iOS closes the app with 52 layers, or three replies in
+  a row are clearly slower than 44 layers were (heat and low power mode do not count), it goes back to 44. The
+  "Memory choice" line of the test report shows both times.
 - Above the GPU limit most weights sit in one Metal residency set that target and drafter passes both use, and
   the rest in small sets that only the passes reading them use. `LOOPY_GLIMMER_RESIDENCY=whole` goes back to
   one set with all target weights, `off` to none.

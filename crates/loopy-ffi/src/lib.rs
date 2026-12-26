@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Arc;
 
 use loopy_core::GlimmerConfig;
-use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, MIN_AVAILABLE_BYTES};
+use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, Setups, StepTime, MIN_AVAILABLE_BYTES};
 use loopy_engine::glimmer_residency::gpu_limit;
 use loopy_engine::{
     prebuild_glimmer_head_1b, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats, MetalGlimmerEngine,
@@ -109,10 +109,13 @@ impl LoopyGlimmerHandle {
         self.chat_ids(&[], false)
     }
 
-    fn warm_up(&mut self, ids: &[u32]) -> Result<(), loopy_engine::EngineError> {
+    fn autotune(&mut self) {
         if cfg!(target_os = "ios") || std::env::var("LOOPY_GLIMMER_AUTOTUNE").as_deref() == Ok("1") {
             let _ = self.engine.autotune_small_batch_kernel();
         }
+    }
+
+    fn warm_up(&mut self, ids: &[u32]) -> Result<(), loopy_engine::EngineError> {
         let engine = &mut self.engine;
         let run = engine.reset().and_then(|()| {
             let tok = engine.prefill(ids)?;
@@ -788,35 +791,63 @@ impl GlimmerFiles {
         )
     }
 
-    fn load_measured(&self, state: &std::path::Path, may_measure: bool) -> Result<LoopyGlimmerHandle, String> {
+    fn load_measured(
+        &self,
+        state: &std::path::Path,
+        may_measure: bool,
+        on_trial: &mut dyn FnMut(),
+    ) -> Result<LoopyGlimmerHandle, String> {
         let failed = |e| format!("failed to initialize Glimmer engine: {e}");
         let all = GlimmerConfig::from_gguf(&self.target).map_err(|e| failed(e.into()))?.n_layers;
         let base = self.opts.resident_layers_override.unwrap_or(all).min(all);
         let mut choice = MemoryChoice::load(state, &self.choice_key(), base);
-        load_best(
-            &mut choice,
-            all,
-            self.device.available_memory_bytes() >= MIN_AVAILABLE_BYTES,
-            may_measure,
-            |layers| {
-                let mut opts = self.opts.clone();
-                opts.resident_layers_override = Some(layers);
-                let mut h = self.load(opts)?;
-                if let Ok(ids) = h.start_ids() {
-                    h.warm_up(&ids)?;
-                }
-                Ok(h)
-            },
-            |h| {
-                if h.engine.all_layers_worth_trying() {
-                    h.engine.measure_step().map(Some)
-                } else {
-                    Ok(None)
-                }
-            },
-            |c| c.save(state).is_ok(),
-        )
-        .map_err(failed)
+        let enough_memory = self.device.available_memory_bytes() >= MIN_AVAILABLE_BYTES;
+        let mut setups = PhoneSetups { files: self, state, on_trial, kernel: None };
+        load_best(&mut choice, all, enough_memory, may_measure, &mut setups).map_err(failed)
+    }
+}
+
+struct PhoneSetups<'a> {
+    files: &'a GlimmerFiles,
+    state: &'a std::path::Path,
+    on_trial: &'a mut dyn FnMut(),
+    /// What the first engine found out. Saves time, and both setups are timed with the same kernel.
+    kernel: Option<(String, u32, String)>,
+}
+
+impl Setups for PhoneSetups<'_> {
+    type Engine = LoopyGlimmerHandle;
+
+    fn load(&mut self, layers: usize) -> loopy_engine::Result<LoopyGlimmerHandle> {
+        let mut opts = self.files.opts.clone();
+        opts.resident_layers_override = Some(layers);
+        let mut h = self.files.load(opts)?;
+        match self.kernel.clone() {
+            Some(k) => h.engine.set_kernel_choice(k),
+            None => {
+                h.autotune();
+                self.kernel = Some(h.engine.kernel_choice());
+            }
+        }
+        let ids = h.start_ids().map_err(|(_, e)| loopy_engine::EngineError::InvalidArgument(e))?;
+        h.warm_up(&ids)?;
+        Ok(h)
+    }
+
+    fn worth_trying(&self, small: &LoopyGlimmerHandle) -> bool {
+        small.engine.all_layers_worth_trying()
+    }
+
+    fn trial_begins(&mut self) {
+        (self.on_trial)();
+    }
+
+    fn measure(&mut self, h: &mut LoopyGlimmerHandle) -> loopy_engine::Result<StepTime> {
+        h.engine.measure_step()
+    }
+
+    fn save(&mut self, choice: &MemoryChoice) -> bool {
+        choice.save(self.state).is_ok()
     }
 }
 
@@ -848,6 +879,9 @@ pub unsafe extern "C" fn loopy_glimmer_create(
     handle_or_null(res, err_buf, err_buf_len)
 }
 
+/// `(user_data)`; the one-time measurement of `loopy_glimmer_create_measured` starts.
+pub type LoopyTrialCallback = Option<unsafe extern "C" fn(*mut c_void)>;
+
 /// `loopy_glimmer_create` and `loopy_glimmer_warm_up` with the faster of `cfg.resident_layers_override`
 /// and all layers in RAM, as measured on this device and remembered in the file `state_path`.
 #[no_mangle]
@@ -857,13 +891,20 @@ pub unsafe extern "C" fn loopy_glimmer_create_measured(
     cfg: *const LoopyGlimmerConfig,
     state_path: *const c_char,
     may_measure: bool,
+    on_trial: LoopyTrialCallback,
+    user_data: *mut c_void,
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> *mut LoopyGlimmerHandle {
     let res = cstr_to_str(state_path)
         .ok_or_else(|| "state_path is null or invalid UTF-8".to_string())
         .and_then(|state| {
-            GlimmerFiles::open(model_path, drafter_path, cfg)?.load_measured(state.as_ref(), may_measure)
+            let mut on_trial = || {
+                if let Some(cb) = on_trial {
+                    cb(user_data);
+                }
+            };
+            GlimmerFiles::open(model_path, drafter_path, cfg)?.load_measured(state.as_ref(), may_measure, &mut on_trial)
         });
     handle_or_null(res, err_buf, err_buf_len)
 }
@@ -873,6 +914,21 @@ pub unsafe extern "C" fn loopy_glimmer_create_measured(
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_memory_step_down(state_path: *const c_char) -> bool {
     cstr_to_str(state_path).is_some_and(|p| MemoryChoice::step_down(p.as_ref()))
+}
+
+/// Call after every reply. `hot` says that heat or low power mode may have slowed it down. Returns true if
+/// all layers in RAM were clearly slower than the safe setup several times in a row: the next load uses
+/// the safe one.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_note_reply(
+    handle: *mut LoopyGlimmerHandle,
+    state_path: *const c_char,
+    hot: bool,
+) -> bool {
+    let (false, Some(path)) = (handle.is_null(), cstr_to_str(state_path)) else { return false };
+    let engine = &mut (*handle).engine;
+    let layers = engine.n_resident_layers();
+    engine.take_verify_median_ms().is_some_and(|ms| MemoryChoice::note_reply(path.as_ref(), layers, ms, hot))
 }
 
 /// Copies one line about the stored choice into `out_buf` and returns its length, 0 if there is none.
@@ -1000,6 +1056,7 @@ pub unsafe extern "C" fn loopy_glimmer_warm_up(
         return -1;
     }
     let h = &mut *handle;
+    h.autotune();
     let res = h.start_ids().and_then(|ids| {
         h.warm_up(&ids).map_err(|e| (error_code(&e), format!("warm-up failed: {e}")))
     });
@@ -1215,14 +1272,20 @@ mod tests {
         cfg.resident_layers_override = 4;
         let mut err = [0 as c_char; 512];
 
+        extern "C" fn count(ud: *mut c_void) {
+            unsafe { *(ud as *mut u32) += 1 };
+        }
+        let mut trials = 0u32;
         // Loads, answers one message and returns the layers in RAM and the answer.
-        let mut run = |may_measure: bool| unsafe {
+        let mut run = |may_measure: bool, trials: &mut u32| unsafe {
             let h = loopy_glimmer_create_measured(
                 model.as_ptr(),
                 drafter.as_ptr(),
                 &cfg,
                 state.as_ptr(),
                 may_measure,
+                Some(count),
+                (trials as *mut u32).cast::<c_void>(),
                 err.as_mut_ptr(),
                 err.len(),
             );
@@ -1242,6 +1305,8 @@ mod tests {
             let mut st = LoopyGlimmerStats::default();
             let rc = loopy_glimmer_chat(h, &msg, 1, 16, Some(collect), ud, &mut st, err.as_mut_ptr(), err.len());
             assert_eq!(rc, 0, "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            // Far fewer passes than a verdict needs.
+            assert!(!loopy_glimmer_note_reply(h, state.as_ptr(), false));
             loopy_glimmer_destroy(h);
             (st.n_resident_layers, out)
         };
@@ -1253,24 +1318,27 @@ mod tests {
             s
         };
 
-        let (n, answer) = run(false);
-        assert_eq!((n, line().as_str()), (4, ""), "nothing measured yet");
-        let (n, out) = run(true);
+        let (n, answer) = run(false, &mut trials);
+        assert_eq!((n, line().as_str(), trials), (4, "4 layers in RAM, not measured", 0));
+        let (n, out) = run(true, &mut trials);
+        assert_eq!(trials, 1, "the app must be told");
         assert!(n == 4 || n == 8);
         assert_eq!(out, answer, "the choice must not change the answer");
         assert!(line().starts_with(&format!("{n} layers in RAM (4L ")), "{}", line());
-        assert_eq!(run(false).0, n, "remembered");
+        assert_eq!(run(true, &mut trials).0, n, "remembered");
+        assert_eq!(trials, 1);
 
         assert_eq!(MemoryChoice::load(&file("choice.json"), "", 4).layers, None, "not for another setup");
         let mut c = MemoryChoice::read(&file("choice.json")).unwrap();
         c.layers = Some(8);
         c.save(&file("choice.json")).unwrap();
-        assert_eq!(run(true).0, 8);
+        assert_eq!(run(true, &mut trials).0, 8);
         unsafe {
             assert!(loopy_glimmer_memory_step_down(state.as_ptr()));
             assert!(!loopy_glimmer_memory_step_down(state.as_ptr()));
         }
-        assert_eq!(run(true), (4, answer));
+        assert_eq!(run(true, &mut trials), (4, answer));
+        assert_eq!(trials, 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
