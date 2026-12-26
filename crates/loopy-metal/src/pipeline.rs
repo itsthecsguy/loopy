@@ -147,6 +147,11 @@ pub enum ShaderSuite {
     GlimmerOps,
     /// Muse Glimmer 1.5 DFlash-2 drafter kernels: `shaders/glimmer_dflash2.metal`, `src/glimmer_dflash2.rs`.
     GlimmerDFlash2,
+    /// Dense matmuls on the GPU neural accelerators, iOS / macOS 26.0: `shaders/q4q_nax.metal`,
+    /// `src/q4q_nax.rs`.
+    Q4qNaxTile,
+    /// The register-decode kernel of the same file, iOS / macOS 26.2.
+    Q4qNaxReg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -221,7 +226,9 @@ static SRC_INKLING2_DSPARK: &str = include_str!("../shaders/inkling2_dspark.meta
 static SRC_GLIMMER_OPS: &str = include_str!("../shaders/glimmer_ops.metal");
 static SRC_GLIMMER_DFLASH2: &str = include_str!("../shaders/glimmer_dflash2.metal");
 
-const N_SUITES: usize = 15;
+static SRC_Q4Q_NAX: &str = include_str!("../shaders/q4q_nax.metal");
+
+const N_SUITES: usize = 17;
 
 pub struct PipelineCache {
     device: MetalDevice,
@@ -280,6 +287,8 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => 12,
             ShaderSuite::GlimmerOps => 13,
             ShaderSuite::GlimmerDFlash2 => 14,
+            ShaderSuite::Q4qNaxTile => 15,
+            ShaderSuite::Q4qNaxReg => 16,
         }
     }
 
@@ -300,6 +309,8 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => "inkling2_dspark.metal",
             ShaderSuite::GlimmerOps => "glimmer_ops.metal",
             ShaderSuite::GlimmerDFlash2 => "glimmer_dflash2.metal",
+            ShaderSuite::Q4qNaxTile => "q4q_nax_tile.metal",
+            ShaderSuite::Q4qNaxReg => "q4q_nax_reg.metal",
         }
     }
 
@@ -327,6 +338,12 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => format!("{SRC_COMMON}\n{SRC_INKLING2_DSPARK}"),
             ShaderSuite::GlimmerOps => format!("{SRC_COMMON}\n{SRC_GLIMMER_OPS}"),
             ShaderSuite::GlimmerDFlash2 => format!("{SRC_COMMON}\n{SRC_GLIMMER_DFLASH2}"),
+            ShaderSuite::Q4qNaxTile => {
+                format!("#define LOOPY_DECODE_ONLY 1\n{SRC_COMMON}\n{SRC_QWEN4_QUANT}\n{SRC_Q4Q_NAX}")
+            }
+            ShaderSuite::Q4qNaxReg => format!(
+                "#define LOOPY_DECODE_ONLY 1\n#define LOOPY_NAX_REG 1\n{SRC_COMMON}\n{SRC_QWEN4_QUANT}\n{SRC_Q4Q_NAX}"
+            ),
         }
     }
 
@@ -383,6 +400,7 @@ impl PipelineCache {
         if let Some(lib) = self.libs[idx].get() {
             return Ok(lib);
         }
+        let nax = matches!(suite, ShaderSuite::Q4qNaxTile | ShaderSuite::Q4qNaxReg);
         // Prefer precompiled AOT `.metallib` when available (avoids runtime Metal compiler
         // latency and 200-300 MiB RSS spikes on iOS).
         if let Some(ref dir) = self.metallib_dir {
@@ -396,7 +414,7 @@ impl PipelineCache {
                         let _ = self.libs[idx].set(lib);
                         return Ok(self.libs[idx].get().unwrap());
                     }
-                    Err(e) if cfg!(target_os = "ios") => {
+                    Err(e) if nax || cfg!(target_os = "ios") => {
                         return Err(MetalError::ShaderCompile {
                             library: Self::suite_name(suite),
                             message: format!("failed to load {}: {}", path.display(), e.localizedDescription()),
@@ -405,6 +423,14 @@ impl PipelineCache {
                     Err(_) => {}
                 }
             }
+        }
+        if nax && cfg!(target_os = "ios") {
+            // Built with an SDK that lacks the neural accelerator headers. The other kernels cost
+            // less than running the shader compiler on the phone.
+            return Err(MetalError::ShaderCompile {
+                library: Self::suite_name(suite),
+                message: "not in this build".into(),
+            });
         }
         let src = Self::suite_source(suite);
         let ns_src = NSString::from_str(&src);
@@ -416,6 +442,10 @@ impl PipelineCache {
             && std::env::var("LOOPY_QWEN4_HC_COHERENT").is_ok_and(|v| v.trim() == "1")
         {
             opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
+        }
+        if nax {
+            // First version with cooperative tensors and matmul2d.
+            opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
         }
         let lib = self
             .device
