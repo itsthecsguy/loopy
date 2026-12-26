@@ -13,7 +13,7 @@ use loopy_gguf::{
     format_glimmer_chat_with, glimmer_reasoning_strength, utc_date_today, ChatFormatOptions, ChatMessage, ChatRole,
     GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer, GLIMMER_DEFAULT_REASONING_STRENGTH,
 };
-use loopy_metal::MetalDevice;
+use loopy_metal::{sysmem::MemSnapshot, MetalDevice};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +84,8 @@ pub struct LoopyGlimmerHandle {
     dropped: usize,
     /// Lock-free cancellation flag checked at command-buffer chunk boundaries (~20 ms on iOS).
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Memory state just before the model was loaded, for the test report.
+    before_load: MemSnapshot,
 }
 
 impl LoopyGlimmerHandle {
@@ -136,7 +138,11 @@ impl LoopyGlimmerHandle {
             return Err((-5, msg));
         }
         let limit = (max_new_tokens as usize).min(room);
+        self.engine.diag_reply_begins();
         let res = self.run_inner(ids, limit, on_token, user_data, out_stats);
+        // The flag was meant for this reply. From here on it stops the probes.
+        self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.engine.diag_replied();
         res.map_err(|e| {
             // A failed pass leaves the context half written.
             let _ = self.engine.reset();
@@ -655,6 +661,7 @@ pub unsafe extern "C" fn loopy_glimmer_create(
         write_err(err_buf, err_buf_len, "model_path is null or invalid UTF-8");
         return std::ptr::null_mut();
     };
+    let before_load = MemSnapshot::now();
     let dpath = cstr_to_str(drafter_path).filter(|s| !s.is_empty());
     let c = if cfg.is_null() {
         loopy_glimmer_default_config()
@@ -751,6 +758,7 @@ pub unsafe extern "C" fn loopy_glimmer_create(
         raw_prompt: c.raw_prompt != 0,
         dropped: 0,
         cancel,
+        before_load,
     }))
 }
 
@@ -877,6 +885,7 @@ pub unsafe extern "C" fn loopy_glimmer_warm_up(
             (-4, format!("warm-up failed: {e}"))
         })
     });
+    h.engine.diag_loaded(h.before_load);
     finish_call(res, err_buf, err_buf_len)
 }
 
@@ -910,6 +919,35 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
         .fit_chat(&chat)
         .and_then(|ids| h.run(&ids, max_new_tokens, on_token, user_data, out_stats));
     finish_call(res, err_buf, err_buf_len)
+}
+
+/// Runs the one-off probes for the test report. Returns 1 when all ran, 0 when `loopy_glimmer_cancel`
+/// or the time limit ended them early.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_probe(handle: *mut LoopyGlimmerHandle) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    i32::from((*handle).engine.diag_probe(PROBE_BUDGET))
+}
+
+/// Limit for all probes together. The last step may run a little past it.
+const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2700);
+
+/// Writes the measurements for the test report into `out_buf` (NUL-terminated) and returns their
+/// full length, 0 when measuring is off.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_diagnostics(
+    handle: *const LoopyGlimmerHandle,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    let text = (*handle).engine.diag_report();
+    write_err(out_buf, out_len, &text);
+    text.len()
 }
 
 #[no_mangle]
@@ -1073,6 +1111,84 @@ mod tests {
 
         let _ = std::fs::remove_file(&model_path);
         let _ = std::fs::remove_file(&draft_path);
+    }
+
+    #[test]
+    fn diagnostics_add_up_and_probes_keep_the_conversation() {
+        std::env::set_var("LOOPY_GLIMMER_DIAG", "1");
+        let tmp = |tag: &str| std::env::temp_dir().join(format!("loopy_ffi_diag_{tag}_{}.gguf", std::process::id()));
+        let (model, draft) = (tmp("target"), tmp("draft"));
+        std::fs::write(&model, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        std::fs::write(&draft, build_mini_dflash2_gguf(&MiniDFlash2Spec::default())).unwrap();
+        let c_path = |p: &std::path::Path| CString::new(p.to_str().unwrap()).unwrap();
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 1024;
+        cfg.resident_layers_override = 4;
+        let mut err = [0 as c_char; 512];
+
+        extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
+            unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
+            true
+        }
+        unsafe fn report(h: *const LoopyGlimmerHandle) -> String {
+            let mut buf = [0 as c_char; 8192];
+            let n = loopy_glimmer_diagnostics(h, buf.as_mut_ptr(), buf.len());
+            let text = CStr::from_ptr(buf.as_ptr()).to_str().unwrap().to_string();
+            assert_eq!(text.len(), n);
+            text
+        }
+
+        unsafe {
+            let (m, d) = (c_path(&model), c_path(&draft));
+            let h = loopy_glimmer_create(m.as_ptr(), d.as_ptr(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            assert_eq!(loopy_glimmer_warm_up(h, err.as_mut_ptr(), err.len()), 0);
+            assert!(report(h).contains("Probes: not run yet"));
+
+            let mut chat = |turns: &[&str]| {
+                let texts: Vec<CString> = turns.iter().map(|t| CString::new(*t).unwrap()).collect();
+                let msgs: Vec<_> = texts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| LoopyChatMessage { from_user: i % 2 == 0, text: t.as_ptr() })
+                    .collect();
+                let (mut out, mut st) = (String::new(), LoopyGlimmerStats::default());
+                let ud = (&mut out as *mut String).cast::<c_void>();
+                let rc = loopy_glimmer_chat(h, msgs.as_ptr(), msgs.len(), 24, Some(collect), ud, &mut st, err.as_mut_ptr(), err.len());
+                assert_eq!(rc, 0);
+                out
+            };
+            let turns = ["secretword", "two", "three"];
+            chat(&turns[..1]);
+            let expected = chat(&turns);
+            loopy_glimmer_reset(h);
+            chat(&turns[..1]);
+
+            // A cancel ends the probes, but does not touch the next reply.
+            loopy_glimmer_cancel(h);
+            assert_eq!(loopy_glimmer_probe(h), 0);
+            assert!(report(h).contains("Probes: stopped"));
+            let len = (*h).engine.seq_len();
+            (*h).cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(loopy_glimmer_probe(h), 1, "{}", report(h));
+            assert_eq!((*h).engine.seq_len(), len);
+            assert_eq!(chat(&turns), expected, "probes must not change the next reply");
+
+            let text = report(h);
+            for part in [" T>1 (", "GPU memory", "T>1 slowest", "after load", "after reply 3", "Traced pass", "Storage", "Probes: done"] {
+                assert!(text.contains(part), "{part} missing in\n{text}");
+            }
+            assert!(!text.contains("secretword"));
+            for line in text.lines().filter(|l| l.contains(" = gpu ")) {
+                let (wall, parts) = line.split(';').next().unwrap().split_once(" = ").unwrap();
+                let last_number = |s: &str| s.split(' ').next_back().unwrap().parse::<f64>().unwrap();
+                let sum: f64 = parts.split(" + ").map(last_number).sum();
+                assert!((sum - last_number(wall)).abs() < 0.6, "{line}");
+            }
+            loopy_glimmer_destroy(h);
+        }
+        let _ = std::fs::remove_file(&model);
+        let _ = std::fs::remove_file(&draft);
     }
 
     #[test]

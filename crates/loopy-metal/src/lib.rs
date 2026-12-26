@@ -5,8 +5,11 @@ pub mod command;
 pub mod device;
 pub mod error;
 pub mod io;
+/// Splits the wall time of a forward pass into GPU, driver, storage and CPU parts.
+pub mod pass_trace;
 pub mod kernels;
 pub mod pipeline;
+pub mod sysmem;
 /// Qwen4 non-weight kernels (agent OPS). See docs/qwen4_metal_port.md.
 pub mod qwen4_ops;
 /// Qwen4 weight kernels (agent QUANT). See docs/qwen4_metal_port.md.
@@ -39,4 +42,5 @@ pub use kernels::{
     ScaleAddResParams, LM_ARGMAX_ROWS_PER_TG, LM_PACKED_ROWS_PER_TG, MOE_MAX_EXPERTS,
     MOE_MAX_TOP_K, MOE_MAX_VERIFY_TOKENS, MOE_PLAN_MAX_TOKENS, MOE_PREFILL_MAX_PAIRS,
 };
+pub use pass_trace::{LayerSpan, PassSplit, PassTrace};
 pub use pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};

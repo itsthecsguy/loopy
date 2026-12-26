@@ -15,6 +15,8 @@ use crate::buffer::{BufferView, MetalBuffer};
 use crate::device::{MetalDevice, ResidencySet};
 use crate::error::MetalError;
 use crate::io::MetalSharedEvent;
+use crate::pass_trace::PassTrace;
+use crate::sysmem::host_time;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CommandTiming {
@@ -52,6 +54,7 @@ pub struct CommandBatch<'a> {
     concurrent: bool,
     profile: ProfileReport,
     suppress: std::cell::Cell<bool>,
+    trace: Option<&'a PassTrace>,
 }
 
 impl<'a> CommandBatch<'a> {
@@ -91,6 +94,12 @@ impl<'a> CommandBatch<'a> {
         }
     }
 
+    /// Records the command buffers of this batch in `trace` from now on.
+    #[inline]
+    pub fn set_trace(&mut self, trace: &'a PassTrace) {
+        self.trace = Some(trace);
+    }
+
     #[inline]
     pub fn is_concurrent(&self) -> bool {
         self.concurrent
@@ -115,6 +124,7 @@ impl<'a> CommandBatch<'a> {
             concurrent,
             profile: ProfileReport::default(),
             suppress: std::cell::Cell::new(false),
+            trace: None,
         })
     }
 
@@ -215,6 +225,9 @@ impl<'a> CommandBatch<'a> {
         if self.suppress.get() {
             return;
         }
+        if let Some(t) = self.trace {
+            t.note_dispatch();
+        }
         let g = MTLSize {
             width: grid[0] as usize,
             height: grid[1] as usize,
@@ -238,6 +251,9 @@ impl<'a> CommandBatch<'a> {
     ) {
         if self.suppress.get() {
             return;
+        }
+        if let Some(t) = self.trace {
+            t.note_dispatch();
         }
         let t = MTLSize {
             width: threads_per_tg[0] as usize,
@@ -282,8 +298,15 @@ impl<'a> CommandBatch<'a> {
     }
 
     /// Ends the current compute encoder, encodes a GPU wait on `event >= value`, and opens a
-    /// fresh compute encoder on the same `MTLCommandBuffer`.
+    /// fresh compute encoder on the same `MTLCommandBuffer`. A traced batch first commits the work it
+    /// already holds, so that the wait is not hidden inside that work's GPU time.
     pub fn encode_wait_event(&mut self, event: &MetalSharedEvent, value: u64) -> Result<(), MetalError> {
+        if let Some(t) = self.trace {
+            if t.has_work() {
+                self.flush_async("glm_wait")?;
+            }
+            t.watch_event(event, value);
+        }
         if let Some(enc) = self.enc.take() {
             enc.endEncoding();
         }
@@ -392,7 +415,16 @@ impl<'a> CommandBatch<'a> {
             enc.endEncoding();
         }
         if let Some(cb) = self.cb.take() {
+            let t0 = host_time();
             cb.commit();
+            if let Some(t) = self.trace {
+                t.committed(&cb, t0);
+                if t.step_by_step() {
+                    cb.waitUntilCompleted();
+                    t.cpu_resumed();
+                    Self::check_cb_status(&cb)?;
+                }
+            }
         }
         let (cb, enc) = Self::new_cb_and_encoder(self.device, self.residency_set, Some(label), self.concurrent)?;
         if let Some(extra) = self.extra_residency {
@@ -443,7 +475,11 @@ impl<'a> CommandBatch<'a> {
             enc.endEncoding();
         }
         let cb = self.cb.take().expect("command buffer active");
+        let t0 = host_time();
         cb.commit();
+        if let Some(t) = self.trace {
+            t.committed(&cb, t0);
+        }
         Ok(PendingCommandBatch {
             cb,
             start_instant: self.start_instant,
@@ -452,7 +488,12 @@ impl<'a> CommandBatch<'a> {
     }
 
     pub fn commit_and_wait(self) -> Result<(CommandTiming, ProfileReport), MetalError> {
-        self.commit_async()?.wait()
+        let trace = self.trace;
+        let done = self.commit_async()?.wait();
+        if let Some(t) = trace {
+            t.cpu_resumed();
+        }
+        done
     }
 }
 

@@ -245,7 +245,7 @@ pub struct StreamedLayerSpec {
 }
 
 impl StreamedLayerSpec {
-    fn all_mats(&self) -> [&StreamedMatSpec; 8] {
+    pub(crate) fn all_mats(&self) -> [&StreamedMatSpec; 8] {
         [
             &self.wq,
             &self.wk,

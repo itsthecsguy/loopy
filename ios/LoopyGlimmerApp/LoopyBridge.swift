@@ -31,6 +31,10 @@ struct GlimmerTelemetry {
     var kernelProfile: String?
     var memoryStep = 0
     var loadFallback: String?
+    /// Heat and power mode at the start and end of the last reply.
+    var replyHeat: String?
+    /// The engine's own measurements, ready to print.
+    var diagnostics = ""
 }
 
 /// Runs the engine on its own queue. Everything else here is used on the main thread.
@@ -145,6 +149,9 @@ final class LoopyGlimmerBridge: ObservableObject {
     private let handleLock = NSLock()
     private var handle: OpaquePointer?
     private var current: CallbackBox?
+    /// Set while the one-off measurements for the test report are queued or running.
+    private var probing = false
+    private var probed = false
     private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .default)
     private var observers: [NSObjectProtocol] = []
 
@@ -195,6 +202,8 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     func load(modelPath: String, drafterPath: String? = nil) {
         guard !isWorking else { return }
+        cancelProbes()
+        probed = false
         state = .loading
         let wantDrafter = drafterEnabled && drafterPath != nil
         let first = (step == 0 && !wantDrafter) ? 1 : step
@@ -223,6 +232,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                     var kbuf = [CChar](repeating: 0, count: 256)
                     let klen = loopy_glimmer_kernel_profile(h, &kbuf, kbuf.count)
                     let kprof = klen > 0 ? String(cString: kbuf) : nil
+                    let diagnostics = Self.diagnostics(h)
                     let fallbackText = fallbacks.isEmpty ? nil : fallbacks.joined(separator: "; ")
                     DispatchQueue.main.async { [self] in
                         // Preserve step 0 if we only skipped it because the drafter wasn't downloaded yet.
@@ -239,7 +249,8 @@ final class LoopyGlimmerBridge: ObservableObject {
                             hwIoStreaming: stats.hw_io_streaming != 0,
                             kernelProfile: kprof,
                             memoryStep: self.step,
-                            loadFallback: fallbackText)
+                            loadFallback: fallbackText,
+                            diagnostics: diagnostics)
                         state = .ready
                     }
                     return
@@ -312,7 +323,9 @@ final class LoopyGlimmerBridge: ObservableObject {
         onDone: @escaping (Result) -> Void
     ) {
         guard state == .ready else { return onDone(Result(note: "The model is not ready.")) }
+        cancelProbes()
         state = .replying
+        let heatBefore = ProcessInfo.processInfo.heat
         let box = CallbackBox(onPiece)
         current = box
 
@@ -333,6 +346,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                     return true
                 },
                 Unmanaged.passUnretained(box).toOpaque(), &stats, &err, err.count)
+            let diagnostics = Self.diagnostics(handle)
 
             DispatchQueue.main.async { [self] in
                 box.flushNow()
@@ -342,6 +356,8 @@ final class LoopyGlimmerBridge: ObservableObject {
                 var result = Result()
                 if rc == 0 {
                     if stats.generated_tokens > 0 {
+                        telemetry.diagnostics = diagnostics
+                        telemetry.replyHeat = "\(heatBefore) to \(ProcessInfo.processInfo.heat)"
                         telemetry.prefillTokS = stats.prefill_tok_s
                         telemetry.decodeTokS = stats.decode_tok_s
                         telemetry.promptTokens = Int(stats.prompt_tokens)
@@ -374,11 +390,41 @@ final class LoopyGlimmerBridge: ObservableObject {
                     result.note = "Something went wrong: \(String(cString: err))"
                 }
                 onDone(result)
+                if rc == 0, stats.finish_reason != 2 { startProbes() }
             }
         }
     }
 
+    /// Measures storage, single layers and one traced pass for the test report, once per load and in the
+    /// idle time after a reply. Anything the user does ends it, and it then runs after the next reply.
+    private func startProbes() {
+        guard !probed, !probing, !inBackground, state == .ready else { return }
+        probing = true
+        queue.async { [self] in
+            let finished = loopy_glimmer_probe(handle) == 1
+            let diagnostics = Self.diagnostics(handle)
+            DispatchQueue.main.async { [self] in
+                probing = false
+                probed = finished
+                if state == .ready { telemetry.diagnostics = diagnostics }
+            }
+        }
+    }
+
+    private func cancelProbes() {
+        guard probing else { return }
+        handleLock.withLock {
+            if let h = handle { loopy_glimmer_cancel(h) }
+        }
+    }
+
+    private static func diagnostics(_ handle: OpaquePointer?) -> String {
+        var buf = [CChar](repeating: 0, count: 8192)
+        return loopy_glimmer_diagnostics(handle, &buf, buf.count) > 0 ? String(cString: buf) : ""
+    }
+
     func stop(reason: String = "Stopped.") {
+        cancelProbes()
         guard let cur = current else { return }
         cur.cancel(reason: reason)
         stopping = true
@@ -388,6 +434,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     func newChat() {
+        cancelProbes()
         queue.async { [self] in
             if let h = handle { loopy_glimmer_reset(h) }
         }
@@ -396,6 +443,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     // MARK: Phone state
 
     private func handleMemoryWarning() {
+        cancelProbes()
         queue.async { [weak self] in
             guard let h = self?.handle else { return }
             loopy_glimmer_memory_warning(h)

@@ -77,7 +77,11 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
 - **Copy test report** in the menu copies the memory limit iOS gave the app, the lowest free memory,
   layer residency (`52/52 RAM · DFlash-2` or `44/52 (8 streamed)`), decode/prefill speed with per-step
   speculation ratio and draft/target latency (`ms`), heat, and whether iOS closed the app while it was
-  loading or replying. Each reply footer also shows `tok/s` (plus `· X.X tok/step` when speculation is active).
+  loading or replying. It starts with where the median and slowest target pass of the last reply spent
+  their time: page-ins, first commit to GPU start, GPU time, storage wait and GPU memory. Memory around each
+  reply, GPU time per layer group and cold storage reads follow. The probes for the last two take at most 3 s
+  after the first reply and stop when you send a message or leave the app. Each reply footer also shows
+  `tok/s` (plus `· X.X tok/step` when speculation is active).
 
 ## Try the memory settings on a Mac
 
