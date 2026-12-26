@@ -208,8 +208,10 @@ int32_t loopy_glimmer_generate(
 
 /**
  * Answers the last message of a conversation, oldest message first. The part of the context shared with the
- * previous call is reused. When the conversation outgrows the context, its oldest turns are left out; call
- * `loopy_glimmer_reset` before starting a different one. Otherwise like `loopy_glimmer_generate`.
+ * previous call is reused. When the conversation outgrows the context, its oldest turns are left out. If that
+ * would leave almost nothing because one message is very long, the middle of that message is left out instead.
+ * The date in the system prompt is the local date of the first call; it stays until `loopy_glimmer_reset`,
+ * which must be called before starting a different conversation. Otherwise like `loopy_glimmer_generate`.
  */
 int32_t loopy_glimmer_chat(
     LoopyGlimmerHandle* handle,
@@ -229,7 +231,10 @@ int32_t loopy_glimmer_chat(
  */
 int32_t loopy_glimmer_warm_up(LoopyGlimmerHandle* handle, char* err_buf, size_t err_buf_len);
 
-/** Clears KV cache and conversation history. */
+/**
+ * Starts a new conversation: forgets the messages and their KV cache. The system prompt stays in the KV cache
+ * if it is still complete there, so that the first reply does not have to read it again.
+ */
 void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
 
 /**
