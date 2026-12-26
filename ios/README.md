@@ -109,11 +109,18 @@ the result with the CPU. A type that fails, an older phone or an older iOS uses 
 The kernel line of the test report shows both times (`m4` / `mmh` against `na`), or `na off` and the
 reason. iOS 26.0 and 26.1 have one of the two kernels, for windows of 17 tokens and more.
 
-If the app closes during the accelerator check, it skips the check on the next launch and
-uses the usual kernels. It retries once on the following launch. A second interruption
-disables the accelerators until the app build or OS version changes. The kernel line shows
-the reason. If the app cannot write the marker in Application Support, it skips the check.
-The marker is cleared when the check returns, including a normal failure.
+If the app closes during the accelerator check, it uses the usual kernels on the next launch.
+For a foreground load interrupted during that first check on this app build and OS, it keeps
+the same memory setup if it still fits and postpones any new timing trial. Reply times from
+this recovery launch do not count toward changing the saved setup. A second failure,
+an interruption during a memory trial or reply, and GPU out-of-memory errors still trigger
+the usual memory fallback. The test report keeps the previous interruption and the kernel line
+shows why the accelerators are off.
+
+The check gets one retry on the following launch. Another interruption during that check
+disables the accelerators until the app build or OS version changes. The app skips the check
+if it cannot write the marker in Application Support. The marker is cleared when the check
+returns, including a normal failure.
 
 `LOOPY_GLIMMER_NAX=0` in the scheme's environment turns them off, `LOOPY_GLIMMER_NAX=tile` keeps only
 the iOS 26.0 kernel. Both also work with `loopy` on a Mac with an M5 or later and macOS 26.

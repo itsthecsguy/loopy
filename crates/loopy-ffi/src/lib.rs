@@ -800,6 +800,14 @@ impl GlimmerFiles {
         let base = base.unwrap_or(all).min(all);
         let mut choice = MemoryChoice::load(state, &self.choice_key(), base);
         let enough_memory = self.device.available_memory_bytes() >= MIN_AVAILABLE_BYTES;
+        // Avoid tuning for a temporary kernel choice, or promoting a load that
+        // was using the safe setup. A tighter memory limit still wins.
+        #[cfg(target_os = "ios")]
+        let (enough_memory, may_measure) = if loopy_metal::q4q_nax::skipping_interrupted_check() {
+            (enough_memory && choice.running.is_some_and(|s| s.layers > base), false)
+        } else {
+            (enough_memory, may_measure)
+        };
         let mut setups = PhoneSetups { files: self, state, on_trial, kernel: None };
         let h = load_best(&mut choice, all, enough_memory, may_measure, &mut setups).map_err(failed)?;
         // Counts everything since before the first engine, the trial included.
@@ -908,6 +916,19 @@ pub unsafe extern "C" fn loopy_glimmer_create_measured(
     handle_or_null(res, err_buf, err_buf_len)
 }
 
+/// Consume the first interrupted accelerator check before applying crash recovery.
+#[no_mangle]
+pub extern "C" fn loopy_glimmer_take_interrupted_check() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        loopy_metal::q4q_nax::take_interrupted_check()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        false
+    }
+}
+
 /// Call after the system closed the app or a call returned -6. Returns true if more than the safe number
 /// of layers was in RAM: this is now ruled out, and `loopy_glimmer_create_measured` uses the safe setup.
 #[no_mangle]
@@ -927,6 +948,9 @@ pub unsafe extern "C" fn loopy_glimmer_note_reply(
     let (false, Some(path)) = (handle.is_null(), cstr_to_str(state_path)) else { return false };
     let engine = &mut (*handle).engine;
     let layers = engine.n_resident_layers();
+    // A recovery launch uses temporary kernels. Keep its timings out of the stored comparison.
+    #[cfg(target_os = "ios")]
+    let hot = hot || loopy_metal::q4q_nax::skipping_interrupted_check();
     engine.take_verify_median_ms().is_some_and(|ms| MemoryChoice::note_reply(path.as_ref(), layers, ms, hot))
 }
 

@@ -10,6 +10,8 @@
 
 #[cfg(any(target_os = "ios", test))]
 mod probe;
+#[cfg(target_os = "ios")]
+pub use probe::{skipping_interrupted_check, take_interrupted_check};
 
 use std::sync::Arc;
 

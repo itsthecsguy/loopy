@@ -50,11 +50,7 @@ struct ContentView: View {
         }
         .onChange(of: store.phase == .ready, initial: true) { _, ready in
             guard ready, bridge.state == .idle else { return }
-            if monitor.lastCrash == nil || bridge.useLessMemory() {
-                load()
-            } else {
-                bridge.fail("The app closed last time \(monitor.lastCrash ?? "").")
-            }
+            load()
         }
         .onChange(of: store.drafterPhase) { _, _ in
             // Attach the compact DFlash-2 drafter automatically once ready if idle with an empty
@@ -62,6 +58,7 @@ struct ContentView: View {
             attachDrafterIfIdle()
         }
         .onChange(of: working) { _, busy in UIApplication.shared.isIdleTimerDisabled = busy }
+        .onChange(of: bridge.findingSetup) { track() }
         .onChange(of: bridge.state) { _, state in
             track()
             if state == .ready, store.phase == .ready {
@@ -99,7 +96,11 @@ struct ContentView: View {
     }
 
     private func load() {
-        monitor.enter("loading the model")
+        if let crash = monitor.takeMemoryCrash(), !bridge.useLessMemory() {
+            bridge.fail("The app closed last time \(crash).")
+            return
+        }
+        monitor.enter(scene == .background ? nil : .loading)
         bridge.load(modelPath: store.modelURL.path, drafterPath: store.drafterPath)
     }
 
@@ -112,8 +113,8 @@ struct ContentView: View {
     private func track() {
         switch bridge.state {
         case _ where scene == .background: monitor.enter(nil)
-        case .loading: monitor.enter("loading the model")
-        case .replying: monitor.enter("replying")
+        case .loading: monitor.enter(bridge.findingSetup ? .trial : .loading)
+        case .replying: monitor.enter(.replying)
         case .idle, .ready, .failed: monitor.enter(nil)
         }
     }
