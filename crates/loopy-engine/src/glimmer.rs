@@ -1820,16 +1820,12 @@ impl MetalGlimmerEngine {
         Ok(out)
     }
 
-    /// Reuses any matching committed prefix of `prompt` in slot 0, truncating the tail.
-    pub fn reuse_prefix(&mut self, prompt: &[u32]) -> Result<usize> {
+    /// How much of slot 0 can be reused, without rewinding it. Leave the final prediction to Send.
+    pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
         let max_keep = prompt.len().saturating_sub(1).min(self.history.len());
         let mut common = 0usize;
         while common < max_keep && self.history[common] == prompt[common] {
             common += 1;
-        }
-        // Only a new chat is this short. The chat that got the warning must not grow again.
-        if prompt.len() <= self.weights.config().sliding_window / 4 {
-            self.memory_low = false;
         }
         // The next token attends to the `sliding_window` positions up to its own. If a ring no longer
         // holds all of them, rebuild cleanly.
@@ -1839,7 +1835,17 @@ impl MetalGlimmerEngine {
                 .drafter
                 .as_ref()
                 .is_some_and(|d| first_key(d.weights.config().sliding_window) < d.ctx_low);
-        if common == 0 || ring_broken {
+        if ring_broken { 0 } else { common }
+    }
+
+    /// Reuses any matching committed prefix of `prompt` in slot 0, truncating the tail.
+    pub fn reuse_prefix(&mut self, prompt: &[u32]) -> Result<usize> {
+        let common = self.reusable_prefix_len(prompt);
+        // Only a new chat is this short. The chat that got the warning must not grow again.
+        if prompt.len() <= self.weights.config().sliding_window / 4 {
+            self.memory_low = false;
+        }
+        if common == 0 {
             self.reset()?;
             return Ok(0);
         }
@@ -3364,6 +3370,18 @@ impl MetalGlimmerEngine {
         let swa = &self.weights.config().layer_is_swa;
         let caps = self.scratch.kv_cap_layer.iter().zip(swa).filter(|(_, &s)| s).map(|(&c, _)| c);
         caps.min().unwrap_or(self.opts.ctx_len)
+    }
+
+    /// How far an idle prefill can go without growing or wrapping any target or drafter KV buffer.
+    pub fn idle_prefill_capacity(&self) -> usize {
+        if !self.active || self.memory_low {
+            return 0;
+        }
+        self.scratch.kv_cap_layer.iter()
+            .chain(self.drafter.iter().flat_map(|d| &d.ctx_cap_layer))
+            .copied()
+            .min()
+            .unwrap_or(0)
     }
 
     /// Forward `tokens` into slot `slot` (contiguous, advancing `slot_seq_len[slot]`).

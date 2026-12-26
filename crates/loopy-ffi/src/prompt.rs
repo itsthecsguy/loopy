@@ -15,7 +15,7 @@ type Result<T> = std::result::Result<T, (i32, String)>;
 const CUT_MARK: &str = "\n\n[... the middle of this message was left out ...]\n\n";
 
 /// A message of which only the first `head` and the last `tail` bytes are sent.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Cut {
     index: usize,
     head: usize,
@@ -46,6 +46,7 @@ impl Cut {
 
 /// The conversation as the model sees it. Everything here stays the same from turn to turn where it can, so
 /// that the KV cache of the previous turn can be reused.
+#[derive(Clone)]
 pub(crate) struct ChatPrompt {
     pub(crate) tokenizer: Arc<Tokenizer>,
     reasoning_strength: u32,
@@ -102,6 +103,37 @@ impl ChatPrompt {
         }
         let ids = self.tokenizer.encode(&text, false).map_err(|e| (-3, format!("tokenize failed: {e}")))?;
         Ok((ids.len() <= max).then_some(ids))
+    }
+
+    /// A possible prefix after a rollover. Even an empty question must force a drop. Leave room
+    /// for a short follow-up before the choice of oldest turn would change, and don't speculate
+    /// about cuts. Only the next real send may change our date, cuts or dropped count.
+    pub(crate) fn rollover_prefix(&self, mut history: Vec<(ChatRole, &str)>, ctx: usize) -> Option<Vec<u32>> {
+        let date = self.date.as_deref()?;
+        if !matches!(history.last(), Some((ChatRole::Assistant, _))) {
+            return None;
+        }
+        // Repeated large pastes make the empty-question prediction especially unreliable.
+        let recent = history.iter().rev().filter(|(role, _)| *role == ChatRole::User).take(3);
+        if recent.filter(|(_, text)| text.len() > 512).count() == 3 {
+            return None;
+        }
+        let mut scratch = self.clone();
+        history.push((ChatRole::User, ""));
+        let mut ids = scratch.fit(&history, ctx).ok()?;
+        if scratch.dropped <= self.dropped || !scratch.cuts.is_empty() || ids.len() + 32 > ctx / 2 {
+            return None;
+        }
+        // A longer draft could move the start to a repeat of the oldest cached question.
+        // Even slightly different answers may share a long prefix that we'd discard now.
+        if history[scratch.dropped + 1..].contains(&history[self.dropped]) {
+            return None;
+        }
+        // Strip the placeholder and generation prompt. Messages have special-token boundaries.
+        let system = self.dated_ids(&[], false, date).ok()?.len();
+        let suffix = self.dated_ids(&[ChatMessage::user("")], true, date).ok()?.len() - system;
+        ids.truncate(ids.len().checked_sub(suffix)?);
+        Some(ids)
     }
 
     /// Prompt for the conversation, which holds user and assistant messages only. Once it leaves too little
@@ -406,6 +438,93 @@ mod tests {
     }
 
     #[test]
+    fn read_ahead_skips_paste_streaks_and_repeated_questions() {
+        use ChatRole::{Assistant, User};
+        for (p, word) in [(Some(mini()), "x"), (real(), " day")] {
+            let Some(p) = p else { continue };
+            let ctx = 4096;
+            let (paste, first, last) = (word.repeat(650), word.repeat(760), word.repeat(680));
+            let mut pastes = [
+                (User, &*paste), (Assistant, &*first), (User, &*paste), (Assistant, "yes"),
+                (User, &*paste), (Assistant, &*last),
+            ];
+            assert!(p.rollover_prefix(pastes.to_vec(), ctx).is_none());
+            pastes[0].1 = "short";
+            let longer = word.repeat(1500);
+            pastes[1].1 = &longer;
+            assert!(p.rollover_prefix(pastes.to_vec(), ctx).is_some());
+
+            let tail = word.repeat(300);
+            let mut history = [
+                (User, "repeat"), (Assistant, &*last), (User, "old"), (Assistant, ""),
+                (User, "recent"), (Assistant, "yes"), (User, "repeat"), (Assistant, &*last),
+                (User, "ok"), (Assistant, &*tail),
+            ];
+            let fixed = p.clone().fit(&history[..9], ctx).unwrap().len();
+            let filler = word.repeat(2950 - fixed);
+            history[3].1 = &filler;
+            let mut trial = p.clone();
+            trial.fit(&history[..9], ctx).unwrap();
+            assert!(trial.rollover_prefix(history.to_vec(), ctx).is_none());
+            let almost = format!("{last}!");
+            history[7].1 = &almost;
+            assert!(trial.rollover_prefix(history.to_vec(), ctx).is_none());
+            history[6].1 = "different";
+            assert!(trial.rollover_prefix(history.to_vec(), ctx).is_some());
+        }
+    }
+
+    #[test]
+    fn read_ahead_never_selects_the_actual_prompt() {
+        use ChatRole::{Assistant, User};
+        for (p, word) in [(Some(mini()), "x"), (real(), " day")] {
+            let Some(mut p) = p else { continue };
+            let ctx = 4096;
+            let (old, recent) = (word.repeat(1900), word.repeat(1050));
+            let history = [(User, "first"), (Assistant, &*old), (User, "second"), (Assistant, &*recent)];
+            p.fit(&history[..3], ctx).unwrap();
+            let baseline = p.clone();
+
+            // A 128-token safety margin used to drop a turn here, even though a short send fits.
+            let mut almost = history;
+            almost[3].1 = "";
+            let fixed = p.clone().fit(&almost, ctx).unwrap().len();
+            let near = word.repeat(ctx - 1024 - SPARE_TOKENS - fixed - 64);
+            almost[3].1 = &near;
+            assert!(p.rollover_prefix(almost.to_vec(), ctx).is_none());
+            let mut send = almost.to_vec();
+            send.push((User, "ok"));
+            assert_eq!(p.fit(&send, ctx), baseline.clone().fit(&send, ctx));
+            assert_eq!(p.dropped, 0);
+
+            let prefix = p.rollover_prefix(history.to_vec(), ctx).unwrap();
+            assert_eq!(p.dropped, 0);
+            assert!(p.cuts.is_empty());
+            assert_eq!(p.date, baseline.date);
+
+            // A short question hits. A longer one changes the oldest turn. A huge one fails as usual.
+            for (i, question) in ["why?".into(), word.repeat(1300), word.repeat(1 << 20)].iter().enumerate() {
+                let mut send = history.to_vec();
+                send.push((User, question));
+                let (mut control, mut trial) = (baseline.clone(), p.clone());
+                let expected = control.fit(&send, ctx);
+                let actual = trial.fit(&send, ctx);
+                assert_eq!(actual, expected);
+                assert_eq!((trial.date, trial.dropped, trial.cuts), (control.date, control.dropped, control.cuts));
+                if i == 2 {
+                    assert_eq!(actual.unwrap_err().0, -5);
+                } else {
+                    assert_eq!(actual.unwrap().starts_with(&prefix), i == 0);
+                }
+            }
+
+            p.new_chat();
+            assert!(p.rollover_prefix(history.to_vec(), ctx).is_none());
+            assert!(p.date.is_none());
+        }
+    }
+
+    #[test]
     fn a_very_long_message_is_shortened_instead_of_dropped() {
         for mut p in [Some(mini()), real()].into_iter().flatten() {
             let ctx = 4096;
@@ -433,6 +552,9 @@ mod tests {
 
             // The cut stays where it is, so the next turn only adds to the prompt.
             chat.push((ChatRole::Assistant, "Rain.".into()));
+            let cuts = p.cuts.clone();
+            assert!(p.rollover_prefix(refs(&chat), ctx).is_none());
+            assert_eq!(p.cuts, cuts);
             chat.push((ChatRole::User, "Thanks!".into()));
             let next = p.fit(&refs(&chat), ctx).unwrap();
             let kept = after.len() - 2; // without `<|start|>assistant`
