@@ -186,9 +186,11 @@ typedef void (*LoopyTrialCallback)(void* user_data);
  * RAM next to the drafter. `cfg->resident_layers_override` is the setup known to be safe. The first load
  * times a few real passes with it and with all layers in RAM, keeps the faster one and remembers it in the
  * file `state_path` for this device and model. If the GPU runs out of memory it stays with the safe setup.
+ * If both are so slow that the drafter may cost more than it brings, it also times all layers without the
+ * drafter, and leaves the drafter out if that is faster (see `loopy_glimmer_has_drafter`).
  * Pass `may_measure` = false to put the measurement off, for example while the phone is hot.
  * `on_trial` (may be NULL) is called on the calling thread when the measurement starts. It loads the model
- * once or twice more. If it is cut short three times, the safe setup stays.
+ * one to three more times. If it is cut short three times, the safe setup stays.
  */
 LoopyGlimmerHandle* loopy_glimmer_create_measured(
     const char* model_path,

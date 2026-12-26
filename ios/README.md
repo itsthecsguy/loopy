@@ -78,6 +78,10 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
   says so while it does. If the GPU runs out of memory, iOS closes the app with 52 layers, or three replies in
   a row are clearly slower than 44 layers were (heat and low power mode do not count), it goes back to 44. The
   "Memory choice" line of the test report shows both times.
+- When even the faster of the two takes longer per step than plain decoding would for the 3.36 tokens a step
+  brings on average, the first load also times 52 layers without DFlash-2, and leaves DFlash-2 out if that is at
+  least 10% faster per token. The report then says "drafter turned off because it was slower". The menu item
+  "Test fast drafter again" repeats the measurement.
 - Above the GPU limit most weights sit in one Metal residency set that target and drafter passes both use, and
   the rest in small sets that only the passes reading them use. `LOOPY_GLIMMER_RESIDENCY=whole` goes back to
   one set with all target weights, `off` to none.

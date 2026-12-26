@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use loopy_core::GlimmerConfig;
 use loopy_engine::glimmer::KernelChoice;
-use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, Setups, StepTime, MIN_AVAILABLE_BYTES};
+use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, Setup, Setups, StepTime, MIN_AVAILABLE_BYTES};
 use loopy_engine::glimmer_residency::gpu_limit;
 use loopy_engine::{
     prebuild_glimmer_head_1b, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats, MetalGlimmerEngine,
@@ -744,9 +744,9 @@ impl GlimmerFiles {
         Ok(Self { device, target: Arc::new(target), drafter, tokenizer: Arc::new(tokenizer), opts, cfg: c })
     }
 
-    fn load(&self, opts: GlimmerMetalOptions) -> Result<LoopyGlimmerHandle, loopy_engine::EngineError> {
+    fn load(&self, opts: GlimmerMetalOptions, drafter: bool) -> loopy_engine::Result<LoopyGlimmerHandle> {
         let (device, target) = (self.device.clone(), self.target.clone());
-        let mut engine = match &self.drafter {
+        let mut engine = match self.drafter.as_ref().filter(|_| drafter) {
             Some(d) => MetalGlimmerEngine::load_with_drafter(device, target, d.clone(), opts)?,
             None => MetalGlimmerEngine::load(device, target, opts, &[])?,
         };
@@ -800,7 +800,9 @@ impl GlimmerFiles {
     ) -> Result<LoopyGlimmerHandle, String> {
         let failed = |e| format!("failed to initialize Glimmer engine: {e}");
         let all = GlimmerConfig::from_gguf(&self.target).map_err(|e| failed(e.into()))?.n_layers;
-        let base = self.opts.resident_layers_override.unwrap_or(all).min(all);
+        // Without a drafter there is nothing to choose.
+        let base = if self.drafter.is_some() { self.opts.resident_layers_override } else { None };
+        let base = base.unwrap_or(all).min(all);
         let mut choice = MemoryChoice::load(state, &self.choice_key(), base);
         let enough_memory = self.device.available_memory_bytes() >= MIN_AVAILABLE_BYTES;
         let mut setups = PhoneSetups { files: self, state, on_trial, kernel: None };
@@ -819,10 +821,10 @@ struct PhoneSetups<'a> {
 impl Setups for PhoneSetups<'_> {
     type Engine = LoopyGlimmerHandle;
 
-    fn load(&mut self, layers: usize) -> loopy_engine::Result<LoopyGlimmerHandle> {
+    fn load(&mut self, setup: Setup) -> loopy_engine::Result<LoopyGlimmerHandle> {
         let mut opts = self.files.opts.clone();
-        opts.resident_layers_override = Some(layers);
-        let mut h = self.files.load(opts)?;
+        opts.resident_layers_override = Some(setup.layers);
+        let mut h = self.files.load(opts, setup.drafter)?;
         match self.kernel.clone() {
             Some(k) => h.engine.set_kernel_choice(k),
             None => {
@@ -875,7 +877,7 @@ pub unsafe extern "C" fn loopy_glimmer_create(
     err_buf_len: usize,
 ) -> *mut LoopyGlimmerHandle {
     let res = GlimmerFiles::open(model_path, drafter_path, cfg).and_then(|f| {
-        f.load(f.opts.clone()).map_err(|e| format!("failed to initialize Glimmer engine: {e}"))
+        f.load(f.opts.clone(), true).map_err(|e| format!("failed to initialize Glimmer engine: {e}"))
     });
     handle_or_null(res, err_buf, err_buf_len)
 }
@@ -1325,15 +1327,24 @@ mod tests {
         assert_eq!(trials, 1, "the app must be told");
         assert!(n == 4 || n == 8);
         assert_eq!(out, answer, "the choice must not change the answer");
-        assert!(line().starts_with(&format!("{n} layers in RAM (4L ")), "{}", line());
+        let c = MemoryChoice::read(&file("choice.json")).unwrap();
+        let setup = if c.no_drafter {
+            "drafter turned off because it was slower, all layers in RAM".into()
+        } else {
+            format!("{n} layers in RAM")
+        };
+        assert!(line().starts_with(&format!("{setup} (4L ")), "{}", line());
         assert_eq!(run(true, &mut trials).0, n, "remembered");
         assert_eq!(trials, 1);
 
         assert_eq!(MemoryChoice::load(&file("choice.json"), "", 4).layers, None, "not for another setup");
         let mut c = MemoryChoice::read(&file("choice.json")).unwrap();
         c.layers = Some(8);
-        c.save(&file("choice.json")).unwrap();
-        assert_eq!(run(true, &mut trials).0, 8);
+        for no_drafter in [true, false] {
+            c.no_drafter = no_drafter;
+            c.save(&file("choice.json")).unwrap();
+            assert_eq!(run(true, &mut trials), (8, answer.clone()));
+        }
         unsafe {
             assert!(loopy_glimmer_memory_step_down(state.as_ptr()));
             assert!(!loopy_glimmer_memory_step_down(state.as_ptr()));
