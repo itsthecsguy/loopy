@@ -17,6 +17,7 @@ struct ContentView: View {
             && bridge.drafterEnabled
             && bridge.canTryDrafter
             && !bridge.telemetry.hasDrafter
+            && !bridge.telemetry.drafterTooSlow
     }
 
     var body: some View {
@@ -127,6 +128,9 @@ struct ContentView: View {
             if bridge.telemetry.hasDrafter {
                 return "Disable fast drafter (DFlash-2)"
             }
+            if bridge.telemetry.drafterTooSlow {
+                return "Test fast drafter again (DFlash-2)"
+            }
             if needsDrafterAttach {
                 return "Attach fast drafter (DFlash-2)"
             }
@@ -153,6 +157,7 @@ struct ContentView: View {
                         } else if needsDrafterAttach {
                             bridge.unload { load() }
                         } else {
+                            if bridge.telemetry.drafterTooSlow { bridge.forgetMemoryChoice() }
                             bridge.drafterEnabled = true
                             bridge.resetMemoryStep()
                             bridge.unload { load() }

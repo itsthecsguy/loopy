@@ -36,3 +36,18 @@ pub enum MetalError {
     #[error("invalid kernel parameters: {0}")]
     InvalidParams(String),
 }
+
+impl MetalError {
+    /// The GPU could not make the needed memory resident (or allocate it).
+    pub fn is_out_of_memory(&self) -> bool {
+        match self {
+            Self::BufferAllocation { .. } => true,
+            // `MTLCommandBufferErrorOutOfMemory`, e.g. "Insufficient Memory
+            // (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)".
+            Self::CommandExecution { message, .. } => {
+                message.contains("ErrorOutOfMemory") || message.contains("Insufficient Memory")
+            }
+            _ => false,
+        }
+    }
+}

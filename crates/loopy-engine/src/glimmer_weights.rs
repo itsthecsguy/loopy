@@ -28,6 +28,8 @@ use loopy_metal::{
 };
 use memmap2::Mmap;
 
+use crate::glimmer_residency::{gpu_limit, pin_budget, LayerResidency, ResidencyMode};
+
 use crate::error::{EngineError, Result};
 
 const CHUNK_GAP_SPLIT: usize = 64 << 20;
@@ -169,6 +171,28 @@ pub struct GlimmerLayerWeights {
     pub post_ffw_norm: BufferView,
 }
 
+impl GlimmerLayerWeights {
+    /// The Metal buffer behind each tensor of the layer (with repeats).
+    pub fn buffers(&self) -> [&Arc<MetalBuffer>; 14] {
+        [
+            &self.attn_norm.buffer,
+            &self.wq.view.buffer,
+            &self.wk.view.buffer,
+            &self.wv.view.buffer,
+            &self.w_gate.view.buffer,
+            &self.q_norm.buffer,
+            &self.k_norm.buffer,
+            &self.wo.view.buffer,
+            &self.post_attn_norm.buffer,
+            &self.ffn_norm.buffer,
+            &self.ffn_gate.view.buffer,
+            &self.ffn_up.view.buffer,
+            &self.ffn_down.view.buffer,
+            &self.post_ffw_norm.buffer,
+        ]
+    }
+}
+
 #[derive(Debug)]
 struct Chunk {
     start: usize,
@@ -258,6 +282,18 @@ impl StreamedLayerSpec {
         ]
     }
 
+    /// The Metal buffer behind each resident norm of the layer (with repeats).
+    fn norm_buffers(&self) -> [&Arc<MetalBuffer>; 6] {
+        [
+            &self.attn_norm.buffer,
+            &self.q_norm.buffer,
+            &self.k_norm.buffer,
+            &self.post_attn_norm.buffer,
+            &self.ffn_norm.buffer,
+            &self.post_ffw_norm.buffer,
+        ]
+    }
+
     pub fn to_layer_weights(&self, staging: &Arc<MetalBuffer>) -> GlimmerLayerWeights {
         GlimmerLayerWeights {
             attn_norm: self.attn_norm.clone(),
@@ -284,13 +320,23 @@ pub struct GlimmerLayerStreamer {
     pub n_resident_layers: usize,
     pub staging: [Arc<MetalBuffer>; 2],
     pub layers: Vec<StreamedLayerSpec>,
-    io_queue: Option<MetalIoQueue>,
+    io_queue: Option<Arc<MetalIoQueue>>,
     io_file: Option<MetalIoFileHandle>,
     io_done_ev: Option<MetalSharedEvent>,
     slot_free_ev: Option<MetalSharedEvent>,
     ev_counter: Cell<u64>,
     use_pack_file: bool,
     pub staging_bytes: usize,
+}
+
+impl Drop for GlimmerLayerStreamer {
+    /// A pass that failed on the GPU never frees its slots. The reads waiting for them would block the queue
+    /// for the next engine until Metal gives up on them, so let them run. They keep their buffers alive.
+    fn drop(&mut self) {
+        if let Some(ev) = &self.slot_free_ev {
+            ev.signal_at_least(self.ev_counter.get());
+        }
+    }
 }
 
 impl GlimmerLayerStreamer {
@@ -406,9 +452,11 @@ pub struct GlimmerWeights {
     device: MetalDevice,
     pipelines: Arc<PipelineCache>,
     _residency: Option<ResidencySet>,
+    layer_residency: Option<LayerResidency>,
     _chunks: Vec<Chunk>,
     _extra_buffers: Vec<Arc<MetalBuffer>>,
     gpu_bytes: usize,
+    all_layers_bytes: usize,
     pub token_embd: GlimmerMat,
     pub output: GlimmerMat,
     pub output_1b: Option<Head1bWeights>,
@@ -464,11 +512,12 @@ fn map_gguf_chunks(
     gguf: &Arc<GgufFile>,
     skip_names: &HashSet<String>,
     label_prefix: &str,
+    max_chunk: usize,
 ) -> Result<(Vec<Chunk>, usize)> {
     let raw = gguf.gguf_data_slice();
     let page = device.page_size().max(16384);
     let max_len = align_down(
-        device.max_buffer_length().min(device.max_weight_buffer(MAX_CHUNK)),
+        device.max_buffer_length().min(device.max_weight_buffer(max_chunk)),
         page,
     )
     .saturating_sub(page);
@@ -556,11 +605,12 @@ fn map_pack_chunks(
     pack: &Arc<LoopyPack>,
     skip_names: &HashSet<String>,
     label_prefix: &str,
+    max_chunk: usize,
 ) -> Result<(Vec<Chunk>, usize)> {
     let raw = pack.data_slice();
     let page = device.page_size().max(16384);
     let max_len = align_down(
-        device.max_buffer_length().min(device.max_weight_buffer(MAX_CHUNK)),
+        device.max_buffer_length().min(device.max_weight_buffer(max_chunk)),
         page,
     )
     .saturating_sub(page);
@@ -633,7 +683,7 @@ fn make_residency(
         Some("1" | "true" | "on") => true,
         _ => false,
     };
-    let ws = device.recommended_max_working_set_size();
+    let ws = gpu_limit(device);
     let budget = if force_all || ws == 0 {
         usize::MAX
     } else {
@@ -1376,6 +1426,8 @@ pub struct GlimmerWeightLoadOptions {
     /// Bytes to reserve out of the Metal residency set budget (e.g. for a DFlash-2 drafter +
     /// KV/scratch headroom so combined persistent residency stays under `recommendedMaxWorkingSetSize`).
     pub residency_reserve_bytes: usize,
+    /// How to keep the weights resident; `LOOPY_GLIMMER_RESIDENCY` overrides it.
+    pub residency: ResidencyMode,
 }
 
 impl GlimmerWeights {
@@ -1484,10 +1536,18 @@ impl GlimmerWeights {
             }
         }
 
+        let limit = gpu_limit(&device);
+        let staging = if n_resident_layers < config.n_layers { 2 * max_layer_bytes } else { 0 };
+        let target_bytes = fixed_head_bytes + staging + per_layer[..n_resident_layers].iter().sum::<usize>();
+        let mode = ResidencyMode::from_env()
+            .unwrap_or(wopts.residency)
+            .resolve(target_bytes, wopts.residency_reserve_bytes, limit);
+        // Small buffers, so that a set wires and unwires little more than the layers that need it.
+        let max_chunk = if mode == ResidencyMode::Pinned { MAX_CHUNK.min(512 << 20) } else { MAX_CHUNK };
         let (chunks, mut gpu_bytes) = if let Some(ref p) = pack {
-            map_pack_chunks(&device, p, &skip, "glimmer_pack")?
+            map_pack_chunks(&device, p, &skip, "glimmer_pack", max_chunk)?
         } else {
-            map_gguf_chunks(&device, &gguf, &skip, "glimmer_weights")?
+            map_gguf_chunks(&device, &gguf, &skip, "glimmer_weights", max_chunk)?
         };
         let pipelines = Arc::new(PipelineCache::new(device.clone()));
 
@@ -1595,7 +1655,7 @@ impl GlimmerWeights {
             let (io_queue, io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
                 if let Some(p) = io_path {
                     match (
-                        MetalIoQueue::new(&device, Some("glm_io_queue")),
+                        MetalIoQueue::shared(&device),
                         MetalIoFileHandle::open(&device, p),
                         MetalSharedEvent::new(&device, Some("glm_io_done")),
                         MetalSharedEvent::new(&device, Some("glm_slot_free")),
@@ -1635,13 +1695,33 @@ impl GlimmerWeights {
             res_extra.push(st.staging[0].as_ref());
             res_extra.push(st.staging[1].as_ref());
         }
-        let residency = make_residency(
-            &device,
-            &chunks,
-            &res_extra,
-            "glimmer_weights",
-            wopts.residency_reserve_bytes,
-        );
+        let layer_residency = if mode == ResidencyMode::Pinned {
+            let mut head = vec![&output_norm.buffer];
+            if let Some(ref h1b) = output_1b {
+                head.extend([&h1b.w_bits.buffer, &h1b.rnorm.buffer]);
+            }
+            let mut per_layer: Vec<_> = layers.iter().map(|l| l.buffers().to_vec()).collect();
+            if let Some(ref st) = streamer {
+                head.extend(&st.staging);
+                per_layer.extend(st.layers.iter().map(|l| l.norm_buffers().to_vec()));
+            }
+            let budget = pin_budget(limit, wopts.residency_reserve_bytes);
+            LayerResidency::new(&device, &head, &per_layer, budget)
+        } else {
+            None
+        };
+        // Also the fallback when the device cannot create the small sets.
+        let residency = if layer_residency.is_none() && mode != ResidencyMode::Off {
+            make_residency(
+                &device,
+                &chunks,
+                &res_extra,
+                "glimmer_weights",
+                wopts.residency_reserve_bytes,
+            )
+        } else {
+            None
+        };
 
         let extra_buffers = l.extra;
 
@@ -1653,9 +1733,11 @@ impl GlimmerWeights {
             device,
             pipelines,
             _residency: residency,
+            layer_residency,
             _chunks: chunks,
             _extra_buffers: extra_buffers,
             gpu_bytes,
+            all_layers_bytes: total_all,
             token_embd,
             output,
             output_1b,
@@ -1719,8 +1801,18 @@ impl GlimmerWeights {
         self.gpu_bytes
     }
 
+    /// What the GPU weights would take with every layer in RAM.
+    pub fn all_layers_bytes(&self) -> usize {
+        self.all_layers_bytes
+    }
+
     pub fn residency(&self) -> Option<&ResidencySet> {
         self._residency.as_ref()
+    }
+
+    /// The sets of `ResidencyMode::Pinned`; `residency()` is `None` then.
+    pub fn layer_residency(&self) -> Option<&LayerResidency> {
+        self.layer_residency.as_ref()
     }
 
     /// Unique Metal buffers backing the 1-bit coarse LM head (`output_1b`), so a drafter
@@ -1788,9 +1880,9 @@ impl DFlash2Weights {
         .collect();
         let pack = resolve_glimmer_pack(&gguf);
         let (chunks, gpu_bytes) = if let Some(ref p) = pack {
-            map_pack_chunks(&device, p, &skip, "glimmer_dflash2_pack")?
+            map_pack_chunks(&device, p, &skip, "glimmer_dflash2_pack", MAX_CHUNK)?
         } else {
-            map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2")?
+            map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2", MAX_CHUNK)?
         };
         let residency = make_residency(&device, &chunks, extra_residency, "glimmer_dflash2", 0);
 

@@ -30,6 +30,8 @@ use loopy_metal::qwen4_quant::{Q4Epilogue, Q4Mat, Qwen4QuantKernels};
 use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice, PipelineCache};
 
 use crate::error::{EngineError, Result};
+use crate::glimmer_memory_choice::{worth_trying, StepTime};
+use crate::glimmer_residency::{gpu_limit, ResidencyMode};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
     DFlash2Weights, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
@@ -67,6 +69,8 @@ pub struct GlimmerMetalOptions {
     pub max_resident_bytes: Option<usize>,
     /// Optional explicit resident layer count (`0..=n_layers`), e.g. `LOOPY_GLIMMER_RESIDENT_LAYERS`.
     pub resident_layers_override: Option<usize>,
+    /// How the target weights are kept resident on the GPU.
+    pub residency: ResidencyMode,
 }
 
 impl Default for GlimmerMetalOptions {
@@ -87,6 +91,7 @@ impl Default for GlimmerMetalOptions {
             kv_q8_hybrid: true,
             max_resident_bytes: None,
             resident_layers_override: None,
+            residency: ResidencyMode::Auto,
         }
     }
 }
@@ -142,6 +147,7 @@ impl GlimmerMetalOptions {
             kv_q8_hybrid,
             max_resident_bytes: None,
             resident_layers_override,
+            residency: d.residency,
         }
     }
 }
@@ -538,6 +544,10 @@ pub struct MetalGlimmerEngine {
     mat_mode: String,
     mma_nsg: u32,
     thermal_tree_cap: usize,
+    /// See `set_active`.
+    active: bool,
+    /// See `take_verify_median_ms`.
+    verify_ms: Vec<f64>,
     kernel_profile: String,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     diag_draft_head_secs: std::cell::Cell<f64>,
@@ -548,6 +558,18 @@ pub struct MetalGlimmerEngine {
     diag_target_res_ms: std::cell::Cell<f64>,
     diag_target_io_ms: std::cell::Cell<f64>,
 }
+
+/// Result of `MetalGlimmerEngine::autotune_small_batch_kernel`.
+#[derive(Clone, Debug)]
+pub struct KernelChoice {
+    mat_mode: String,
+    mma_nsg: u32,
+    profile: String,
+}
+
+/// Passes counted by `take_verify_median_ms`: the usual size on a phone, early in a chat.
+const VERIFY_TOKENS: usize = 8;
+const VERIFY_MAX_CONTEXT: usize = 1024;
 
 impl MetalGlimmerEngine {
     pub fn load(
@@ -611,6 +633,7 @@ impl MetalGlimmerEngine {
                 max_resident_bytes: opts.max_resident_bytes,
                 resident_layers_override: opts.resident_layers_override,
                 residency_reserve_bytes: dfl_reserve,
+                residency: opts.residency,
             },
         )?;
         // When layers are streamed from NVMe on desktop Macs, widen DFlash-2 verify trees (T up to
@@ -1180,6 +1203,8 @@ impl MetalGlimmerEngine {
             mat_mode,
             mma_nsg,
             thermal_tree_cap: GLM_MAX_TREE - 1,
+            active: true,
+            verify_ms: Vec::new(),
             kernel_profile: String::new(),
             cancel_flag: None,
             diag_draft_head_secs: std::cell::Cell::new(0.0),
@@ -1214,10 +1239,13 @@ impl MetalGlimmerEngine {
     /// True when both target and drafter GPU weight footprints fit inside `recommendedMaxWorkingSetSize`
     /// together, so both residency sets can be co-attached to every command buffer without cross-eviction.
     fn residency_sets_fit_together(&self) -> bool {
+        if self.weights.layer_residency().is_some() {
+            return false;
+        }
         let Some(dfl) = self.drafter.as_ref() else {
             return false;
         };
-        let ws = self.weights.device().recommended_max_working_set_size();
+        let ws = gpu_limit(self.weights.device());
         ws == 0 || (self.weights.gpu_bytes() + dfl.weights.gpu_bytes() <= ws)
     }
 
@@ -1452,6 +1480,88 @@ impl MetalGlimmerEngine {
             dfl.selector_prev_cache.borrow_mut().clear();
             dfl.selector_next_cache.borrow_mut().clear();
         }
+        self.set_active(false);
+    }
+
+    /// `false` lets the system unwire the weights while the engine is idle (app in the background, memory
+    /// warning), `true` asks for them again. The GPU works either way. The first pass after a pause takes a
+    /// few hundred ms longer.
+    pub fn set_active(&mut self, active: bool) {
+        if active == self.active {
+            return;
+        }
+        self.active = active;
+        let sets = [self.weights.residency(), self.drafter.as_ref().and_then(|d| d.weights.residency())];
+        for s in sets.into_iter().flatten() {
+            if active { s.request_residency() } else { s.end_residency() }
+        }
+        if let Some(lr) = self.weights.layer_residency() {
+            if active { lr.request() } else { lr.end() }
+        }
+    }
+
+    /// Whether loading with all layers in RAM could work here at all.
+    pub fn all_layers_worth_trying(&self) -> bool {
+        let dfl = self.drafter.as_ref().map_or(0, |d| d.weights.gpu_bytes());
+        worth_trying(self.weights.all_layers_bytes() + dfl, gpu_limit(self.weights.device()))
+    }
+
+    /// Times one draft and 8-token verify pass, and a single-token pass, on the current context, which stays as it is.
+    /// The step is a mean, because a setup that does not fit shows up as single very slow passes.
+    pub fn measure_step(&mut self) -> Result<StepTime> {
+        const WARM_UP: usize = 2;
+        const STEPS: usize = 8;
+        let anchor = *self
+            .history
+            .last()
+            .ok_or_else(|| EngineError::InvalidArgument("measure_step needs a context".into()))?;
+        let mut start = Instant::now();
+        for i in 0..WARM_UP + STEPS {
+            if i == WARM_UP {
+                self.verify_ms.clear();
+                start = Instant::now();
+            }
+            let mut toks = vec![anchor];
+            if self.max_draft() > 0 {
+                toks.extend(self.draft(anchor, self.max_draft().min(7), 0.0)?);
+            }
+            toks.resize(VERIFY_TOKENS, anchor);
+            self.forward_tree(&toks, &[0, 0, 1, 2, 3, 4, 5, 6])?;
+        }
+        let step = start.elapsed().as_secs_f64() * 1e3 / STEPS as f64;
+        let target = self.take_verify_median_ms().unwrap_or(step);
+        const SINGLE: usize = 8;
+        self.forward_tree(&[anchor], &[0])?;
+        let start = Instant::now();
+        for _ in 0..SINGLE {
+            self.forward_tree(&[anchor], &[0])?;
+        }
+        let plain = start.elapsed().as_secs_f64() * 1e3 / SINGLE as f64;
+        self.tree_pending_n = 0;
+        Ok(StepTime { step, target, plain })
+    }
+
+    /// Median ms of the 8-token target passes since the last call or the start of the last reply, `None`
+    /// when there were too few. Passes on a long context take longer by themselves and are left out.
+    pub fn take_verify_median_ms(&mut self) -> Option<f64> {
+        let mut ms = std::mem::take(&mut self.verify_ms);
+        ms.sort_by(f64::total_cmp);
+        (ms.len() >= 8).then(|| ms[ms.len() / 2])
+    }
+
+    /// The kernels `autotune_small_batch_kernel` picked, for a second engine on the same device.
+    pub fn kernel_choice(&self) -> KernelChoice {
+        KernelChoice {
+            mat_mode: self.mat_mode.clone(),
+            mma_nsg: self.mma_nsg,
+            profile: self.kernel_profile.clone(),
+        }
+    }
+
+    pub fn set_kernel_choice(&mut self, k: KernelChoice) {
+        self.mat_mode = k.mat_mode;
+        self.mma_nsg = k.mma_nsg;
+        self.kernel_profile = k.profile;
     }
 
     /// Adjusts speculative draft width for iOS `ProcessInfo.thermalState`:
@@ -1858,7 +1968,12 @@ impl MetalGlimmerEngine {
         max_keys_hint: u32,
         capture_taps: bool,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false)
+        let t0 = Instant::now();
+        let res = self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false);
+        if tokens.len() == VERIFY_TOKENS && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok() {
+            self.verify_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        res
     }
 
     /// Encodes a single transformer layer `il` (either resident or staged in `layer`) into `cmd`.
@@ -1880,6 +1995,9 @@ impl MetalGlimmerEngine {
         capture_taps: bool,
         n_taps: u32,
     ) -> Result<()> {
+        if let Some(lr) = self.weights.layer_residency() {
+            lr.use_layer(cmd, il);
+        }
         let d = cfg.hidden_size as u32;
         let q_dim = cfg.q_dim() as u32;
         let kv_dim = cfg.kv_dim() as u32;
@@ -2513,6 +2631,9 @@ impl MetalGlimmerEngine {
         }
 
         if hn > 0 {
+            if let Some(lr) = self.weights.layer_residency() {
+                lr.use_head(&cmd);
+            }
             let x_head = if head == HeadMode::Last {
                 sub_view(&self.scratch.x, (n - 1) * (d as usize) * 4, (d as usize) * 4)
             } else {
@@ -3156,6 +3277,12 @@ impl MetalGlimmerEngine {
     /// and the head is disk-backed, only bind `dfl.weights.residency()` (which includes `output_1b`).
     fn begin_drafter_cmd(&self, label: &str) -> Result<CommandBatch<'_>> {
         let dfl_rs = self.drafter.as_ref().and_then(|d| d.weights.residency());
+        if let Some(lr) = self.weights.layer_residency() {
+            // Keeps the pinned target weights from being evicted to make room for the drafter.
+            let cmd = CommandBatch::begin(self.weights.device(), dfl_rs, Some(label))?;
+            lr.use_pinned(&cmd);
+            return Ok(cmd);
+        }
         if self.weights.output_disk_backed && !self.residency_sets_fit_together() {
             Ok(CommandBatch::begin(self.weights.device(), dfl_rs, Some(label))?)
         } else {
@@ -4441,6 +4568,7 @@ impl MetalGlimmerEngine {
         self.diag_target_head_secs.set(0.0);
         self.diag_head_misses.set(0);
         self.diag_sel_misses.set(0);
+        self.verify_ms.clear();
         self.diag_target_split_steps.set(0);
         self.diag_target_res_ms.set(0.0);
         self.diag_target_io_ms.set(0.0);
@@ -5268,6 +5396,39 @@ mod tests {
         let (staged3, misses3) = cache.load_parallel(&rows3, &fill).unwrap();
         assert_eq!(misses3, 41);
         check(&cache, &staged3, &rows3);
+    }
+
+    /// An app loads its model again and again in one process, also after a pass failed.
+    #[test]
+    fn streaming_works_after_many_reloads_and_failed_passes() {
+        use loopy_gguf::synthetic::{build_mini_glimmer_gguf, MiniGlimmerSpec, MINI_GLIMMER_BOS};
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let path = std::env::temp_dir().join(format!("loopy_reload_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        let target = Arc::new(GgufFile::open(&path).unwrap());
+
+        let start = Instant::now();
+        let mut want = None;
+        for round in 0..14 {
+            let opts = GlimmerMetalOptions {
+                ctx_len: 128,
+                max_tok: 64,
+                resident_layers_override: Some(4),
+                ..GlimmerMetalOptions::default()
+            };
+            let mut e = MetalGlimmerEngine::load(dev.clone(), target.clone(), opts, &[]).unwrap();
+            assert!(e.hw_io_streaming());
+            let res = e.generate_greedy(&[MINI_GLIMMER_BOS, 65, 66, 67], 8, &[], |_| {});
+            let (out, _) = res.unwrap_or_else(|err| panic!("load {round}: {err}"));
+            assert_eq!(want.get_or_insert(out.clone()), &out, "load {round}");
+            // What a pass that failed on the GPU leaves behind: a read waiting for a slot nobody frees.
+            let st = e.weights.streamer().unwrap();
+            let never = st.next_event_value();
+            st.enqueue_hw_load(0, 0, Some(never), st.next_event_value());
+        }
+        // Takes 0.3 s. If those reads block the queue, each load waits 5 s until Metal gives up on them.
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

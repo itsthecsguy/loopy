@@ -71,8 +71,20 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
   `LoopyGlimmerConfig`). The thinking is folded away above each answer. A reply is capped at 2048 tokens,
   thinking included.
 - Reuses the context of earlier turns. When a chat outgrows the 4K context, its oldest turns are left out.
-- Memory ladder: tries all 52 layers + DFlash-2, then 52 layers target-only (with SAM lookup), then 44, 36,
-  and 28 resident layers. DFlash-2 can also be toggled from the **⋯** menu.
+- Memory ladder: DFlash-2 with 44 layers in RAM or all 52 (see below), then 52 layers target-only (with SAM
+  lookup), then 44, 36, and 28 resident layers. DFlash-2 can also be toggled from the **⋯** menu.
+- All 52 layers and DFlash-2 are a little above the 8 GiB GPU limit of a 12 GB iPhone. The first load
+  therefore times a few passes with 44 and with 52 layers, keeps the faster setup and remembers it. The app
+  says so while it does. If the GPU runs out of memory, iOS closes the app with 52 layers, or three replies in
+  a row are clearly slower than 44 layers were (heat and low power mode do not count), it goes back to 44. The
+  "Memory choice" line of the test report shows both times.
+- When even the faster of the two takes longer per step than plain decoding would for the 3.36 tokens a step
+  brings on average, the first load also times 52 layers without DFlash-2, and leaves DFlash-2 out if that is at
+  least 10% faster per token. The report then says "drafter turned off because it was slower". The menu item
+  "Test fast drafter again" repeats the measurement.
+- Above the GPU limit most weights sit in one Metal residency set that target and drafter passes both use, and
+  the rest in small sets that only the passes reading them use. `LOOPY_GLIMMER_RESIDENCY=whole` goes back to
+  one set with all target weights, `off` to none.
 - Stops replying when it goes to the background, where iOS does not allow GPU work.
 - **Copy test report** in the menu copies the memory limit iOS gave the app, the lowest free memory,
   layer residency (`52/52 RAM · DFlash-2` or `44/52 (8 streamed)`), decode/prefill speed with per-step
