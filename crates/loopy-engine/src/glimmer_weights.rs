@@ -1658,7 +1658,10 @@ impl GlimmerWeights {
             } else {
                 gguf.path()
             };
-            let force_cpu_io = std::env::var("LOOPY_GLIMMER_STREAM_CPU").as_deref() == Ok("1");
+            // Simulator lacks MTLIOCommandQueueDescriptor. Trying to construct it aborts
+            // before Metal can return an error, so use the existing CPU reader there.
+            let force_cpu_io = cfg!(all(target_os = "ios", target_abi = "sim"))
+                || std::env::var("LOOPY_GLIMMER_STREAM_CPU").as_deref() == Ok("1");
             let (io_queue, io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
                 if let Some(p) = io_path {
                     match (
