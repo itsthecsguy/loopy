@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Arc;
 
 use loopy_engine::{
-    prebuild_glimmer_head_1b, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats, MetalGlimmerEngine,
+    prebuild_glimmer_head_1b, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats, MetalGlimmerEngine, PhoneSignals,
 };
 use loopy_gguf::{
     format_glimmer_chat_with, glimmer_reasoning_strength, utc_date_today, ChatFormatOptions, ChatMessage, ChatRole,
@@ -75,6 +75,8 @@ pub struct LoopyChatMessage {
 pub type LoopyTokenCallback = Option<unsafe extern "C" fn(*const c_char, bool, *mut c_void) -> bool>;
 
 pub struct LoopyGlimmerHandle {
+    /// Heat and memory reports. Written by any thread, read by the engine between two passes.
+    phone: Arc<PhoneSignals>,
     engine: MetalGlimmerEngine,
     tokenizer: Tokenizer,
     stop_ids: Vec<u32>,
@@ -740,6 +742,7 @@ pub unsafe extern "C" fn loopy_glimmer_create(
     stop_ids.retain(|&id| Some(id) != eom);
 
     Box::into_raw(Box::new(LoopyGlimmerHandle {
+        phone: engine.phone_signals(),
         engine,
         tokenizer,
         stop_ids,
@@ -930,7 +933,7 @@ pub unsafe extern "C" fn loopy_glimmer_cancel(handle: *mut LoopyGlimmerHandle) {
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_memory_warning(handle: *mut LoopyGlimmerHandle) {
     if !handle.is_null() {
-        (*handle).engine.handle_memory_warning();
+        (*handle).phone.memory_warning();
     }
 }
 
@@ -940,7 +943,14 @@ pub unsafe extern "C" fn loopy_glimmer_set_thermal_state(
     thermal_state: u32,
 ) {
     if !handle.is_null() {
-        (*handle).engine.set_thermal_level(thermal_state);
+        (*handle).phone.thermal_level(thermal_state);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_apply_phone_state(handle: *mut LoopyGlimmerHandle) {
+    if !handle.is_null() {
+        (*handle).engine.apply_phone_signals();
     }
 }
 
@@ -963,6 +973,95 @@ mod tests {
         }
         put(stream.finish());
         (reasoning, answer)
+    }
+
+    #[test]
+    fn phone_reports_take_effect_during_a_reply_and_keep_its_text() {
+        let tmp = |tag: &str| std::env::temp_dir().join(format!("loopy_ffi_phone_{tag}_{}.gguf", std::process::id()));
+        let (model, draft) = (tmp("target"), tmp("draft"));
+        // Prompt and reply are longer than the sliding window, so the KV rings are in use when a report comes.
+        let spec = MiniGlimmerSpec { sliding_window: 64, ..Default::default() };
+        std::fs::write(&model, build_mini_glimmer_gguf(&spec)).unwrap();
+        std::fs::write(&draft, build_mini_dflash2_gguf(&MiniDFlash2Spec::default())).unwrap();
+        let c_path = |p: &std::path::Path| CString::new(p.to_str().unwrap()).unwrap();
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 1024;
+        cfg.raw_prompt = 1; // Delivers the reply token by token.
+        let mut err = [0 as c_char; 512];
+
+        /// Collects the reply and notes the tree width at every piece of it.
+        struct Seen {
+            handle: *mut LoopyGlimmerHandle,
+            report: bool,
+            text: String,
+            widths: Vec<usize>,
+        }
+        extern "C" fn on_piece(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
+            unsafe {
+                let seen = &mut *(ud as *mut Seen);
+                let piece = CStr::from_ptr(piece).to_string_lossy();
+                if !piece.is_empty() {
+                    seen.text.push_str(&piece);
+                    seen.widths.push((*seen.handle).engine.options().tree_nodes);
+                    if seen.report {
+                        loopy_glimmer_memory_warning(seen.handle);
+                        loopy_glimmer_set_thermal_state(seen.handle, 3);
+                    }
+                }
+                true
+            }
+        }
+
+        unsafe {
+            let (m, d) = (c_path(&model), c_path(&draft));
+            for drafter in [std::ptr::null(), d.as_ptr()] {
+                let h = loopy_glimmer_create(m.as_ptr(), drafter, &cfg, err.as_mut_ptr(), err.len());
+                assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+                let mut chat = |report: bool| {
+                    let text = CString::new("one two three ".repeat(20)).unwrap();
+                    let msg = LoopyChatMessage { from_user: true, text: text.as_ptr() };
+                    let mut seen = Seen { handle: h, report, text: String::new(), widths: Vec::new() };
+                    let ud = (&mut seen as *mut Seen).cast::<c_void>();
+                    let rc = loopy_glimmer_chat(h, &msg, 1, 48, Some(on_piece), ud, std::ptr::null_mut(), err.as_mut_ptr(), err.len());
+                    assert_eq!(rc, 0);
+                    loopy_glimmer_reset(h);
+                    seen
+                };
+                let calm = chat(false);
+                let wide = calm.widths[0];
+                assert!(wide > 4 && calm.widths.iter().all(|&w| w == wide));
+                let hot = chat(true);
+                assert_eq!(hot.text, calm.text, "a report must not change the reply");
+                assert_eq!((hot.widths[0], hot.widths.last()), (wide, Some(&4)), "it must act before the reply ends");
+
+                // Reports from another thread, at any moment of a pass.
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                let phone = (*h).phone.clone();
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        for level in (0..=3).cycle() {
+                            phone.memory_warning();
+                            phone.thermal_level(level);
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    });
+                    for _ in 0..5 {
+                        assert_eq!(chat(false).text, calm.text);
+                    }
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+
+                // With no reply running, the app asks for it.
+                loopy_glimmer_set_thermal_state(h, 0);
+                loopy_glimmer_apply_phone_state(h);
+                assert!((*h).engine.options().tree_nodes > 4);
+                loopy_glimmer_destroy(h);
+            }
+        }
+        let _ = std::fs::remove_file(&model);
+        let _ = std::fs::remove_file(&draft);
     }
 
     #[test]
