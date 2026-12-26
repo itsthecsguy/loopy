@@ -80,7 +80,8 @@ impl NaxQuant {
 
     /// Why this process cannot use the accelerators at all, before any library is loaded.
     fn blocked(device: &MetalDevice) -> Option<&'static str> {
-        if !cfg!(all(target_arch = "aarch64", not(target_env = "sim"), not(target_abi = "sim"))) {
+        // The simulator ABI is set on arm64 throughout our supported Rust versions.
+        if !cfg!(all(target_arch = "aarch64", not(target_abi = "sim"))) {
             return Some("not an Apple silicon device");
         }
         if !objc2::available!(macos = 26.0, ios = 26.0) {
