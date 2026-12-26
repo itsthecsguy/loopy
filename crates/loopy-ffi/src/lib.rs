@@ -10,10 +10,13 @@ use loopy_engine::{
     prebuild_glimmer_head_1b, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats, MetalGlimmerEngine,
 };
 use loopy_gguf::{
-    format_glimmer_chat_with, glimmer_reasoning_strength, utc_date_today, ChatFormatOptions, ChatMessage, ChatRole,
-    GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer, GLIMMER_DEFAULT_REASONING_STRENGTH,
+    glimmer_reasoning_strength, ChatMessage, ChatRole, GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer,
+    GLIMMER_DEFAULT_REASONING_STRENGTH,
 };
 use loopy_metal::MetalDevice;
+
+mod prompt;
+use prompt::ChatPrompt;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -76,48 +79,33 @@ pub type LoopyTokenCallback = Option<unsafe extern "C" fn(*const c_char, bool, *
 
 pub struct LoopyGlimmerHandle {
     engine: MetalGlimmerEngine,
-    tokenizer: Tokenizer,
+    prompt: ChatPrompt,
     stop_ids: Vec<u32>,
-    reasoning_strength: u32,
     raw_prompt: bool,
-    /// Oldest chat messages that no longer fit the context.
-    dropped: usize,
+    /// Highest context position written since the cache was last empty.
+    written: usize,
     /// Lock-free cancellation flag checked at command-buffer chunk boundaries (~20 ms on iOS).
     cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LoopyGlimmerHandle {
-    fn chat_ids(&self, messages: &[ChatMessage], reply: bool) -> Result<Vec<u32>, (i32, String)> {
-        let opts = ChatFormatOptions { add_generation_prompt: reply, ..Default::default() };
-        let text = format_glimmer_chat_with(messages, opts, self.reasoning_strength, Some(&utc_date_today()));
-        self.encode(&text)
-    }
-
-    fn encode(&self, text: &str) -> Result<Vec<u32>, (i32, String)> {
-        match self.tokenizer.encode(text, self.tokenizer.add_bos_token()) {
-            Ok(ids) if !ids.is_empty() => Ok(ids),
-            Ok(_) => Err((-3, "prompt tokenized to 0 tokens".into())),
-            Err(e) => Err((-3, format!("tokenize failed: {e}"))),
-        }
-    }
-
-    /// Prompt for the conversation. Once it leaves too little room for a reply, the oldest turns are
-    /// dropped until half the context is free, so that the turns after that can reuse the cache again.
-    fn fit_chat(&mut self, messages: &[ChatMessage]) -> Result<Vec<u32>, (i32, String)> {
-        let ctx = self.engine.options().ctx_len;
-        if self.dropped >= messages.len() {
-            self.dropped = 0;
-        }
-        let mut ids = self.chat_ids(&messages[self.dropped..], true)?;
-        if ids.len() + 1024.min(ctx / 4) + SPARE_TOKENS > ctx {
-            while ids.len() > ctx / 2 {
-                let next = (self.dropped + 1..messages.len()).find(|&i| messages[i].role == ChatRole::User);
-                let Some(next) = next else { break };
-                self.dropped = next;
-                ids = self.chat_ids(&messages[next..], true)?;
+    /// Empties the context except for the system prompt, which starts the next conversation too.
+    fn new_chat(&mut self) {
+        self.prompt.new_chat();
+        // The sliding-window layers only store the newest positions. Once these may have replaced the system
+        // prompt, it has to be read again.
+        let drafter_window = self.engine.drafter_config().map_or(0, |d| d.sliding_window);
+        let intact = [self.engine.config().sliding_window, drafter_window].iter().all(|&w| w == 0 || self.written <= w);
+        if intact {
+            if let Ok(mut ids) = self.prompt.chat_ids(&[], false) {
+                // `reuse_prefix` always leaves the last token to be read.
+                ids.push(0);
+                if self.engine.reuse_prefix(&ids).is_ok() {
+                    return;
+                }
             }
         }
-        Ok(ids)
+        let _ = self.engine.reset();
     }
 
     /// Answers `ids`, reusing the part of the context they share with the previous call.
@@ -164,6 +152,9 @@ impl LoopyGlimmerHandle {
 
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let cached = self.engine.reuse_prefix(ids)?;
+        if cached == 0 {
+            self.written = 0;
+        }
         let mut rest = &ids[cached..];
         let chunk = self.engine.options().max_tok;
         let t0 = std::time::Instant::now();
@@ -194,7 +185,7 @@ impl LoopyGlimmerHandle {
         let mut stats = GlimmerRunStats::default();
         let mut finish = FINISH_CANCELLED;
         if !cancelled {
-            let mut reply = ReplyStream::new(&self.tokenizer, self.raw_prompt);
+            let mut reply = ReplyStream::new(&self.prompt.tokenizer, self.raw_prompt);
             match self.engine.generate_until(rest, limit, &self.stop_ids, draft_len, |tok| {
                 let go_on = emit(reply.push(tok))
                     && !self.cancel.load(std::sync::atomic::Ordering::Relaxed);
@@ -216,6 +207,8 @@ impl LoopyGlimmerHandle {
                 Err(e) => return Err(e),
             }
         }
+
+        self.written = self.written.max(self.engine.seq_len() + SPARE_TOKENS);
 
         if !out_stats.is_null() {
             loopy_glimmer_info(self, out_stats);
@@ -744,17 +737,17 @@ pub unsafe extern "C" fn loopy_glimmer_create(
     stop_ids.extend(tokenizer.token_to_id("<|eot|>").filter(|id| !stop_ids.contains(id)));
     stop_ids.retain(|&id| Some(id) != eom);
 
+    let reasoning_strength = if c.reasoning_strength > 0 {
+        c.reasoning_strength
+    } else {
+        glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
+    };
     Box::into_raw(Box::new(LoopyGlimmerHandle {
         engine,
-        tokenizer,
+        prompt: ChatPrompt::new(tokenizer, reasoning_strength),
         stop_ids,
-        reasoning_strength: if c.reasoning_strength > 0 {
-            c.reasoning_strength
-        } else {
-            glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
-        },
         raw_prompt: c.raw_prompt != 0,
-        dropped: 0,
+        written: 0,
         cancel,
     }))
 }
@@ -824,9 +817,9 @@ pub unsafe extern "C" fn loopy_glimmer_generate(
     };
     let h = &mut *handle;
     let ids = if h.raw_prompt {
-        h.encode(prompt_str)
+        h.prompt.encode(prompt_str)
     } else {
-        h.chat_ids(&[ChatMessage::user(prompt_str)], true)
+        h.prompt.chat_ids(&[ChatMessage::user(prompt_str)], true)
     };
     // Every call is a complete conversation, so start from an empty KV cache.
     let res = ids.and_then(|ids| {
@@ -863,7 +856,8 @@ pub unsafe extern "C" fn loopy_glimmer_warm_up(
     {
         let _ = h.engine.autotune_small_batch_kernel();
     }
-    let res = h.chat_ids(&[], false).and_then(|ids| {
+    let res = h.prompt.chat_ids(&[], false).and_then(|ids| {
+        h.written = 0;
         let run = h.engine.reset().and_then(|()| {
             let tok = h.engine.prefill(&ids)?;
             // Warm up T=1 decode pipelines (gemv_wide, decode GQA flash attention, KV read) and
@@ -908,11 +902,12 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
             return -2;
         };
         let role = if m.from_user { ChatRole::User } else { ChatRole::Assistant };
-        chat.push(ChatMessage::new(role, text));
+        chat.push((role, text));
     }
     let h = &mut *handle;
     let res = h
-        .fit_chat(&chat)
+        .prompt
+        .fit(&chat, h.engine.options().ctx_len)
         .and_then(|ids| h.run(&ids, max_new_tokens, on_token, user_data, out_stats));
     finish_call(res, err_buf, err_buf_len)
 }
@@ -920,8 +915,7 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_reset(handle: *mut LoopyGlimmerHandle) {
     if !handle.is_null() {
-        let _ = (*handle).engine.reset();
-        (*handle).dropped = 0;
+        (*handle).new_chat();
     }
 }
 
@@ -1222,6 +1216,87 @@ mod tests {
             loopy_glimmer_destroy(h);
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_new_chat_keeps_the_system_prompt_and_a_chat_keeps_its_date() {
+        extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
+            unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
+            true
+        }
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_new_chat_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_path = |name: &str, bytes: Vec<u8>| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            CString::new(path.to_str().unwrap()).unwrap()
+        };
+        let sliding_window = 1024;
+        let model = c_path("m.gguf", build_mini_glimmer_gguf(&MiniGlimmerSpec { sliding_window, ..Default::default() }));
+        let draft = c_path("d.gguf", build_mini_dflash2_gguf(&MiniDFlash2Spec { sliding_window, ..Default::default() }));
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 4096;
+        cfg.resident_layers_override = 8;
+
+        for drafter in [std::ptr::null(), draft.as_ptr()] {
+            let mut err = [0 as c_char; 512];
+            let h = unsafe { loopy_glimmer_create(model.as_ptr(), drafter, &cfg, err.as_mut_ptr(), err.len()) };
+            assert!(!h.is_null(), "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+            let ask = move |turns: &[&str]| unsafe {
+                let texts: Vec<CString> = turns.iter().map(|t| CString::new(*t).unwrap()).collect();
+                let msgs: Vec<LoopyChatMessage> = texts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| LoopyChatMessage { from_user: i % 2 == 0, text: t.as_ptr() })
+                    .collect();
+                let (mut out, mut st, mut err) = (String::new(), LoopyGlimmerStats::default(), [0 as c_char; 512]);
+                let ud = (&mut out as *mut String).cast::<c_void>();
+                let rc = loopy_glimmer_chat(h, msgs.as_ptr(), msgs.len(), 8, Some(collect), ud, &mut st, err.as_mut_ptr(), 512);
+                assert_eq!(rc, 0, "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+                (out, st)
+            };
+            let seq_len = move || unsafe { (*h).engine.seq_len() };
+
+            unsafe { loopy_glimmer_reset(h) };
+            assert_eq!(seq_len(), 0, "nothing to keep yet");
+            assert_eq!(unsafe { loopy_glimmer_warm_up(h, std::ptr::null_mut(), 0) }, 0);
+            let system = seq_len();
+            let (first, st) = ask(&["one"]);
+            assert_eq!(st.cached_tokens as usize, system);
+
+            // The same answer as right after loading, in the same number of passes.
+            for _ in 0..2 {
+                ask(&["one", "two", "three"]);
+                unsafe { loopy_glimmer_reset(h) };
+                assert_eq!(seq_len(), system, "only the system prompt may be left");
+                let (again, st) = ask(&["one"]);
+                assert_eq!((again.as_str(), st.cached_tokens as usize), (first.as_str(), system));
+            }
+
+            // Once the sliding window has passed the system prompt, it is read again.
+            let long = "word ".repeat(300);
+            let (_, st) = ask(&[&long]);
+            assert!(st.prompt_tokens as usize > sliding_window);
+            unsafe { loopy_glimmer_reset(h) };
+            assert_eq!(seq_len(), 0);
+            assert_eq!(ask(&["one"]).0, first);
+
+            // A chat that began on another day keeps its date, and with it the cache.
+            unsafe {
+                loopy_glimmer_reset(h);
+                (*h).prompt.date = Some("2001-01-01".into());
+            }
+            let (_, day1) = ask(&["one"]);
+            assert!((day1.cached_tokens as usize) < system, "the date is part of the system prompt");
+            let (_, day2) = ask(&["one", "two", "three"]);
+            assert!(day2.cached_tokens as usize > system, "{} of {system}", day2.cached_tokens);
+            // A new chat has today's date and still reuses what stands before it.
+            unsafe { loopy_glimmer_reset(h) };
+            assert_eq!(seq_len(), day1.cached_tokens as usize);
+            assert_eq!(ask(&["one"]).0, first);
+            unsafe { loopy_glimmer_destroy(h) };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
