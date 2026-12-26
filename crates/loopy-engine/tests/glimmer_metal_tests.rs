@@ -706,6 +706,78 @@ fn nax_windows_match_the_usual_kernels() {
     }
 }
 
+/// Attention on the neural accelerators gives the numbers of the usual kernels up to rounding, for
+/// a model with the head shape of the real one, across the end of the sliding window and the growth
+/// of the cache.
+#[test]
+fn nax_attention_matches_the_usual_kernels() {
+    let spec = MiniGlimmerSpec { n_heads: 32, n_kv_heads: 2, head_dim: 128, sliding_window: 128, context_length: 1024, ..Default::default() };
+    let gguf = Arc::new(GgufFile::from_bytes(build_mini_glimmer_gguf(&spec)).unwrap());
+    let toks = test_tokens(700, spec.vocab_size, 29);
+    let load = |nax, nax_attn, kv_q8| {
+        let o = GlimmerMetalOptions { ctx_len: 1024, kv_q8, nax, nax_attn, ..opts(GlimmerActQuant::None, 64) };
+        MetalGlimmerEngine::load(Device::system_default().unwrap(), gguf.clone(), o, &[]).unwrap()
+    };
+    let run = |e: &mut MetalGlimmerEngine| {
+        e.reset().unwrap();
+        let (mut at, mut out) = (0, vec![]);
+        for n in [5usize, 1, 64, 8, 64, 64, 16, 64, 64, 64, 64, 33, 1, 64, 64, 8, 1] {
+            let tok = e.score_window(&toks[at..at + n]).unwrap();
+            out.push((tok[n - 1] as usize, e.last_logits(n - 1).unwrap()));
+            at += n;
+        }
+        out
+    };
+    assert!(!GlimmerMetalOptions::default().nax_attn);
+    let mut off = load(GlimmerNax::Off, true, true);
+    off.set_nax(true);
+    assert_eq!(off.nax_attn_status(), Err("LOOPY_GLIMMER_NAX=0"));
+    drop(off);
+    let tile = load(GlimmerNax::TileOnly, true, true);
+    assert!(tile.nax_attn_status().is_err());
+    drop(tile);
+    for kv_q8 in [false, true] {
+        let mut usual = load(GlimmerNax::Auto, false, kv_q8);
+        assert!(usual.nax_attn_status().is_err());
+        let want = run(&mut usual);
+        let mut e = load(GlimmerNax::Auto, true, kv_q8);
+        let got = run(&mut e);
+        assert_eq!(e.device_bytes().unwrap(), usual.device_bytes().unwrap());
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g.0, w.0, "winner at window {i}, INT8 {kv_q8}");
+            let mut diff = g.1.iter().zip(&w.1).map(|(x, y)| (x - y).abs());
+            if kv_q8 {
+                // Requantizing each layer's KV amplifies the effect of rounding. Check the
+                // entire distribution as well as the winning token and its score.
+                let rms = (diff.map(|d| d * d).sum::<f32>() / w.1.len() as f32).sqrt();
+                assert!(rms < 0.02, "INT8 logit RMS at window {i}: {rms}");
+                assert!((g.1[g.0] - w.1[w.0]).abs() < 0.02, "INT8 top logit at window {i}");
+            } else {
+                assert!(diff.all(|d| d < 0.02), "half logits at window {i}");
+            }
+        }
+        match e.nax_attn_status() {
+            Ok(()) => assert_ne!(got, want, "ran on the usual kernels"),
+            Err(why) => {
+                eprintln!("attention off: {why}");
+                assert_eq!(got, want);
+            }
+        }
+        e.set_nax(false);
+        e.set_nax_attn(true);
+        assert!(e.nax_attn_status().is_err());
+        e.set_nax(true);
+        e.set_nax_attn(false);
+        assert_eq!(run(&mut e), want, "switched off");
+        e.set_nax_attn(true);
+        let profile = e.autotune_small_batch_kernel().unwrap();
+        assert!(profile.len() < 256, "{profile}");
+        if e.nax_attn_status().is_ok() {
+            assert!(profile.ends_with(" attn"), "{profile}");
+        }
+    }
+}
+
 /// Trees of 16 tokens verify on the neural accelerators, plain decoding does not. Both choose the
 /// same tokens, unless the best two are closer than the rounding of the half-precision inputs.
 #[test]
@@ -743,7 +815,7 @@ fn kernel_profile_reports_long_windows() {
     let mut e = MetalGlimmerEngine::load(Device::system_default().unwrap(), target_gguf(), opts(GlimmerActQuant::None, 64), &[]).unwrap();
     let on = e.autotune_small_batch_kernel().unwrap();
     assert!(on.contains(" | T16 m4 ") && on.contains(", T64 mmh "), "{on}");
-    assert!(if e.nax_status().is_ok() { on.contains(" na ") } else { on.contains(", na off: ") }, "{on}");
+    assert!(if e.nax_status().is_ok() { on.contains(" na ") && !on.contains(" attn") } else { on.contains(", na off: ") }, "{on}");
     // The app reads the line into 256 bytes.
     assert!(on.len() < 256, "{} bytes: {on}", on.len());
 }

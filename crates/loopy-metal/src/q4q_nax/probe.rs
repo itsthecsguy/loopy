@@ -133,6 +133,23 @@ mod tests {
     }
 
     #[test]
+    fn finishing_weights_before_each_interrupted_attention_check_does_not_reset_retries() {
+        let dir = dir("attention");
+        let key = "15/27.2";
+        for attempt in 0..2 {
+            let launch = Launch::open(&dir, key).unwrap();
+            drop(launch.begin().unwrap()); // weights passed
+            assert!(!launch.path.exists());
+            std::mem::forget(launch.begin().unwrap()); // interrupted in attention
+            if attempt == 0 {
+                assert_eq!(Launch::open(&dir, key).err(), Some(SKIP));
+            }
+        }
+        assert_eq!(Launch::open(&dir, key).err(), Some(STOP));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn normal_finish_clears_the_marker_even_after_a_retry() {
         let dir = dir("normal");
         let key = "15/27.2";

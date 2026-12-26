@@ -8,6 +8,7 @@ All notable changes to loopy live in this file.
 
 - Muse Glimmer 1.5 30B on CUDA for `loopy run` and `loopy bench`, with its DFlash-2 drafter, draft trees and a copy lookup for repeated text. On one RTX 5090 it decodes at 335.0 tok/s over 120 public prompts, 1.44x `llama.cpp` with the same drafter, and its drafted output equals plain greedy output on all 120. See [the benchmarks](BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090).
 - Muse Glimmer 1.5 reads prompts on the GPU neural accelerators of the A19, M5 and later (iOS / macOS 26), 2.1x to 2.4x faster on an M6. `LOOPY_GLIMMER_NAX=0` turns this off.
+- Experimental GPU neural accelerator attention for Muse Glimmer 1.5 on A19, M5 and later. Set `LOOPY_GLIMMER_NAX_ATTN=1` to try it. Rounding can change greedy replies, so it is off by default.
 - A benchmark summary table on the README front page with the best result for each model and its speedup over `llama.cpp` and Ollama.
 
 ## [0.2.0] - 2026-12-18

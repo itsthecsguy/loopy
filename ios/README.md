@@ -89,14 +89,24 @@ the result with the CPU. A type that fails, an older phone or an older iOS uses 
 The kernel line of the test report shows both times (`m4` / `mmh` against `na`), or `na off` and the
 reason. iOS 26.0 and 26.1 have one of the two kernels, for windows of 17 tokens and more.
 
-If the app closes during the accelerator check, it skips the check on the next launch and
-uses the usual kernels. It retries once on the following launch. A second interruption
+Set `LOOPY_GLIMMER_NAX_ATTN=1` in the scheme to try accelerated attention as well. It is off by
+default because half-precision rounding can change greedy replies. After a weight kernel passes,
+the engine compares a wrapped sliding window and a short draft tree with the usual attention
+kernels for both INT8 and half-precision caches. The kernel line adds `attn` or `attn off` and a
+reason. A missing or failed `glimmer_nax.metallib` leaves the weight kernels available. Batch
+steps, windows above 64 tokens and cache capacities that are not multiples of 64 use the usual
+attention kernels.
+
+The weight and attention checks share a single retry limit. If the app closes during either
+check, it skips the check on the next launch and uses the usual kernels. It retries once on the following launch. A second interruption
 disables the accelerators until the app build or OS version changes. The kernel line shows
 the reason. If the app cannot write the marker in Application Support, it skips the check.
 The marker is cleared when the check returns, including a normal failure.
 
-`LOOPY_GLIMMER_NAX=0` in the scheme's environment turns them off, `LOOPY_GLIMMER_NAX=tile` keeps only
-the iOS 26.0 kernel. Both also work with `loopy` on a Mac with an M5 or later and macOS 26.
+`LOOPY_GLIMMER_NAX=0` disables all accelerator kernels. `LOOPY_GLIMMER_NAX=tile` keeps only the
+iOS 26.0 weight kernel. Both override the attention experiment. `LOOPY_GLIMMER_FLASH_ATTN=0`
+also disables accelerated attention. These settings also work with `loopy` on an M5 or later
+with macOS 26.
 
 ## Try the memory settings on a Mac
 
