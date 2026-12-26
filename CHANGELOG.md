@@ -9,6 +9,15 @@ All notable changes to loopy live in this file.
 - Muse Glimmer 1.5 30B on CUDA for `loopy run` and `loopy bench`, with its DFlash-2 drafter, draft trees and a copy lookup for repeated text. On one RTX 5090 it decodes at 335.0 tok/s over 120 public prompts, 1.44x `llama.cpp` with the same drafter, and its drafted output equals plain greedy output on all 120. See [the benchmarks](BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090).
 - A benchmark summary table on the README front page with the best result for each model and its speedup over `llama.cpp` and Ollama.
 
+### Changed
+
+- In the iOS bindings, a new chat keeps the system prompt in the KV cache, and the date in the prompt is the local date on which the chat began.
+
+### Fixed
+
+- In the iOS bindings, sending a message in a very long chat no longer tokenizes the whole chat once per dropped turn. A very long message is shortened in the turns after it instead of being dropped with everything before the newest message.
+- The GPT-2 style tokenizers no longer take seconds for long runs of spaces, symbols or Chinese text without punctuation.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
