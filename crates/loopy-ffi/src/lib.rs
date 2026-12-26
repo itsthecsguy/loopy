@@ -1476,8 +1476,8 @@ mod tests {
         for no_drafter in [true, false] {
             c.no_drafter = no_drafter;
             c.save(&file("choice.json")).unwrap();
-            // The random weights of the test model make near ties, which single-token passes may decide
-            // differently. So without the drafter the reference is an engine that never had one.
+            // The fast approximate kernels and the 1-bit head work differently on single tokens, which shows
+            // with random weights. So without the drafter the reference is an engine that never had one.
             let want = if no_drafter { plain_answer.clone() } else { answer.clone() };
             assert_eq!(run(true, &mut trials), (8, want), "no drafter: {no_drafter}");
         }

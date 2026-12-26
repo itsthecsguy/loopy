@@ -5371,6 +5371,36 @@ mod tests {
         check(&cache, &staged3, &rows3);
     }
 
+    /// An app loads its model again and again in one process, also after a pass failed.
+    #[test]
+    fn streaming_works_after_many_reloads_and_failed_passes() {
+        use loopy_gguf::synthetic::{build_mini_glimmer_gguf, MiniGlimmerSpec, MINI_GLIMMER_BOS};
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let path = std::env::temp_dir().join(format!("loopy_reload_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        let target = Arc::new(GgufFile::open(&path).unwrap());
+
+        let mut want = None;
+        for round in 0..14 {
+            let opts = GlimmerMetalOptions {
+                ctx_len: 128,
+                max_tok: 64,
+                resident_layers_override: Some(4),
+                ..GlimmerMetalOptions::default()
+            };
+            let mut e = MetalGlimmerEngine::load(dev.clone(), target.clone(), opts, &[]).unwrap();
+            assert!(e.hw_io_streaming());
+            let res = e.generate_greedy(&[MINI_GLIMMER_BOS, 65, 66, 67], 8, &[], |_| {});
+            let (out, _) = res.unwrap_or_else(|err| panic!("load {round}: {err}"));
+            assert_eq!(want.get_or_insert(out.clone()), &out, "load {round}");
+            // What a pass that failed on the GPU leaves behind: a read waiting for a slot nobody frees.
+            let st = e.weights.streamer().unwrap();
+            let never = st.next_event_value();
+            st.enqueue_hw_load(0, 0, Some(never), st.next_event_value());
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn thermal_tree_nodes_preserves_ios_t8_cap() {
         assert_eq!(thermal_tree_nodes(true, true, 0), 7);
