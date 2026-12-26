@@ -26,7 +26,7 @@ pub use buffer::{align_down, align_up, mmap_advise, BufferView, MetalBuffer, Mma
 pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, PreparedCommandBatch, ProfileReport, StageStats};
 pub use device::{MetalDevice, ResidencySet};
 pub use error::MetalError;
-pub use io::{MetalIoBatch, MetalIoFileHandle, MetalIoQueue, MetalSharedEvent};
+pub use io::{EventChain, MetalIoBatch, MetalIoFileHandle, MetalIoQueue, MetalSharedEvent};
 pub use kernels::{
     ArgmaxAppendParams, ArgmaxStage2Params, AssistantPreProjParams, AssistantQNormRopeParams,
     AssistantShortlistParams, AttnParams, BatchedAttnParams, BatchedQkNormRopeParams,

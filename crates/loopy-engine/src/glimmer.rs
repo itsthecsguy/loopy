@@ -1434,6 +1434,11 @@ impl MetalGlimmerEngine {
         self.weights.n_streamed_layers()
     }
 
+    #[doc(hidden)]
+    pub fn stream_test_faults(&self) -> Option<&crate::glimmer_weights::StreamTestFaults> {
+        self.weights.streamer().map(|st| &st.test_faults)
+    }
+
     pub fn kv_q8_enabled(&self) -> bool {
         self.scratch.kv_q8
     }
@@ -2221,8 +2226,39 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
+    /// Runs one target pass. When a streamed layer could not be read the pass runs once more, since
+    /// nothing it wrote is committed yet; a second failure is returned.
     #[allow(clippy::too_many_arguments)]
     fn run_target_pass_inner(
+        &mut self,
+        tokens: &[u32],
+        slot: usize,
+        mode: u32,
+        head: HeadMode,
+        max_keys_hint: u32,
+        capture_taps: bool,
+        force_full_logits: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let mut retried = false;
+        loop {
+            let res = self.run_target_pass_once(
+                tokens, slot, mode, head, max_keys_hint, capture_taps, force_full_logits,
+            );
+            match (&res, self.weights.streamer()) {
+                (Ok(_), _) | (Err(EngineError::Cancelled), _) | (_, None) => return res,
+                (Err(_), Some(st)) => {
+                    let read_failed = st.recover(self.weights.device());
+                    if !read_failed || retried {
+                        return res;
+                    }
+                    retried = true;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_target_pass_once(
         &mut self,
         tokens: &[u32],
         slot: usize,
@@ -2278,6 +2314,7 @@ impl MetalGlimmerEngine {
         let mut hw_free_vals: Vec<u64> = Vec::new();
         if let Some(st) = self.weights.streamer() {
             if st.has_hw_io() {
+                st.begin_pass();
                 let ns = st.layers.len();
                 hw_io_vals.reserve(ns);
                 hw_free_vals.reserve(ns);
@@ -2425,8 +2462,8 @@ impl MetalGlimmerEngine {
                         capture_taps,
                         n_taps,
                     )?;
-                    cmd.encode_signal_event(free_ev, hw_free_vals[s])?;
                     if n_u32 >= 64 {
+                        cmd.encode_signal_event(free_ev, hw_free_vals[s])?;
                         cmd.commit_and_wait()?;
                         if s + 2 < ns && !self.is_cancelled() {
                             st.enqueue_hw_load(s + 2, buf_slot, Some(hw_free_vals[s]), hw_io_vals[s + 2]);
@@ -2437,7 +2474,7 @@ impl MetalGlimmerEngine {
                         // Commit this streamed layer's CB asynchronously (zero CPU wait) so
                         // `free_ev` becomes visible to `MTLIOCommandQueue` before a later CB waits on
                         // `io_ev` (avoids intra-CB event cycles while keeping full DMA/GPU overlap).
-                        cmd.flush_async("glm_stream_next")?;
+                        st.flush_streamed(&mut cmd, hw_free_vals[s])?;
                         if s + 2 < ns && !self.is_cancelled() {
                             st.enqueue_hw_load(s + 2, buf_slot, Some(hw_free_vals[s]), hw_io_vals[s + 2]);
                             hw_in_flight = (s + 3).min(ns);
@@ -2611,6 +2648,7 @@ impl MetalGlimmerEngine {
             }
 
             cmd.commit_and_wait()?;
+            self.check_streamed_pass()?;
             if let Some(t0) = t_io_split {
                 self.diag_target_io_ms.set(t0.elapsed().as_secs_f64() * 1e3);
             }
@@ -2629,6 +2667,7 @@ impl MetalGlimmerEngine {
             }
         } else {
             cmd.commit_and_wait()?;
+            self.check_streamed_pass()?;
         }
 
         if hn == 0 {
@@ -2637,6 +2676,10 @@ impl MetalGlimmerEngine {
         let ot = self.scratch.out_tok.read_vec::<u32>(hn);
         let ov = self.scratch.out_val.read_vec::<f32>(hn);
         Ok((ot, ov))
+    }
+
+    fn check_streamed_pass(&self) -> Result<()> {
+        self.weights.streamer().filter(|st| st.has_hw_io()).map_or(Ok(()), |st| st.check_pass())
     }
 
     /// Disk-backed Stage-2 + Stage-3 LM head refinement:
@@ -5268,6 +5311,39 @@ mod tests {
         let (staged3, misses3) = cache.load_parallel(&rows3, &fill).unwrap();
         assert_eq!(misses3, 41);
         check(&cache, &staged3, &rows3);
+    }
+
+    /// An app loads its model again and again in one process, also after a pass failed.
+    #[test]
+    fn streaming_works_after_many_reloads_and_failed_passes() {
+        use loopy_gguf::synthetic::{build_mini_glimmer_gguf, MiniGlimmerSpec, MINI_GLIMMER_BOS};
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let path = std::env::temp_dir().join(format!("loopy_reload_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        let target = Arc::new(GgufFile::open(&path).unwrap());
+
+        let start = Instant::now();
+        let mut want = None;
+        for round in 0..14 {
+            let opts = GlimmerMetalOptions {
+                ctx_len: 128,
+                max_tok: 64,
+                resident_layers_override: Some(4),
+                ..GlimmerMetalOptions::default()
+            };
+            let mut e = MetalGlimmerEngine::load(dev.clone(), target.clone(), opts, &[]).unwrap();
+            assert!(e.hw_io_streaming());
+            let res = e.generate_greedy(&[MINI_GLIMMER_BOS, 65, 66, 67], 8, &[], |_| {});
+            let (out, _) = res.unwrap_or_else(|err| panic!("load {round}: {err}"));
+            assert_eq!(want.get_or_insert(out.clone()), &out, "load {round}");
+            // What a pass that failed on the GPU leaves behind: a read waiting for a slot nobody frees.
+            let st = e.weights.streamer().unwrap();
+            let never = st.next_event_value();
+            st.enqueue_hw_load(0, 0, Some(never), st.next_event_value());
+        }
+        // Takes 0.3 s. If those reads block the queue, each load waits 5 s until Metal gives up on them.
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
