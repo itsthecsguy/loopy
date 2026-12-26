@@ -91,3 +91,8 @@ LOOPY_GLIMMER_PREAD=1 \
 LOOPY_MEM_BUDGET_MB=8200 \
 cargo run --release -p loopy-cli -- ...
 ```
+
+When layers do not fit, they stream from storage. They are spread evenly over the model, and the first ones
+of the next pass are read while the drafter runs. `LOOPY_GLIMMER_STREAM_OVERLAP=0` streams the last layers
+instead and starts reading at the beginning of each pass. `LOOPY_GLIMMER_STREAM_SLOTS` sets the number of
+staging buffers from 2 to 8. Each one takes one more layer of RAM.

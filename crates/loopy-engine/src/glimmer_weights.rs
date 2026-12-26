@@ -6,7 +6,7 @@
 //! `LoopyKernels`.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
@@ -23,8 +23,8 @@ use loopy_gguf::{
 use loopy_metal::inkling2_quant::{Ink2Mat, Ink2ScaleView};
 use loopy_metal::qwen4_quant::{Q4Mat, Q4Weight, Qwen4QuantKernels};
 use loopy_metal::{
-    align_down, align_up, BufferView, MetalBuffer, MetalDevice, MetalIoFileHandle, MetalIoQueue,
-    MetalSharedEvent, PipelineCache, QuantType, ResidencySet,
+    align_down, align_up, BufferView, CommandBatch, EventChain, MetalBuffer, MetalDevice,
+    MetalIoFileHandle, MetalIoQueue, MetalSharedEvent, PipelineCache, QuantType, ResidencySet,
 };
 use memmap2::Mmap;
 
@@ -194,7 +194,7 @@ pub struct StreamedMatSpec {
     /// Offset inside `pack.data_slice()` or `gguf.gguf_data_slice()` (for CPU/in-memory fallback).
     pub data_offset: usize,
     pub byte_size: usize,
-    /// Offset inside the double-buffered layer staging `MetalBuffer` (64-byte aligned).
+    /// Offset inside the layer staging `MetalBuffer` (64-byte aligned).
     pub staging_offset: usize,
     pub ty: QuantType,
     pub ggml_type: GgmlType,
@@ -278,13 +278,60 @@ impl StreamedLayerSpec {
     }
 }
 
-/// Double-buffered async layer streamer (`MTLIOCommandQueue` + `MTLSharedEvent`, with automatic
-/// CPU `pread` fallback when `MTLIOCommandQueue` is unavailable).
+/// Staging buffers of the streaming ring, unless `LOOPY_GLIMMER_STREAM_SLOTS` says otherwise. More
+/// buffers hide slow reads better but each one costs a whole layer of RAM.
+const STREAM_SLOTS: usize = 2;
+const STREAM_WAIT_MS: u64 = 30_000;
+
+/// Which layers stream when `n_streamed` do not fit in RAM. With `overlap` they are spread evenly,
+/// so the resident layers in between cover each read. Without it they are the last ones.
+pub fn streamed_layer_set(n_layers: usize, n_streamed: usize, overlap: bool) -> Vec<usize> {
+    let ns = n_streamed.min(n_layers);
+    if overlap {
+        (0..ns).map(|s| (s + 1) * n_layers / ns - 1).collect()
+    } else {
+        (n_layers - ns..n_layers).collect()
+    }
+}
+
+/// Where the matrices of a layer live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerPlace {
+    /// Index into `GlimmerWeights::layers`.
+    Resident(usize),
+    /// Index into `GlimmerLayerStreamer::layers`.
+    Streamed(usize),
+}
+
+/// Faults that tests can ask for. All zero in normal use.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct StreamTestFaults {
+    /// Fail this many of the next loads and leave the old bytes in their staging buffers.
+    pub fail_loads: Cell<u32>,
+}
+
+/// Async layer streamer over a small ring of staging buffers (`MTLIOCommandQueue` +
+/// `MTLSharedEvent`, with a CPU `pread` fallback when `MTLIOCommandQueue` is unavailable).
+///
+/// Streamed layer `s` always uses staging buffer `s % staging.len()`. `slots` remembers which layer
+/// each buffer holds or is about to hold. That makes a load queued ahead of time safe: whatever
+/// happens to the pass it was meant for, the next pass finds it there or replaces it.
 pub struct GlimmerLayerStreamer {
     pub n_resident_layers: usize,
-    pub staging: [Arc<MetalBuffer>; 2],
+    pub staging: Vec<Arc<MetalBuffer>>,
     pub layers: Vec<StreamedLayerSpec>,
-    io_queue: Option<MetalIoQueue>,
+    /// Refill a staging buffer for the next pass as soon as this pass is done with it, and reuse a
+    /// layer that is still in its buffer.
+    pub overlap: bool,
+    slots: RefCell<Vec<Option<(usize, u64)>>>,
+    io_chain: EventChain,
+    gpu_chain: EventChain,
+    /// `slot_free_event` value of the last command buffer in `gpu_chain`.
+    last_free: Cell<u64>,
+    #[doc(hidden)]
+    pub test_faults: StreamTestFaults,
+    io_queue: Option<Arc<MetalIoQueue>>,
     io_file: Option<MetalIoFileHandle>,
     io_done_ev: Option<MetalSharedEvent>,
     slot_free_ev: Option<MetalSharedEvent>,
@@ -321,7 +368,7 @@ impl GlimmerLayerStreamer {
 
     #[inline]
     pub fn layer_views(&self, streamed_idx: usize, slot: usize) -> GlimmerLayerWeights {
-        self.layers[streamed_idx].to_layer_weights(&self.staging[slot & 1])
+        self.layers[streamed_idx].to_layer_weights(&self.staging[slot % self.staging.len()])
     }
 
     #[inline]
@@ -351,12 +398,115 @@ impl GlimmerLayerStreamer {
         if let Some(wf) = wait_free {
             batch.wait_event(free_ev, wf);
         }
-        let dst = &self.staging[slot & 1];
+        let slot = slot % self.staging.len();
+        let dst = &self.staging[slot];
+        let bad = self.test_faults.fail_loads.get();
+        let mut skew = 0;
+        if bad > 0 {
+            // Reads nothing and reports it, like a device that went away.
+            self.test_faults.fail_loads.set(bad - 1);
+            self.io_chain.fail(signal_done, "injected");
+            skew = 1usize << 40;
+        }
         for m in self.layers[streamed_idx].all_mats() {
-            batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset);
+            batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset + skew);
         }
         batch.signal_event(io_ev, signal_done);
-        batch.commit();
+        batch.commit_chained(io_ev, signal_done, &self.io_chain);
+        self.slots.borrow_mut()[slot] = Some((streamed_idx, signal_done));
+    }
+
+    /// Starts a pass: queues its first loads, or finds them already there, and returns their values.
+    pub fn begin_pass(&self) -> Vec<u64> {
+        // The GPU is idle here, so what is left belongs to a pass that was cancelled.
+        self.gpu_chain.clear_failures();
+        (0..self.staging.len().min(self.layers.len())).map(|s| self.ensure_loaded(s, None)).collect()
+    }
+
+    /// Makes sure streamed layer `s` is in its staging buffer, or on its way, and returns the
+    /// `io_done_event` value to wait for. A new load first waits for `slot_free_event >= wait_free`.
+    pub fn ensure_loaded(&self, s: usize, wait_free: Option<u64>) -> u64 {
+        let slot = s % self.staging.len();
+        if self.overlap {
+            if let Some((held, v)) = self.slots.borrow()[slot] {
+                if held == s && self.io_chain.failure(v).is_none() {
+                    return v;
+                }
+            }
+        }
+        let v = self.next_event_value();
+        self.enqueue_hw_load(s, slot, wait_free, v);
+        v
+    }
+
+    /// Commits `cmd`, which used the staging buffer of layer `s` last, and queues the next load for
+    /// that buffer: a later layer of this pass, or with `overlap` the first ones of the next pass.
+    /// Returns the value of a load that this pass still has to wait for.
+    pub fn release_and_refill(&self, cmd: &mut CommandBatch<'_>, s: usize, wait: bool) -> Result<Option<u64>> {
+        let free_ev = self.slot_free_ev.as_ref().expect("hardware streaming");
+        let free = self.next_event_value();
+        cmd.encode_signal_event(free_ev, free)?;
+        cmd.flush_async_chained("glm_stream_next", free_ev, free, &self.gpu_chain)?;
+        self.last_free.set(free);
+        if wait && !self.gpu_chain.wait_completed(free, STREAM_WAIT_MS) {
+            return Err(EngineError::Unsupported("streamed layer timed out on the GPU".into()));
+        }
+        let (k, ns) = (self.staging.len(), self.layers.len());
+        if s + k < ns {
+            return Ok(Some(self.ensure_loaded(s + k, Some(free))));
+        }
+        if self.overlap {
+            self.ensure_loaded(s % k, Some(free));
+        }
+        Ok(None)
+    }
+
+    /// Error of a finished pass that waited for the loads `io_vals`, if a load or a command buffer
+    /// of it failed.
+    pub fn check_pass(&self, io_vals: &[u64]) -> Result<()> {
+        let Some(&last) = io_vals.iter().max() else {
+            return Ok(());
+        };
+        if !self.io_chain.wait_completed(last, STREAM_WAIT_MS) {
+            return Err(EngineError::Unsupported("streamed layer read timed out".into()));
+        }
+        if !self.gpu_chain.wait_completed(self.last_free.get(), STREAM_WAIT_MS) {
+            return Err(EngineError::Unsupported("streamed layer timed out on the GPU".into()));
+        }
+        if self.io_file.as_ref().is_some_and(|f| f.is_truncated()) {
+            return Err(EngineError::Unsupported("streamed layer read failed: the weight file got shorter".into()));
+        }
+        match io_vals.iter().find_map(|&v| self.io_chain.failure(v)) {
+            Some(e) => Err(EngineError::Unsupported(format!("streamed layer read failed: {e}"))),
+            None => self.gpu_chain.any_failure().map_or(Ok(()), |e| {
+                Err(EngineError::Unsupported(format!("streamed layer failed on the GPU: {e}")))
+            }),
+        }
+    }
+
+    /// Brings the two queues back to a known state after a failed pass: lets every queued load run,
+    /// waits for them and forgets what the staging buffers hold. Returns whether a load had failed.
+    pub fn recover(&self, device: &MetalDevice) -> bool {
+        self.drain();
+        // The queue is serial, so this returns after every command buffer of the failed pass.
+        let _ = CommandBatch::begin(device, None, Some("glm_stream_recover")).map(CommandBatch::commit_and_wait);
+        if let Some(free_ev) = &self.slot_free_ev {
+            free_ev.signal_at_least(self.ev_counter.get());
+        }
+        self.slots.borrow_mut().fill(None);
+        let io_failed = self.io_chain.any_failure().is_some();
+        self.io_chain.clear_failures();
+        self.gpu_chain.clear_failures();
+        io_failed
+    }
+
+    /// Releases loads that still wait for a command buffer and waits until all loads are done.
+    fn drain(&self) {
+        let last = self.slots.borrow().iter().flatten().map(|&(_, v)| v).max();
+        if let (Some(free_ev), Some(last)) = (&self.slot_free_ev, last) {
+            free_ev.signal_at_least(self.ev_counter.get());
+            self.io_chain.wait_completed(last, STREAM_WAIT_MS);
+        }
     }
 
     /// Synchronous fallback loader (uses `pread` when backed by a file, else slice copy) when
@@ -368,7 +518,7 @@ impl GlimmerLayerStreamer {
         streamed_idx: usize,
         slot: usize,
     ) -> Result<()> {
-        let dst_buf = &self.staging[slot & 1];
+        let dst_buf = &self.staging[slot % self.staging.len()];
         let spec = &self.layers[streamed_idx];
         // Safety: caller ensures GPU is idle on `staging[slot]`.
         let dst_all = unsafe { std::slice::from_raw_parts_mut(dst_buf.contents_ptr(), dst_buf.len()) };
@@ -416,10 +566,19 @@ pub struct GlimmerWeights {
     /// shortlisted rows from disk (`pread`) into a tiny staging buffer (~551 MiB RAM saved).
     pub output_disk_backed: bool,
     pub output_norm: BufferView,
-    /// Resident layers `0 .. n_resident_layers()`.
+    /// Resident layers, in model order. `places` maps model layers to them.
     pub layers: Vec<GlimmerLayerWeights>,
-    /// Double-buffered async layer streamer for layers `n_resident_layers() .. n_layers` (if any).
+    /// Async layer streamer for the layers that are not resident (if any).
     pub streamer: Option<GlimmerLayerStreamer>,
+    /// Where each model layer lives.
+    pub places: Vec<LayerPlace>,
+}
+
+impl Drop for GlimmerLayerStreamer {
+    fn drop(&mut self) {
+        // A queued load must not outlive the staging buffers it writes to.
+        self.drain();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1368,7 +1527,7 @@ pub struct GlimmerWeightLoadOptions {
     /// shortlisted rows via `pread` (~2.8 MiB/step), freeing ~551 MiB of GPU RAM on iOS.
     pub head_disk_refine: bool,
     /// Optional explicit cap on GPU resident weight bytes. Any layers past this budget are
-    /// automatically streamed via double-buffered `MTLIOCommandQueue` DMA.
+    /// automatically streamed via `MTLIOCommandQueue` DMA.
     pub max_resident_bytes: Option<usize>,
     /// Optional explicit count of resident layers (`0..=n_layers`), e.g. from
     /// `LOOPY_GLIMMER_RESIDENT_LAYERS`.
@@ -1376,6 +1535,9 @@ pub struct GlimmerWeightLoadOptions {
     /// Bytes to reserve out of the Metal residency set budget (e.g. for a DFlash-2 drafter +
     /// KV/scratch headroom so combined persistent residency stays under `recommendedMaxWorkingSetSize`).
     pub residency_reserve_bytes: usize,
+    /// Spread streamed layers over the model and read ahead for the next pass
+    /// (see [`GlimmerLayerStreamer`]).
+    pub stream_overlap: bool,
 }
 
 impl GlimmerWeights {
@@ -1447,29 +1609,45 @@ impl GlimmerWeights {
             }
         });
 
+        let n_slots = std::env::var("LOOPY_GLIMMER_STREAM_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(STREAM_SLOTS)
+            .clamp(2, 8);
+
         let n_resident_layers = if let Some(n_res) = explicit_res {
             n_res.min(config.n_layers)
         } else if let Some(budget) = budget_opt {
             if total_all <= budget {
                 config.n_layers
             } else {
-                // Reserve 2x max_layer_bytes for the double-buffered staging ring.
-                let staging_reserve = align_up(max_layer_bytes, 16384) * 2;
-                let mut used = fixed_head_bytes + staging_reserve;
-                let mut n_res = 0usize;
-                for &lb in &per_layer {
-                    if used + lb <= budget {
-                        used += lb;
-                        n_res += 1;
-                    } else {
-                        break;
-                    }
-                }
-                n_res
+                let staging_reserve = align_up(max_layer_bytes, 16384) * n_slots;
+                let fixed = fixed_head_bytes + staging_reserve;
+                let total: usize = per_layer.iter().sum();
+                (0..config.n_layers)
+                    .rev()
+                    .find(|&n_res| {
+                        let set = streamed_layer_set(config.n_layers, config.n_layers - n_res, wopts.stream_overlap);
+                        fixed + total - set.iter().map(|&il| per_layer[il]).sum::<usize>() <= budget
+                    })
+                    .unwrap_or(0)
             }
         } else {
             config.n_layers
         };
+
+        let streamed_ils =
+            streamed_layer_set(config.n_layers, config.n_layers - n_resident_layers, wopts.stream_overlap);
+        let mut places = Vec::with_capacity(config.n_layers);
+        let mut n_str = 0usize;
+        for il in 0..config.n_layers {
+            if streamed_ils.binary_search(&il).is_ok() {
+                places.push(LayerPlace::Streamed(n_str));
+                n_str += 1;
+            } else {
+                places.push(LayerPlace::Resident(il - n_str));
+            }
+        }
 
         let mut skip: HashSet<String> = HashSet::new();
         if has_separate_output {
@@ -1478,7 +1656,7 @@ impl GlimmerWeights {
         if disk_head_eligible {
             skip.insert("output.weight".to_string());
         }
-        for il in n_resident_layers..config.n_layers {
+        for &il in &streamed_ils {
             for sfx in STREAMED_LAYER_MAT_SUFFIXES {
                 skip.insert(format!("blk.{il}.{sfx}.weight"));
             }
@@ -1526,7 +1704,7 @@ impl GlimmerWeights {
         let output_norm = l.f32_vec("output_norm.weight", d)?;
 
         let mut layers = Vec::with_capacity(n_resident_layers);
-        for il in 0..n_resident_layers {
+        for il in (0..config.n_layers).filter(|&il| matches!(places[il], LayerPlace::Resident(_))) {
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             layers.push(GlimmerLayerWeights {
                 attn_norm: l.f32_vec(&n("attn_norm"), d)?,
@@ -1549,7 +1727,7 @@ impl GlimmerWeights {
         let streamer = if n_resident_layers < config.n_layers {
             let mut streamed = Vec::with_capacity(config.n_layers - n_resident_layers);
             let mut max_stage = 0usize;
-            for il in n_resident_layers..config.n_layers {
+            for &il in &streamed_ils {
                 let n = |s: &str| format!("blk.{il}.{s}.weight");
                 let mut cursor = 0usize;
                 let wq = l.streamed_mat_spec(&n("attn_q"), d, q_dim, &mut cursor)?;
@@ -1580,9 +1758,10 @@ impl GlimmerWeights {
                     total_staging_bytes,
                 });
             }
-            let s0 = device.alloc_shared(max_stage.max(16384), Some("glm_stream_slot0"))?;
-            let s1 = device.alloc_shared(max_stage.max(16384), Some("glm_stream_slot1"))?;
-            let staging_bytes = s0.len() + s1.len();
+            let staging = (0..n_slots)
+                .map(|i| device.alloc_shared(max_stage.max(16384), Some(&format!("glm_stream_slot{i}"))))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let staging_bytes: usize = staging.iter().map(|b| b.len()).sum();
             gpu_bytes += staging_bytes;
 
             let use_pack_file = pack.is_some();
@@ -1595,7 +1774,7 @@ impl GlimmerWeights {
             let (io_queue, io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
                 if let Some(p) = io_path {
                     match (
-                        MetalIoQueue::new(&device, Some("glm_io_queue")),
+                        MetalIoQueue::shared(&device),
                         MetalIoFileHandle::open(&device, p),
                         MetalSharedEvent::new(&device, Some("glm_io_done")),
                         MetalSharedEvent::new(&device, Some("glm_slot_free")),
@@ -1612,8 +1791,14 @@ impl GlimmerWeights {
 
             Some(GlimmerLayerStreamer {
                 n_resident_layers,
-                staging: [s0, s1],
+                staging,
                 layers: streamed,
+                overlap: wopts.stream_overlap,
+                slots: RefCell::new(vec![None; n_slots]),
+                io_chain: EventChain::default(),
+                gpu_chain: EventChain::default(),
+                last_free: Cell::new(0),
+                test_faults: StreamTestFaults::default(),
                 io_queue,
                 io_file,
                 io_done_ev,
@@ -1632,8 +1817,7 @@ impl GlimmerWeights {
             res_extra.push(h1b.rnorm.buffer.as_ref());
         }
         if let Some(ref st) = streamer {
-            res_extra.push(st.staging[0].as_ref());
-            res_extra.push(st.staging[1].as_ref());
+            res_extra.extend(st.staging.iter().map(|b| b.as_ref()));
         }
         let residency = make_residency(
             &device,
@@ -1663,6 +1847,7 @@ impl GlimmerWeights {
             output_norm,
             layers,
             streamer,
+            places,
         })
     }
 
@@ -1687,11 +1872,9 @@ impl GlimmerWeights {
     }
 
     pub fn layer_attn_norm(&self, il: usize) -> &BufferView {
-        if il < self.layers.len() {
-            &self.layers[il].attn_norm
-        } else {
-            let s = self.streamer.as_ref().expect("streamed layer");
-            s.attn_norm(il - self.layers.len())
+        match self.places[il] {
+            LayerPlace::Resident(i) => &self.layers[i].attn_norm,
+            LayerPlace::Streamed(s) => self.streamer.as_ref().expect("streamed layer").attn_norm(s),
         }
     }
 
@@ -1882,5 +2065,32 @@ impl DFlash2Weights {
 
     pub fn packed_weights(&self) -> bool {
         self._pack.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::streamed_layer_set;
+
+    #[test]
+    fn streamed_layers_are_spread_evenly_and_end_the_model() {
+        assert_eq!(streamed_layer_set(52, 8, true), [5, 12, 18, 25, 31, 38, 44, 51]);
+        assert_eq!(streamed_layer_set(52, 8, false), (44..52).collect::<Vec<_>>());
+        for n in 1..=60usize {
+            for overlap in [true, false] {
+                assert!(streamed_layer_set(n, 0, overlap).is_empty());
+                assert_eq!(streamed_layer_set(n, n + 3, overlap), (0..n).collect::<Vec<_>>());
+            }
+            for ns in 1..=n {
+                let set = streamed_layer_set(n, ns, true);
+                assert_eq!(set.len(), ns);
+                assert_eq!(*set.last().unwrap(), n - 1);
+                // The gap before each streamed layer differs by at most one layer.
+                let mut prev = -1i64;
+                let gaps: Vec<i64> = set.iter().map(|&il| (il as i64 - std::mem::replace(&mut prev, il as i64)) - 1).collect();
+                let (lo, hi) = (gaps.iter().min().unwrap(), gaps.iter().max().unwrap());
+                assert!(*lo >= 0 && hi - lo <= 1, "n={n} ns={ns}: {set:?}");
+            }
+        }
     }
 }
