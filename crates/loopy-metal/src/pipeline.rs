@@ -152,6 +152,8 @@ pub enum ShaderSuite {
     Q4qNaxTile,
     /// The register-decode kernel of the same file, iOS / macOS 26.2.
     Q4qNaxReg,
+    /// Optional Glimmer attention on the GPU neural accelerators, iOS / macOS 26.0.
+    GlimmerNax,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,8 +229,9 @@ static SRC_GLIMMER_OPS: &str = include_str!("../shaders/glimmer_ops.metal");
 static SRC_GLIMMER_DFLASH2: &str = include_str!("../shaders/glimmer_dflash2.metal");
 
 static SRC_Q4Q_NAX: &str = include_str!("../shaders/q4q_nax.metal");
+static SRC_GLIMMER_NAX: &str = include_str!("../shaders/glimmer_nax.metal");
 
-const N_SUITES: usize = 17;
+const N_SUITES: usize = 18;
 
 pub struct PipelineCache {
     device: MetalDevice,
@@ -289,6 +292,7 @@ impl PipelineCache {
             ShaderSuite::GlimmerDFlash2 => 14,
             ShaderSuite::Q4qNaxTile => 15,
             ShaderSuite::Q4qNaxReg => 16,
+            ShaderSuite::GlimmerNax => 17,
         }
     }
 
@@ -311,6 +315,7 @@ impl PipelineCache {
             ShaderSuite::GlimmerDFlash2 => "glimmer_dflash2.metal",
             ShaderSuite::Q4qNaxTile => "q4q_nax_tile.metal",
             ShaderSuite::Q4qNaxReg => "q4q_nax_reg.metal",
+            ShaderSuite::GlimmerNax => "glimmer_nax.metal",
         }
     }
 
@@ -341,6 +346,7 @@ impl PipelineCache {
             ShaderSuite::Q4qNaxTile => {
                 format!("#define LOOPY_DECODE_ONLY 1\n{SRC_COMMON}\n{SRC_QWEN4_QUANT}\n{SRC_Q4Q_NAX}")
             }
+            ShaderSuite::GlimmerNax => SRC_GLIMMER_NAX.to_owned(),
             ShaderSuite::Q4qNaxReg => format!(
                 "#define LOOPY_DECODE_ONLY 1\n#define LOOPY_NAX_REG 1\n{SRC_COMMON}\n{SRC_QWEN4_QUANT}\n{SRC_Q4Q_NAX}"
             ),
@@ -400,7 +406,7 @@ impl PipelineCache {
         if let Some(lib) = self.libs[idx].get() {
             return Ok(lib);
         }
-        let nax = matches!(suite, ShaderSuite::Q4qNaxTile | ShaderSuite::Q4qNaxReg);
+        let nax = matches!(suite, ShaderSuite::Q4qNaxTile | ShaderSuite::Q4qNaxReg | ShaderSuite::GlimmerNax);
         // Prefer precompiled AOT `.metallib` when available (avoids runtime Metal compiler
         // latency and 200-300 MiB RSS spikes on iOS).
         if let Some(ref dir) = self.metallib_dir {
@@ -584,6 +590,32 @@ impl PipelineCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nax_rejects_stale_attention_libraries_without_disabling_matmuls() {
+        use crate::q4q_nax::NaxQuant;
+        use std::sync::Arc;
+
+        let Ok(device) = MetalDevice::system_default() else { return };
+        for (source, expected) in [
+            (SRC_GLIMMER_NAX.replace("glm_nax_attn_f16", "old_attn_f16"), "glm_nax_attn_f16"),
+            (SRC_GLIMMER_NAX.replace("q[i] * scale", "q[i] * -scale"), "attention is off by"),
+        ] {
+            let cache = Arc::new(PipelineCache::new(device.clone()));
+            let Ok(mut nax) = NaxQuant::new(cache.clone(), false) else { return };
+            nax.check_weights(&[(QuantType::Q4K, false)]);
+            let types = nax.n_types();
+            assert_eq!(types.0, 1);
+            let opts = MTLCompileOptions::new();
+            opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
+            let lib = device.raw().newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&opts)).unwrap();
+            let idx = PipelineCache::suite_index(ShaderSuite::GlimmerNax);
+            assert!(cache.libs[idx].set(lib).is_ok());
+            let why = nax.check_attention(&[]).unwrap_err();
+            assert!(why.contains(expected), "{why}");
+            assert_eq!(nax.ready().unwrap().n_types(), types);
+        }
+    }
 
     /// An app's default Metal language version follows its deployment target, so an app built for
     /// a new OS compiles these sources with a stricter compiler than the `loopy` binary does.

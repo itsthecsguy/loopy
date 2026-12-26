@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLGPUFamily};
 
-use crate::buffer::BufferView;
+use crate::buffer::{BufferView, MetalBuffer};
 use crate::command::CommandBatch;
 use crate::device::MetalDevice;
 use crate::error::MetalError;
@@ -132,7 +132,7 @@ impl NaxQuant {
             if !weights.iter().any(|w| Self::supports(w.0) && !self.checked.contains(w)) {
                 return;
             }
-            match probe::begin() {
+            match probe::begin(probe::Check::Weights) {
                 Ok(guard) => guard,
                 Err(why) => {
                     self.why = why.into();
@@ -171,6 +171,20 @@ impl NaxQuant {
     /// `self` if a type passed, else the reason of the last failure.
     pub fn ready(self) -> Result<Self, String> {
         if self.tile.is_empty() { Err(self.why) } else { Ok(self) }
+    }
+
+    /// Only probe attention after at least one weight check passed. The checks share
+    /// a lock but have separate interruption markers and retry budgets.
+    /// Initialize the unused half-precision value rows under the same guard as the probe.
+    pub fn check_attention(&self, values: &[(&MetalBuffer, usize)]) -> Result<crate::glimmer_nax::NaxAttn, String> {
+        if self.tile.is_empty() {
+            return Err(self.why.clone());
+        }
+        #[cfg(target_os = "ios")]
+        let _probe = probe::begin(probe::Check::Attention)?;
+        let attn = crate::glimmer_nax::NaxAttn::detect(self.cache.clone())?;
+        self.cache.device().zero_buffers(values).map_err(|e| e.to_string())?;
+        Ok(attn)
     }
 
     /// Whether [`NaxQuant::mats`] takes `m` for a window of `n_tok` tokens and is faster than the
@@ -343,7 +357,7 @@ impl NaxQuant {
     }
 }
 
-fn xorshift(salt: u64) -> impl FnMut() -> u64 {
+pub(crate) fn xorshift(salt: u64) -> impl FnMut() -> u64 {
     let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ salt;
     move || {
         s ^= s << 13;
@@ -385,7 +399,7 @@ fn random_blocks(ty: QuantType, ilv: bool, rows: usize, cols: usize) -> Result<(
 }
 
 /// Relative RMS error. Infinite if a value is not finite.
-fn rel_err(got: &[f32], want: &[f64]) -> f64 {
+pub(crate) fn rel_err(got: &[f32], want: &[f64]) -> f64 {
     let e2: f64 = got.iter().zip(want).map(|(&g, &w)| (g as f64 - w).powi(2)).sum();
     let s2: f64 = want.iter().map(|w| w * w).sum();
     let e = (e2 / s2).sqrt();
@@ -475,6 +489,7 @@ mod tests {
         // The kernels round to halves, so none is right to 1e-6.
         k.max_err = 1e-6;
         k.check_weights(&[(QuantType::IQ2S, true)]);
+        assert_eq!(k.check_attention(&[]).unwrap_err(), k.why);
         let err = k.ready().unwrap_err();
         assert!(err.contains("IQ2S is off by"), "{err}");
         assert!(NaxQuant::detect(cache, &[(QuantType::Q4_0, false)], false).is_err());
@@ -502,6 +517,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cache = || Arc::new(PipelineCache::with_metallib_dir(dev.clone(), Some(dir.clone())));
         let ws = [(QuantType::IQ1S, false)];
+        // A broken attention library cannot take down the existing matmuls.
+        std::fs::write(dir.join("glimmer_nax.metallib"), b"not a library").unwrap();
+        let mat = NaxQuant::detect(cache(), &ws, true).unwrap();
+        assert!(mat.check_attention(&[]).unwrap_err().contains("glimmer_nax"));
+        assert_eq!(mat.n_types(), (1, 0));
         // A bad 26.2 library costs only that kernel.
         std::fs::write(dir.join("q4q_nax_reg.metallib"), b"not a library").unwrap();
         let some = NaxQuant::detect(cache(), &ws, false).unwrap().n_types();

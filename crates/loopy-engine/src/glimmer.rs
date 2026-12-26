@@ -1,7 +1,7 @@
 //! Muse Glimmer 1.5 on Apple Silicon (Metal):
 //! - Target engine (plain decode, chunked prefill, tree verification, multi-user batching)
 //! - DFlash-2 speculative drafter + depth-32 adaptive trees + SAM copy-lookup
-//! - 100% greedy parity across plain, speculative, and batched execution.
+//! - Greedy decoding. Half-precision accelerator kernels can change close token decisions.
 //!
 //! Uses `Qwen4Quant` (GEMV / `simdgroup_matrix` MMA / half-staged prefill GEMM) and
 //! `Inkling2Quant` (`IQ2_XXS`, `Q8_0`, `F16`, `NVFP4`) over zero-copy mmap GGUF spans,
@@ -25,6 +25,7 @@ use loopy_metal::glimmer_ops::{
     GlmQkRopeKvParams, GlmRmsParams, GlmSwigluParams, GlmTreeCommitParams, GLM_METAL_ARGMAX_TGS,
     GLM_METAL_TREE_DEPTH,
 };
+use loopy_metal::glimmer_nax::{KvViews, NaxAttn};
 use loopy_metal::inkling2_quant::Inkling2QuantKernels;
 use loopy_metal::q4q_nax::NaxQuant;
 use loopy_metal::qwen4_quant::{Q4Epilogue, Q4Mat, Qwen4QuantKernels};
@@ -81,6 +82,8 @@ pub struct GlimmerMetalOptions {
     /// Optional explicit resident layer count (`0..=n_layers`), e.g. `LOOPY_GLIMMER_RESIDENT_LAYERS`.
     pub resident_layers_override: Option<usize>,
     pub nax: GlimmerNax,
+    /// Experimental attention on the GPU neural accelerators (`LOOPY_GLIMMER_NAX_ATTN=1`).
+    pub nax_attn: bool,
 }
 
 impl Default for GlimmerMetalOptions {
@@ -102,6 +105,7 @@ impl Default for GlimmerMetalOptions {
             max_resident_bytes: None,
             resident_layers_override: None,
             nax: GlimmerNax::Auto,
+            nax_attn: false,
         }
     }
 }
@@ -162,6 +166,7 @@ impl GlimmerMetalOptions {
                 Some("tile") => GlimmerNax::TileOnly,
                 _ => d.nax,
             },
+            nax_attn: flag("LOOPY_GLIMMER_NAX_ATTN", d.nax_attn),
         }
     }
 }
@@ -547,6 +552,9 @@ pub struct MetalGlimmerEngine {
     nax: Option<Arc<NaxQuant>>,
     /// Why there are none, else empty.
     nax_off: String,
+    /// Attention on the neural accelerators, or why it does not run there.
+    nax_attn: std::result::Result<NaxAttn, String>,
+    nax_attn_on: bool,
     ink2q: Inkling2QuantKernels,
     ops: GlimmerOps,
     scratch: TargetScratch,
@@ -1220,11 +1228,28 @@ impl MetalGlimmerEngine {
             }
         };
 
+        let nax_attn = match &q4q.nax {
+            None => Err(nax_off.clone()),
+            Some(_) if !opts.nax_attn => Err("LOOPY_GLIMMER_NAX_ATTN=0".into()),
+            Some(_) if opts.nax == GlimmerNax::TileOnly => Err("LOOPY_GLIMMER_NAX=tile".into()),
+            Some(_) if cfg.head_dim != 128 || cfg.n_heads != 16 * cfg.n_kv_heads => Err("unsupported head shape".into()),
+            Some(_) if std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() == Ok("0") => Err("flash attention disabled".into()),
+            Some(nax) => {
+                // The products read whole blocks. Even with a zero weight, a NaN in a
+                // not-yet-written half value row would leak into the result.
+                let halves = (0..cfg.n_layers).filter(|&il| !scratch.kv_q8_layer[il]);
+                let tails: Vec<_> = halves.flat_map(|il| [(&*scratch.kv_v[il], 0), (&*scratch.node_v[il], 0)]).collect();
+                nax.check_attention(&tails)
+            }
+        };
+
         Ok(Self {
             weights,
             nax: q4q.nax.clone(),
             q4q,
             nax_off,
+            nax_attn_on: nax_attn.is_ok(),
+            nax_attn,
             ink2q,
             ops,
             scratch,
@@ -1262,9 +1287,21 @@ impl MetalGlimmerEngine {
         self.nax.as_ref().map(|n| n.n_types()).ok_or(&self.nax_off)
     }
 
+    /// Whether supported attention passes can currently use the neural accelerators.
+    pub fn nax_attn_status(&self) -> std::result::Result<(), &str> {
+        self.nax_attn.as_ref().map_err(String::as_str)?;
+        if self.nax_attn_on { Ok(()) } else { Err("switched off") }
+    }
+
     /// Switches the neural accelerators off, or on again if the engine has them.
     pub fn set_nax(&mut self, on: bool) {
         self.q4q.nax = self.nax.clone().filter(|_| on);
+        self.set_nax_attn(on);
+    }
+
+    /// Same as [`MetalGlimmerEngine::set_nax`] for attention only.
+    pub fn set_nax_attn(&mut self, on: bool) {
+        self.nax_attn_on = on && self.q4q.nax.is_some() && self.nax_attn.is_ok();
     }
 
     pub fn kernel_profile(&self) -> &str {
@@ -1485,6 +1522,12 @@ impl MetalGlimmerEngine {
             Some((tile, reg)) => format!(", na types {tile}/{reg}"),
             None => format!(", na off: {:.40}", self.nax_off),
         };
+        if nax.is_some() && self.opts.nax_attn {
+            match self.nax_attn_status() {
+                Ok(()) => long_str += " attn",
+                Err(why) => long_str += &format!(", attn off: {why:.24}"),
+            }
+        }
         self.kernel_profile = format!(
             "T8(L{l_idx} FFN): m4/4 {m4_4:.1}, m2/4 {m2_4:.1}, m4/2 {m4_2:.1}, m2/2 {m2_2:.1}, mmh8 {mmh8_ms:.1}, g8 {gemv8_ms:.1} (T1 {t1_ms:.1} ms{io_str}{dfl_str}) -> {}/{}{long_str}",
             self.mat_mode, self.mma_nsg
@@ -2130,6 +2173,7 @@ impl MetalGlimmerEngine {
             n_splits,
             scale: attn_scale,
         };
+        let nax_attn = self.nax_attn.as_ref().ok().filter(|_| self.nax_attn_on && NaxAttn::takes(&attn_params));
         if self.scratch.kv_q8_layer[il] {
             let kv_ks_v = full_view(self.scratch.kv_ks[il].as_ref().unwrap());
             let kv_vs_v = full_view(self.scratch.kv_vs[il].as_ref().unwrap());
@@ -2157,23 +2201,29 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             // 4. Causal GQA attention (INT8 KV) + fused sigmoid(gate) epilogue
-            self.ops.attn_gated_q8(
-                cmd,
-                &q_v,
-                &kv_k_v,
-                &kv_v_v,
-                &kv_ks_v,
-                &kv_vs_v,
-                &node_k_v,
-                &node_v_v,
-                &node_ks_v,
-                &node_vs_v,
-                &meta_v,
-                &attn_part_v,
-                &gate_v,
-                &attn_out_v,
-                attn_params,
-            )?;
+            if let Some(k) = nax_attn {
+                let kv = KvViews { k: &kv_k_v, v: &kv_v_v, scales: Some((&kv_ks_v, &kv_vs_v)) };
+                let node = KvViews { k: &node_k_v, v: &node_v_v, scales: Some((&node_ks_v, &node_vs_v)) };
+                k.attn(cmd, &q_v, &xh_v, kv, node, &meta_v, &attn_part_v, &gate_v, &attn_out_v, attn_params)?;
+            } else {
+                self.ops.attn_gated_q8(
+                    cmd,
+                    &q_v,
+                    &kv_k_v,
+                    &kv_v_v,
+                    &kv_ks_v,
+                    &kv_vs_v,
+                    &node_k_v,
+                    &node_v_v,
+                    &node_ks_v,
+                    &node_vs_v,
+                    &meta_v,
+                    &attn_part_v,
+                    &gate_v,
+                    &attn_out_v,
+                    attn_params,
+                )?;
+            }
         } else {
             self.ops.qk_norm_rope_kv(
                 cmd,
@@ -2193,19 +2243,25 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             // 4. Causal GQA attention + fused sigmoid(gate) epilogue
-            self.ops.attn_gated(
-                cmd,
-                &q_v,
-                &kv_k_v,
-                &kv_v_v,
-                &node_k_v,
-                &node_v_v,
-                &meta_v,
-                &attn_part_v,
-                &gate_v,
-                &attn_out_v,
-                attn_params,
-            )?;
+            if let Some(k) = nax_attn {
+                let kv = KvViews { k: &kv_k_v, v: &kv_v_v, scales: None };
+                let node = KvViews { k: &node_k_v, v: &node_v_v, scales: None };
+                k.attn(cmd, &q_v, &xh_v, kv, node, &meta_v, &attn_part_v, &gate_v, &attn_out_v, attn_params)?;
+            } else {
+                self.ops.attn_gated(
+                    cmd,
+                    &q_v,
+                    &kv_k_v,
+                    &kv_v_v,
+                    &node_k_v,
+                    &node_v_v,
+                    &meta_v,
+                    &attn_part_v,
+                    &gate_v,
+                    &attn_out_v,
+                    attn_params,
+                )?;
+            }
         }
         if act_q != 0 {
             cmd.memory_barrier_buffers();
@@ -3031,6 +3087,15 @@ impl MetalGlimmerEngine {
                 }
             }
             device.copy_buffers(&copies)?;
+        }
+        if self.nax_attn.is_ok() {
+            // See the constructor.
+            let halves = (0..cfg.n_layers).filter(|&il| !self.scratch.kv_q8_layer[il]);
+            let tails: Vec<_> = halves.filter_map(|il| Some((new_kv_v[il].as_deref()?, seq_len * kv_dim * 2))).collect();
+            if let Err(e) = device.zero_buffers(&tails) {
+                self.nax_attn_on = false;
+                self.nax_attn = Err(e.to_string());
+            }
         }
 
         for il in 0..cfg.n_layers {
