@@ -163,7 +163,9 @@ final class LoopyGlimmerBridge: ObservableObject {
         let center = NotificationCenter.default
         observers = [
             center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) {
-                [weak self] _ in self?.handleMemoryWarning()
+                [weak self] _ in
+                self?.tellEngine { loopy_glimmer_memory_warning($0) }
+                self?.handleMemoryWarning()
             },
             center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) {
                 [weak self] _ in self?.syncThermalState()
@@ -398,7 +400,14 @@ final class LoopyGlimmerBridge: ObservableObject {
     private func handleMemoryWarning() {
         queue.async { [weak self] in
             guard let h = self?.handle else { return }
-            loopy_glimmer_memory_warning(h)
+            loopy_glimmer_apply_phone_state(h)
+        }
+    }
+
+    /// For calls that are safe while a reply is running, which keeps `queue` busy until it ends.
+    private func tellEngine(_ call: (OpaquePointer) -> Void) {
+        handleLock.withLock {
+            if let h = handle { call(h) }
         }
     }
 
@@ -411,9 +420,10 @@ final class LoopyGlimmerBridge: ObservableObject {
         case .critical: level = 3
         @unknown default: level = 1
         }
+        tellEngine { loopy_glimmer_set_thermal_state($0, level) }
         queue.async { [weak self] in
             guard let h = self?.handle else { return }
-            loopy_glimmer_set_thermal_state(h, level)
+            loopy_glimmer_apply_phone_state(h)
         }
     }
 }
