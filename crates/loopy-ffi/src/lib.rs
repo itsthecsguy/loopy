@@ -129,6 +129,7 @@ impl LoopyGlimmerHandle {
     /// long chat it is only kept if the sliding-window layers still hold all of it.
     fn new_chat(&mut self) {
         self.prompt.new_chat();
+        self.engine.reset_copy_history();
         if let Ok(mut ids) = self.start_ids() {
             // `reuse_prefix` always leaves the last token to be read.
             ids.push(0);
@@ -801,7 +802,10 @@ impl GlimmerFiles {
         let mut choice = MemoryChoice::load(state, &self.choice_key(), base);
         let enough_memory = self.device.available_memory_bytes() >= MIN_AVAILABLE_BYTES;
         let mut setups = PhoneSetups { files: self, state, on_trial, kernel: None };
-        let h = load_best(&mut choice, all, enough_memory, may_measure, &mut setups).map_err(failed)?;
+        let mut h = load_best(&mut choice, all, enough_memory, may_measure, &mut setups).map_err(failed)?;
+        let monitor = h.engine.max_draft() > 0 && h.engine.n_resident_layers() > base
+            && choice.measured.iter().any(|&(layers, _)| layers == base);
+        h.engine.monitor_memory_choice(monitor);
         // Counts everything since before the first engine, the trial included.
         h.engine.diag_loaded(h.before_load);
         Ok(h)

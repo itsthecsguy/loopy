@@ -666,7 +666,9 @@ pub struct MetalGlimmerEngine {
     active: bool,
     /// See `take_verify_median_ms`.
     verify_ms: Vec<f64>,
+    monitor_memory_choice: bool,
     kernel_profile: String,
+    pass_costs: PassCosts,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     diag_draft_head_secs: std::cell::Cell<f64>,
     diag_target_head_secs: std::cell::Cell<f64>,
@@ -694,6 +696,53 @@ pub struct KernelChoice {
 /// Passes counted by `take_verify_median_ms`: the usual size on a phone, early in a chat.
 const VERIFY_TOKENS: usize = 8;
 const VERIFY_MAX_CONTEXT: usize = 1024;
+const VERIFY_SAMPLES: usize = 8;
+
+/// Only fully resident Metal models can opt into measured draft and copy lengths.
+/// A streamed layer changes the cost of a pass, even with software I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftSizing {
+    Standard,
+    Measured,
+}
+
+impl DraftSizing {
+    fn select(flag: Option<&str>, streamed: bool) -> Self {
+        if flag == Some("1") && !streamed { Self::Measured } else { Self::Standard }
+    }
+
+    fn default_tree_max(self, ios: bool) -> f32 {
+        match self {
+            Self::Measured => 15.0,
+            Self::Standard if ios => 7.0,
+            Self::Standard => 31.0,
+        }
+    }
+
+    fn default_temperature(self) -> f32 {
+        match self {
+            Self::Measured => 1.75,
+            Self::Standard => 1.0,
+        }
+    }
+
+    fn lookup_level(self, lookup_max: usize) -> usize {
+        match self {
+            Self::Measured => 0,
+            Self::Standard => LOOKUP_STEPS.iter().rposition(|&s| s <= lookup_max).unwrap_or(0),
+        }
+    }
+}
+
+/// Keep the first eligible draft trees comparable with the smaller memory setup's T8 trial.
+/// Copy passes keep their own sizes, and any T8 copies also count towards the median.
+fn measured_tree_limit(limit: usize, monitor: bool, pos: usize, samples: usize) -> usize {
+    if monitor && pos <= VERIFY_MAX_CONTEXT && samples < VERIFY_SAMPLES {
+        limit.min(VERIFY_TOKENS - 1)
+    } else {
+        limit
+    }
+}
 
 impl MetalGlimmerEngine {
     pub fn load(
@@ -1385,7 +1434,9 @@ impl MetalGlimmerEngine {
             thermal_tree_cap: GLM_MAX_TREE - 1,
             active: true,
             verify_ms: Vec::new(),
+            monitor_memory_choice: false,
             kernel_profile: String::new(),
+            pass_costs: PassCosts::new(),
             cancel_flag: None,
             diag_draft_head_secs: std::cell::Cell::new(0.0),
             diag_target_head_secs: std::cell::Cell::new(0.0),
@@ -1415,10 +1466,30 @@ impl MetalGlimmerEngine {
     /// Switches the neural accelerators off, or on again if the engine has them.
     pub fn set_nax(&mut self, on: bool) {
         self.q4q.nax = self.nax.clone().filter(|_| on);
+        self.pass_costs = PassCosts::new();
+        if let Some(i) = self.kernel_profile.find(" | pass ") {
+            self.kernel_profile.truncate(i);
+        }
     }
 
+    /// What the autotuner measured, and after a reply with the drafter the pass times it saw.
     pub fn kernel_profile(&self) -> &str {
         &self.kernel_profile
+    }
+
+    fn draft_sizing(&self) -> DraftSizing {
+        if self.drafter.is_none() || self.opts.tree_nodes == 0 {
+            return DraftSizing::Standard;
+        }
+        DraftSizing::select(
+            std::env::var("LOOPY_GLIMMER_MEASURED_SIZES").ok().as_deref(),
+            self.weights.has_streamed_layers(),
+        )
+    }
+
+    fn report_pass_costs(&mut self) {
+        let kernels = self.kernel_profile.split(" | pass ").next().unwrap_or_default();
+        self.kernel_profile = format!("{kernels} | pass {}", self.pass_costs.summary());
     }
 
     pub fn set_cancel_flag(&mut self, flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
@@ -1707,7 +1778,7 @@ impl MetalGlimmerEngine {
 
     fn measure_step_inner(&mut self) -> Result<StepTime> {
         const WARM_UP: usize = 2;
-        const STEPS: usize = 8;
+        const STEPS: usize = VERIFY_SAMPLES;
         let anchor = *self
             .history
             .last()
@@ -1738,12 +1809,17 @@ impl MetalGlimmerEngine {
         Ok(StepTime { step, target, plain })
     }
 
+    /// Reserve comparable draft passes on replies that can trigger a memory fallback.
+    pub fn monitor_memory_choice(&mut self, on: bool) {
+        self.monitor_memory_choice = on;
+    }
+
     /// Median ms of the 8-token target passes since the last call or the start of the last reply, `None`
     /// when there were too few. Passes on a long context take longer by themselves and are left out.
     pub fn take_verify_median_ms(&mut self) -> Option<f64> {
         let mut ms = std::mem::take(&mut self.verify_ms);
         ms.sort_by(f64::total_cmp);
-        (ms.len() >= 8).then(|| ms[ms.len() / 2])
+        (ms.len() >= VERIFY_SAMPLES).then(|| ms[ms.len() / 2])
     }
 
     /// The kernels `autotune_small_batch_kernel` picked, for `GlimmerMetalOptions::kernels` of a second engine.
@@ -1882,6 +1958,11 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
+    /// Forget chat-specific copy statistics when starting a new chat with a cached system prompt.
+    pub fn reset_copy_history(&mut self) {
+        self.pass_costs.new_chat();
+    }
+
     pub fn reset_slot(&mut self, slot: usize) -> Result<()> {
         if slot >= self.max_batch {
             return Err(EngineError::InvalidArgument(format!(
@@ -1891,6 +1972,7 @@ impl MetalGlimmerEngine {
         }
         self.slot_seq_len[slot] = 0;
         if slot == 0 {
+            self.reset_copy_history();
             self.history.clear();
             self.tree_pending_n = 0;
             self.kv_low = 0;
@@ -1904,6 +1986,7 @@ impl MetalGlimmerEngine {
 
     pub fn reset_all_slots(&mut self) {
         self.slot_seq_len.fill(0);
+        self.reset_copy_history();
         self.history.clear();
         self.tree_pending_n = 0;
         self.kv_low = 0;
@@ -3628,7 +3711,11 @@ impl MetalGlimmerEngine {
     /// cancellation between the chunks of a long prompt.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
         let pos = self.slot_seq_len[0];
+        let start = (self.draft_sizing() == DraftSizing::Measured).then(Instant::now);
         self.forward_slot(0, tokens, HeadMode::None)?;
+        if let Some(t0) = start {
+            self.pass_costs.note_pass(tokens.len(), t0.elapsed().as_secs_f32() * 1e3);
+        }
         if self.drafter.is_some() {
             self.inject_drafter_contiguous(tokens.len(), pos)?;
         }
@@ -3641,6 +3728,7 @@ impl MetalGlimmerEngine {
             return Err(EngineError::InvalidArgument("prefill_slot: empty prompt".into()));
         }
         let chunk = self.opts.max_tok;
+        let measure = slot == 0 && self.draft_sizing() == DraftSizing::Measured;
         let mut offset = 0usize;
         let mut last_tok = 0u32;
         while offset < prompt.len() {
@@ -3648,7 +3736,11 @@ impl MetalGlimmerEngine {
             let is_last = end == prompt.len();
             let head = if is_last { HeadMode::Last } else { HeadMode::None };
             let pos_before = self.slot_seq_len[slot];
+            let start = measure.then(Instant::now);
             let (ot, _) = self.forward_slot(slot, &prompt[offset..end], head)?;
+            if let Some(t0) = start {
+                self.pass_costs.note_pass(end - offset, t0.elapsed().as_secs_f32() * 1e3);
+            }
             if slot == 0 && self.drafter.is_some() {
                 self.inject_drafter_contiguous(end - offset, pos_before)?;
             }
@@ -4939,10 +5031,12 @@ impl MetalGlimmerEngine {
         let mut sam = SamLookup::new();
         sam.update(&self.history);
         let lookup_max = self.opts.lookup.min(self.opts.max_tok.saturating_sub(1));
-        let max_lookup_level = LOOKUP_STEPS
-            .iter()
-            .rposition(|&s| s <= lookup_max)
-            .unwrap_or(0);
+        let sizing = if p_min == 0.0 { self.draft_sizing() } else { DraftSizing::Standard };
+        let measured = sizing == DraftSizing::Measured;
+        if measured {
+            self.pass_costs.start_reply();
+        }
+        let max_lookup_level = sizing.lookup_level(lookup_max);
         let strong_level = self.opts.lookup_strong_level.min(max_lookup_level);
         let skip_min_env = std::env::var("LOOPY_GLIMMER_SKIP_DRAFT_MIN_MATCH")
             .ok()
@@ -4957,7 +5051,7 @@ impl MetalGlimmerEngine {
         let streamed = self.weights.has_streamed_layers();
         let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", if streamed { 55.0 } else { 19.0 });
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 7.) as usize).clamp(7, GLM_MAX_TREE - 1);
-        let tree_max_default = if cfg!(target_os = "ios") { 7. } else { 31. };
+        let tree_max_default = sizing.default_tree_max(cfg!(target_os = "ios"));
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", tree_max_default) as usize).min(GLM_MAX_TREE - 1);
         let cut_tail_scale = tuning("LOOPY_GLIMMER_CUT_TAIL_SCALE", 1.0).clamp(0.05, 2.0);
         let cut_corr_decay = tuning("LOOPY_GLIMMER_CUT_CORR_DECAY", 0.0).clamp(0.0, 1.0);
@@ -4971,9 +5065,9 @@ impl MetalGlimmerEngine {
             // Measured Apple M6 curve: T8=113ms, T16=196ms, T24/32=355ms, T48=520ms, T64=680ms.
             TreeLatencyCurve { ms_t8: 113.0, ms: [196.0, 355.0, 355.0, 520.0, 680.0, 1000.0, 1320.0] }
         };
-        let mut tree_cal = TreeCalibration::from_env();
+        let mut tree_cal = TreeCalibration::from_env_with_temp(sizing.default_temperature());
         let mut graft_cfg = UnifiedGraftConfig::from_env(lookup_max > 0);
-        if tree_min_k <= 7 {
+        if measured || tree_min_k <= 7 {
             // On compact T=8 trees, the wide-tree defaults (shallow_temp=1.35, shape_decay=0.15)
             // over-widen depth 1-2 and increase verified tokens per reply, and weak m=2..4 SAM
             // grafts displace higher-probability draft nodes.
@@ -5040,7 +5134,10 @@ impl MetalGlimmerEngine {
                 ema,
                 skip_warm_ema,
             );
-            let skip_cap = if lookup_max > 0 {
+            let skip_cap = if measured {
+                let avail = copy_toks.len().min(lookup_max);
+                (!cooldown).then(|| self.pass_costs.copy_len(copy_m, avail)).flatten()
+            } else if lookup_max > 0 {
                 skip_draft_limit_with_min_len(
                     copy_m,
                     copy_toks.len(),
@@ -5067,6 +5164,9 @@ impl MetalGlimmerEngine {
                 let pos_before = self.seq_len();
                 let tt = Instant::now();
                 let (preds, _) = self.forward_slot(0, &pass, HeadMode::All)?;
+                if measured {
+                    self.pass_costs.note_pass(pass.len(), tt.elapsed().as_secs_f32() * 1e3);
+                }
                 stats.target_secs += tt.elapsed().as_secs_f64();
                 stats.draft_skipped_steps += 1;
                 stats.pass_tokens += pass.len();
@@ -5080,6 +5180,9 @@ impl MetalGlimmerEngine {
                 }
                 let next_anchor = preds[matched];
                 let accept_total = matched + 1;
+                if measured {
+                    self.pass_costs.note_copy(copy_m, &copy_toks, preds[..accept_total].iter().copied());
+                }
                 let keep_pos = pos_before + accept_total;
                 if keep_pos < self.seq_len() {
                     self.truncate(keep_pos)?;
@@ -5121,9 +5224,14 @@ impl MetalGlimmerEngine {
                 // Inject accepted taps; skip prefetching draft if we're in a hot verbatim streak!
                 let t_dr = Instant::now();
                 let rem_room = (max_tokens - out.len()).min(self.opts.ctx_len.saturating_sub(self.seq_len() + 1));
-                let next_has_skip = lookup_max > 0 && {
-                    let (_, nm) = sam.query(&self.history, &[anchor], self.opts.lookup_min_match.max(4), 1);
-                    nm >= eff_skip_min
+                let next_has_skip = lookup_max > 0 && !(measured && cooldown) && {
+                    let cap = if measured { lookup_max.min(rem_room) } else { 1 };
+                    let (next, nm) = sam.query(&self.history, &[anchor], self.opts.lookup_min_match.max(4), cap);
+                    if measured {
+                        self.pass_costs.copy_len(nm, next.len()).is_some()
+                    } else {
+                        nm >= eff_skip_min
+                    }
                 };
                 let want_prefetch = lookup_level == 0 && !next_has_skip && rem_room >= 2;
                 let pref_d = if dyn_block && adaptive_tree && tree_min_k <= 7 && ema < 0.45 && lookup_level == 0 {
@@ -5140,6 +5248,9 @@ impl MetalGlimmerEngine {
                     self.commit_inject_and_draft(None, &pass[..accept_total], pos_before, anchor, next_nb)?
                 {
                     pending_lattice = Some((anchor, next_nb.unwrap(), c, u, sc, tk));
+                    if measured {
+                        self.pass_costs.note_draft(t_dr.elapsed().as_secs_f32() * 1e3);
+                    }
                 }
                 stats.draft_secs += t_dr.elapsed().as_secs_f64();
                 continue;
@@ -5194,7 +5305,12 @@ impl MetalGlimmerEngine {
             if use_tree {
                 let max_depth = (GLM_TREE_DEPTH - 1).min(room);
                 let limit = verify_cap.min(GLM_MAX_TREE - 1).min(self.thermal_tree_cap);
-                let max_budget = if adaptive_tree {
+                let max_budget = if measured {
+                    let cap = measured_tree_limit(
+                        tree_max.min(limit), self.monitor_memory_choice, self.seq_len(), self.verify_ms.len(),
+                    );
+                    self.pass_costs.tree_nodes(tree_min_k, cap)
+                } else if adaptive_tree {
                     self.opts.tree_nodes.max(tree_max)
                 } else {
                     self.opts.tree_nodes
@@ -5267,7 +5383,7 @@ impl MetalGlimmerEngine {
                         ema,
                     );
 
-                if adaptive_tree && tree_toks.len() > tree_min_k {
+                if adaptive_tree && !measured && tree_toks.len() > tree_min_k {
                     let step_draft_ms = if sec_ref.is_some() {
                         2.0 * adaptive_draft_ms
                     } else {
@@ -5299,6 +5415,9 @@ impl MetalGlimmerEngine {
                 let pos_before = self.seq_len();
                 let tt = Instant::now();
                 let (preds, _) = self.forward_tree(&pass_toks, &pass_parents)?;
+                if measured {
+                    self.pass_costs.note_pass(pass_toks.len(), tt.elapsed().as_secs_f32() * 1e3);
+                }
                 stats.target_secs += tt.elapsed().as_secs_f64();
                 stats.pass_tokens += pass_toks.len();
                 stats.spec.steps += 1;
@@ -5330,6 +5449,11 @@ impl MetalGlimmerEngine {
                 }
                 let next_anchor = preds[cur];
                 let matched = accepted_drafts.len();
+                if measured {
+                    self.pass_costs.note_tree(tree_toks.len(), matched + 1);
+                    let gained = accepted_drafts.iter().copied().chain([next_anchor]);
+                    self.pass_costs.note_copy(copy_m, &copy_toks, gained);
+                }
                 stats.spec.accepted += matched;
                 stats.lookup_accepted += lk_acc;
                 let hb = matched.min(hist_cap - 1);
@@ -5364,8 +5488,13 @@ impl MetalGlimmerEngine {
                     let mut tail = Vec::with_capacity(accepted_pass.len() + 1);
                     tail.extend_from_slice(&accepted_pass);
                     tail.push(next_anchor);
-                    let (_, nm) = sam.query(&self.history, &tail, self.opts.lookup_min_match.max(4), 1);
-                    nm >= eff_skip_min
+                    let cap = if measured { lookup_max.min(next_room) } else { 1 };
+                    let (next, nm) = sam.query(&self.history, &tail, self.opts.lookup_min_match.max(4), cap);
+                    if measured {
+                        self.pass_costs.copy_len(nm, next.len()).is_some()
+                    } else {
+                        nm >= eff_skip_min
+                    }
                 };
                 let pref_d = if dyn_block && adaptive_tree && tree_min_k <= 7 && ema < 0.45 && lookup_level == 0 {
                     7usize.min(max_d)
@@ -5385,6 +5514,9 @@ impl MetalGlimmerEngine {
                     next_nb,
                 )? {
                     pending_lattice = Some((next_anchor, next_nb.unwrap(), c, u, sc, tk));
+                    if measured {
+                        self.pass_costs.note_draft(t_dr.elapsed().as_secs_f32() * 1e3);
+                    }
                 }
                 stats.draft_secs += t_dr.elapsed().as_secs_f64();
                 sam.update(&self.history);
@@ -5462,6 +5594,9 @@ impl MetalGlimmerEngine {
             }
         }
 
+        if measured {
+            self.report_pass_costs();
+        }
         stats.decode_secs = td.elapsed().as_secs_f64();
         stats.generated = out.len();
         stats.draft_head_secs = self.diag_draft_head_secs.get();
@@ -5767,6 +5902,96 @@ mod tests {
                 Err(EngineError::InvalidArgument(_))
             ));
         }
+    }
+
+    #[test]
+    fn measured_drafts_require_an_explicit_opt_in_and_all_layers_resident() {
+        for (flag, streamed) in [
+            (None, false), (Some("0"), false), (Some(""), false), (Some("typo"), false),
+            (None, true), (Some("1"), true),
+        ] {
+            let policy = DraftSizing::select(flag, streamed);
+            assert_eq!(policy, DraftSizing::Standard);
+            assert_eq!(policy.default_tree_max(true), 7.0);
+            assert_eq!(policy.default_tree_max(false), 31.0);
+            assert_eq!(policy.default_temperature(), 1.0);
+            for (level, limit) in LOOKUP_STEPS.into_iter().enumerate() {
+                assert_eq!(policy.lookup_level(limit), level);
+            }
+        }
+        let policy = DraftSizing::select(Some("1"), false);
+        assert_eq!(policy, DraftSizing::Measured);
+        assert_eq!(policy.default_tree_max(true), 15.0);
+        assert_eq!(policy.default_temperature(), 1.75);
+        assert_eq!(policy.lookup_level(112), 0);
+    }
+
+    // Also run with LOOPY_GLIMMER_MEASURED_SIZES=1 and LOOPY_GLIMMER_TREE_MIN_K=15.
+    // Read the flag in the test process without changing it under other tests.
+    #[test]
+    fn draft_sizing_samples_only_opted_in_resident_models() {
+        use loopy_gguf::synthetic::{build_mini_dflash2_gguf, build_mini_glimmer_gguf};
+
+        let dev = MetalDevice::system_default().unwrap();
+        let path = std::env::temp_dir().join(format!("loopy_sizing_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_glimmer_gguf(&Default::default())).unwrap();
+        let target = Arc::new(GgufFile::open(&path).unwrap());
+        let drafter = Arc::new(GgufFile::from_bytes(build_mini_dflash2_gguf(&Default::default())).unwrap());
+        let opted_in = std::env::var("LOOPY_GLIMMER_MEASURED_SIZES").as_deref() == Ok("1");
+        for streamed in [false, true] {
+            let opts = GlimmerMetalOptions {
+                ctx_len: 192,
+                max_tok: 64,
+                tree_nodes: 7,
+                lookup: 0,
+                resident_layers_override: streamed.then_some(4),
+                ..Default::default()
+            };
+            let mut e = MetalGlimmerEngine::load_with_drafter(
+                dev.clone(), target.clone(), drafter.clone(), opts,
+            ).unwrap();
+            assert_eq!(e.weights.has_streamed_layers(), streamed);
+            let active = opted_in && !streamed;
+            e.monitor_memory_choice(true);
+            let initial = e.pass_costs.summary();
+            e.feed(&[65; 16]).unwrap();
+            let fed = e.pass_costs.summary();
+            assert_eq!(fed != initial, active);
+            e.prefill(&[66; 8]).unwrap();
+            assert_eq!(e.pass_costs.summary() != fed, active);
+            let (_, stats) = e.generate_dflash2(&[67; 4], 32, &[], 7, 0.0, |_| {}).unwrap();
+            assert_eq!(e.kernel_profile().contains(" | pass "), active);
+            if active {
+                assert!(stats.spec.steps > VERIFY_SAMPLES);
+                assert!(e.take_verify_median_ms().is_some());
+            } else {
+                assert_eq!(e.pass_costs.summary(), initial);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wider_trees_leave_the_memory_trial_enough_samples() {
+        let mut costs = PassCosts::new();
+        let mut step = |monitor, samples| {
+            let cap = measured_tree_limit(15, monitor, 200, samples);
+            let n = costs.tree_nodes(7, cap) + 1;
+            costs.note_pass(n, if n == 8 { 114.0 } else { 107.0 });
+            n
+        };
+        // A first fast reply selects T16. Subsequent replies must still produce their own medians.
+        let warm: Vec<_> = (0..32).map(|_| step(false, 0)).collect();
+        assert_eq!(warm.iter().filter(|&&n| n == VERIFY_TOKENS).count(), 3);
+        for _ in 0..3 {
+            for n in 0..VERIFY_SAMPLES {
+                assert_eq!(step(true, n), VERIFY_TOKENS);
+            }
+            assert_eq!(step(true, VERIFY_SAMPLES), 16);
+        }
+        assert_eq!(measured_tree_limit(15, true, VERIFY_MAX_CONTEXT, 7), 7);
+        assert_eq!(measured_tree_limit(15, true, VERIFY_MAX_CONTEXT + 1, 0), 15);
+        assert_eq!(measured_tree_limit(4, true, 200, 0), 4);
     }
 
     #[test]

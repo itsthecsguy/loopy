@@ -118,6 +118,33 @@ The marker is cleared when the check returns, including a normal failure.
 `LOOPY_GLIMMER_NAX=0` in the scheme's environment turns them off, `LOOPY_GLIMMER_NAX=tile` keeps only
 the iOS 26.0 kernel. Both also work with `loopy` on a Mac with an M5 or later and macOS 26.
 
+## Experimental draft sizing
+
+The app uses T8 draft trees and lookup by default. To try adaptive sizing with DFlash-2 and
+all target layers in RAM, set `LOOPY_GLIMMER_MEASURED_SIZES=1` in the scheme environment or when
+running `loopy` on a Mac. If any layers stream from storage, the flag has no effect on draft trees,
+copy lookup, timing or temperature. This also applies after a memory fallback.
+
+With the experiment active, the engine times 8- and 16-token passes and chooses the size with the
+higher estimated token rate. At heat level 2 or above, draft trees stay at 8 tokens or fewer.
+The target scratch limit always applies.
+
+When the app is checking whether keeping all layers in RAM has become slower, draft trees stay
+at 8 tokens until the reply has eight comparable samples or its context passes 1,024 tokens.
+Long copies still run at their chosen size.
+
+When the reply repeats earlier text, the engine can verify up to 63 copied tokens instead of drafting.
+It learns how long copies last within the chat, so it copies less from logs with many similar lines.
+A new chat clears that history and keeps the device timings.
+
+After a reply, the kernel line may end with `pass 114/107/192/316 dr 16 -> T16`. The four times
+are milliseconds for 8, 16, 32 and 64 tokens (`-` for an unmeasured size), followed by draft time
+and the preferred tree size. Thermal and memory limits can reduce the actual size.
+
+`LOOPY_GLIMMER_TREE_MAX=7` caps draft trees at 8 tokens. `LOOPY_GLIMMER_TREE_MIN_K=15` requests
+16 where available. `LOOPY_GLIMMER_LOOKUP=0` stops copying and `LOOPY_GLIMMER_TREE_TEMP` controls
+how widely trees branch (1.75 with adaptive sizing, 1 by default).
+
 ## Try the memory settings on a Mac
 
 This uses the same memory options on an Apple Silicon Mac. It does not reproduce iPhone speed, heat or
