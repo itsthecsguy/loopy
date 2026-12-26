@@ -178,6 +178,39 @@ LoopyGlimmerHandle* loopy_glimmer_create(
     size_t err_buf_len
 );
 
+/**
+ * `loopy_glimmer_create` plus `loopy_glimmer_warm_up`, for a phone where all layers may or may not fit in
+ * RAM next to the drafter. `cfg->resident_layers_override` is the setup known to be safe. The first load
+ * times a few real passes with it and with all layers in RAM, keeps the faster one and remembers it in the
+ * file `state_path` for this device and model. If the GPU runs out of memory it stays with the safe setup.
+ * Pass `may_measure` = false to put the measurement off, for example while the phone is hot.
+ */
+LoopyGlimmerHandle* loopy_glimmer_create_measured(
+    const char* model_path,
+    const char* drafter_path,
+    const LoopyGlimmerConfig* cfg,
+    const char* state_path,
+    bool may_measure,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/**
+ * Call after iOS closed the app while it was working, or when a call returned -6 (GPU out of memory).
+ * Returns true if more layers than the safe setup has were in use: they are ruled out from now on, so
+ * `loopy_glimmer_create_measured` is worth another try. Returns false if there was nothing to give up.
+ */
+bool loopy_glimmer_memory_step_down(const char* state_path);
+
+/** Copies one line about the remembered choice into `out_buf`. Returns its length, 0 if there is none. */
+int32_t loopy_glimmer_memory_choice(const char* state_path, char* out_buf, size_t out_len);
+
+/**
+ * Call with false when the app goes to the background, so that iOS may unwire the weights, and with true when
+ * it is back. A reply does the latter by itself.
+ */
+void loopy_glimmer_set_active(LoopyGlimmerHandle* handle, bool active);
+
 /** Releases all GPU buffers, Metal IO handles, and engine state. */
 void loopy_glimmer_destroy(LoopyGlimmerHandle* handle);
 
@@ -210,6 +243,7 @@ int32_t loopy_glimmer_generate(
  * Answers the last message of a conversation, oldest message first. The part of the context shared with the
  * previous call is reused. When the conversation outgrows the context, its oldest turns are left out; call
  * `loopy_glimmer_reset` before starting a different one. Otherwise like `loopy_glimmer_generate`.
+ * Returns -5 when the message is too long and -6 when the GPU ran out of memory.
  */
 int32_t loopy_glimmer_chat(
     LoopyGlimmerHandle* handle,
@@ -238,7 +272,7 @@ void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
  */
 void loopy_glimmer_cancel(LoopyGlimmerHandle* handle);
 
-/** Call from UIApplication.didReceiveMemoryWarningNotification to release temporary staging buffers. */
+/** Call from UIApplication.didReceiveMemoryWarningNotification to release caches and let iOS unwire the weights. */
 void loopy_glimmer_memory_warning(LoopyGlimmerHandle* handle);
 
 /**
