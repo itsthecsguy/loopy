@@ -1400,11 +1400,13 @@ mod tests {
             unsafe { *(ud as *mut u32) += 1 };
         }
         let mut trials = 0u32;
+        // Of the first load, which measures nothing.
+        let mut warm_up_passes = None;
         // Loads, answers one message and returns the layers in RAM and the answer.
-        let mut run = |may_measure: bool, trials: &mut u32| unsafe {
+        let mut load = |drafter: Option<&CStr>, may_measure: bool, trials: &mut u32| unsafe {
             let h = loopy_glimmer_create_measured(
                 model.as_ptr(),
-                drafter.as_ptr(),
+                drafter.map_or(std::ptr::null(), CStr::as_ptr),
                 &cfg,
                 state.as_ptr(),
                 may_measure,
@@ -1416,7 +1418,8 @@ mod tests {
             assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
             assert!((*h).engine.seq_len() > 0, "must be warmed up");
             let report = (*h).engine.diag_report();
-            assert!(report.contains("T>1 (1 passes"), "only the warm-up prefill, no trial passes:\n{report}");
+            let passes = report.split("T>1 (").nth(1).and_then(|r| r.split(')').next()).unwrap().to_owned();
+            assert_eq!(*warm_up_passes.get_or_insert(passes.clone()), passes, "trial passes must not count:\n{report}");
             for part in ["before load", "after load", "Probes: not run yet"] {
                 assert!(report.contains(part), "{part} missing in\n{report}");
             }
@@ -1447,6 +1450,10 @@ mod tests {
             s
         };
 
+        // Without a drafter there is no choice to make, and nothing is stored.
+        let plain_answer = load(None, true, &mut trials).1;
+        assert_eq!((line().as_str(), trials), ("", 0));
+        let mut run = |may_measure: bool, trials: &mut u32| load(Some(&drafter), may_measure, trials);
         let (n, answer) = run(false, &mut trials);
         assert_eq!((n, line().as_str(), trials), (4, "4 layers in RAM, not measured", 0));
         let (n, out) = run(true, &mut trials);
@@ -1469,7 +1476,10 @@ mod tests {
         for no_drafter in [true, false] {
             c.no_drafter = no_drafter;
             c.save(&file("choice.json")).unwrap();
-            assert_eq!(run(true, &mut trials), (8, answer.clone()));
+            // The random weights of the test model make near ties, which single-token passes may decide
+            // differently. So without the drafter the reference is an engine that never had one.
+            let want = if no_drafter { plain_answer.clone() } else { answer.clone() };
+            assert_eq!(run(true, &mut trials), (8, want), "no drafter: {no_drafter}");
         }
         unsafe {
             assert!(loopy_glimmer_memory_step_down(state.as_ptr()));
