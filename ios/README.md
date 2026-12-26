@@ -67,6 +67,13 @@ Tap **Download model**. The app:
 A new model file needs new entries in `range-hashes.json`: its size, its SHA-256 and the SHA-256 of every
 `chunk` bytes. The app stops at launch if they do not match the constants in `ModelStore.swift`.
 
+If a download gets stuck, **Delete model files** in the menu works at any point except while the model is
+loading or replying. It stops what is running, deletes everything, and the download can start again. While the
+drafter downloads, **Start drafter download over** does the same for the drafter alone.
+
+`ios/tests/run.sh` tests the downloader on a Mac in about a minute, against a small local server that drops
+connections, answers with errors and damages bytes. It needs Xcode and Python 3, but no simulator or phone.
+
 First-time setup needs about 18.5 GB free transiently while converting, dropping to ~9.2–10.1 GB afterward.
 
 ## What the sample app does

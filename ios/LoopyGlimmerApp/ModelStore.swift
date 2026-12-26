@@ -13,6 +13,7 @@ final class ModelStore: NSObject, ObservableObject {
         case preparing(Double)
         case ready
         case failed(String)
+        case deleting
     }
 
     enum DrafterPhase: Equatable {
@@ -80,6 +81,8 @@ final class ModelStore: NSObject, ObservableObject {
     private var mayPrepareDrafter = false
     private var attemptedTargetMigration = false
     private var attemptedDrafterMigration = false
+    /// Set by `deleteFiles()`. It is only replaced once `work` and `drafterWork` have stopped.
+    private var stop = StopFlag()
 
     override init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -120,7 +123,7 @@ final class ModelStore: NSObject, ObservableObject {
 
     var isBusy: Bool {
         switch phase {
-        case .downloading, .verifying, .preparing: return true
+        case .downloading, .verifying, .preparing, .deleting: return true
         case .missing, .ready, .failed: return false
         }
     }
@@ -170,20 +173,30 @@ final class ModelStore: NSObject, ObservableObject {
         targetDownload.pause()
     }
 
-    /// Frees all model and drafter storage. The engine must have been unloaded first.
+    /// Frees all model and drafter storage, whatever is going on. The engine must have been unloaded first.
     func deleteFiles() {
-        guard !isBusy else { return }
+        guard phase != .deleting else { return }
+        stop.set()
+        phase = .deleting
         targetDownload.discard()
         drafterDownload.discard()
-        for url in contents() where ["gguf", "lpack", "head1b"].contains(url.pathExtension) {
-            try? FileManager.default.removeItem(at: url)
+        work.async { [self] in
+            // Checking and packing stop at their next block. Deleting after that leaves nothing behind.
+            drafterWork.sync {}
+            removeLeftovers()
+            for url in contents() where ["gguf", "lpack", "head1b"].contains(url.pathExtension) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            DispatchQueue.main.async { [self] in
+                UserDefaults.standard.removeObject(forKey: "verified")
+                UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
+                attemptedTargetMigration = false
+                attemptedDrafterMigration = false
+                stop = StopFlag()
+                drafterPhase = .idle
+                phase = .missing
+            }
         }
-        UserDefaults.standard.removeObject(forKey: "verified")
-        UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
-        attemptedTargetMigration = false
-        attemptedDrafterMigration = false
-        drafterPhase = .idle
-        phase = .missing
     }
 
     // MARK: Drafter download & slim prepare (non-blocking background speedup)
@@ -203,6 +216,15 @@ final class ModelStore: NSObject, ObservableObject {
         try? FileManager.default.removeItem(at: fullDrafterURL)
         drafterPhase = .downloading(drafterFraction)
         drafterDownload.start()
+    }
+
+    /// Deletes what there is of the drafter download and starts over. The model stays.
+    func restartDrafter() {
+        guard phase == .ready, drafterPhase != .preparing, drafterPhase != .ready else { return }
+        drafterDownload.discard()
+        try? FileManager.default.removeItem(at: fullDrafterURL)
+        drafterPhase = .idle
+        ensureDrafter()
     }
 
     private func checkDrafter(autoPrepare: Bool) {
@@ -238,9 +260,14 @@ final class ModelStore: NSObject, ObservableObject {
                 return
             }
             var err = [CChar](repeating: 0, count: 512)
+            let me = Unmanaged.passUnretained(self).toOpaque()
             let rc = loopy_glimmer_migrate_slim(
                 drafterSlimURL.path, folder.path, true,
-                nil, nil, &err, err.count)
+                { _, _, user in
+                    guard let user else { return true }
+                    return !Unmanaged<ModelStore>.fromOpaque(user).takeUnretainedValue().stop.isSet
+                },
+                me, &err, err.count)
             guard rc == 0 else {
                 removeLeftovers()
                 if hasReadySlimDrafter() {
@@ -267,6 +294,7 @@ final class ModelStore: NSObject, ObservableObject {
                     let sum = try sha256(of: fullDrafterURL, totalSize: Self.drafterFileSize, reportProgress: false)
                     guard sum == Self.drafterFileSHA256 else {
                         DispatchQueue.main.async {
+                            guard self.phase != .deleting else { return }
                             self.drafterDownload.adopt(self.fullDrafterURL)
                             self.drafterPhase = .downloading(0)
                             self.drafterDownload.start()
@@ -280,9 +308,14 @@ final class ModelStore: NSObject, ObservableObject {
                 }
             }
             var err = [CChar](repeating: 0, count: 512)
+            let me = Unmanaged.passUnretained(self).toOpaque()
             let rc = loopy_glimmer_prepare_slim(
                 fullDrafterURL.path, folder.path, drafterSlimURL.path, true,
-                nil, nil, &err, err.count)
+                { _, _, user in
+                    guard let user else { return true }
+                    return !Unmanaged<ModelStore>.fromOpaque(user).takeUnretainedValue().stop.isSet
+                },
+                me, &err, err.count)
             guard rc == 0 else {
                 let msg = String(cString: err)
                 DispatchQueue.main.async { self.drafterPhase = .failed(msg) }
@@ -304,6 +337,7 @@ final class ModelStore: NSObject, ObservableObject {
         work.async { [self] in
             let finishReady = {
                 DispatchQueue.main.async {
+                    guard self.phase != .deleting else { return }
                     self.phase = .ready
                     self.checkDrafter(autoPrepare: false)
                 }
@@ -324,7 +358,7 @@ final class ModelStore: NSObject, ObservableObject {
                     DispatchQueue.main.async {
                         if case .preparing(let old) = store.phase, fraction > old { store.phase = .preparing(fraction) }
                     }
-                    return true
+                    return !store.stop.isSet
                 },
                 me, &err, err.count)
             guard rc == 0 else {
@@ -360,6 +394,7 @@ final class ModelStore: NSObject, ObservableObject {
                     guard sum == Self.fileSHA256 else {
                         // Keep the good ranges and download only the damaged ones again.
                         DispatchQueue.main.async {
+                            guard self.phase != .deleting else { return }
                             self.targetDownload.adopt(self.fullModelURL)
                             self.phase = .downloading(done: 0, bytesPerSecond: 0)
                             self.targetDownload.start()
@@ -385,7 +420,7 @@ final class ModelStore: NSObject, ObservableObject {
                     DispatchQueue.main.async {
                         if case .preparing(let old) = store.phase, fraction > old { store.phase = .preparing(fraction) }
                     }
-                    return true
+                    return !store.stop.isSet
                 },
                 me, &err, err.count)
             guard rc == 0 else {
@@ -402,7 +437,9 @@ final class ModelStore: NSObject, ObservableObject {
     }
 
     private func set(_ new: Phase) {
-        DispatchQueue.main.async { self.phase = new }
+        DispatchQueue.main.async {
+            if self.phase != .deleting { self.phase = new }
+        }
     }
 
     private func sha256(of url: URL, totalSize: Int64, reportProgress: Bool) throws -> String {
@@ -411,6 +448,7 @@ final class ModelStore: NSObject, ObservableObject {
         var hash = SHA256()
         var done: Int64 = 0
         while true {
+            try stop.check()
             let more = try autoreleasepool { () -> Bool in
                 guard let chunk = try file.read(upToCount: 16 << 20), !chunk.isEmpty else { return false }
                 hash.update(data: chunk)

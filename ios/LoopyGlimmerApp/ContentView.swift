@@ -164,6 +164,9 @@ struct ContentView: View {
                     }
                 }
                 .disabled(bridge.isWorking || store.drafterPhase == .preparing)
+                if case .downloading = store.drafterPhase {
+                    Button("Start drafter download over", systemImage: "arrow.counterclockwise") { store.restartDrafter() }
+                }
             }
             Button(copied ? "Copied" : "Copy test report", systemImage: "doc.on.doc") {
                 UIPasteboard.general.string = monitor.report(
@@ -174,7 +177,7 @@ struct ContentView: View {
                 copied = true
             }
             Button("Delete model files", systemImage: "trash", role: .destructive) { confirmDelete = true }
-                .disabled(working)
+                .disabled(bridge.isWorking || store.phase == .deleting)
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -210,6 +213,8 @@ struct SetupView: View {
                 case .failed(let message):
                     Text(message).foregroundStyle(.red)
                     bigButton("Try again") { store.start() }
+                case .deleting:
+                    ProgressView("Deleting the model files")
                 case .ready:
                     EmptyView()
                 }

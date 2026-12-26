@@ -45,6 +45,16 @@ struct Span: Hashable {
     var chunks: Range<Int> { first..<first + count }
 }
 
+/// Tells work on another thread to stop. Setting it also makes the results of that work worthless.
+final class StopFlag {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
+    func check() throws { if isSet { throw CancellationError() } }
+}
+
 /// Downloads one large file in ranges, in a background session, so a fault costs one range at most.
 ///
 /// Every range is requested from the original URL, which redirects to a link that expires after an hour.
@@ -108,6 +118,12 @@ final class RangeDownload: NSObject {
     private var staged = Set<Span>()
     private var checking = Set<Span>()
     private var cancelled = Set<Int>()
+    /// Cancelled by `discard()`, so nothing they still deliver may be kept.
+    private var dropped = Set<Int>()
+    /// `discard()` ran before iOS listed its transfers, so those belong to the deleted download.
+    private var dropsKept = false
+    /// Set by `discard()`, which then puts a new one here. Everything asynchronous looks at the one it started with.
+    private var stop = StopFlag()
     private var tries: [Span: Int] = [:]
     private var damaged: [Int: Int] = [:]
     private var holdUntil = Date.distantPast
@@ -131,7 +147,9 @@ final class RangeDownload: NSObject {
 
     init(
         source: URL, destination: URL, hashes: RangeHashes, sessionID: String, qos: DispatchQoS,
-        legacyResume: URL? = nil
+        legacyResume: URL? = nil,
+        root: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
+        configuration: URLSessionConfiguration? = nil
     ) {
         self.source = source
         self.destination = destination
@@ -139,12 +157,11 @@ final class RangeDownload: NSObject {
         self.sessionID = sessionID
         self.legacyResume = legacyResume
         io = DispatchQueue(label: sessionID, qos: qos)
-        folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("downloads/\(sessionID)")
+        folder = root.appendingPathComponent("downloads/\(sessionID)")
         state = State(sha256: hashes.sha256)
         super.init()
         load()
-        let config = URLSessionConfiguration.background(withIdentifier: sessionID)
+        let config = configuration ?? .background(withIdentifier: sessionID)
         config.allowsCellularAccess = false
         config.isDiscretionary = false
         config.sessionSendsLaunchEvents = true
@@ -193,16 +210,24 @@ final class RangeDownload: NSObject {
         halt { self.onEvent?(.paused) }
     }
 
-    /// Stops and deletes everything.
+    /// Stops and deletes everything. Waits for the check in progress to stop, which it does within a block.
     func discard() {
-        halt {}
+        stop.set()
+        for task in active.values.map(\.task) + [wholeTask?.task].compactMap({ $0 }) { drop(task) }
+        dropped.formUnion(cancelled)
+        if !attached { dropsKept = true }
         io.sync {}
+        for data in state.resume.values.map(\.data) + [legacyData].compactMap({ $0 }) { Self.removePartialFile(data) }
         try? FileManager.default.removeItem(at: folder)
         if let legacyResume { try? FileManager.default.removeItem(at: legacyResume) }
+        stop = StopFlag()
         state = State(sha256: hashes.sha256)
-        checking = []
+        active = [:]
+        wholeTask = nil
         staged = []
+        checking = []
         adopting = false
+        finishing = false
     }
 
     /// Takes over a complete but damaged file, so only its damaged ranges are downloaded again.
@@ -223,13 +248,16 @@ final class RangeDownload: NSObject {
     private func halt(_ then: @escaping () -> Void) {
         state.wanted = false
         save()
+        let stop = stop
         let group = DispatchGroup()
         for (span, a) in active {
             cancelled.insert(a.task.taskIdentifier)
             group.enter()
             (a.task as? URLSessionDownloadTask)?.cancel { data in
                 DispatchQueue.main.async {
-                    if let data, a.bytes > 0, FileManager.default.fileExists(atPath: self.folder.path) {
+                    if stop.isSet {
+                        data.map(Self.removePartialFile)
+                    } else if let data, a.bytes > 0 {
                         self.state.resume[span.text] = Resume(data: data, bytes: a.bytes)
                     }
                     group.leave()
@@ -243,12 +271,13 @@ final class RangeDownload: NSObject {
             group.enter()
             (w.task as? URLSessionDownloadTask)?.cancel { data in
                 DispatchQueue.main.async {
-                    if let data { self.takeOver(data) }
+                    if stop.isSet { data.map(Self.removePartialFile) } else if let data { self.takeOver(data) }
                     group.leave()
                 }
             }
         }
         group.notify(queue: .main) {
+            guard !stop.isSet else { return }
             self.save()
             then()
         }
@@ -298,7 +327,9 @@ final class RangeDownload: NSObject {
     private func attach(_ tasks: [URLSessionTask]) {
         for task in tasks where task.state == .running || task.state == .suspended {
             if cancelled.contains(task.taskIdentifier) { continue }
-            if let span = Span(task.taskDescription, in: hashes) {
+            if dropsKept {
+                drop(task)
+            } else if let span = Span(task.taskDescription, in: hashes) {
                 if active[span]?.task.taskIdentifier == task.taskIdentifier { continue }
                 if state.wanted, taken.isDisjoint(with: span.chunks) {
                     active[span] = (task, task.countOfBytesReceived)
@@ -312,8 +343,10 @@ final class RangeDownload: NSObject {
                 state.wanted = true
                 adopting = true
                 cancelled.insert(old.taskIdentifier)
+                let stop = stop
                 old.cancel { data in
                     DispatchQueue.main.async {
+                        guard !stop.isSet else { return data.map(Self.removePartialFile) ?? () }
                         self.adopting = false
                         if let data { self.takeOver(data) }
                         self.proceed()
@@ -332,6 +365,7 @@ final class RangeDownload: NSObject {
     private func settle() {
         guard listed else { return }
         attached = true
+        dropsKept = false
         proceed()
         guard eventsDelivered else { return }
         eventsDelivered = false
@@ -435,6 +469,11 @@ final class RangeDownload: NSObject {
         task.cancel()
     }
 
+    private func drop(_ task: URLSessionTask) {
+        dropped.insert(task.taskIdentifier)
+        cancel(task)
+    }
+
     private func report(force: Bool = false) {
         guard state.wanted, force || Date().timeIntervalSince(reported) >= 0.5 else { return }
         reported = Date()
@@ -452,7 +491,7 @@ final class RangeDownload: NSObject {
 
     private func check(_ span: Span) {
         guard checking.insert(span).inserted else { return }
-        let from = incoming(span), hashes = hashes, part = part
+        let from = incoming(span), hashes = hashes, part = part, stop = stop
         let todo = span.chunks.filter { !state.done.contains($0) }
         io.async {
             var bad: [Int] = []
@@ -460,11 +499,10 @@ final class RangeDownload: NSObject {
             for i in todo where failure == nil {
                 do {
                     let at = hashes.offset(i), count = hashes.length(i)
-                    try Self.copy(from, at: at - hashes.offset(span.first), to: part, at: at, count: count)
-                    if try Self.sha256(part, at: at, count: count) == hashes.chunks[i] {
+                    try Self.copy(from, at: at - hashes.offset(span.first), to: part, at: at, count: count, stop)
+                    if try Self.sha256(part, at: at, count: count, stop) == hashes.chunks[i] {
                         DispatchQueue.main.async {
-                            // discard() has already emptied the set.
-                            guard self.checking.contains(span) else { return }
+                            guard !stop.isSet else { return }
                             self.state.done.insert(i)
                             self.save()
                         }
@@ -473,12 +511,14 @@ final class RangeDownload: NSObject {
                     }
                 } catch { failure = error }
             }
-            DispatchQueue.main.async { self.checked(span, bad, failure) }
+            DispatchQueue.main.async {
+                if !stop.isSet { self.checked(span, bad, failure) }
+            }
         }
     }
 
     private func checked(_ span: Span, _ bad: [Int], _ failure: Error?) {
-        guard checking.remove(span) != nil else { return }
+        checking.remove(span)
         // After an error the range stays in the folder and the next start() checks it again.
         if let failure { return fail(Self.describe(failure)) }
         staged.remove(span)
@@ -509,16 +549,16 @@ final class RangeDownload: NSObject {
         let todo = hashes.chunks.indices.filter {
             !state.done.contains($0) && hashes.offset($0) + hashes.length($0) <= have
         }
-        let inPlace = state.unchecked, hashes = hashes, part = part
+        let inPlace = state.unchecked, hashes = hashes, part = part, stop = stop
         io.async {
             var failure: Error?
             for i in todo where failure == nil {
                 do {
                     let at = hashes.offset(i), count = hashes.length(i)
-                    if !inPlace { try Self.copy(from, at: at, to: part, at: at, count: count) }
-                    let good = try Self.sha256(part, at: at, count: count) == hashes.chunks[i]
+                    if !inPlace { try Self.copy(from, at: at, to: part, at: at, count: count, stop) }
+                    let good = try Self.sha256(part, at: at, count: count, stop) == hashes.chunks[i]
                     DispatchQueue.main.async {
-                        guard self.adopting, good else { return }
+                        guard !stop.isSet, good else { return }
                         self.state.done.insert(i)
                         self.save()
                         self.report()
@@ -526,6 +566,7 @@ final class RangeDownload: NSObject {
                 } catch { failure = error }
             }
             DispatchQueue.main.async {
+                guard !stop.isSet else { return }
                 self.adopting = false
                 self.meter = nil
                 if let failure { return self.fail(Self.describe(failure)) }
@@ -539,9 +580,10 @@ final class RangeDownload: NSObject {
 
     private func finish() {
         finishing = true
-        let part = part, destination = destination, size = hashes.size
+        let part = part, destination = destination, size = hashes.size, stop = stop
         io.async {
             let result = Result {
+                try stop.check()
                 guard Self.length(part) == size else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
@@ -549,6 +591,7 @@ final class RangeDownload: NSObject {
                 try FileManager.default.moveItem(at: part, to: destination)
             }
             DispatchQueue.main.async {
+                guard !stop.isSet else { return }
                 self.finishing = false
                 switch result {
                 case .success:
@@ -562,10 +605,12 @@ final class RangeDownload: NSObject {
     }
 
     /// Copies past the page cache and flushes the drive, so a listed range survives a power cut.
-    private static func copy(_ from: URL, at: Int64, to: URL, at target: Int64, count: Int64) throws {
+    private static func copy(
+        _ from: URL, at: Int64, to: URL, at target: Int64, count: Int64, _ stop: StopFlag
+    ) throws {
         let input = try open(from, O_RDONLY), output = try open(to, O_RDWR | O_CREAT)
         defer { close(input); close(output) }
-        try each(input, at, count) { bytes, offset in
+        try each(input, at, count, stop) { bytes, offset in
             var sent = 0
             while sent < bytes.count {
                 let n = pwrite(output, bytes.baseAddress! + sent, bytes.count - sent, target + offset + Int64(sent))
@@ -576,16 +621,17 @@ final class RangeDownload: NSObject {
         guard fcntl(output, F_FULLFSYNC) == 0 || fsync(output) == 0 else { throw posix() }
     }
 
-    private static func sha256(_ url: URL, at: Int64, count: Int64) throws -> String {
+    private static func sha256(_ url: URL, at: Int64, count: Int64, _ stop: StopFlag) throws -> String {
         let file = try open(url, O_RDONLY)
         defer { close(file) }
         var hash = SHA256()
-        try each(file, at, count) { bytes, _ in hash.update(bufferPointer: UnsafeRawBufferPointer(bytes)) }
+        try each(file, at, count, stop) { bytes, _ in hash.update(bufferPointer: UnsafeRawBufferPointer(bytes)) }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func each(
-        _ file: Int32, _ at: Int64, _ count: Int64, _ body: (UnsafeMutableRawBufferPointer, Int64) throws -> Void
+        _ file: Int32, _ at: Int64, _ count: Int64, _ stop: StopFlag,
+        _ body: (UnsafeMutableRawBufferPointer, Int64) throws -> Void
     ) throws {
         let size = 1 << 20
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16384)
@@ -596,6 +642,7 @@ final class RangeDownload: NSObject {
             guard n > 0 else { throw n == 0 ? CocoaError(.fileReadCorruptFile) : posix() }
             try body(UnsafeMutableRawBufferPointer(start: buffer, count: n), done)
             done += Int64(n)
+            try stop.check()
         }
     }
 
@@ -657,6 +704,10 @@ final class RangeDownload: NSObject {
         task.resume()
     }
 
+    private static func removePartialFile(_ data: Data) {
+        if let file = partialFile(data) { try? FileManager.default.removeItem(at: file) }
+    }
+
     /// Resume data is an undocumented archive that names a file in one of two folders.
     private static func partialFile(_ data: Data) -> URL? {
         guard let archive = try? NSKeyedUnarchiver(forReadingFrom: data) else { return nil }
@@ -704,6 +755,7 @@ extension RangeDownload: URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        if dropsKept || dropped.contains(downloadTask.taskIdentifier) { return }
         // The file is gone when this returns, so keep it now and check it later.
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 || status == 206, let size = Self.length(location) else { return }
@@ -718,6 +770,10 @@ extension RangeDownload: URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if dropsKept || dropped.remove(task.taskIdentifier) != nil {
+            cancelled.remove(task.taskIdentifier)
+            return
+        }
         let span = Span(task.taskDescription, in: hashes)
         let arrived = span.map(staged.contains) ?? false
         let error = error as NSError?
