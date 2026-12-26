@@ -3091,6 +3091,46 @@ impl MetalGlimmerEngine {
         }
     }
 
+    /// K and V of every target and drafter layer for the slot 0 positions `pos`, for tests. One entry per
+    /// buffer: its name and `pos.len()` rows. The rings must still hold these positions.
+    #[doc(hidden)]
+    pub fn context_rows(&self, pos: std::ops::Range<usize>) -> Result<Vec<(String, Vec<Vec<f32>>)>> {
+        let read = |name: String, buf: &MetalBuffer, scale: Option<&MetalBuffer>, cap: usize, heads: usize, dim: usize| {
+            let dev = self.weights.device();
+            let copy = |b: &MetalBuffer, row: usize| -> Result<Vec<u8>> {
+                let out = dev.alloc_shared_zeroed(pos.len() * row, None)?;
+                let runs = ring_runs(cap, pos.end, pos.clone());
+                dev.copy_regions(&runs.iter().map(|&(src, dst, n)| (b, src * row, &*out, (dst - pos.start) * row, n * row)).collect::<Vec<_>>())?;
+                Ok(out.read_vec::<u8>(pos.len() * row))
+            };
+            let halves = |b: Vec<u8>| -> Vec<f32> { b.as_chunks::<2>().0.iter().map(|c| half::f16::from_le_bytes(*c).to_f32()).collect() };
+            let vals: Vec<f32> = match scale {
+                None => halves(copy(buf, dim * 2)?),
+                Some(sb) => {
+                    let sc = halves(copy(sb, heads * 2)?);
+                    copy(buf, dim)?.iter().enumerate().map(|(i, &b)| f32::from(b as i8) * sc[i / (dim / heads)]).collect()
+                }
+            };
+            Ok((name, vals.chunks(dim).map(<[f32]>::to_vec).collect()))
+        };
+        let (sc, cfg) = (&self.scratch, self.weights.config());
+        let mut out: Vec<Result<_>> = Vec::new();
+        for il in 0..sc.kv_k.len() {
+            let (cap, heads, dim) = (sc.kv_cap_layer[il], cfg.n_kv_heads, cfg.kv_dim());
+            out.push(read(format!("target K{il}"), &sc.kv_k[il], sc.kv_ks[il].as_deref(), cap, heads, dim));
+            out.push(read(format!("target V{il}"), &sc.kv_v[il], sc.kv_vs[il].as_deref(), cap, heads, dim));
+        }
+        if let Some(d) = self.drafter.as_ref() {
+            let cfg = d.weights.config();
+            for il in 0..d.ctx_k.len() {
+                let (cap, heads, dim) = (d.ctx_cap_layer[il], cfg.n_kv_heads, cfg.kv_dim());
+                out.push(read(format!("drafter K{il}"), &d.ctx_k[il], d.ctx_ks[il].as_deref(), cap, heads, dim));
+                out.push(read(format!("drafter V{il}"), &d.ctx_v[il], d.ctx_vs[il].as_deref(), cap, heads, dim));
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// Positions the smallest SWA ring of slot 0 can hold (the context length without SWA layers).
     pub fn ring_capacity(&self) -> usize {
         let swa = &self.weights.config().layer_is_swa;
