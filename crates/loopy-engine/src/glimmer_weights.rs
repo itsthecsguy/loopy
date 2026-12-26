@@ -320,13 +320,23 @@ pub struct GlimmerLayerStreamer {
     pub n_resident_layers: usize,
     pub staging: [Arc<MetalBuffer>; 2],
     pub layers: Vec<StreamedLayerSpec>,
-    io_queue: Option<MetalIoQueue>,
+    io_queue: Option<Arc<MetalIoQueue>>,
     io_file: Option<MetalIoFileHandle>,
     io_done_ev: Option<MetalSharedEvent>,
     slot_free_ev: Option<MetalSharedEvent>,
     ev_counter: Cell<u64>,
     use_pack_file: bool,
     pub staging_bytes: usize,
+}
+
+impl Drop for GlimmerLayerStreamer {
+    /// A pass that failed on the GPU never frees its slots. The reads waiting for them would block the queue
+    /// for every engine loaded later, so let them run. They keep their buffers alive.
+    fn drop(&mut self) {
+        if let Some(ev) = &self.slot_free_ev {
+            ev.signal_at_least(self.ev_counter.get());
+        }
+    }
 }
 
 impl GlimmerLayerStreamer {
@@ -1645,7 +1655,7 @@ impl GlimmerWeights {
             let (io_queue, io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
                 if let Some(p) = io_path {
                     match (
-                        MetalIoQueue::new(&device, Some("glm_io_queue")),
+                        MetalIoQueue::shared(&device),
                         MetalIoFileHandle::open(&device, p),
                         MetalSharedEvent::new(&device, Some("glm_io_done")),
                         MetalSharedEvent::new(&device, Some("glm_slot_free")),

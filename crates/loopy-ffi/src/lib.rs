@@ -1280,10 +1280,10 @@ mod tests {
         }
         let mut trials = 0u32;
         // Loads, answers one message and returns the layers in RAM and the answer.
-        let mut run = |may_measure: bool, trials: &mut u32| unsafe {
+        let mut load = |drafter: Option<&CStr>, may_measure: bool, trials: &mut u32| unsafe {
             let h = loopy_glimmer_create_measured(
                 model.as_ptr(),
-                drafter.as_ptr(),
+                drafter.map_or(std::ptr::null(), CStr::as_ptr),
                 &cfg,
                 state.as_ptr(),
                 may_measure,
@@ -1321,6 +1321,10 @@ mod tests {
             s
         };
 
+        // Without a drafter there is no choice to make, and nothing is stored.
+        let plain_answer = load(None, true, &mut trials).1;
+        assert_eq!((line().as_str(), trials), ("", 0));
+        let mut run = |may_measure: bool, trials: &mut u32| load(Some(&drafter), may_measure, trials);
         let (n, answer) = run(false, &mut trials);
         assert_eq!((n, line().as_str(), trials), (4, "4 layers in RAM, not measured", 0));
         let (n, out) = run(true, &mut trials);
@@ -1343,7 +1347,10 @@ mod tests {
         for no_drafter in [true, false] {
             c.no_drafter = no_drafter;
             c.save(&file("choice.json")).unwrap();
-            assert_eq!(run(true, &mut trials), (8, answer.clone()));
+            // The fast approximate kernels and the 1-bit head work differently on single tokens, which shows
+            // with random weights. So without the drafter the reference is an engine that never had one.
+            let want = if no_drafter { plain_answer.clone() } else { answer.clone() };
+            assert_eq!(run(true, &mut trials), (8, want), "no drafter: {no_drafter}");
         }
         unsafe {
             assert!(loopy_glimmer_memory_step_down(state.as_ptr()));

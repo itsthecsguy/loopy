@@ -4,6 +4,7 @@
 //! without polluting the OS file page cache (critical for staying inside iOS Jetsam limits).
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -52,6 +53,13 @@ impl MetalSharedEvent {
     pub fn signaled_value(&self) -> u64 {
         self.raw.signaledValue()
     }
+
+    /// Signals `value` from the CPU unless the event is already there or past it.
+    pub fn signal_at_least(&self, value: u64) {
+        if self.raw.signaledValue() < value {
+            self.raw.setSignaledValue(value);
+        }
+    }
 }
 
 /// Wrapper around `MTLIOCommandQueue` for direct NVMe -> `MTLBuffer` DMA loads.
@@ -83,6 +91,18 @@ impl MetalIoQueue {
             raw.setLabel(Some(&s));
         }
         Ok(Self { raw })
+    }
+
+    /// The one serial queue that all streamers of the process use. Metal does not free an
+    /// `MTLIOCommandQueue` when its last reference goes away, and loads on the 9th queue of this size
+    /// never run, so an app that reloads its model must not create a queue each time.
+    pub fn shared(device: &MetalDevice) -> Result<Arc<Self>, MetalError> {
+        static SHARED: Mutex<Option<Arc<MetalIoQueue>>> = Mutex::new(None);
+        let mut q = SHARED.lock().unwrap();
+        if q.is_none() {
+            *q = Some(Arc::new(Self::new(device, Some("loopy_io_queue"))?));
+        }
+        Ok(q.as_ref().unwrap().clone())
     }
 
     pub fn begin_batch(&self) -> MetalIoBatch {
