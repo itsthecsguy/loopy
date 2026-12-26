@@ -188,6 +188,7 @@ impl LoopyGlimmerHandle {
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         self.engine.set_active(true);
         let cached = self.engine.reuse_prefix(ids)?;
+        self.engine.diag_prompt(ids.len(), cached);
         let mut rest = &ids[cached..];
         let chunk = self.engine.options().max_tok;
         let t0 = std::time::Instant::now();
@@ -1350,7 +1351,7 @@ mod tests {
             assert_eq!(chat(&turns), expected, "probes must not change the next reply");
 
             let text = report(h);
-            for part in [" T>1 (", "GPU memory", "T>1 slowest", "after load", "after reply 3", "Traced pass", "Storage", "Probes: done"] {
+            for part in [" T>1 (", "GPU memory", "T>1 slowest", "after load", "after reply 3 (", " prompt tokens, ", " reused, KV ring ", "Traced pass", "Storage", "Probes: done"] {
                 assert!(text.contains(part), "{part} missing in\n{text}");
             }
             assert!(!text.contains("secretword"));

@@ -79,6 +79,8 @@ pub(super) struct Diag {
     passes: RefCell<Vec<PassSample>>,
     mem: RefCell<Vec<MemLine>>,
     n_replies: Cell<usize>,
+    /// Prompt tokens of the current reply, and how many of them were still in memory.
+    prompt: Cell<(usize, usize)>,
     /// The mid-layer FFN probe while loading: the very first run and a warm one.
     pub(super) load_ffn: Cell<Option<(CommandTiming, CommandTiming)>>,
     probes: RefCell<Option<Probes>>,
@@ -355,12 +357,20 @@ impl MetalGlimmerEngine {
         }
     }
 
+    /// Call once it is known how many of a reply's prompt tokens are `reused`.
+    pub fn diag_prompt(&self, tokens: usize, reused: usize) {
+        self.diag.prompt.set((tokens, reused));
+    }
+
     /// Call after every reply.
     pub fn diag_replied(&self) {
         if self.diag.on {
             let n = self.diag.n_replies.get() + 1;
             self.diag.n_replies.set(n);
-            self.diag_memory(format!("after reply {n}"), MemSnapshot::now());
+            let (tokens, reused) = self.diag.prompt.take();
+            let ring = self.ring_capacity();
+            let label = format!("after reply {n} ({tokens} prompt tokens, {reused} reused, KV ring {ring})");
+            self.diag_memory(label, MemSnapshot::now());
         }
     }
 
