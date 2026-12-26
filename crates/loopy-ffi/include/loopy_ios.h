@@ -242,8 +242,10 @@ void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
  * Optional, after loading: keeps the KV cache of the conversation in the file `path`, so that a chat goes on
  * without being read again after the app was closed. The first `loopy_glimmer_chat` uses the file if it was
  * written by the same `app_version` with the same model and settings, is undamaged and belongs to these
- * messages. Otherwise it reads the messages as usual. The caller chooses the protection of the directory: the
- * file holds the chat in another form. NULL turns this off and leaves the file alone.
+ * messages. The roles and text of every message in the saved request must match, including dropped turns.
+ * Later turns may be appended. Otherwise the messages are read as usual. Use a private directory and reserve
+ * both `path` and `path.part` for this cache. Both can contain chat data. Changing paths discards any pending
+ * save. NULL turns this off and leaves the file alone.
  */
 void loopy_glimmer_set_context_file(LoopyGlimmerHandle* handle, const char* path, const char* app_version);
 

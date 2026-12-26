@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use loopy_gguf::{
     format_glimmer_chat_with, format_glimmer_message, ChatFormatOptions, ChatMessage, ChatRole, Tokenizer,
 };
+use sha2::{Digest, Sha256};
 
 use crate::SPARE_TOKENS;
 
@@ -70,6 +71,33 @@ impl ChatPrompt {
         self.dropped = 0;
         self.cuts.clear();
         self.date = None;
+    }
+
+    /// Bind the decisions in `state` to all the original messages, even the parts that no longer
+    /// fit in the prompt. A new turn may append messages but cannot change any of these.
+    fn chat_digest(&self, messages: &[(ChatRole, &str)]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(self.reasoning_strength.to_le_bytes());
+        for &(role, text) in messages {
+            digest.update([u8::from(role == ChatRole::User)]);
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text.as_bytes());
+        }
+        digest.finalize().into()
+    }
+
+    pub(crate) fn context_note(&self, messages: &[(ChatRole, &str)]) -> Vec<u8> {
+        let mut note = (messages.len() as u64).to_le_bytes().to_vec();
+        note.extend(self.chat_digest(messages));
+        note.extend(self.state());
+        note
+    }
+
+    pub(crate) fn restore_note(&mut self, note: &[u8], messages: &[(ChatRole, &str)]) -> bool {
+        let Some((count, rest)) = note.split_first_chunk::<8>() else { return false };
+        let Some((digest, state)) = rest.split_first_chunk::<32>() else { return false };
+        let n = u64::from_le_bytes(*count) as usize;
+        n > 0 && n <= messages.len() && *digest == self.chat_digest(&messages[..n]) && self.restore_state(state)
     }
 
     /// What `fit` decided so far for this conversation, for `restore_state`.
@@ -317,6 +345,33 @@ mod tests {
     fn mini() -> ChatPrompt {
         let gguf = GgufFile::from_bytes(build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
         prompt(Tokenizer::from_gguf(&gguf).unwrap())
+    }
+
+    #[test]
+    fn restoring_a_note_checks_even_dropped_and_shortened_messages() {
+        use ChatRole::{Assistant, User};
+        let chat = [(User, "old"), (Assistant, "reply"), (User, "start middle end"), (Assistant, "ok"), (User, "more")];
+        let mut original = mini();
+        original.dropped = 2;
+        original.cuts.push(Cut { index: 2, head: 5, tail: 3 });
+        let note = original.context_note(&chat);
+        let mut today = mini();
+        today.date = Some("2026-12-26".into());
+        let fresh = today.state();
+        for (index, changed) in [(0, (User, "new")), (1, (User, "reply")), (2, (User, "start edited end")), (4, (User, "more!"))] {
+            let mut other = chat;
+            other[index] = changed;
+            assert!(!today.restore_note(&note, &other));
+            assert_eq!(today.state(), fresh);
+        }
+        assert!(!today.restore_note(&note, &chat[..4]));
+        assert!(!today.restore_note(&original.state(), &chat), "old notes have no chat identity");
+        assert_eq!(today.state(), fresh);
+        let mut next = chat.to_vec();
+        next.extend([(Assistant, "answer"), (User, "follow-up")]);
+        assert!(today.restore_note(&note, &next));
+        assert_eq!(today.state(), original.state());
+        assert_eq!(today.fit(&next, 2048), original.fit(&next, 2048));
     }
 
     /// The tokenizer of the real model if it is in the model cache.

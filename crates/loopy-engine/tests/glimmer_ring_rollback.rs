@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use loopy_engine::{remove_saved_context, EngineError, GlimmerHeadMode, GlimmerMetalOptions, MetalGlimmerEngine};
+use loopy_engine::{
+    remove_saved_context, remove_unfinished_context, EngineError, GlimmerHeadMode, GlimmerMetalOptions, MetalGlimmerEngine,
+};
 use loopy_gguf::synthetic::{build_mini_dflash2_gguf, build_mini_glimmer_gguf, MiniDFlash2Spec, MiniGlimmerSpec};
 use loopy_gguf::GgufFile;
 use loopy_metal::MetalDevice;
@@ -219,7 +221,7 @@ fn context_path(name: &str) -> PathBuf {
 fn save(e: &MetalGlimmerEngine, path: &std::path::Path, keep: usize) -> Option<u64> {
     let size = e.save_context(path, keep, "1", b"note", |_, _| true).unwrap();
     assert!(size.is_none_or(|n| n == std::fs::metadata(path).unwrap().len()));
-    assert!(!path.with_extension("part").exists());
+    assert!(!path.with_extension("ctx.part").exists());
     size
 }
 
@@ -365,6 +367,67 @@ fn a_context_file_that_does_not_fit_is_refused() {
 }
 
 #[test]
+fn restore_checks_the_receiving_engine_before_reset() {
+    let _g = serial();
+    let path = context_path("receiver");
+    let ids = ids(300);
+    let mut source = shared(CTX, true, true);
+    feed(&mut source, &ids);
+    save(&source, &path, ids.len()).unwrap();
+    let opts = || GlimmerMetalOptions { shared_kv: true, ..options(CTX, true) };
+    for mut receiver in [
+        engine(CTX, true), // GPU-only KV
+        engine_with(opts(), true, 1),
+        engine_with(GlimmerMetalOptions { ctx_len: 256, ..opts() }, true, 0),
+        engine_with(GlimmerMetalOptions { max_tok: 16, ..opts() }, true, 0),
+        shared(CTX, false, true),
+        shared(CTX, true, false),
+    ] {
+        feed(&mut receiver, &ids[..12]);
+        let saved = source.open_context(&path, "1").unwrap().unwrap();
+        assert!(receiver.restore_context(saved).is_err());
+        assert_eq!(receiver.seq_len(), 12);
+        assert_eq!(receiver.token_history(), &ids[..12]);
+    }
+    // A different ring size is fine when it holds all the saved rows.
+    let mut receiver = shared(0, true, true);
+    receiver.restore_context(source.open_context(&path, "1").unwrap().unwrap()).unwrap();
+    assert_eq!(receiver.token_history(), ids);
+    remove_saved_context(&path);
+}
+
+#[test]
+fn a_part_suffix_or_link_cannot_overwrite_the_live_file() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let _g = serial();
+    let path = context_path("suffix").with_extension("part");
+    let part = path.with_extension("part.part");
+    let mut e = shared(CTX, true, true);
+    feed(&mut e, &ids(100));
+    e.save_context(&path, 100, "1", b"", |_, _| true).unwrap().unwrap();
+    let old = std::fs::read(&path).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    remove_unfinished_context(&path);
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    let res = e.save_context(&path, 100, "1", b"new", |_, _| false);
+    assert!(matches!(res, Err(EngineError::Cancelled)));
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    for hard in [false, true] {
+        if hard {
+            std::fs::hard_link(&path, &part).unwrap();
+        } else {
+            symlink(&path, &part).unwrap();
+        }
+        assert!(e.save_context(&path, 100, "1", b"new", |_, _| true).is_err());
+        remove_unfinished_context(&path);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+    }
+    std::fs::write(&part, b"interrupted").unwrap();
+    remove_saved_context(&path);
+    assert!(!path.exists() && !part.exists());
+}
+
+#[test]
 fn a_stopped_save_keeps_the_old_file() {
     let _g = serial();
     let ids = ids(300);
@@ -381,13 +444,13 @@ fn a_stopped_save_keeps_the_old_file() {
             left >= 0
         });
         assert!(matches!(res, Err(EngineError::Cancelled)));
-        assert!(!path.with_extension("part").exists());
+        assert!(!path.with_extension("ctx.part").exists());
         assert_eq!(a.open_context(&path, "1").unwrap().unwrap().tokens(), &ids[..100]);
     }
     // Not writable: an error, and the old file stays.
-    std::fs::create_dir(path.with_extension("part")).unwrap();
+    std::fs::create_dir(path.with_extension("ctx.part")).unwrap();
     assert!(a.save_context(&path, 300, "1", b"", |_, _| true).is_err());
-    std::fs::remove_dir(path.with_extension("part")).unwrap();
+    std::fs::remove_dir(path.with_extension("ctx.part")).unwrap();
     assert_eq!(a.open_context(&path, "1").unwrap().unwrap().tokens(), &ids[..100]);
 
     // Short rings that have lost what the prompt needs are not saved.

@@ -17,6 +17,9 @@ enum ContextFile {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try folder.setResourceValues(values)
+            guard try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+                return nil
+            }
             return folder.appendingPathComponent("chat.context").path
         } catch {
             return nil

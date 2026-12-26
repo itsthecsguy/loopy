@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use loopy_gguf::LoopyPack;
@@ -26,6 +27,9 @@ const MAX_HEAD: usize = 1 << 20;
 /// A file from `save_context` whose start was read and fits the engine.
 pub struct SavedContext {
     file: File,
+    app_version: String,
+    identity: Vec<u8>,
+    drafter_identity: Vec<u8>,
     tokens: Vec<u32>,
     note: Vec<u8>,
     swa_start: usize,
@@ -173,9 +177,11 @@ fn free_disk_bytes(dir: &Path) -> Option<u64> {
     }
 }
 
-/// The unfinished file next to `path`.
+/// Append to the whole name, even if the live file is itself named `*.part`.
 fn part_path(path: &Path) -> PathBuf {
-    path.with_extension("part")
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    part.into()
 }
 
 /// Deletes what is left if saving to `path` was cut off.
@@ -255,6 +261,13 @@ impl MetalGlimmerEngine {
         (same && self.opts.shared_kv && self.max_batch == 1).then_some(window)
     }
 
+    /// Target rings always have room for SLACK. A drafter with a smaller pass can have less,
+    /// especially after a memory warning when longer rings are disabled.
+    fn saved_rows(&self, window: usize) -> usize {
+        let cap = self.drafter.as_ref().and_then(|d| d.ctx_max_cap_layer.iter().min());
+        cap.map_or(window + SLACK, |&cap| cap.min(window + SLACK))
+    }
+
     /// Writes the first `keep` positions of the context to `path`, with `note` for the caller. The old
     /// file is only replaced by a complete one. Returns the size, or `None` if there is nothing to save,
     /// the sliding-window layers no longer hold what the next turn needs, or the disk is nearly full.
@@ -276,7 +289,7 @@ impl MetalGlimmerEngine {
         if n == 0 || low > n.saturating_sub(window) {
             return Ok(None);
         }
-        let swa_start = low.max(n.saturating_sub(window + SLACK));
+        let swa_start = low.max(n.saturating_sub(self.saved_rows(window)));
         let sections = self.context_sections(n, swa_start, true);
 
         let mut head = Vec::new();
@@ -300,9 +313,10 @@ impl MetalGlimmerEngine {
         }
 
         let part = part_path(path);
-        let write = |keep_going: &mut dyn FnMut(u64, u64) -> bool| -> Result<()> {
-            let io = |e| io_err("could not save the context", e);
-            let mut file = File::create(&part).map_err(io)?;
+        let io = |e| io_err("could not save the context", e);
+        // Never follow a symlink or truncate an existing hard link to the live file.
+        let mut file = File::options().write(true).create_new(true).mode(0o600).open(&part).map_err(io)?;
+        let mut write = |keep_going: &mut dyn FnMut(u64, u64) -> bool| -> Result<()> {
             no_cache(&file);
             let mut done = start.len() as u64;
             file.write_all(&start).map_err(io)?;
@@ -366,7 +380,8 @@ impl MetalGlimmerEngine {
             return refuse("other model, settings or app version");
         }
         // A context that was read without the drafter has nothing for it to draft from.
-        if self.drafter.is_some() && drafter != self.drafter_identity() {
+        let drafter_identity = self.drafter_identity();
+        if self.drafter.is_some() && drafter != drafter_identity {
             return refuse("other drafter");
         }
         let words: Vec<u32> = at.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
@@ -375,6 +390,9 @@ impl MetalGlimmerEngine {
         if n == 0 || n > self.opts.ctx_len || swa_start > n.saturating_sub(window) || n - swa_start > window + SLACK {
             return refuse("damaged");
         }
+        if n - swa_start > self.saved_rows(window) {
+            return refuse("drafter ring too short");
+        }
         let has_drafter = !drafter.is_empty();
         let kv: usize = self.context_sections(n, swa_start, self.drafter.is_some()).iter().map(|s| s.bytes() + 8).sum();
         let (size, want) = (file.metadata().map_or(0, |m| m.len()), (start.len() + 8 + kv) as u64);
@@ -382,13 +400,31 @@ impl MetalGlimmerEngine {
         if size < want || (size > want && (self.drafter.is_some() || !has_drafter)) {
             return refuse("wrong size");
         }
-        Ok(Some(SavedContext { file, tokens: tokens.to_vec(), note: note.to_vec(), swa_start, window }))
+        Ok(Some(SavedContext {
+            file,
+            app_version: app_version.to_owned(),
+            identity: identity.to_vec(),
+            drafter_identity,
+            tokens: tokens.to_vec(),
+            note: note.to_vec(),
+            swa_start,
+            window,
+        }))
     }
 
-    /// Replaces the context with a saved one. After an error the context is empty.
+    /// An incompatible engine keeps its context. Once reading starts, an error leaves it empty.
     pub fn restore_context(&mut self, saved: SavedContext) -> Result<()> {
-        self.reset_all_slots();
         let n = saved.tokens.len();
+        // SavedContext can come from a different engine. In particular, a private Metal buffer
+        // cannot be accessed through the CPU pointer used by Section::each.
+        if self.context_window() != Some(saved.window)
+            || self.context_identity(&saved.app_version) != saved.identity
+            || self.drafter_identity() != saved.drafter_identity
+            || n - saved.swa_start > self.saved_rows(saved.window)
+        {
+            return refuse("incompatible receiving engine");
+        }
+        self.reset_all_slots();
         self.ensure_kv_capacity(n)?;
         let mut file = &saved.file;
         for (i, s) in self.context_sections(n, saved.swa_start, true).iter().enumerate() {

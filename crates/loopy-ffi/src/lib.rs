@@ -90,9 +90,9 @@ pub struct LoopyGlimmerHandle {
     context_file: Option<(PathBuf, String)>,
     /// The file has not been looked at since loading.
     restore_pending: bool,
-    /// Tokens of the last prompt that `context_file` does not hold yet. The reply after it is not saved: the
-    /// next turn sends it again without its thinking.
-    unsaved: usize,
+    /// Length and note from the same successful chat call. A subsequent failed fit may change
+    /// the live prompt state. The reply is sent again without its thinking on the next turn.
+    unsaved: Option<(usize, Vec<u8>)>,
     context_report: String,
     /// Lock-free cancellation flag checked at command-buffer chunk boundaries (~20 ms on iOS).
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -144,14 +144,14 @@ impl LoopyGlimmerHandle {
     fn restore(&mut self, chat: &[(ChatRole, &str)], ctx: usize) -> Result<Vec<u32>, String> {
         let (path, version) = self.context_file.as_ref().ok_or("no context file")?;
         let saved = self.engine.open_context(path, version).map_err(|e| e.to_string())?.ok_or("nothing saved")?;
-        if !self.prompt.restore_state(saved.note()) {
-            return Err("saved chat state is not valid".into());
+        if !self.prompt.restore_note(saved.note(), chat) {
+            return Err("saved context is of another chat or has invalid state".into());
         }
         let ids = self.prompt.fit(chat, ctx).map_err(|e| e.1)?;
         // The warm-up has read the system prompt, and any two chats share a few tokens more.
         let have = self.engine.token_history().iter().zip(&ids).take_while(|(a, b)| a == b).count();
         if saved.reusable(&ids) <= have + SPARE_TOKENS {
-            return Err("saved context is of another chat or of no use".into());
+            return Err("saved context has too few reusable tokens".into());
         }
         self.engine.restore_context(saved).map_err(|e| e.to_string())?;
         self.written = self.engine.seq_len();
@@ -201,7 +201,7 @@ impl LoopyGlimmerHandle {
         };
 
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.unsaved = 0;
+        self.unsaved = None;
         let cached = self.engine.reuse_prefix(ids)?;
         if cached == 0 {
             self.written = 0;
@@ -805,7 +805,7 @@ pub unsafe extern "C" fn loopy_glimmer_create(
         written: 0,
         context_file: None,
         restore_pending: false,
-        unsaved: 0,
+        unsaved: None,
         context_report: String::new(),
         cancel,
     }))
@@ -916,6 +916,7 @@ pub unsafe extern "C" fn loopy_glimmer_warm_up(
         let _ = h.engine.autotune_small_batch_kernel();
     }
     let res = h.prompt.chat_ids(&[], false).and_then(|ids| {
+        h.unsaved = None;
         h.written = 0;
         let run = h.engine.reset().and_then(|()| {
             let tok = h.engine.prefill(&ids)?;
@@ -966,7 +967,7 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
     let h = &mut *handle;
     let res = h.chat_prompt(&chat).and_then(|ids| {
         h.run(&ids, max_new_tokens, on_token, user_data, out_stats)?;
-        h.unsaved = ids.len();
+        h.unsaved = h.context_file.as_ref().map(|_| (ids.len(), h.prompt.context_note(&chat)));
         Ok(())
     });
     finish_call(res, err_buf, err_buf_len)
@@ -977,8 +978,9 @@ pub unsafe extern "C" fn loopy_glimmer_reset(handle: *mut LoopyGlimmerHandle) {
     if !handle.is_null() {
         let h = &mut *handle;
         h.new_chat();
-        h.unsaved = 0;
+        h.unsaved = None;
         h.restore_pending = false;
+        h.context_report.clear();
         if let Some((path, _)) = &h.context_file {
             remove_saved_context(path);
         }
@@ -995,11 +997,17 @@ pub unsafe extern "C" fn loopy_glimmer_set_context_file(
         return;
     }
     let h = &mut *handle;
-    h.context_file = cstr_to_str(path).filter(|p| !p.is_empty()).map(|p| {
+    let file = cstr_to_str(path).filter(|p| !p.is_empty()).map(|p| {
         // Left over if the app was closed while it saved.
         remove_unfinished_context(p.as_ref());
         (p.into(), cstr_to_str(app_version).unwrap_or_default().into())
     });
+    if h.context_file != file {
+        // Never write a pending save into a newly selected file.
+        h.unsaved = None;
+        h.context_report.clear();
+        h.context_file = file;
+    }
     h.restore_pending = h.context_file.is_some();
 }
 
@@ -1013,22 +1021,22 @@ pub unsafe extern "C" fn loopy_glimmer_save_context(
         return -1;
     }
     let h = &mut *handle;
-    let Some((path, version)) = h.context_file.as_ref().filter(|_| h.unsaved > 0) else {
+    let (Some((path, version)), Some((keep, note))) = (&h.context_file, &h.unsaved) else {
         return 1;
     };
     let start = std::time::Instant::now();
     let go_on = |done, total| keep_going.is_none_or(|cb| cb(done, total, user_data));
-    let (code, report) = match h.engine.save_context(path, h.unsaved, version, &h.prompt.state(), go_on) {
+    let (code, report) = match h.engine.save_context(path, *keep, version, note, go_on) {
         Ok(Some(bytes)) => {
             let ms = start.elapsed().as_secs_f64() * 1e3;
-            (0, format!("saved {} tokens, {:.0} MB in {ms:.0} ms", h.unsaved, bytes as f64 / 1e6))
+            (0, format!("saved {keep} tokens, {:.0} MB in {ms:.0} ms", bytes as f64 / 1e6))
         }
         Ok(None) => (1, "not saved: no use for the next turn, or the disk is nearly full".into()),
         Err(loopy_engine::EngineError::Cancelled) => (2, "saving was cancelled".into()),
         Err(e) => (-4, e.to_string()),
     };
     if code == 0 {
-        h.unsaved = 0;
+        h.unsaved = None;
     }
     h.context_report = report;
     code
@@ -1534,6 +1542,34 @@ mod tests {
     }
 
     #[test]
+    fn an_old_chat_with_the_same_first_turn_cannot_change_todays_prompt() {
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_next_day_{}", std::process::id()));
+        let models = mini_models(&dir, 1024);
+        let launch = || App::launch(&dir, &models, true, c"1");
+        let shared = "an identical first question that is longer than the spare token count";
+        let app = launch();
+        unsafe { (*app.0).prompt.date = Some("2001-01-01".into()) };
+        app.ask(&[shared, "old answer", "old question"]);
+        assert_eq!(app.save(), 0);
+        drop(app);
+
+        for first in [shared, "a completely different first message"] {
+            let app = launch();
+            let turns = [first, "new answer", "new question"];
+            let (got, stats) = app.ask(&turns);
+            assert!(app.report().contains("another chat"), "{}", app.report());
+            let state = unsafe { (*app.0).prompt.state() };
+            drop(app);
+            let fresh = launch();
+            unsafe { loopy_glimmer_set_context_file(fresh.0, std::ptr::null(), std::ptr::null()) };
+            let (want, expected) = fresh.ask(&turns);
+            assert_eq!(state, unsafe { (*fresh.0).prompt.state() });
+            assert_eq!((got, stats.prompt_tokens, stats.cached_tokens), (want, expected.prompt_tokens, expected.cached_tokens));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_context_file_is_only_used_for_its_own_chat() {
         let dir = std::env::temp_dir().join(format!("loopy_ffi_own_chat_{}", std::process::id()));
         let models = mini_models(&dir, 1024);
@@ -1548,6 +1584,7 @@ mod tests {
         let other = ["another chat that is a good deal longer", "two", "three"];
         unsafe { loopy_glimmer_reset(app.0) };
         assert!(!file.exists(), "a new chat deletes the file");
+        assert_eq!(app.report(), "");
         assert_eq!(app.save(), 1, "and nothing brings it back");
         assert!(!file.exists());
         let ((want_next, _), (want_other, _)) = (app.ask(&next), { unsafe { loopy_glimmer_reset(app.0) }; app.ask(&other) });
@@ -1567,9 +1604,9 @@ mod tests {
         ] {
             std::fs::write(&file, bytes).unwrap();
             // Left by an app that was closed while it saved.
-            std::fs::write(file.with_extension("part"), cut).unwrap();
+            std::fs::write(file.with_extension("ctx.part"), cut).unwrap();
             let app = launch(version);
-            assert!(!file.with_extension("part").exists());
+            assert!(!file.with_extension("ctx.part").exists());
             assert_eq!(&app.ask(turns).0, want, "{why}");
             assert!(app.report().contains(why), "{why}: {}", app.report());
             assert_eq!(app.save(), 0, "and the file is replaced");
@@ -1581,6 +1618,11 @@ mod tests {
         assert!(!file.exists());
         app.ask(&next);
         assert_eq!(app.report(), "");
+        let switched = dir.join("other.ctx");
+        let path = CString::new(switched.to_str().unwrap()).unwrap();
+        unsafe { loopy_glimmer_set_context_file(app.0, path.as_ptr(), c"1".as_ptr()) };
+        assert_eq!(app.save(), 1);
+        assert!(!switched.exists(), "a pending save belongs to its original file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
