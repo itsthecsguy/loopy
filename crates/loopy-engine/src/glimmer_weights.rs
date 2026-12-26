@@ -278,8 +278,8 @@ impl StreamedLayerSpec {
     }
 }
 
-/// Staging buffers of the streaming ring, unless `LOOPY_GLIMMER_STREAM_SLOTS` says otherwise. More
-/// buffers hide slow reads better but each one costs a whole layer of RAM.
+/// Staging buffers of the streaming ring. With `stream_overlap`, `LOOPY_GLIMMER_STREAM_SLOTS` can ask for
+/// more. They hide slow reads better but each one costs a whole layer of RAM.
 const STREAM_SLOTS: usize = 2;
 const STREAM_WAIT_MS: u64 = 30_000;
 
@@ -292,6 +292,17 @@ pub fn streamed_layer_set(n_layers: usize, n_streamed: usize, overlap: bool) -> 
     } else {
         (n_layers - ns..n_layers).collect()
     }
+}
+
+/// The most layers that fit into `budget` next to `fixed` bytes.
+fn resident_layers_that_fit(per_layer: &[usize], fixed: usize, budget: usize, overlap: bool) -> usize {
+    let n = per_layer.len();
+    let total: usize = per_layer.iter().sum();
+    let bytes = |n_res| {
+        let set = streamed_layer_set(n, n - n_res, overlap);
+        fixed + total - set.iter().map(|&il| per_layer[il]).sum::<usize>()
+    };
+    (0..n).rev().find(|&n_res| bytes(n_res) <= budget).unwrap_or(0)
 }
 
 /// Where the matrices of a layer live.
@@ -311,6 +322,8 @@ pub struct StreamTestFaults {
     pub fail_loads: Cell<u32>,
     /// Fail this many of the next streamed command buffers. They never signal `slot_free_event`.
     pub fail_gpu: Cell<u32>,
+    /// When set, collects `(streamed layer, staging buffer, waits for the GPU)` of every queued load.
+    pub loads: RefCell<Option<Vec<(usize, usize, bool)>>>,
 }
 
 impl StreamTestFaults {
@@ -433,6 +446,9 @@ impl GlimmerLayerStreamer {
         batch.signal_event(io_ev, signal_done);
         batch.commit_chained(io_ev, signal_done, &self.io_chain);
         self.last_io.set(signal_done);
+        if let Some(log) = self.test_faults.loads.borrow_mut().as_mut() {
+            log.push((streamed_idx, slot, wait_free.is_some()));
+        }
         self.slots.borrow_mut()[slot] = Some((streamed_idx, signal_done));
     }
 
@@ -454,6 +470,9 @@ impl GlimmerLayerStreamer {
     pub fn begin_pass(&self) -> Vec<u64> {
         // The GPU is idle here, so what is left belongs to a pass that was cancelled.
         self.gpu_chain.clear_failures();
+        if !self.overlap {
+            self.io_chain.clear_failures();
+        }
         (0..self.staging.len().min(self.layers.len())).map(|s| self.ensure_loaded(s, None)).collect()
     }
 
@@ -473,25 +492,31 @@ impl GlimmerLayerStreamer {
         v
     }
 
-    /// Commits `cmd`, which used the staging buffer of layer `s` last, and queues the next load for
-    /// that buffer: a later layer of this pass, or with `overlap` the first one of the next pass.
-    /// Returns the value of a load that this pass still has to wait for.
-    pub fn release_and_refill(&self, cmd: &mut CommandBatch<'_>, s: usize, wait: bool) -> Result<Option<u64>> {
+    /// Commits `cmd`, which used a staging buffer last, and returns the `slot_free_event` value that
+    /// tells when the buffer is free. With `wait` it is free on return.
+    pub fn release(&self, cmd: &mut CommandBatch<'_>, wait: bool) -> Result<u64> {
         let free = self.next_event_value();
         self.flush_streamed(cmd, free)?;
         if wait && !self.gpu_chain.wait_completed(free, STREAM_WAIT_MS) {
             return Err(EngineError::Unsupported("streamed layer timed out on the GPU".into()));
         }
+        Ok(free)
+    }
+
+    /// Queues the next load for the staging buffer of layer `s`, which is free at `free`: a later layer
+    /// of this pass, or with `overlap` the first one of the next pass. Returns the value of a load that
+    /// this pass still has to wait for.
+    pub fn refill(&self, s: usize, free: u64) -> Option<u64> {
         let (k, ns) = (self.staging.len(), self.layers.len());
         if s + k < ns {
-            return Ok(Some(self.ensure_loaded(s + k, Some(free))));
+            return Some(self.ensure_loaded(s + k, Some(free)));
         }
         // Only one layer ahead. A second read did not make passes faster in tests, and it slowed the
         // drafter that runs next to it.
         if self.overlap && s % k == 0 {
             self.ensure_loaded(0, Some(free));
         }
-        Ok(None)
+        None
     }
 
     /// Error of a finished pass that waited for the loads `io_vals`, if a load or a command buffer
@@ -534,6 +559,11 @@ impl GlimmerLayerStreamer {
         self.io_chain.clear_failures();
         self.gpu_chain.clear_failures();
         io_failed
+    }
+
+    #[doc(hidden)]
+    pub fn reads_pending(&self) -> bool {
+        self.io_done_ev.as_ref().is_some_and(|ev| ev.signaled_value() < self.last_io.get())
     }
 
     /// Synchronous fallback loader (uses `pread` when backed by a file, else slice copy) when
@@ -1631,6 +1661,7 @@ impl GlimmerWeights {
 
         let n_slots = std::env::var("LOOPY_GLIMMER_STREAM_SLOTS")
             .ok()
+            .filter(|_| wopts.stream_overlap)
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(STREAM_SLOTS)
             .clamp(2, 8);
@@ -1643,14 +1674,7 @@ impl GlimmerWeights {
             } else {
                 let staging_reserve = align_up(max_layer_bytes, 16384) * n_slots;
                 let fixed = fixed_head_bytes + staging_reserve;
-                let total: usize = per_layer.iter().sum();
-                (0..config.n_layers)
-                    .rev()
-                    .find(|&n_res| {
-                        let set = streamed_layer_set(config.n_layers, config.n_layers - n_res, wopts.stream_overlap);
-                        fixed + total - set.iter().map(|&il| per_layer[il]).sum::<usize>() <= budget
-                    })
-                    .unwrap_or(0)
+                resident_layers_that_fit(&per_layer, fixed, budget, wopts.stream_overlap)
             }
         } else {
             config.n_layers
@@ -2091,7 +2115,20 @@ impl DFlash2Weights {
 
 #[cfg(test)]
 mod tests {
-    use super::streamed_layer_set;
+    use super::{resident_layers_that_fit, streamed_layer_set};
+
+    /// Without `overlap` the choice is the one from before: fill up from the first layer until one does not fit.
+    #[test]
+    fn default_keeps_the_first_layers_that_fit() {
+        let per_layer: Vec<usize> = (0..52).map(|il| 140 + il * 37 % 23).collect();
+        for fixed in [0, 300, 2000] {
+            for budget in (0..9500).step_by(7) {
+                let mut used = fixed;
+                let greedy = per_layer.iter().take_while(|&&b| { used += b; used <= budget }).count().min(51);
+                assert_eq!(resident_layers_that_fit(&per_layer, fixed, budget, false), greedy, "{fixed} {budget}");
+            }
+        }
+    }
 
     #[test]
     fn streamed_layers_are_spread_evenly_and_end_the_model() {

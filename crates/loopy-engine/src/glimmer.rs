@@ -32,8 +32,8 @@ use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice, PipelineCa
 use crate::error::{EngineError, Result};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
-    DFlash2Weights, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
-    LayerPlace,
+    DFlash2Weights, GlimmerLayerStreamer, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions,
+    GlimmerWeights, LayerPlace,
 };
 
 /// Load and run options of [`MetalGlimmerEngine`].
@@ -68,9 +68,9 @@ pub struct GlimmerMetalOptions {
     pub max_resident_bytes: Option<usize>,
     /// Optional explicit resident layer count (`0..=n_layers`), e.g. `LOOPY_GLIMMER_RESIDENT_LAYERS`.
     pub resident_layers_override: Option<usize>,
-    /// When layers stream from storage: spread them evenly over the model and read the first one of
-    /// the next pass as soon as its buffer is free. `false` (`LOOPY_GLIMMER_STREAM_OVERLAP=0`)
-    /// streams the last layers and starts reading at the beginning of each pass.
+    /// Experiment, off by default (`LOOPY_GLIMMER_STREAM_OVERLAP=1`). When layers stream from storage,
+    /// spread them evenly over the model and read the first one of the next pass as soon as its buffer
+    /// is free. `false` streams the last layers and starts reading at the beginning of each pass.
     pub stream_overlap: bool,
 }
 
@@ -92,7 +92,7 @@ impl Default for GlimmerMetalOptions {
             kv_q8_hybrid: true,
             max_resident_bytes: None,
             resident_layers_override: None,
-            stream_overlap: true,
+            stream_overlap: false,
         }
     }
 }
@@ -1453,6 +1453,12 @@ impl MetalGlimmerEngine {
         self.weights.streamer().map(|st| &st.test_faults)
     }
 
+    /// Whether a queued read has not finished yet.
+    #[doc(hidden)]
+    pub fn stream_reads_pending(&self) -> bool {
+        self.weights.streamer().is_some_and(|st| st.reads_pending())
+    }
+
     pub fn kv_q8_enabled(&self) -> bool {
         self.scratch.kv_q8
     }
@@ -2357,6 +2363,15 @@ impl MetalGlimmerEngine {
         let hw_stream = self.weights.streamer().filter(|st| st.has_hw_io());
         let mut io_vals = hw_stream.map(|st| st.begin_pass()).unwrap_or_default();
 
+        // Without `overlap` a cancelled pass waits for its queued reads, so none runs into the next pass.
+        let drain = hw_stream.filter(|st| !st.overlap).and_then(|st| st.io_done_event());
+        let cancel = |mut cmd: CommandBatch<'_>, io_vals: &[u64]| -> Result<(Vec<u32>, Vec<f32>)> {
+            if let (Some(ev), Some(&last)) = (drain, io_vals.last()) {
+                cmd.encode_wait_event(ev, last)?;
+            }
+            cmd.commit_and_wait()?;
+            Err(EngineError::Cancelled)
+        };
         let is_streamed = |il: usize| matches!(self.weights.places.get(il), Some(LayerPlace::Streamed(_)));
         let mut in_cmd = 0usize;
         for il in 0..cfg.n_layers {
@@ -2367,18 +2382,17 @@ impl MetalGlimmerEngine {
                 LayerPlace::Resident(i) => &self.weights.layers[i],
                 LayerPlace::Streamed(s) => {
                     let st = self.weights.streamer().expect("streamed layer");
-                    // Every load a committed command buffer waits for is queued already, so a pass
-                    // can stop here. The loads it leaves behind serve the next pass.
-                    if self.is_cancelled() {
+                    let after_resident = if il == 0 { !st.overlap } else { !is_streamed(il - 1) };
+                    if after_resident && (hw_stream.is_none() || big_pass || measure_split) {
                         cmd.commit_and_wait()?;
-                        return Err(EngineError::Cancelled);
-                    }
-                    let after_resident = il > 0 && !is_streamed(il - 1);
-                    if hw_stream.is_none() || (after_resident && (big_pass || measure_split)) {
-                        cmd.commit_and_wait()?;
-                        cmd = self.begin_target_cmd("glm_stream")?;
+                        cmd = self.begin_target_cmd("glm_stream_pf")?;
                         split_res_ms += t_split.elapsed().as_secs_f64() * 1e3;
                         t_split = Instant::now();
+                    }
+                    // Every load a committed command buffer waits for is queued already, so a pass
+                    // can stop here. With `overlap` the loads it leaves behind serve the next pass.
+                    if self.is_cancelled() || (hw_stream.is_some() && s >= io_vals.len()) {
+                        return cancel(cmd, &io_vals);
                     }
                     if hw_stream.is_some() {
                         cmd.encode_wait_event(st.io_done_event().unwrap(), io_vals[s])?;
@@ -2410,8 +2424,21 @@ impl MetalGlimmerEngine {
             if let LayerPlace::Streamed(s) = place {
                 let before_resident = il + 1 < cfg.n_layers && !is_streamed(il + 1);
                 let sync = big_pass || (measure_split && before_resident);
-                if let Some(st) = hw_stream {
-                    io_vals.extend(st.release_and_refill(&mut cmd, s, sync)?);
+                // Without `overlap` a cancelled pass queues no more reads. It stops at the next layer.
+                let refill = |st: &GlimmerLayerStreamer| st.overlap || !self.is_cancelled();
+                if let Some(st) = hw_stream.filter(|st| big_pass && !st.overlap) {
+                    let free = st.next_event_value();
+                    cmd.encode_signal_event(st.slot_free_event().unwrap(), free)?;
+                    cmd.commit_and_wait()?;
+                    if refill(st) {
+                        io_vals.extend(st.refill(s, free));
+                    }
+                    cmd = self.begin_target_cmd("glm_stream_pf_next")?;
+                } else if let Some(st) = hw_stream {
+                    let free = st.release(&mut cmd, sync)?;
+                    if refill(st) {
+                        io_vals.extend(st.refill(s, free));
+                    }
                 } else {
                     cmd.commit_and_wait()?;
                     cmd = self.begin_target_cmd("glm_fwd_tail")?;
@@ -2423,8 +2450,7 @@ impl MetalGlimmerEngine {
                 in_cmd = 0;
             } else if cb_chunk > 0 && in_cmd >= cb_chunk && il + 1 < cfg.n_layers && !is_streamed(il + 1) {
                 if self.is_cancelled() {
-                    cmd.commit_and_wait()?;
-                    return Err(EngineError::Cancelled);
+                    return cancel(cmd, &io_vals);
                 }
                 cmd.flush_async("glm_chunk")?;
                 in_cmd = 0;
@@ -2565,7 +2591,7 @@ impl MetalGlimmerEngine {
             if let Some(st) = hw_stream {
                 st.check_pass(&io_vals)?;
             }
-            if measure_split {
+            if measure_split && hw_stream.is_some() {
                 // The last layers and the head count to the streamed part when a streamed layer ends
                 // the model, as it always does.
                 self.diag_target_res_ms.set(split_res_ms);

@@ -1075,6 +1075,49 @@ mod tests {
         let _ = std::fs::remove_file(&draft_path);
     }
 
+    /// The switch is an environment variable of the process, so each value gets a process of its own.
+    #[test]
+    fn stream_overlap_is_off_unless_the_environment_asks_for_it() {
+        const SWITCH: &str = "LOOPY_GLIMMER_STREAM_OVERLAP";
+        const CHILD: &str = "LOOPY_FFI_TEST_STREAMED_LAYERS";
+        let Ok(want) = std::env::var(CHILD) else {
+            for (value, layers) in [(None, "[4, 5, 6, 7]"), (Some("0"), "[4, 5, 6, 7]"), (Some("1"), "[1, 3, 5, 7]")] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "tests::stream_overlap_is_off_unless_the_environment_asks_for_it"]);
+                cmd.env(CHILD, layers).env_remove(SWITCH).envs(value.map(|v| (SWITCH, v)));
+                let out = cmd.output().unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && text.contains("1 passed"), "{value:?}: {text}");
+            }
+            return;
+        };
+        let file = |tag: &str, bytes: Vec<u8>| {
+            let path = std::env::temp_dir().join(format!("loopy_ffi_overlap_{tag}_{}.gguf", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let target = file("t", build_mini_glimmer_gguf(&MiniGlimmerSpec::default()));
+        let draft = file("d", build_mini_dflash2_gguf(&MiniDFlash2Spec::default()));
+        let c_str = |p: &std::path::Path| CString::new(p.to_str().unwrap()).unwrap();
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 128;
+        cfg.resident_layers_override = 4;
+        let mut err = [0 as c_char; 512];
+        // The app reads the switch again whenever it loads the model, with or without the drafter.
+        for drafter in [CString::default(), c_str(&draft)] {
+            unsafe {
+                let h = loopy_glimmer_create(c_str(&target).as_ptr(), drafter.as_ptr(), &cfg, err.as_mut_ptr(), err.len());
+                assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+                assert_eq!(format!("{:?}", (*h).engine.streamed_layers()), want);
+                assert!((*h).engine.hw_io_streaming());
+                loopy_glimmer_destroy(h);
+            }
+        }
+        for p in [target, draft] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     #[test]
     fn chat_reuses_the_context_and_drops_the_oldest_turns() {
         let path = std::env::temp_dir().join(format!("loopy_ffi_chat_{}.gguf", std::process::id()));

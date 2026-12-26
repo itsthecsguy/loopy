@@ -214,13 +214,20 @@ impl StreamFixture {
     }
 
     fn engine(&self, resident: usize, overlap: bool, drafter: bool) -> MetalGlimmerEngine {
-        let opts = GlimmerMetalOptions {
+        self.engine_with(resident, Some(overlap), drafter)
+    }
+
+    /// `overlap: None` leaves the option at its default.
+    fn engine_with(&self, resident: usize, overlap: Option<bool>, drafter: bool) -> MetalGlimmerEngine {
+        let mut opts = GlimmerMetalOptions {
             ctx_len: 256,
             max_tok: 64,
             resident_layers_override: Some(resident),
-            stream_overlap: overlap,
             ..GlimmerMetalOptions::default()
         };
+        if let Some(overlap) = overlap {
+            opts.stream_overlap = overlap;
+        }
         let (dev, gguf) = (self.dev.clone(), self.gguf.clone());
         let mut e = if drafter {
             MetalGlimmerEngine::load_with_drafter(dev, gguf, self.dgguf.clone(), opts).unwrap()
@@ -276,11 +283,43 @@ fn glimmer_stream_order_keeps_replies_identical() {
     }
 }
 
+/// The reads of every pass: which layer, into which buffer, and whether it waits for the GPU first.
+#[test]
+fn glimmer_stream_reads_ahead_only_when_asked() {
+    let fx = StreamFixture::new("reads");
+    let prompts = [stream_prompt(8), stream_prompt(64)];
+    // 5 streamed layers. Each pass reads all of them, the first two at its start.
+    let whole = vec![(0, 0, false), (1, 1, false), (2, 0, true), (3, 1, true), (4, 0, true)];
+    for drafter in [false, true] {
+        let want = prompts.each_ref().map(|p| reply(&mut fx.engine(8, false, drafter), p));
+        for overlap in [None, Some(false), Some(true)] {
+            let mut e = fx.engine_with(3, overlap, drafter);
+            assert!(e.hw_io_streaming());
+            let on = overlap == Some(true);
+            assert_eq!(e.streamed_layers(), if on { [0, 2, 3, 5, 7] } else { [3, 4, 5, 6, 7] });
+            *e.stream_test_faults().unwrap().loads.borrow_mut() = Some(Vec::new());
+            for (p, want) in prompts.iter().zip(&want) {
+                assert_eq!(&reply(&mut e, p), want, "overlap={overlap:?} drafter={drafter}");
+                assert!(on || !e.stream_reads_pending());
+            }
+            let mut log = e.stream_test_faults().unwrap().loads.take().unwrap();
+            let mut pass = whole.clone();
+            if on {
+                // The first layer of the next pass goes into buffer 0 once this pass is done with it.
+                assert_eq!(log.remove(0), pass.remove(0));
+                pass.push((0, 0, true));
+            }
+            assert!(log.len() > 5 && log.len() % 5 == 0, "{log:?}");
+            assert!(log.chunks(5).all(|c| c == pass), "overlap={overlap:?} drafter={drafter} {log:?}");
+        }
+    }
+}
+
 #[test]
 fn glimmer_stream_cancel_leaves_a_usable_engine() {
     let fx = StreamFixture::new("cancel");
     let prompt = stream_prompt(8);
-    for (overlap, drafter) in [(true, true), (true, false), (false, true)] {
+    for (overlap, drafter) in [(true, true), (true, false), (false, true), (false, false)] {
         let want = reply(&mut fx.engine(8, true, drafter), &prompt);
         let mut e = fx.engine(3, overlap, drafter);
         let flag = Arc::new(AtomicBool::new(false));
@@ -302,6 +341,8 @@ fn glimmer_stream_cancel_leaves_a_usable_engine() {
                 }
             };
             assert!(matches!(err, EngineError::Cancelled), "{err}");
+            // Without `overlap` a cancelled pass must not leave reads behind that delay the next one.
+            assert!(overlap || !e.stream_reads_pending(), "drafter={drafter} cancel {i}");
             canceller.join().unwrap();
             flag.store(false, Ordering::Relaxed);
             if i % 3 == 0 {
