@@ -564,7 +564,11 @@ mod tests {
 
             assert!(!note(210.0, false));
             assert!(!note(210.0, false));
-            assert!(!note(900.0, true));
+            // Hot and recovery samples should neither extend nor reset the existing streak.
+            for ms in [210.0, 210.0, 210.0, 110.0, 900.0] {
+                assert!(!note(ms, true));
+                assert_eq!(slow(), 2);
+            }
             assert!(note(210.0, false), "the third in a row");
             let mut c = MemoryChoice::load(path, "k", 44);
             assert_eq!(go(&mut c, Ok, no_measuring), (44, vec![44]));

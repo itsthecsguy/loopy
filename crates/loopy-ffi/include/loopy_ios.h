@@ -220,7 +220,8 @@ bool loopy_glimmer_memory_step_down(const char* state_path);
 
 /**
  * Call after every reply, on the thread that ran it. `hot` = heat or low power mode may have slowed it down,
- * so it does not count. Returns true if target passes with all layers in RAM were clearly slower than
+ * so it does not count. Timings during temporary accelerator recovery are also ignored.
+ * Returns true if target passes with all layers in RAM were clearly slower than
  * measured with the safe setup in several replies in a row: the next load then uses the safe setup.
  */
 bool loopy_glimmer_note_reply(LoopyGlimmerHandle* handle, const char* state_path, bool hot);

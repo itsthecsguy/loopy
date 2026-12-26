@@ -948,6 +948,9 @@ pub unsafe extern "C" fn loopy_glimmer_note_reply(
     let (false, Some(path)) = (handle.is_null(), cstr_to_str(state_path)) else { return false };
     let engine = &mut (*handle).engine;
     let layers = engine.n_resident_layers();
+    // A recovery launch uses temporary kernels. Keep its timings out of the stored comparison.
+    #[cfg(target_os = "ios")]
+    let hot = hot || loopy_metal::q4q_nax::skipping_interrupted_check();
     engine.take_verify_median_ms().is_some_and(|ms| MemoryChoice::note_reply(path.as_ref(), layers, ms, hot))
 }
 

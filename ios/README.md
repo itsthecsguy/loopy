@@ -111,7 +111,8 @@ reason. iOS 26.0 and 26.1 have one of the two kernels, for windows of 17 tokens 
 
 If the app closes during the accelerator check, it uses the usual kernels on the next launch.
 For a foreground load interrupted during that first check on this app build and OS, it keeps
-the same memory setup if it still fits and postpones any new timing trial. A second failure,
+the same memory setup if it still fits and postpones any new timing trial. Reply times from
+this recovery launch do not count toward changing the saved setup. A second failure,
 an interruption during a memory trial or reply, and GPU out-of-memory errors still trigger
 the usual memory fallback. The test report keeps the previous interruption and the kernel line
 shows why the accelerators are off.
