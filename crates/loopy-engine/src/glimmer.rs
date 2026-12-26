@@ -5380,6 +5380,7 @@ mod tests {
         std::fs::write(&path, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
         let target = Arc::new(GgufFile::open(&path).unwrap());
 
+        let start = Instant::now();
         let mut want = None;
         for round in 0..14 {
             let opts = GlimmerMetalOptions {
@@ -5398,6 +5399,8 @@ mod tests {
             let never = st.next_event_value();
             st.enqueue_hw_load(0, 0, Some(never), st.next_event_value());
         }
+        // Takes 0.3 s. If those reads block the queue, each load waits 5 s until Metal gives up on them.
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
         std::fs::remove_file(&path).unwrap();
     }
 

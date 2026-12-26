@@ -331,7 +331,7 @@ pub struct GlimmerLayerStreamer {
 
 impl Drop for GlimmerLayerStreamer {
     /// A pass that failed on the GPU never frees its slots. The reads waiting for them would block the queue
-    /// for every engine loaded later, so let them run. They keep their buffers alive.
+    /// for the next engine until Metal gives up on them, so let them run. They keep their buffers alive.
     fn drop(&mut self) {
         if let Some(ev) = &self.slot_free_ev {
             ev.signal_at_least(self.ev_counter.get());
