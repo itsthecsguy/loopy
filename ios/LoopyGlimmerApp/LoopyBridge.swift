@@ -400,6 +400,9 @@ final class LoopyGlimmerBridge: ObservableObject {
     private func handleMemoryWarning() {
         queue.async { [weak self] in
             guard let h = self?.handle else { return }
+            // Again once the engine is idle: a running reply has filled the caches since, and a model that was
+            // loading has not heard it yet.
+            loopy_glimmer_memory_warning(h)
             loopy_glimmer_apply_phone_state(h)
         }
     }
@@ -412,15 +415,18 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     private func syncThermalState() {
-        let level: UInt32
-        switch ProcessInfo.processInfo.thermalState {
-        case .nominal: level = 0
-        case .fair: level = 1
-        case .serious: level = 2
-        case .critical: level = 3
-        @unknown default: level = 1
+        // Asks for the state inside the lock, so that of two reports at once the newer one is told last.
+        tellEngine { h in
+            let level: UInt32
+            switch ProcessInfo.processInfo.thermalState {
+            case .nominal: level = 0
+            case .fair: level = 1
+            case .serious: level = 2
+            case .critical: level = 3
+            @unknown default: level = 1
+            }
+            loopy_glimmer_set_thermal_state(h, level)
         }
-        tellEngine { loopy_glimmer_set_thermal_state($0, level) }
         queue.async { [weak self] in
             guard let h = self?.handle else { return }
             loopy_glimmer_apply_phone_state(h)
