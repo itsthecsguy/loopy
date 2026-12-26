@@ -10,15 +10,22 @@ import os
 /// was left, the heat, and whether iOS closed the app midway. Nothing leaves the phone unless the report
 /// is copied by hand.
 final class RunMonitor: ObservableObject {
+    enum Stage: String {
+        case loading = "loading the model"
+        case trial = "measuring memory setups"
+        case replying
+    }
+
     private var freeGiB: Double = 0
     private var thermal = "nominal"
     /// Set when the previous run was cut off while loading or replying.
     let lastCrash: String?
+    private var memoryCrash: String?
 
     private static let key = "running"
     private let limitGiB: Double
     private var lowestGiB: Double
-    private var stage: String?
+    private var stage: Stage?
     private var timer: Timer?
 
     init() {
@@ -26,7 +33,14 @@ final class RunMonitor: ObservableObject {
         limitGiB = start
         lowestGiB = start
         freeGiB = start
-        lastCrash = UserDefaults.standard.string(forKey: Self.key)
+        // Consume even after a clean background exit. The same Rust decision
+        // disables the accelerators for every load in this process.
+        let skipped = loopy_glimmer_take_interrupted_check()
+        let record = UserDefaults.standard.dictionary(forKey: Self.key)
+        lastCrash = record?["detail"] as? String ?? UserDefaults.standard.string(forKey: Self.key)
+        if !skipped || record?["loading"] as? Bool != true {
+            memoryCrash = lastCrash
+        }
         UserDefaults.standard.removeObject(forKey: Self.key)
         // Sample memory and thermal every 2s without touching UserDefaults on the hot path.
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.sample(persist: false) }
@@ -36,8 +50,15 @@ final class RunMonitor: ObservableObject {
         timer?.invalidate()
     }
 
+    /// Several paths can start the first load. Apply the memory ladder only once
+    /// and keep the previous run in the report even if we retry the same setup.
+    func takeMemoryCrash() -> String? {
+        defer { memoryCrash = nil }
+        return memoryCrash
+    }
+
     /// Call when heavy work begins, and with nil when it ends normally.
-    func enter(_ stage: String?) {
+    func enter(_ stage: Stage?) {
         self.stage = stage
         if stage == nil {
             UserDefaults.standard.removeObject(forKey: Self.key)
@@ -52,8 +73,8 @@ final class RunMonitor: ObservableObject {
         lowestGiB = min(lowestGiB, freeGiB)
         thermal = ProcessInfo.processInfo.heat
         if persist, let stage {
-            UserDefaults.standard.set(
-                String(format: "while %@, %.2f GiB free, heat %@", stage, freeGiB, thermal), forKey: Self.key)
+            let detail = String(format: "while %@, %.2f GiB free, heat %@", stage.rawValue, freeGiB, thermal)
+            UserDefaults.standard.set(["detail": detail, "loading": stage == .loading], forKey: Self.key)
         }
     }
 

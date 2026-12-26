@@ -680,6 +680,19 @@ pub struct KernelChoice {
 const VERIFY_TOKENS: usize = 8;
 const VERIFY_MAX_CONTEXT: usize = 1024;
 
+/// A failed iOS load must not leave a worker arming the crash marker
+/// during the next load, warm-up or memory trial.
+struct NaxCheck<T>(Option<std::thread::JoinHandle<T>>);
+
+impl<T> Drop for NaxCheck<T> {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl MetalGlimmerEngine {
     pub fn load(
         device: MetalDevice,
@@ -732,7 +745,7 @@ impl MetalGlimmerEngine {
         let ops = GlimmerOps::new(pipelines.clone());
         // Checks the neural accelerator kernels while the weights load. The first launch after an
         // install or OS update also compiles their pipelines, which takes a few seconds.
-        let nax_check = (opts.nax != GlimmerNax::Off && opts.kernels.is_none()).then(|| {
+        let mut nax_check = NaxCheck((opts.nax != GlimmerNax::Off && opts.kernels.is_none()).then(|| {
             let (gguf, dgguf) = (gguf.clone(), drafter_gguf.clone());
             let (cache, tile_only) = (pipelines.clone(), opts.nax == GlimmerNax::TileOnly);
             std::thread::spawn(move || {
@@ -742,7 +755,7 @@ impl MetalGlimmerEngine {
                 nax.check_weights(&guess_mat_types(&files));
                 Ok::<_, String>((nax, t0.elapsed().as_secs_f64() * 1e3))
             })
-        });
+        }));
 
         let dfl_reserve = drafter_gguf
             .as_ref()
@@ -1320,7 +1333,7 @@ impl MetalGlimmerEngine {
 
         let mut nax_check_ms = (0.0, 0.0);
         let t_wait = Instant::now();
-        let nax_off = match nax_check.map(|t| t.join()) {
+        let nax_off = match nax_check.0.take().map(|t| t.join()) {
             None => "LOOPY_GLIMMER_NAX=0".to_string(),
             Some(Err(_)) => "check panicked".to_string(),
             Some(Ok(checked)) => {
@@ -5536,6 +5549,17 @@ impl MetalGlimmerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_load_does_not_leave_a_check_running_during_fallback() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            // The channel closes when the worker releases its marker.
+            drop(tx);
+        });
+        drop(NaxCheck(Some(worker)));
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    }
 
     fn fill(row: u32, dst: &mut [u8]) -> Result<()> {
         dst.fill(row as u8);

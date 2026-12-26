@@ -205,6 +205,13 @@ LoopyGlimmerHandle* loopy_glimmer_create_measured(
 );
 
 /**
+ * Call at launch before loading, even after a clean exit. True once if the first accelerator check
+ * was interrupted on this iOS build and OS version. All loads skip the check this launch. Only a
+ * simultaneous load interruption can use this to defer memory fallback. Always false on macOS.
+ */
+bool loopy_glimmer_take_interrupted_check(void);
+
+/**
  * Call after iOS closed the app while it was working, or when a call returned -6 (GPU out of memory).
  * Returns true if more layers than the safe setup has were in use: they are ruled out from now on, so
  * `loopy_glimmer_create_measured` is worth another try. Returns false if there was nothing to give up.

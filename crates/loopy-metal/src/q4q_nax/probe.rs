@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const IO_ERROR: &str = "cannot save check state";
 const SKIP: &str = "check interrupted, retry next launch";
@@ -49,7 +49,7 @@ impl Launch {
     }
 
     fn begin(&self) -> Result<Probe<'_>, &'static str> {
-        // A previous loader can still be checking weights after a failed load.
+        // Only one loader can own the marker.
         let lock = self
             .lock
             .try_lock()
@@ -74,35 +74,69 @@ impl Drop for Probe<'_> {
     }
 }
 
+// Share the decision with every engine in this process, including fallback
+// loads and drafter attachment. Only the initializer can claim an interruption.
+type Decision = OnceLock<Result<Launch, &'static str>>;
+
+fn take_interruption(cell: &Decision, open: impl FnOnce() -> Result<Launch, &'static str>) -> bool {
+    let mut interrupted = false;
+    cell.get_or_init(|| {
+        let decision = open();
+        // SKIP is returned only *after* checking -> retry is on disk.
+        interrupted = matches!(decision, Err(SKIP));
+        decision
+    });
+    interrupted
+}
+
+#[cfg(target_os = "ios")]
+static LAUNCH: Decision = Decision::new();
+
+/// Call once at app startup, even after a clean exit. True only for the first
+/// interruption on this build and OS. The check stays off for the whole launch.
+#[cfg(target_os = "ios")]
+pub fn take_interrupted_check() -> bool {
+    take_interruption(&LAUNCH, open_launch)
+}
+
+/// Whether loads must use the usual kernels for this recovery launch.
+#[cfg(target_os = "ios")]
+pub fn skipping_interrupted_check() -> bool {
+    matches!(LAUNCH.get(), Some(&Err(SKIP)))
+}
+
 #[cfg(target_os = "ios")]
 pub(super) fn begin() -> Result<Probe<'static>, &'static str> {
+    LAUNCH
+        .get_or_init(open_launch)
+        .as_ref()
+        .map_err(|e| *e)?
+        .begin()
+}
+
+#[cfg(target_os = "ios")]
+fn open_launch() -> Result<Launch, &'static str> {
     use objc2_foundation::{
         NSBundle, NSProcessInfo, NSSearchPathDirectory, NSSearchPathDomainMask,
         NSSearchPathForDirectoriesInDomains, NSString,
     };
-    // The app may attach a drafter, retry with fewer layers or compare several
-    // memory setups. None of these is a new launch.
-    static LAUNCH: std::sync::OnceLock<Result<Launch, &'static str>> = std::sync::OnceLock::new();
-    let launch = LAUNCH.get_or_init(|| {
-        let dir = NSSearchPathForDirectoriesInDomains(
-            NSSearchPathDirectory::ApplicationSupportDirectory,
-            NSSearchPathDomainMask::UserDomainMask,
-            true,
-        )
-        .firstObject()
-        .ok_or(IO_ERROR)?;
-        let build = NSBundle::mainBundle()
-            .objectForInfoDictionaryKey(&NSString::from_str("CFBundleVersion"))
-            .and_then(|v| v.downcast::<NSString>().ok())
-            .ok_or("unknown app build")?;
-        let os = NSProcessInfo::processInfo().operatingSystemVersion();
-        let key = format!(
-            "{build}/{}.{}.{}",
-            os.majorVersion, os.minorVersion, os.patchVersion
-        );
-        Launch::open(Path::new(&dir.to_string()), &key)
-    });
-    launch.as_ref().map_err(|e| *e)?.begin()
+    let dir = NSSearchPathForDirectoriesInDomains(
+        NSSearchPathDirectory::ApplicationSupportDirectory,
+        NSSearchPathDomainMask::UserDomainMask,
+        true,
+    )
+    .firstObject()
+    .ok_or(IO_ERROR)?;
+    let build = NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str("CFBundleVersion"))
+        .and_then(|v| v.downcast::<NSString>().ok())
+        .ok_or("unknown app build")?;
+    let os = NSProcessInfo::processInfo().operatingSystemVersion();
+    let key = format!(
+        "{build}/{}.{}.{}",
+        os.majorVersion, os.minorVersion, os.patchVersion
+    );
+    Launch::open(Path::new(&dir.to_string()), &key)
 }
 
 #[cfg(test)]
@@ -117,18 +151,57 @@ mod tests {
     fn interrupted_check_skips_a_launch_then_allows_one_retry() {
         let dir = dir("interrupted");
         let key = "15/27.2.1";
-        let first = Launch::open(&dir, key).unwrap();
-        // Leave exactly the file a process killed during the GPU check leaves.
+        let open = || Launch::open(&dir, key);
+        let first = open().unwrap();
         std::mem::forget(first.begin().unwrap());
-        assert_eq!(Launch::open(&dir, key).err(), Some(SKIP));
-        let retry = Launch::open(&dir, key).unwrap();
-        std::mem::forget(retry.begin().unwrap());
+
+        let recovery = Decision::new();
+        assert!(take_interruption(&recovery, open));
+        assert_eq!(
+            fs::read_to_string(&first.path).unwrap(),
+            format!("retry {key}")
+        );
+        assert!(!take_interruption(&recovery, open));
+        // Drafter attachment and fallback loads must still skip the check.
+        assert_eq!(recovery.get_or_init(open).as_ref().err(), Some(&SKIP));
+
+        // Killed on the recovery launch, even before a new check could run.
+        let next = Decision::new();
+        assert!(!take_interruption(&next, open));
+        std::mem::forget(next.get_or_init(open).as_ref().unwrap().begin().unwrap());
         for _ in 0..2 {
-            assert_eq!(Launch::open(&dir, key).err(), Some(STOP));
+            let stopped = Decision::new();
+            assert!(!take_interruption(&stopped, open));
+            assert_eq!(stopped.get_or_init(open).as_ref().err(), Some(&STOP));
         }
         for new_key in ["16/27.2.1", "15/27.2.2"] {
             assert!(Launch::open(&dir, new_key).is_ok());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_or_unconsumable_markers_do_not_defer_memory_recovery() {
+        let dir = dir("stale");
+        let open = || Launch::open(&dir, "15/27.2.1");
+        let first = open().unwrap();
+        assert!(!take_interruption(&Decision::new(), open));
+        for marker in [
+            "checking 14/27.2.1",
+            "checking 15/27.2.0",
+            "checking 15/27.2.1 extra",
+        ] {
+            fs::write(&first.path, marker).unwrap();
+            assert!(!take_interruption(&Decision::new(), open));
+        }
+        std::mem::forget(first.begin().unwrap());
+        fs::create_dir(first.path.with_extension("tmp")).unwrap();
+        let unavailable = Decision::new();
+        assert!(!take_interruption(&unavailable, open));
+        assert_eq!(
+            unavailable.get_or_init(open).as_ref().err(),
+            Some(&IO_ERROR)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
