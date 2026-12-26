@@ -97,11 +97,13 @@ reason. A missing or failed `glimmer_nax.metallib` leaves the weight kernels ava
 steps, windows above 64 tokens and cache capacities that are not multiples of 64 use the usual
 attention kernels.
 
-The weight and attention checks share a single retry limit. If the app closes during either
-check, it skips the check on the next launch and uses the usual kernels. It retries once on the following launch. A second interruption
-disables the accelerators until the app build or OS version changes. The kernel line shows
-the reason. If the app cannot write the marker in Application Support, it skips the check.
-The marker is cleared when the check returns, including a normal failure.
+Weight and attention checks run one at a time and have separate retry limits. If the app
+closes during the attention check, the next launch skips that check and can still accelerate
+the weights. An interrupted weight check skips both on the next launch, since attention
+requires working weight kernels. Each interrupted check gets one retry after the skipped
+launch. Another interruption disables that check until the app build or OS version changes.
+The kernel line shows the reason. If the app cannot write a check’s marker in Application
+Support, it skips that check. A normal return clears only that marker, including on failure.
 
 `LOOPY_GLIMMER_NAX=0` disables all accelerator kernels. `LOOPY_GLIMMER_NAX=tile` keeps only the
 iOS 26.0 weight kernel. Both override the attention experiment. `LOOPY_GLIMMER_FLASH_ATTN=0`

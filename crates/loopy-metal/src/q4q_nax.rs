@@ -132,7 +132,7 @@ impl NaxQuant {
             if !weights.iter().any(|w| Self::supports(w.0) && !self.checked.contains(w)) {
                 return;
             }
-            match probe::begin() {
+            match probe::begin(probe::Check::Weights) {
                 Ok(guard) => guard,
                 Err(why) => {
                     self.why = why.into();
@@ -173,15 +173,15 @@ impl NaxQuant {
         if self.tile.is_empty() { Err(self.why) } else { Ok(self) }
     }
 
-    /// Only probe attention after at least one weight check passed. Share the launch
-    /// decision and retry budget, including when a loader is still running after an error.
+    /// Only probe attention after at least one weight check passed. The checks share
+    /// a lock but have separate interruption markers and retry budgets.
     /// Initialize the unused half-precision value rows under the same guard as the probe.
     pub fn check_attention(&self, values: &[(&MetalBuffer, usize)]) -> Result<crate::glimmer_nax::NaxAttn, String> {
         if self.tile.is_empty() {
             return Err(self.why.clone());
         }
         #[cfg(target_os = "ios")]
-        let _probe = probe::begin()?;
+        let _probe = probe::begin(probe::Check::Attention)?;
         let attn = crate::glimmer_nax::NaxAttn::detect(self.cache.clone())?;
         self.cache.device().zero_buffers(values).map_err(|e| e.to_string())?;
         Ok(attn)
