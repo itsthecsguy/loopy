@@ -10,6 +10,7 @@ final class ChatFile<Contents: Codable>: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: Contents?
     /// There is a file that could not be read. The next write moves it out of the way instead of replacing it.
+    /// As long as that fails, nothing is written.
     private var unreadable = false
 
     init(_ url: URL) {
@@ -21,9 +22,8 @@ final class ChatFile<Contents: Codable>: @unchecked Sendable {
     func load() -> Contents? {
         // A write that was cut off leaves a piece of the chat, which must not outlive the chat.
         let folder = url.deletingLastPathComponent()
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        where name.hasPrefix(url.lastPathComponent + ".") {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where isPiece(name) {
+            removeFile(folder.appendingPathComponent(name))
         }
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         if let data = try? Data(contentsOf: url), let saved = try? JSONDecoder().decode(Contents.self, from: data) {
@@ -50,7 +50,9 @@ final class ChatFile<Contents: Codable>: @unchecked Sendable {
     func delete() {
         lock.withLock { waiting = nil }
         queue.sync {
-            keepUnreadable()
+            // The write that was running may have failed and put its chat back.
+            lock.withLock { waiting = nil }
+            _ = keepUnreadable()
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -63,21 +65,51 @@ final class ChatFile<Contents: Codable>: @unchecked Sendable {
         guard let next, let data = try? JSONEncoder().encode(next) else { return }
         // A whole new file takes the place of the old one, so a full disk or a kill leaves the old one as it was.
         // Always the same name, so that no more than one can be left behind.
+        if writePart(data) {
+            if keepUnreadable(), rename(part.path, url.path) == 0 { return }
+            removeFile(part)
+        }
+        // For the next write, unless there is a newer chat by then.
+        lock.withLock { if waiting == nil { waiting = next } }
+    }
+
+    private func writePart(_ data: Data) -> Bool {
+        removeFile(part)
+        // Only into a file made here, never through a link or into a file that something else put there.
+        let fd = open(part.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else { return false }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
-            try data.write(to: part)
-            let file = try FileHandle(forUpdating: part)
+            try file.write(contentsOf: data)
             try file.synchronize()
             try file.close()
-            keepUnreadable()
-            if rename(part.path, url.path) != 0 { try? FileManager.default.removeItem(at: part) }
+            return true
         } catch {
-            try? FileManager.default.removeItem(at: part)
+            removeFile(part)
+            return false
         }
     }
 
-    private func keepUnreadable() {
-        guard unreadable else { return }
+    /// Whether a cut-off write leaves files with this name. Before `.part`, the app used Foundation's atomic
+    /// write, which leaves `chat.json.sb-` with 8 hex digits, a dash and 6 letters or digits.
+    private func isPiece(_ name: String) -> Bool {
+        name == part.lastPathComponent
+            || name.hasPrefix(url.lastPathComponent)
+            && name.dropFirst(url.lastPathComponent.count).wholeMatch(of: #/\.sb-[0-9a-f]{8}-[A-Za-z0-9]{6}/#) != nil
+    }
+
+    /// Removes a plain file, but not a folder or a link.
+    private func removeFile(_ file: URL) {
+        var info = stat()
+        if lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG { unlink(file.path) }
+    }
+
+    /// Returns false if there is an unreadable file that could not be moved. It is then still in its place.
+    private func keepUnreadable() -> Bool {
+        guard unreadable else { return true }
+        let aside = url.deletingLastPathComponent().appendingPathComponent("chat-unreadable.json")
+        guard rename(url.path, aside.path) == 0 || errno == ENOENT else { return false }
         unreadable = false
-        _ = rename(url.path, url.deletingLastPathComponent().appendingPathComponent("chat-unreadable.json").path)
+        return true
     }
 }

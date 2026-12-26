@@ -26,6 +26,8 @@ struct ChatFileTests {
             ("saves stay in order", savesStayInOrder), ("a deleted chat stays deleted", deletedStaysDeleted),
             ("a kill leaves a whole chat", killLeavesAWholeChat), ("a kill after New chat", killAfterDelete),
             ("unreadable files are kept", unreadableFilesAreKept), ("a full disk", fullDisk),
+            ("only pieces of a chat are removed", onlyPiecesAreRemoved), ("a failed backup", failedBackup),
+            ("something in the way of a write", somethingInTheWay), ("a failed save is tried again", failedSave),
         ] where CommandLine.arguments.count == 1 || CommandLine.arguments[1] == name {
             try? FileManager.default.removeItem(at: folder)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -172,5 +174,119 @@ struct ChatFileTests {
         file.save(chat(3))
         file.flush()
         precondition(number(file.load()!) == 3)
+    }
+
+    static func put(_ name: String, _ text: String) { try! Data(text.utf8).write(to: folder.appendingPathComponent(name)) }
+    static func text(_ name: String) -> String? { try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8) }
+
+    static func onlyPiecesAreRemoved() throws {
+        let pieces = ["chat.json.part", "chat.json.sb-5177c9c2-0f7W33", "chat.json.sb-00000000-abcdef"]
+        let others = [
+            "chat.json.backup", "chat.json.part2", "chat.json.part.old", "chat.json.sb-", "chat.json.sb-5177c9c2-0f7W3",
+            "chat.json.sb-5177c9c2-0f7W333", "chat.json.sb-5177C9C2-1a2b3c", "chat.json.sb-5177c9c2-0f7W33.txt",
+            "my chat.json.sb-5177c9c2-0f7W33", "chatXjson.part", "chat-unreadable.json",
+        ]
+        for name in pieces + others { put(name, name) }
+        // Folders and links stay, also with a name that a piece could have.
+        for name in ["chat.json.archive", "chat.json.sb-5177c9c2-folder"] {
+            try FileManager.default.createDirectory(at: folder.appendingPathComponent(name), withIntermediateDirectories: true)
+            put(name + "/inside", name)
+        }
+        symlink("chat.json.backup", folder.path + "/chat.json.sb-5177c9c2-linked")
+        symlink("nowhere", folder.path + "/chat.json.link")
+        let before = names
+        precondition(ChatFile<[String]>(url).load() == nil)
+        precondition(names == before.filter { !pieces.contains($0) }, "\(names)")
+        for name in others { precondition(text(name) == name) }
+        precondition(text("chat.json.archive/inside") != nil && text("chat.json.sb-5177c9c2-folder/inside") != nil)
+    }
+
+    /// The old file cannot be moved, so it stays, and saving goes on once it can.
+    static func failedBackup() throws {
+        put("chat.json", "old format")
+        try FileManager.default.createDirectory(at: aside, withIntermediateDirectories: true)
+        let file = ChatFile<[String]>(url)
+        precondition(file.load() == nil)
+        for i in 1...3 {
+            file.save(["\(i) new"])
+            file.flush()
+            precondition(text("chat.json") == "old format" && names == ["chat-unreadable.json", "chat.json"], "\(names)")
+        }
+        // The next launch finds the same.
+        let next = ChatFile<[String]>(url)
+        precondition(next.load() == nil)
+        next.save(["4 new"])
+        next.flush()
+        precondition(text("chat.json") == "old format")
+        // The last save is not lost, even if no other one follows.
+        try FileManager.default.removeItem(at: aside)
+        next.flush()
+        precondition(text("chat-unreadable.json") == "old format" && next.load() == ["4 new"])
+        next.save(["5 new"])
+        next.flush()
+        precondition(text("chat-unreadable.json") == "old format" && next.load() == ["5 new"])
+
+        // New chat still leaves no chat behind, and none comes back.
+        try FileManager.default.removeItem(at: aside)
+        try FileManager.default.createDirectory(at: aside, withIntermediateDirectories: true)
+        put("chat.json", "old format")
+        let last = ChatFile<[String]>(url)
+        precondition(last.load() == nil)
+        last.save(["6 new"])
+        last.flush()
+        last.delete()
+        last.flush()
+        precondition(names == ["chat-unreadable.json"], "\(names)")
+        last.save(["7 new"])
+        last.flush()
+        precondition(last.load() == ["7 new"])
+    }
+
+    /// Nothing else is written to or removed to make room for a save.
+    static func somethingInTheWay() throws {
+        let part = folder.path + "/chat.json.part"
+        let file = ChatFile<[String]>(url)
+        file.save(["1 old"])
+        file.flush()
+        put("other", "other")
+        symlink("other", part)
+        file.save(["2 new"])
+        file.flush()
+        precondition(file.load() == ["1 old"] && text("other") == "other" && names.contains("chat.json.part"))
+        unlink(part)
+        try FileManager.default.createDirectory(atPath: part, withIntermediateDirectories: true)
+        put("chat.json.part/inside", "inside")
+        file.save(["3 new"])
+        file.flush()
+        precondition(file.load() == ["1 old"] && text("chat.json.part/inside") == "inside")
+        try FileManager.default.removeItem(atPath: part)
+        link(folder.path + "/other", part)
+        file.flush()
+        precondition(file.load() == ["3 new"] && text("other") == "other" && names == ["chat.json", "other"], "\(names)")
+    }
+
+    /// Unless the reader deletes the chat first, also while the write is failing.
+    static func failedSave() throws {
+        signal(SIGXFSZ, SIG_IGN)
+        var old = rlimit()
+        getrlimit(RLIMIT_FSIZE, &old)
+        var full = rlimit(rlim_cur: 1000, rlim_max: old.rlim_max)
+        let file = ChatFile<[String]>(url)
+        setrlimit(RLIMIT_FSIZE, &full)
+        file.save(chat(1))
+        file.flush()
+        precondition(names.isEmpty)
+        setrlimit(RLIMIT_FSIZE, &old)
+        file.flush()
+        precondition(number(file.load()!) == 1)
+        for i in 2...300 {
+            setrlimit(RLIMIT_FSIZE, &full)
+            for _ in 0..<(i % 4) { file.save(chat(i, 400)) }
+            if i % 3 == 0 { usleep(UInt32.random(in: 0...1000)) }
+            file.delete()
+            setrlimit(RLIMIT_FSIZE, &old)
+            file.flush()
+            precondition(names.isEmpty, "chat \(i) came back: \(names)")
+        }
     }
 }
