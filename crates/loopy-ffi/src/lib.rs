@@ -6,6 +6,10 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Arc;
 
+use loopy_core::GlimmerConfig;
+use loopy_engine::glimmer::KernelChoice;
+use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, Setups, StepTime, MIN_AVAILABLE_BYTES};
+use loopy_engine::glimmer_residency::gpu_limit;
 use loopy_engine::{
     prebuild_glimmer_head_1b, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats, MetalGlimmerEngine,
 };
@@ -76,7 +80,7 @@ pub type LoopyTokenCallback = Option<unsafe extern "C" fn(*const c_char, bool, *
 
 pub struct LoopyGlimmerHandle {
     engine: MetalGlimmerEngine,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     stop_ids: Vec<u32>,
     reasoning_strength: u32,
     raw_prompt: bool,
@@ -101,6 +105,38 @@ impl LoopyGlimmerHandle {
             Ok(_) => Err((-3, "prompt tokenized to 0 tokens".into())),
             Err(e) => Err((-3, format!("tokenize failed: {e}"))),
         }
+    }
+
+    /// The start that all conversations share.
+    fn start_ids(&self) -> Result<Vec<u32>, (i32, String)> {
+        self.chat_ids(&[], false)
+    }
+
+    fn autotune(&mut self) {
+        if cfg!(target_os = "ios") || std::env::var("LOOPY_GLIMMER_AUTOTUNE").as_deref() == Ok("1") {
+            let _ = self.engine.autotune_small_batch_kernel();
+        }
+    }
+
+    fn warm_up(&mut self, ids: &[u32]) -> Result<(), loopy_engine::EngineError> {
+        let engine = &mut self.engine;
+        let run = engine.reset().and_then(|()| {
+            let tok = engine.prefill(ids)?;
+            // Warm up T=1 decode pipelines (gemv_wide, decode GQA flash attention, KV read) and
+            // rewind the dummy step so the first user turn still reuses the system-prompt KV.
+            if ids.len() < engine.options().ctx_len {
+                let _ = engine.forward_slot(0, &[tok], GlimmerHeadMode::Last)?;
+                engine.truncate(ids.len())?;
+            }
+            if engine.max_draft() > 0 {
+                let _ = engine.draft(tok, engine.max_draft().min(7), 0.0)?;
+            }
+            Ok(())
+        });
+        if run.is_err() {
+            let _ = engine.reset();
+        }
+        run
     }
 
     /// Prompt for the conversation. Once it leaves too little room for a reply, the oldest turns are
@@ -146,7 +182,7 @@ impl LoopyGlimmerHandle {
         res.map_err(|e| {
             // A failed pass leaves the context half written.
             let _ = self.engine.reset();
-            (-4, format!("generate failed: {e}"))
+            (error_code(&e), format!("generate failed: {e}"))
         })
     }
 
@@ -169,6 +205,7 @@ impl LoopyGlimmerHandle {
         };
 
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.engine.set_active(true);
         let cached = self.engine.reuse_prefix(ids)?;
         let mut rest = &ids[cached..];
         let chunk = self.engine.options().max_tok;
@@ -276,6 +313,11 @@ impl LoopyGlimmerHandle {
         }
         Ok(())
     }
+}
+
+/// -6 when the GPU ran out of memory, -4 for every other failure of the engine.
+fn error_code(e: &loopy_engine::EngineError) -> i32 {
+    if e.is_out_of_memory() { -6 } else { -4 }
 }
 
 /// A verify pass may run a full block past the last kept token.
@@ -649,6 +691,193 @@ pub unsafe extern "C" fn loopy_glimmer_prepare(
     }
 }
 
+/// The opened files, from which engines with different layer counts can be made.
+struct GlimmerFiles {
+    device: MetalDevice,
+    target: Arc<GgufFile>,
+    drafter: Option<Arc<GgufFile>>,
+    tokenizer: Arc<Tokenizer>,
+    opts: GlimmerMetalOptions,
+    cfg: LoopyGlimmerConfig,
+    before_load: MemSnapshot,
+}
+
+impl GlimmerFiles {
+    unsafe fn open(
+        model_path: *const c_char,
+        drafter_path: *const c_char,
+        cfg: *const LoopyGlimmerConfig,
+    ) -> Result<Self, String> {
+        let before_load = MemSnapshot::now();
+        let mpath = cstr_to_str(model_path).ok_or("model_path is null or invalid UTF-8")?;
+        let dpath = cstr_to_str(drafter_path).filter(|s| !s.is_empty());
+        let c = if cfg.is_null() {
+            loopy_glimmer_default_config()
+        } else {
+            *cfg
+        };
+
+        if let Some(mdir) = cstr_to_str(c.metallib_dir).filter(|s| !s.is_empty()) {
+            std::env::set_var("LOOPY_METALLIB_DIR", mdir);
+        }
+        if let Some(pdir) = cstr_to_str(c.pack_dir).filter(|s| !s.is_empty()) {
+            std::env::set_var("LOOPY_PACK_DIR", pdir);
+        }
+
+        let device = MetalDevice::system_default().map_err(|e| format!("Metal init failed: {e}"))?;
+        let target = GgufFile::open(mpath).map_err(|e| format!("failed to open model GGUF: {e}"))?;
+        let tokenizer = Tokenizer::from_gguf(&target).map_err(|e| format!("failed to load tokenizer: {e}"))?;
+
+        // `max_tok == 0` keeps the engine default, which drops to 128 in the memory-saving modes.
+        let mut opts = GlimmerMetalOptions::from_env(if c.ctx_len > 0 { c.ctx_len as usize } else { 4096 });
+        if c.max_tok > 0 {
+            opts.max_tok = c.max_tok as usize;
+        }
+        opts.head_disk_refine = c.head_disk_refine != 0;
+        opts.kv_q8 = c.kv_q8 != 0;
+        if c.max_resident_mb > 0 {
+            opts.max_resident_bytes = Some((c.max_resident_mb as usize) << 20);
+        }
+        if c.resident_layers_override >= 0 {
+            opts.resident_layers_override = Some(c.resident_layers_override as usize);
+        }
+
+        let drafter = match dpath {
+            Some(dp) => {
+                let g = GgufFile::open(dp).map_err(|e| format!("failed to open drafter GGUF: {e}"))?;
+                Some(Arc::new(g))
+            }
+            None => None,
+        };
+        Ok(Self { device, target: Arc::new(target), drafter, tokenizer: Arc::new(tokenizer), opts, cfg: c, before_load })
+    }
+
+    fn load(&self, opts: GlimmerMetalOptions) -> Result<LoopyGlimmerHandle, loopy_engine::EngineError> {
+        let (device, target) = (self.device.clone(), self.target.clone());
+        let mut engine = match &self.drafter {
+            Some(d) => MetalGlimmerEngine::load_with_drafter(device, target, d.clone(), opts)?,
+            None => MetalGlimmerEngine::load(device, target, opts, &[])?,
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        engine.set_cancel_flag(Some(cancel.clone()));
+
+        // `<|eom|>` only ends one message of the turn (reasoning), so it must not stop generation.
+        let tokenizer = self.tokenizer.clone();
+        let eom = tokenizer.token_to_id("<|eom|>");
+        let mut stop_ids = tokenizer.stop_token_ids().to_vec();
+        for &id in tokenizer.eog_token_ids() {
+            if !stop_ids.contains(&id) {
+                stop_ids.push(id);
+            }
+        }
+        stop_ids.extend(tokenizer.token_to_id("<|eot|>").filter(|id| !stop_ids.contains(id)));
+        stop_ids.retain(|&id| Some(id) != eom);
+
+        Ok(LoopyGlimmerHandle {
+            engine,
+            tokenizer,
+            stop_ids,
+            reasoning_strength: if self.cfg.reasoning_strength > 0 {
+                self.cfg.reasoning_strength
+            } else {
+                glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
+            },
+            raw_prompt: self.cfg.raw_prompt != 0,
+            dropped: 0,
+            cancel,
+            before_load: self.before_load,
+        })
+    }
+
+    /// The setup a stored memory choice is valid for. The number goes up when the engine's memory use changes.
+    fn choice_key(&self) -> String {
+        let fp = |g: &GgufFile| LoopyPack::fingerprint_hex(&LoopyPack::effective_fingerprint(g));
+        format!(
+            "1/{}/{}/{}/{}",
+            self.device.name(),
+            gpu_limit(&self.device) >> 20,
+            fp(&self.target),
+            self.drafter.as_ref().map_or_else(String::new, |d| fp(d)),
+        )
+    }
+
+    fn load_measured(
+        &self,
+        state: &std::path::Path,
+        may_measure: bool,
+        on_trial: &mut dyn FnMut(),
+    ) -> Result<LoopyGlimmerHandle, String> {
+        let failed = |e| format!("failed to initialize Glimmer engine: {e}");
+        let all = GlimmerConfig::from_gguf(&self.target).map_err(|e| failed(e.into()))?.n_layers;
+        let base = self.opts.resident_layers_override.unwrap_or(all).min(all);
+        let mut choice = MemoryChoice::load(state, &self.choice_key(), base);
+        let enough_memory = self.device.available_memory_bytes() >= MIN_AVAILABLE_BYTES;
+        let mut setups = PhoneSetups { files: self, state, on_trial, kernel: None };
+        let h = load_best(&mut choice, all, enough_memory, may_measure, &mut setups).map_err(failed)?;
+        // Counts everything since before the first engine, the trial included.
+        h.engine.diag_loaded(h.before_load);
+        Ok(h)
+    }
+}
+
+struct PhoneSetups<'a> {
+    files: &'a GlimmerFiles,
+    state: &'a std::path::Path,
+    on_trial: &'a mut dyn FnMut(),
+    /// What the first engine found out. Saves time, and both setups are timed with the same kernel.
+    kernel: Option<KernelChoice>,
+}
+
+impl Setups for PhoneSetups<'_> {
+    type Engine = LoopyGlimmerHandle;
+
+    fn load(&mut self, layers: usize) -> loopy_engine::Result<LoopyGlimmerHandle> {
+        let mut opts = self.files.opts.clone();
+        opts.resident_layers_override = Some(layers);
+        let mut h = self.files.load(opts)?;
+        match self.kernel.clone() {
+            Some(k) => h.engine.set_kernel_choice(k),
+            None => {
+                h.autotune();
+                self.kernel = Some(h.engine.kernel_choice());
+            }
+        }
+        let ids = h.start_ids().map_err(|(_, e)| loopy_engine::EngineError::InvalidArgument(e))?;
+        h.warm_up(&ids)?;
+        Ok(h)
+    }
+
+    fn worth_trying(&self, small: &LoopyGlimmerHandle) -> bool {
+        small.engine.all_layers_worth_trying()
+    }
+
+    fn trial_begins(&mut self) {
+        (self.on_trial)();
+    }
+
+    fn measure(&mut self, h: &mut LoopyGlimmerHandle) -> loopy_engine::Result<StepTime> {
+        h.engine.measure_step()
+    }
+
+    fn save(&mut self, choice: &MemoryChoice) -> bool {
+        choice.save(self.state).is_ok()
+    }
+}
+
+fn handle_or_null(
+    res: Result<LoopyGlimmerHandle, String>,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut LoopyGlimmerHandle {
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            write_err(err_buf, err_buf_len, &e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_create(
     model_path: *const c_char,
@@ -657,109 +886,88 @@ pub unsafe extern "C" fn loopy_glimmer_create(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> *mut LoopyGlimmerHandle {
-    let Some(mpath) = cstr_to_str(model_path) else {
-        write_err(err_buf, err_buf_len, "model_path is null or invalid UTF-8");
-        return std::ptr::null_mut();
-    };
-    let before_load = MemSnapshot::now();
-    let dpath = cstr_to_str(drafter_path).filter(|s| !s.is_empty());
-    let c = if cfg.is_null() {
-        loopy_glimmer_default_config()
-    } else {
-        *cfg
-    };
+    let res = GlimmerFiles::open(model_path, drafter_path, cfg).and_then(|f| {
+        f.load(f.opts.clone()).map_err(|e| format!("failed to initialize Glimmer engine: {e}"))
+    });
+    handle_or_null(res, err_buf, err_buf_len)
+}
 
-    if let Some(mdir) = cstr_to_str(c.metallib_dir).filter(|s| !s.is_empty()) {
-        std::env::set_var("LOOPY_METALLIB_DIR", mdir);
+/// `(user_data)`; the one-time measurement of `loopy_glimmer_create_measured` starts.
+pub type LoopyTrialCallback = Option<unsafe extern "C" fn(*mut c_void)>;
+
+/// `loopy_glimmer_create` and `loopy_glimmer_warm_up` with the faster of `cfg.resident_layers_override`
+/// and all layers in RAM, as measured on this device and remembered in the file `state_path`.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_create_measured(
+    model_path: *const c_char,
+    drafter_path: *const c_char,
+    cfg: *const LoopyGlimmerConfig,
+    state_path: *const c_char,
+    may_measure: bool,
+    on_trial: LoopyTrialCallback,
+    user_data: *mut c_void,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut LoopyGlimmerHandle {
+    let res = cstr_to_str(state_path)
+        .ok_or_else(|| "state_path is null or invalid UTF-8".to_string())
+        .and_then(|state| {
+            let mut on_trial = || {
+                if let Some(cb) = on_trial {
+                    cb(user_data);
+                }
+            };
+            GlimmerFiles::open(model_path, drafter_path, cfg)?.load_measured(state.as_ref(), may_measure, &mut on_trial)
+        });
+    handle_or_null(res, err_buf, err_buf_len)
+}
+
+/// Call after the system closed the app or a call returned -6. Returns true if more than the safe number
+/// of layers was in RAM: this is now ruled out, and `loopy_glimmer_create_measured` uses the safe setup.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_memory_step_down(state_path: *const c_char) -> bool {
+    cstr_to_str(state_path).is_some_and(|p| MemoryChoice::step_down(p.as_ref()))
+}
+
+/// Call after every reply. `hot` says that heat or low power mode may have slowed it down. Returns true if
+/// all layers in RAM were clearly slower than the safe setup several times in a row: the next load uses
+/// the safe one.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_note_reply(
+    handle: *mut LoopyGlimmerHandle,
+    state_path: *const c_char,
+    hot: bool,
+) -> bool {
+    let (false, Some(path)) = (handle.is_null(), cstr_to_str(state_path)) else { return false };
+    let engine = &mut (*handle).engine;
+    let layers = engine.n_resident_layers();
+    engine.take_verify_median_ms().is_some_and(|ms| MemoryChoice::note_reply(path.as_ref(), layers, ms, hot))
+}
+
+/// Copies one line about the stored choice into `out_buf` and returns its length, 0 if there is none.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_memory_choice(
+    state_path: *const c_char,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    let Some(choice) = cstr_to_str(state_path).and_then(|p| MemoryChoice::read(p.as_ref())) else {
+        return 0;
+    };
+    let text = choice.summary();
+    if out_buf.is_null() || out_len == 0 {
+        return 0;
     }
-    if let Some(pdir) = cstr_to_str(c.pack_dir).filter(|s| !s.is_empty()) {
-        std::env::set_var("LOOPY_PACK_DIR", pdir);
+    write_err(out_buf, out_len, &text);
+    text.len().min(out_len - 1) as i32
+}
+
+/// Call with false when the app goes to the background and with true when it is back.
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_set_active(handle: *mut LoopyGlimmerHandle, active: bool) {
+    if !handle.is_null() {
+        (*handle).engine.set_active(active);
     }
-
-    let device = match MetalDevice::system_default() {
-        Ok(d) => d,
-        Err(e) => {
-            write_err(err_buf, err_buf_len, &format!("Metal init failed: {e}"));
-            return std::ptr::null_mut();
-        }
-    };
-
-    let gguf = match GgufFile::open(mpath) {
-        Ok(g) => Arc::new(g),
-        Err(e) => {
-            write_err(err_buf, err_buf_len, &format!("failed to open model GGUF: {e}"));
-            return std::ptr::null_mut();
-        }
-    };
-
-    let tokenizer = match Tokenizer::from_gguf(&gguf) {
-        Ok(t) => t,
-        Err(e) => {
-            write_err(err_buf, err_buf_len, &format!("failed to load tokenizer: {e}"));
-            return std::ptr::null_mut();
-        }
-    };
-
-    // `max_tok == 0` keeps the engine default, which drops to 128 in the memory-saving modes.
-    let mut opts = GlimmerMetalOptions::from_env(if c.ctx_len > 0 { c.ctx_len as usize } else { 4096 });
-    if c.max_tok > 0 {
-        opts.max_tok = c.max_tok as usize;
-    }
-    opts.head_disk_refine = c.head_disk_refine != 0;
-    opts.kv_q8 = c.kv_q8 != 0;
-    if c.max_resident_mb > 0 {
-        opts.max_resident_bytes = Some((c.max_resident_mb as usize) << 20);
-    }
-    if c.resident_layers_override >= 0 {
-        opts.resident_layers_override = Some(c.resident_layers_override as usize);
-    }
-
-    let engine = match dpath {
-        Some(dp) => match GgufFile::open(dp) {
-            Ok(dg) => MetalGlimmerEngine::load_with_drafter(device, gguf, Arc::new(dg), opts),
-            Err(e) => {
-                write_err(err_buf, err_buf_len, &format!("failed to open drafter GGUF: {e}"));
-                return std::ptr::null_mut();
-            }
-        },
-        None => MetalGlimmerEngine::load(device, gguf, opts, &[]),
-    };
-
-    let mut engine = match engine {
-        Ok(e) => e,
-        Err(e) => {
-            write_err(err_buf, err_buf_len, &format!("failed to initialize Glimmer engine: {e}"));
-            return std::ptr::null_mut();
-        }
-    };
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    engine.set_cancel_flag(Some(cancel.clone()));
-
-    // `<|eom|>` only ends one message of the turn (reasoning), so it must not stop generation.
-    let eom = tokenizer.token_to_id("<|eom|>");
-    let mut stop_ids = tokenizer.stop_token_ids().to_vec();
-    for &id in tokenizer.eog_token_ids() {
-        if !stop_ids.contains(&id) {
-            stop_ids.push(id);
-        }
-    }
-    stop_ids.extend(tokenizer.token_to_id("<|eot|>").filter(|id| !stop_ids.contains(id)));
-    stop_ids.retain(|&id| Some(id) != eom);
-
-    Box::into_raw(Box::new(LoopyGlimmerHandle {
-        engine,
-        tokenizer,
-        stop_ids,
-        reasoning_strength: if c.reasoning_strength > 0 {
-            c.reasoning_strength
-        } else {
-            glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
-        },
-        raw_prompt: c.raw_prompt != 0,
-        dropped: 0,
-        cancel,
-        before_load,
-    }))
 }
 
 #[no_mangle]
@@ -861,29 +1069,9 @@ pub unsafe extern "C" fn loopy_glimmer_warm_up(
         return -1;
     }
     let h = &mut *handle;
-    if cfg!(target_os = "ios")
-        || std::env::var("LOOPY_GLIMMER_AUTOTUNE").as_deref() == Ok("1")
-    {
-        let _ = h.engine.autotune_small_batch_kernel();
-    }
-    let res = h.chat_ids(&[], false).and_then(|ids| {
-        let run = h.engine.reset().and_then(|()| {
-            let tok = h.engine.prefill(&ids)?;
-            // Warm up T=1 decode pipelines (gemv_wide, decode GQA flash attention, KV read) and
-            // rewind the dummy step so the first user turn still reuses the system-prompt KV.
-            if ids.len() < h.engine.options().ctx_len {
-                let _ = h.engine.forward_slot(0, &[tok], GlimmerHeadMode::Last)?;
-                h.engine.truncate(ids.len())?;
-            }
-            if h.engine.max_draft() > 0 {
-                let _ = h.engine.draft(tok, h.engine.max_draft().min(7), 0.0)?;
-            }
-            Ok(())
-        });
-        run.map_err(|e| {
-            let _ = h.engine.reset();
-            (-4, format!("warm-up failed: {e}"))
-        })
+    h.autotune();
+    let res = h.start_ids().and_then(|ids| {
+        h.warm_up(&ids).map_err(|e| (error_code(&e), format!("warm-up failed: {e}")))
     });
     h.engine.diag_loaded(h.before_load);
     finish_call(res, err_buf, err_buf_len)
@@ -1189,6 +1377,96 @@ mod tests {
         }
         let _ = std::fs::remove_file(&model);
         let _ = std::fs::remove_file(&draft);
+    }
+
+    #[test]
+    fn measured_create_remembers_and_steps_down() {
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_measured_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| dir.join(name);
+        std::fs::write(file("t.gguf"), build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        std::fs::write(file("d.gguf"), build_mini_dflash2_gguf(&MiniDFlash2Spec::default())).unwrap();
+        let c = |name: &str| CString::new(file(name).to_str().unwrap()).unwrap();
+        let (model, drafter, state) = (c("t.gguf"), c("d.gguf"), c("choice.json"));
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 2048;
+        cfg.resident_layers_override = 4;
+        let mut err = [0 as c_char; 512];
+        std::env::set_var("LOOPY_GLIMMER_DIAG", "1");
+
+        extern "C" fn count(ud: *mut c_void) {
+            unsafe { *(ud as *mut u32) += 1 };
+        }
+        let mut trials = 0u32;
+        // Loads, answers one message and returns the layers in RAM and the answer.
+        let mut run = |may_measure: bool, trials: &mut u32| unsafe {
+            let h = loopy_glimmer_create_measured(
+                model.as_ptr(),
+                drafter.as_ptr(),
+                &cfg,
+                state.as_ptr(),
+                may_measure,
+                Some(count),
+                (trials as *mut u32).cast::<c_void>(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            assert!((*h).engine.seq_len() > 0, "must be warmed up");
+            let report = (*h).engine.diag_report();
+            assert!(report.contains("T>1 (1 passes"), "only the warm-up prefill, no trial passes:\n{report}");
+            for part in ["before load", "after load", "Probes: not run yet"] {
+                assert!(report.contains(part), "{part} missing in\n{report}");
+            }
+            // In the background and back, with and without the call for coming back.
+            loopy_glimmer_set_active(h, false);
+            loopy_glimmer_set_active(h, true);
+            loopy_glimmer_memory_warning(h);
+            extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
+                unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
+                true
+            }
+            let (text, mut out) = (CString::new("one").unwrap(), String::new());
+            let msg = LoopyChatMessage { from_user: true, text: text.as_ptr() };
+            let ud = (&mut out as *mut String).cast::<c_void>();
+            let mut st = LoopyGlimmerStats::default();
+            let rc = loopy_glimmer_chat(h, &msg, 1, 16, Some(collect), ud, &mut st, err.as_mut_ptr(), err.len());
+            assert_eq!(rc, 0, "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            // Far fewer passes than a verdict needs.
+            assert!(!loopy_glimmer_note_reply(h, state.as_ptr(), false));
+            loopy_glimmer_destroy(h);
+            (st.n_resident_layers, out)
+        };
+        let line = || unsafe {
+            let mut buf = [0 as c_char; 256];
+            let n = loopy_glimmer_memory_choice(state.as_ptr(), buf.as_mut_ptr(), buf.len());
+            let s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+            assert_eq!(s.len(), n as usize);
+            s
+        };
+
+        let (n, answer) = run(false, &mut trials);
+        assert_eq!((n, line().as_str(), trials), (4, "4 layers in RAM, not measured", 0));
+        let (n, out) = run(true, &mut trials);
+        assert_eq!(trials, 1, "the app must be told");
+        assert!(n == 4 || n == 8);
+        assert_eq!(out, answer, "the choice must not change the answer");
+        assert!(line().starts_with(&format!("{n} layers in RAM (4L ")), "{}", line());
+        assert_eq!(run(true, &mut trials).0, n, "remembered");
+        assert_eq!(trials, 1);
+
+        assert_eq!(MemoryChoice::load(&file("choice.json"), "", 4).layers, None, "not for another setup");
+        let mut c = MemoryChoice::read(&file("choice.json")).unwrap();
+        c.layers = Some(8);
+        c.save(&file("choice.json")).unwrap();
+        assert_eq!(run(true, &mut trials).0, 8);
+        unsafe {
+            assert!(loopy_glimmer_memory_step_down(state.as_ptr()));
+            assert!(!loopy_glimmer_memory_step_down(state.as_ptr()));
+        }
+        assert_eq!(run(true, &mut trials), (4, answer));
+        assert_eq!(trials, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

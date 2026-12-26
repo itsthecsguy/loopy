@@ -121,6 +121,7 @@ final class RunMonitor: ObservableObject {
         // Where the time of a pass goes comes first, right after the version and the device.
         if !t.diagnostics.isEmpty { lines.insert(t.diagnostics, at: 2) }
         if let kp = t.kernelProfile, !kp.isEmpty { lines.append("Kernel: \(kp)") }
+        if let choice = LoopyGlimmerBridge.memoryChoice { lines.append("Memory choice: \(choice)") }
         if let fb = t.loadFallback { lines.append("Fallback: \(fb)") }
         if let lastCrash { lines.append("Previous run closed \(lastCrash)") }
         return lines.joined(separator: "\n")

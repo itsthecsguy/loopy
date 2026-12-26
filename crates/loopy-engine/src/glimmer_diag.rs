@@ -74,7 +74,7 @@ struct Probes {
 
 #[derive(Default)]
 pub(super) struct Diag {
-    on: bool,
+    pub(super) on: bool,
     pub(super) trace: PassTrace,
     passes: RefCell<Vec<PassSample>>,
     mem: RefCell<Vec<MemLine>>,

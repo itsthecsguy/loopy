@@ -118,10 +118,10 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     /// Profiles tried in order. On devices with an 8 GiB GPU working set (e.g. iPhone 17 Pro),
-    /// 52L + DFlash-2 (8.53 GiB) overflows physical RAM and thrashes NVMe page cache, so Step 0
-    /// uses 44 resident layers + 8 HW-DMA streamed layers + DFlash-2 (~7.66 GiB) so DFlash-2 and
-    /// all 44 resident layers stay pinned in RAM with zero thrashing. Disabling DFlash-2 or falling
-    /// back moves cleanly to Step 1 (52 layers target-only, 7.74 GiB).
+    /// 52L + DFlash-2 (8.53 GiB) is above the GPU limit, so the safe setup of Step 0 is 44 resident
+    /// layers + 8 HW-DMA streamed layers + DFlash-2 (~7.66 GiB). The engine measures on the phone
+    /// whether 52 layers are faster and still work (see `create`). Disabling DFlash-2 or falling back
+    /// moves cleanly to Step 1 (52 layers target-only, 7.74 GiB).
     private static let profiles: [LoadProfile] = {
         let wsGiB = Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / Double(1 << 30)
         let drafterLayers: Int32 = (wsGiB > 0 && wsGiB < 8.75) ? 44 : 52
@@ -138,11 +138,22 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var stopping = false
+    /// True while the first load compares two memory setups.
+    @Published private(set) var findingSetup = false
     @Published var drafterEnabled: Bool {
         didSet { UserDefaults.standard.set(drafterEnabled, forKey: "drafterEnabled") }
     }
     private(set) var telemetry = GlimmerTelemetry()
-    var inBackground = false
+    var inBackground = false {
+        didSet {
+            guard inBackground != oldValue else { return }
+            let active = !inBackground
+            queue.async { [weak self] in
+                guard let h = self?.handle else { return }
+                loopy_glimmer_set_active(h, active)
+            }
+        }
+    }
 
     var isWorking: Bool { state == .loading || state == .replying }
 
@@ -185,8 +196,23 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     // MARK: Loading
 
+    /// Where the engine remembers whether all layers fit in RAM next to the drafter on this phone.
+    private static let memoryChoicePath: String = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("memory-choice.json").path
+    }()
+
+    /// One line about that for the test report.
+    static var memoryChoice: String? {
+        var buf = [CChar](repeating: 0, count: 256)
+        return loopy_glimmer_memory_choice(memoryChoicePath, &buf, buf.count) > 0 ? String(cString: buf) : nil
+    }
+
     /// Call after iOS closed the app. Returns false when there is nothing left to try.
     func useLessMemory() -> Bool {
+        // First give up the layers beyond the safe setup, then the drafter, then more layers.
+        if step == 0 && drafterEnabled && loopy_glimmer_memory_step_down(Self.memoryChoicePath) { return true }
         guard step + 1 < Self.profiles.count else { return false }
         step += 1
         return true
@@ -235,6 +261,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                     let diagnostics = Self.diagnostics(h)
                     let fallbackText = fallbacks.isEmpty ? nil : fallbacks.joined(separator: "; ")
                     DispatchQueue.main.async { [self] in
+                        findingSetup = false
                         // Preserve step 0 if we only skipped it because the drafter wasn't downloaded yet.
                         if !(self.step == 0 && !wantDrafter && idx == 1) {
                             self.step = idx
@@ -263,6 +290,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                 if interrupted { break }
             }
             DispatchQueue.main.async { [self] in
+                findingSetup = false
                 state = interrupted ? .idle : .failed("The model could not be loaded: \(error)")
             }
         }
@@ -281,13 +309,24 @@ final class LoopyGlimmerBridge: ObservableObject {
                 cfg.metallib_dir = libPtr
                 if let dp = drafterPath {
                     return dp.withCString { dPtr in
-                        loopy_glimmer_create(modelPath, dPtr, &cfg, &err, err.count)
+                        // Measures once whether all layers in RAM are faster here than streaming the last ones.
+                        let hot = ProcessInfo.processInfo.thermalState.rawValue
+                            >= ProcessInfo.ThermalState.serious.rawValue
+                        return loopy_glimmer_create_measured(
+                            modelPath, dPtr, &cfg, Self.memoryChoicePath, !hot,
+                            { user in
+                                guard let user else { return }
+                                let bridge = Unmanaged<LoopyGlimmerBridge>.fromOpaque(user).takeUnretainedValue()
+                                DispatchQueue.main.async { bridge.findingSetup = true }
+                            },
+                            Unmanaged.passUnretained(self).toOpaque(), &err, err.count)
                     }
                 }
                 return loopy_glimmer_create(modelPath, nil, &cfg, &err, err.count)
             }
         }
         guard let h = created else { return .failure(LoadError(message: String(cString: err))) }
+        if drafterPath != nil { return .success(h) } // already warmed up
         guard loopy_glimmer_warm_up(h, &err, err.count) == 0 else {
             loopy_glimmer_destroy(h)
             return .failure(LoadError(message: String(cString: err)))
@@ -326,6 +365,7 @@ final class LoopyGlimmerBridge: ObservableObject {
         cancelProbes()
         state = .replying
         let heatBefore = ProcessInfo.processInfo.heat
+        let slowedDown = Self.slowedDown
         let box = CallbackBox(onPiece)
         current = box
 
@@ -347,6 +387,10 @@ final class LoopyGlimmerBridge: ObservableObject {
                 },
                 Unmanaged.passUnretained(box).toOpaque(), &stats, &err, err.count)
             let diagnostics = Self.diagnostics(handle)
+            if rc == 0 {
+                // Goes back to fewer layers on the next load when all of them have become slow.
+                _ = loopy_glimmer_note_reply(handle, Self.memoryChoicePath, slowedDown || Self.slowedDown)
+            }
 
             DispatchQueue.main.async { [self] in
                 box.flushNow()
@@ -382,6 +426,10 @@ final class LoopyGlimmerBridge: ObservableObject {
                     }
                     if stats.finish_reason == 1 { result.note = "Stopped at the length limit." }
                     if stats.finish_reason == 2 { result.note = box.stopReason ?? "Stopped." }
+                } else if rc == -6 && useLessMemory() {
+                    // ContentView loads the model again when it sees `.idle`.
+                    state = .idle
+                    result.note = "The phone ran out of graphics memory. Loading a smaller setup, please ask again."
                 } else if rc == -5 {
                     result.note = "That message is too long for the model."
                 } else if box.cancelled {
@@ -441,6 +489,11 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     // MARK: Phone state
+
+    /// Whether heat or low power mode may slow the phone down right now.
+    private static var slowedDown: Bool {
+        ProcessInfo.processInfo.thermalState != .nominal || ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
 
     private func handleMemoryWarning() {
         cancelProbes()
