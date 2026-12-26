@@ -179,8 +179,11 @@ fn memory_warning_shrinks_the_rings_without_losing_the_context() {
     assert_eq!(got.0, 300);
     assert_eq!(a.ring_capacity(), SHORT, "no growth after a warning");
     assert_eq!(got, turn(&mut b, &ids[..330]), "the same reads without shrinking give the same bits");
-    // A chat that fits the window again may use the longer rings later.
-    turn(&mut a, &ids[..40]);
+    // Not even after it was read again from the start. Only a new chat may use the longer rings.
+    assert_eq!(turn(&mut a, &ids[..60]).0, 0);
+    turn(&mut a, &ids[..300]);
+    assert_eq!(a.ring_capacity(), SHORT);
+    turn(&mut a, &ids[..WINDOW / 4]);
     turn(&mut a, &ids[..300]);
     assert!(a.ring_capacity() > SHORT);
 }

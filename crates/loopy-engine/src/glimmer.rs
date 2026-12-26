@@ -600,7 +600,7 @@ pub struct MetalGlimmerEngine {
     /// Lowest slot 0 position whose entry is still intact in every SWA ring. A pass overwrites the
     /// entry `cap` positions back even when its tokens are rejected, cancelled or rolled back later.
     kv_low: usize,
-    /// Set by a memory warning or a failed allocation: no longer rings until a context fits the window again.
+    /// Set by a memory warning or a failed allocation: no longer rings until a new chat.
     memory_low: bool,
     tree_parents: Vec<u8>,
     tree_depth: Vec<u8>,
@@ -1616,7 +1616,8 @@ impl MetalGlimmerEngine {
         while common < max_keep && self.history[common] == prompt[common] {
             common += 1;
         }
-        if prompt.len() <= self.weights.config().sliding_window {
+        // Only a new chat is this short. The chat that got the warning must not grow again.
+        if prompt.len() <= self.weights.config().sliding_window / 4 {
             self.memory_low = false;
         }
         // The next token attends to the `sliding_window` positions up to its own. If a ring no longer
