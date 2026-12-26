@@ -6,40 +6,56 @@ struct ChatView: View {
     @ObservedObject var bridge: LoopyGlimmerBridge
     let retry: () -> Void
     @State private var draft = ""
-    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var position = ScrollPosition(idType: UUID.self, edge: .bottom)
     @FocusState private var typing: Bool
+    /// How many of the newest messages are in the list. Scrolling up near the oldest of them adds more.
+    @State private var shown = Self.page
+    /// Keeps the messages on screen in place while older ones are added above them. Only on near the top of a
+    /// longer chat, because it also changes where the list rests at the bottom.
+    @State private var holding = false
+    private static let page = 60
 
     private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
-                ForEach(chat.messages) { message in
-                    MessageView(
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(chat.messages.suffix(shown)) { message in
+                    MessageRow(
                         message: message,
-                        active: bridge.state == .replying && message.id == chat.messages.last?.id,
+                        live: message.id == chat.live.message?.id ? chat.live : .none,
                         canContinue: bridge.state == .ready
                             && message.id == chat.messages.last?.id
                             && message.note == "Paused in background.",
                         onContinue: {
                             chat.send("Continue from where you left off.", with: bridge)
-                            position.scrollTo(edge: .bottom)
+                            scrollToBottom()
                         }
                     )
-                    .equatable()
+                    // Inside the row, not between rows. The list loses its place when older messages are added
+                    // while its top edge is in a gap.
+                    .padding(.bottom, 24)
                 }
             }
+            .scrollTargetLayout(isEnabled: holding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding()
-            .padding(.bottom, 20)
+            .padding([.horizontal, .top])
+            .padding(.bottom, 12)
         }
         .defaultScrollAnchor(.bottom)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollPosition($position)
+        .onScrollPhaseChange { _, phase, scroll in
+            let g = scroll.geometry
+            holding = shown < chat.messages.count && g.contentOffset.y < 2 * g.containerSize.height
+            // Messages added while the list is moving would jump, and so would messages added in the same
+            // update that turns `holding` on.
+            if holding, phase == .idle { DispatchQueue.main.async { shown += Self.page } }
+        }
         .scrollDismissesKeyboard(.interactively)
         .onChange(of: chat.messages.last?.note) { _, note in
             if note == "Paused in background." {
-                position.scrollTo(edge: .bottom)
+                scrollToBottom()
             }
         }
         .overlay {
@@ -122,7 +138,29 @@ struct ChatView: View {
         let message = text
         draft = ""
         chat.send(message, with: bridge)
+        scrollToBottom()
+    }
+
+    private func scrollToBottom() {
+        holding = false
+        shown = Self.page
         position.scrollTo(edge: .bottom)
+    }
+}
+
+/// One row of the conversation. The row of the reply being written follows `live`.
+private struct MessageRow: View {
+    let message: Message
+    @ObservedObject var live: LiveReply
+    let canContinue: Bool
+    let onContinue: () -> Void
+
+    var body: some View {
+        MessageView(
+            message: live.message ?? message, active: live.message != nil,
+            canContinue: canContinue, onContinue: onContinue
+        )
+        .equatable()
     }
 }
 
@@ -151,10 +189,10 @@ private struct MessageView: View, Equatable {
             VStack(alignment: .leading, spacing: 10) {
                 if active && message.text.isEmpty || !message.thinking.isEmpty { thinking }
                 if !message.text.isEmpty {
-                    // Render plain Text while streaming so SwiftUI never re-runs regex Markdown
+                    // Render plain text while streaming so SwiftUI never re-runs regex Markdown
                     // parsing on every update; switch to full MarkdownView when finished.
                     if active {
-                        Text(message.text).frame(maxWidth: .infinity, alignment: .leading)
+                        StreamingText(text: message.text)
                     } else {
                         MarkdownView(message.text)
                     }
@@ -214,5 +252,28 @@ private struct MessageView: View, Equatable {
         }
         .font(.caption)
         .foregroundStyle(.secondary)
+    }
+}
+
+/// Plain text that grows at the end. Each line is a view of its own, so an update draws only the last line
+/// and not the whole answer again.
+private struct StreamingText: View {
+    let text: String
+
+    var body: some View {
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        // The gap that one Text would leave between its lines.
+        VStack(alignment: .leading, spacing: UIFont.preferredFont(forTextStyle: .body).leading) {
+            ForEach(lines.indices, id: \.self) { i in
+                Text(lines[i].isEmpty ? " " : String(lines[i])).accessibilityHidden(true)
+            }
+        }
+        // Without its own geometry group, every line is drawn again whenever the text grows.
+        .geometryGroup()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // One element with the whole text, as if it were one Text.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+        .accessibilityAddTraits(.isStaticText)
     }
 }
