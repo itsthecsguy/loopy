@@ -32,7 +32,12 @@ impl Fixture {
     }
 
     fn engine(&self, resident: usize) -> MetalGlimmerEngine {
+        self.engine_with(resident, GlimmerMetalOptions::default().stream_overlap)
+    }
+
+    fn engine_with(&self, resident: usize, stream_overlap: bool) -> MetalGlimmerEngine {
         let opts = GlimmerMetalOptions {
+            stream_overlap,
             ctx_len: 128,
             max_tok: 64,
             resident_layers_override: Some(resident),
@@ -76,14 +81,16 @@ fn many_streaming_engines_in_one_process() {
     let fx = Fixture::new("many");
     let want = reply(&mut fx.engine(8));
     // Stays loaded the whole time, like an engine the app has not let go of yet.
-    let mut old = fx.engine(4);
-    for i in 0..14u64 {
-        let mut e = fx.engine(4);
-        assert_eq!(reply(&mut e), want, "engine {i}");
-        assert_eq!(reply(&mut old), want, "old engine next to engine {i}");
-        if i % 2 == 0 {
-            // Cancelled in the middle of a reply and dropped right away.
-            cancel_one(&mut e, Duration::from_micros(1500 + i * 731));
+    for old_overlap in [false, true] {
+        let mut old = fx.engine_with(4, old_overlap);
+        for i in 0..14u64 {
+            let mut e = fx.engine_with(4, i / 2 % 2 == 1);
+            assert_eq!(reply(&mut e), want, "engine {i}");
+            assert_eq!(reply(&mut old), want, "old engine next to engine {i}");
+            if i % 2 == 0 {
+                // Cancelled in the middle of a reply and dropped right away.
+                cancel_one(&mut e, Duration::from_micros(1500 + i * 731));
+            }
         }
     }
 }
@@ -93,11 +100,12 @@ fn two_engines_stream_at_the_same_time() {
     let fx = Fixture::new("two");
     let want = reply(&mut fx.engine(8));
     std::thread::scope(|s| {
-        for _ in 0..2 {
-            s.spawn(|| {
-                let mut e = fx.engine(4);
+        for overlap in [false, true] {
+            let (fx, want) = (&fx, &want);
+            s.spawn(move || {
+                let mut e = fx.engine_with(4, overlap);
                 for round in 0..40 {
-                    assert_eq!(reply(&mut e), want, "round {round}");
+                    assert_eq!(&reply(&mut e), want, "round {round} overlap={overlap}");
                 }
             });
         }

@@ -91,3 +91,15 @@ LOOPY_GLIMMER_PREAD=1 \
 LOOPY_MEM_BUDGET_MB=8200 \
 cargo run --release -p loopy-cli -- ...
 ```
+
+When layers do not fit, the last ones stream from storage, and each pass starts reading them at its beginning.
+
+`LOOPY_GLIMMER_STREAM_OVERLAP=1` turns on an experiment. It spreads the streamed layers evenly over the model
+and reads the first one of the next pass as soon as its staging buffer is free. On an M1 Max it was faster
+when reads came from storage and slower when the file was still cached. It has not been measured on an iPhone.
+With it, `LOOPY_GLIMMER_STREAM_SLOTS` sets the number of staging buffers from 2 to 8. Each one takes one more
+layer of RAM.
+
+The engine reads the variable each time it loads a model, also in the iOS library. The app has no setting for
+it and does not set it, so a TestFlight build always runs with it off. To try it on a phone, add the variable
+to the Run action of the Xcode scheme and start the app from Xcode.
