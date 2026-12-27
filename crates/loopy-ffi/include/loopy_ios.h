@@ -226,6 +226,24 @@ int32_t loopy_glimmer_chat(
 );
 
 /**
+ * Like loopy_glimmer_chat, with an optional synchronous check before opening the saved context and
+ * between reads. Returning false abandons the restore and answers from the messages as usual.
+ * Both callbacks receive the same user_data and must not call back into this handle.
+ */
+int32_t loopy_glimmer_chat_with_restore_check(
+    LoopyGlimmerHandle* handle,
+    const LoopyChatMessage* messages,
+    size_t n_messages,
+    uint32_t max_new_tokens,
+    LoopyTokenCallback on_token,
+    bool (*keep_restoring)(void* user_data),
+    void* user_data,
+    LoopyGlimmerStats* out_stats,
+    char* err_buf,
+    size_t err_buf_len
+);
+
+/**
  * Optional, after loading: runs the start of every conversation once. The first reply is faster, and a model
  * that does not fit fails here. Returns 0 on success, non-zero on error.
  */
@@ -252,7 +270,8 @@ void loopy_glimmer_set_context_file(LoopyGlimmerHandle* handle, const char* path
 /**
  * Writes the context file after a `loopy_glimmer_chat`, about 44 KB per token up to 2,100 tokens and 13 KB per
  * token after that. Needs no GPU, so it may run in the background. The old file is kept until the new one is
- * complete. `keep_going` runs before every piece of at most 1 MiB; `false` stops the save.
+ * complete. `keep_going` runs before writing the header (done = 0), between pieces of at most
+ * 1 MiB, and before publishing the file (done = total). Returning false stops the save.
  * Returns 0 if saved, 1 if there is nothing new or useful to save or the disk is nearly full, 2 if stopped,
  * negative on error. Like all calls without "thread-safe" it must not run at the same time as another one.
  */

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use loopy_gguf::LoopyPack;
@@ -27,6 +27,8 @@ const MAX_HEAD: usize = 1 << 20;
 /// A file from `save_context` whose start was read and fits the engine.
 pub struct SavedContext {
     file: File,
+    path: PathBuf,
+    stamp: FileStamp,
     app_version: String,
     identity: Vec<u8>,
     drafter_identity: Vec<u8>,
@@ -162,6 +164,51 @@ fn free_disk_bytes(dir: &Path) -> Option<u64> {
     }
 }
 
+fn directory(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+fn cache_directory(path: &Path) -> bool {
+    directory(path).symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+/// The app serializes changes in a private directory. Check that a file hasn't been moved,
+/// deleted or replaced while the caller was deciding to restore it or writing a new one.
+#[derive(PartialEq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+}
+
+impl FileStamp {
+    fn from_metadata(m: std::fs::Metadata) -> Result<Self> {
+        if !m.is_file() || m.nlink() != 1 {
+            return refuse("expected a regular file with one link");
+        }
+        Ok(Self { device: m.dev(), inode: m.ino(), len: m.len(), modified: (m.mtime(), m.mtime_nsec()) })
+    }
+
+    fn at(path: &Path) -> Result<Option<Self>> {
+        if !cache_directory(path) {
+            return refuse("invalid context directory");
+        }
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            m => Self::from_metadata(m.map_err(|e| io_err("could not check context file", e))?).map(Some),
+        }
+    }
+
+    fn check(&self, path: &Path, file: &File) -> Result<()> {
+        let m = file.metadata().map_err(|e| io_err("could not check open file", e))?;
+        if Self::from_metadata(m)? != *self || Self::at(path)?.as_ref() != Some(self) {
+            return refuse("context file changed");
+        }
+        Ok(())
+    }
+}
+
 /// Append to the whole name, even if the live file is itself named `*.part`.
 fn part_path(path: &Path) -> PathBuf {
     let mut part = path.as_os_str().to_owned();
@@ -171,13 +218,17 @@ fn part_path(path: &Path) -> PathBuf {
 
 /// Deletes what is left if saving to `path` was cut off.
 pub fn remove_unfinished_context(path: &Path) {
-    let _ = std::fs::remove_file(part_path(path));
+    if cache_directory(path) {
+        let _ = std::fs::remove_file(part_path(path));
+    }
 }
 
 /// Deletes a saved context, finished or not.
 pub fn remove_saved_context(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    remove_unfinished_context(path);
+    if cache_directory(path) {
+        let _ = std::fs::remove_file(path);
+        remove_unfinished_context(path);
+    }
 }
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -258,7 +309,7 @@ impl MetalGlimmerEngine {
     /// the sliding-window layers no longer hold what the next turn needs, or the disk is nearly full.
     ///
     /// Needs no GPU, so it also works in the background. `keep_going(done, total)` runs before every
-    /// piece of at most 1 MiB; returning `false` ends with `EngineError::Cancelled`.
+    /// piece of at most 1 MiB and before publication. Returning `false` ends with `EngineError::Cancelled`.
     pub fn save_context(
         &self,
         path: &Path,
@@ -292,17 +343,20 @@ impl MetalGlimmerEngine {
         start.extend(sum.finish().to_le_bytes());
 
         let total = (start.len() + sections.iter().map(|s| s.bytes() + 8).sum::<usize>()) as u64;
-        let dir = path.parent().unwrap_or(Path::new("."));
-        if head.len() > MAX_HEAD || free_disk_bytes(dir).is_some_and(|free| free < total + FREE_DISK_RESERVE) {
+        if head.len() > MAX_HEAD || free_disk_bytes(directory(path)).is_none_or(|free| free < total + FREE_DISK_RESERVE) {
             return Ok(None);
         }
 
+        let previous = FileStamp::at(path)?;
         let part = part_path(path);
         let io = |e| io_err("could not save the context", e);
         // Never follow a symlink or truncate an existing hard link to the live file.
         let mut file = File::options().write(true).create_new(true).mode(0o600).open(&part).map_err(io)?;
         let mut write = |keep_going: &mut dyn FnMut(u64, u64) -> bool| -> Result<()> {
             no_cache(&file);
+            if !keep_going(0, total) {
+                return Err(EngineError::Cancelled);
+            }
             let mut done = start.len() as u64;
             file.write_all(&start).map_err(io)?;
             for (i, s) in sections.iter().enumerate() {
@@ -321,12 +375,23 @@ impl MetalGlimmerEngine {
                 file.write_all(&sum.finish().to_le_bytes()).map_err(io)?;
                 done += 8;
             }
+            if !keep_going(done, total) {
+                return Err(EngineError::Cancelled);
+            }
+            let written = FileStamp::from_metadata(file.metadata().map_err(io)?)?;
+            if written.len != total || FileStamp::at(&part)? != Some(written) || FileStamp::at(path)? != previous {
+                return refuse("context file changed during save");
+            }
             // Without a flush to the disk: the checksums find a file that a power cut left incomplete.
             std::fs::rename(&part, path).map_err(io)
         };
         let res = write(&mut keep_going);
-        if res.is_err() {
-            let _ = std::fs::remove_file(&part);
+        if res.is_err() && cache_directory(path) {
+            if let (Ok(ours), Ok(current)) = (file.metadata(), part.symlink_metadata()) {
+                if (ours.dev(), ours.ino()) == (current.dev(), current.ino()) {
+                    let _ = std::fs::remove_file(&part);
+                }
+            }
         }
         res.map(|()| Some(total))
     }
@@ -335,10 +400,13 @@ impl MetalGlimmerEngine {
     /// fit this engine or is damaged. The engine is not changed.
     pub fn open_context(&self, path: &Path, app_version: &str) -> Result<Option<SavedContext>> {
         let Some(window) = self.context_window() else { return Ok(None) };
-        let mut file = match File::open(path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            file => file.map_err(|e| io_err("could not open the saved context", e))?,
-        };
+        let Some(stamp) = FileStamp::at(path)? else { return Ok(None) };
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| io_err("could not open the saved context", e))?;
+        stamp.check(path, &file)?;
         no_cache(&file);
         let mut start = vec![0u8; 16];
         if file.read_exact(&mut start).is_err() || &start[..8] != MAGIC {
@@ -373,7 +441,8 @@ impl MetalGlimmerEngine {
         if self.drafter.is_some() && drafter != drafter_identity {
             return refuse("other drafter");
         }
-        let words: Vec<u32> = at.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        let (words, []) = at.as_chunks::<4>() else { return refuse("damaged") };
+        let words: Vec<u32> = words.iter().map(|b| u32::from_le_bytes(*b)).collect();
         let Some((&swa_start, tokens)) = words.split_first() else { return refuse("damaged") };
         let (swa_start, n) = (swa_start as usize, tokens.len());
         if n == 0 || n > self.opts.ctx_len || swa_start > n.saturating_sub(window) || n - swa_start > window + SLACK {
@@ -384,13 +453,15 @@ impl MetalGlimmerEngine {
         }
         let has_drafter = !drafter.is_empty();
         let kv: usize = self.context_sections(n, swa_start, self.drafter.is_some()).iter().map(|s| s.bytes() + 8).sum();
-        let (size, want) = (file.metadata().map_or(0, |m| m.len()), (start.len() + 8 + kv) as u64);
+        let (size, want) = (stamp.len, (start.len() + 8 + kv) as u64);
         // The part of a drafter that is not loaded now stays unread.
         if size < want || (size > want && (self.drafter.is_some() || !has_drafter)) {
             return refuse("wrong size");
         }
         Ok(Some(SavedContext {
             file,
+            path: path.to_owned(),
+            stamp,
             app_version: app_version.to_owned(),
             identity: identity.to_vec(),
             drafter_identity,
@@ -403,6 +474,11 @@ impl MetalGlimmerEngine {
 
     /// An incompatible engine keeps its context. Once reading starts, an error leaves it empty.
     pub fn restore_context(&mut self, saved: SavedContext) -> Result<()> {
+        self.restore_context_while(saved, || true)
+    }
+
+    /// Polls before resetting, between pieces of KV and before making the result visible.
+    pub fn restore_context_while(&mut self, saved: SavedContext, mut keep_going: impl FnMut() -> bool) -> Result<()> {
         let n = saved.tokens.len();
         // SavedContext can come from a different engine. In particular, a private Metal buffer
         // cannot be accessed through the CPU pointer used by Section::each.
@@ -413,6 +489,10 @@ impl MetalGlimmerEngine {
         {
             return refuse("incompatible receiving engine");
         }
+        if !keep_going() {
+            return Err(EngineError::Cancelled);
+        }
+        saved.stamp.check(&saved.path, &saved.file)?;
         self.reset_all_slots();
         self.ensure_kv_capacity(n)?;
         let mut file = &saved.file;
@@ -420,6 +500,9 @@ impl MetalGlimmerEngine {
             let io = |e| io_err("could not read the saved context", e);
             let mut sum = Checksum::new(i as u64 + 1);
             for range in s.pieces() {
+                if !keep_going() {
+                    return Err(EngineError::Cancelled);
+                }
                 assert!(range.end <= s.buf.len());
                 // Safety: only restore holds the engine mutably. These shared KV buffers
                 // have no GPU work in flight and no other reader during the restore.
@@ -433,6 +516,10 @@ impl MetalGlimmerEngine {
                 return refuse("damaged");
             }
         }
+        if !keep_going() {
+            return Err(EngineError::Cancelled);
+        }
+        saved.stamp.check(&saved.path, &saved.file)?;
         self.slot_seq_len[0] = n;
         self.history = saved.tokens;
         self.kv_low = saved.swa_start;

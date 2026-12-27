@@ -78,8 +78,9 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
   app goes to the background. The cache directory is excluded from backups and uses the saved chat's file
   protection. **New chat** clears the conversation and cache. Deleting the model files also deletes the cache
   and leaves the conversation intact. The app checks the model, settings, app version and all messages from
-  the saved request before reusing its date or shortened text. Saving skips the write if it would leave less
-  than 500 MiB free.
+  the saved request before reusing its date or shortened text. Saving requires at least 500 MiB of free space
+  after the write and a valid background task if the app is in the background. Memory warnings and loss of
+  access to protected data interrupt cache reads and writes. An interrupted restore falls back to the messages.
 - Memory ladder: tries all 52 layers + DFlash-2, then 52 layers target-only (with SAM lookup), then 44, 36,
   and 28 resident layers. DFlash-2 can also be toggled from the **⋯** menu.
 - Stops replying when it goes to the background, where iOS does not allow GPU work.

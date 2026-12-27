@@ -120,12 +120,12 @@ impl LoopyGlimmerHandle {
 
     /// Prompt for the conversation. The first one after loading goes on with the saved context if that belongs
     /// to this conversation.
-    fn chat_prompt(&mut self, chat: &[(ChatRole, &str)]) -> Result<Vec<u32>, (i32, String)> {
+    fn chat_prompt(&mut self, chat: &[(ChatRole, &str)], keep_restoring: impl FnMut() -> bool) -> Result<Vec<u32>, (i32, String)> {
         let ctx = self.engine.options().ctx_len;
         if std::mem::take(&mut self.restore_pending) {
             let start = std::time::Instant::now();
             let fresh = self.prompt.state();
-            match self.restore(chat, ctx) {
+            match self.restore(chat, ctx, keep_restoring) {
                 Ok(ids) => {
                     let ms = start.elapsed().as_secs_f64() * 1e3;
                     self.context_report = format!("restored {} tokens in {ms:.0} ms", self.engine.seq_len());
@@ -141,7 +141,10 @@ impl LoopyGlimmerHandle {
     }
 
     /// The error says why the file is not used. The context is then as before or empty.
-    fn restore(&mut self, chat: &[(ChatRole, &str)], ctx: usize) -> Result<Vec<u32>, String> {
+    fn restore(&mut self, chat: &[(ChatRole, &str)], ctx: usize, mut keep_restoring: impl FnMut() -> bool) -> Result<Vec<u32>, String> {
+        if !keep_restoring() {
+            return Err("restore skipped".into());
+        }
         let (path, version) = self.context_file.as_ref().ok_or("no context file")?;
         let saved = self.engine.open_context(path, version).map_err(|e| e.to_string())?.ok_or("nothing saved")?;
         if !self.prompt.restore_note(saved.note(), chat) {
@@ -153,7 +156,7 @@ impl LoopyGlimmerHandle {
         if saved.reusable(&ids) <= have + SPARE_TOKENS {
             return Err("saved context has too few reusable tokens".into());
         }
-        self.engine.restore_context(saved).map_err(|e| e.to_string())?;
+        self.engine.restore_context_while(saved, keep_restoring).map_err(|e| e.to_string())?;
         self.written = self.engine.seq_len();
         Ok(ids)
     }
@@ -951,6 +954,24 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
+    loopy_glimmer_chat_with_restore_check(
+        handle, messages, n_messages, max_new_tokens, on_token, None, user_data, out_stats, err_buf, err_buf_len,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_chat_with_restore_check(
+    handle: *mut LoopyGlimmerHandle,
+    messages: *const LoopyChatMessage,
+    n_messages: usize,
+    max_new_tokens: u32,
+    on_token: LoopyTokenCallback,
+    keep_restoring: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+    user_data: *mut c_void,
+    out_stats: *mut LoopyGlimmerStats,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> i32 {
     if handle.is_null() || messages.is_null() || n_messages == 0 {
         write_err(err_buf, err_buf_len, "handle or messages missing");
         return -1;
@@ -965,7 +986,8 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
         chat.push((role, text));
     }
     let h = &mut *handle;
-    let res = h.chat_prompt(&chat).and_then(|ids| {
+    let check = || keep_restoring.is_none_or(|cb| cb(user_data));
+    let res = h.chat_prompt(&chat, check).and_then(|ids| {
         h.run(&ids, max_new_tokens, on_token, user_data, out_stats)?;
         h.unsaved = h.context_file.as_ref().map(|_| (ids.len(), h.prompt.context_note(&chat)));
         Ok(())
@@ -998,8 +1020,6 @@ pub unsafe extern "C" fn loopy_glimmer_set_context_file(
     }
     let h = &mut *handle;
     let file = cstr_to_str(path).filter(|p| !p.is_empty()).map(|p| {
-        // Left over if the app was closed while it saved.
-        remove_unfinished_context(p.as_ref());
         (p.into(), cstr_to_str(app_version).unwrap_or_default().into())
     });
     if h.context_file != file {
@@ -1007,8 +1027,12 @@ pub unsafe extern "C" fn loopy_glimmer_set_context_file(
         h.unsaved = None;
         h.context_report.clear();
         h.context_file = file;
+        h.restore_pending = h.context_file.is_some();
+        if let Some((path, _)) = &h.context_file {
+            // Left over if the app was closed while it saved.
+            remove_unfinished_context(path);
+        }
     }
-    h.restore_pending = h.context_file.is_some();
 }
 
 #[no_mangle]
@@ -1465,6 +1489,12 @@ mod tests {
         }
 
         fn ask(&self, turns: &[&str]) -> (String, LoopyGlimmerStats) {
+            self.ask_with_check(turns, None)
+        }
+
+        fn ask_with_check(
+            &self, turns: &[&str], check: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+        ) -> (String, LoopyGlimmerStats) {
             extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
                 unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
                 true
@@ -1475,7 +1505,9 @@ mod tests {
             let (mut out, mut st, mut err) = (String::new(), LoopyGlimmerStats::default(), [0 as c_char; 512]);
             let ud = (&mut out as *mut String).cast::<c_void>();
             let rc = unsafe {
-                loopy_glimmer_chat(self.0, msgs.as_ptr(), msgs.len(), 8, Some(collect), ud, &mut st, err.as_mut_ptr(), 512)
+                loopy_glimmer_chat_with_restore_check(
+                    self.0, msgs.as_ptr(), msgs.len(), 8, Some(collect), check, ud, &mut st, err.as_mut_ptr(), 512,
+                )
             };
             assert_eq!(rc, 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
             (out, st)
@@ -1589,6 +1621,20 @@ mod tests {
         assert!(!file.exists());
         let ((want_next, _), (want_other, _)) = (app.ask(&next), { unsafe { loopy_glimmer_reset(app.0) }; app.ask(&other) });
         drop(app);
+
+        // Stop only the disk read after the first KV piece. The normal reply and next save still work.
+        static POLLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        extern "C" fn interrupt(_: *mut c_void) -> bool {
+            POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+        }
+        std::fs::write(&file, &saved).unwrap();
+        let interrupted = launch(c"1");
+        assert_eq!(interrupted.ask_with_check(&next, Some(interrupt)).0, want_next);
+        assert_eq!(POLLS.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert!(!interrupted.report().starts_with("restored"));
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        assert_eq!(interrupted.save(), 0);
+        drop(interrupted);
 
         let mut damaged = saved.clone();
         *damaged.last_mut().unwrap() ^= 1;

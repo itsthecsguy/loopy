@@ -1,34 +1,63 @@
 import Foundation
 
-/// Where the engine keeps what it has read of the chat while the app is closed. There is one file, for the
-/// chat on screen. It holds that chat in another form, so it is protected like `chat.json`, stays out of
-/// backups and is deleted with the chat. The engine refuses a file that does not fit.
+/// One disposable copy of the chat. Both names can contain private data.
 enum ContextFile {
     private static let folder = FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Context", isDirectory: true)
+    private static let file = folder.appendingPathComponent("chat.context")
+    private static let part = file.appendingPathExtension("part")
+    private static let protection = FileProtectionType.completeUntilFirstUserAuthentication
 
-    /// Path for the engine, or nil if the file would not be protected or would get into a backup.
-    static func path() -> String? {
+    private static func isDirectory(_ url: URL) -> Bool {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attrs?[.type] as? FileAttributeType == .typeDirectory
+    }
+
+    private static func protected(_ url: URL, type: FileAttributeType) throws -> Bool {
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attrs[.type] as? FileAttributeType == type else { return false }
+        #if os(iOS)
+        let value = attrs[.protectionKey]
+        return value as? FileProtectionType == protection || value as? String == protection.rawValue
+        #else
+        return true
+        #endif
+    }
+
+    /// Recheck an existing directory too. A moved or inaccessible folder disables the cache.
+    static func path(create: Bool = true) -> String? {
         do {
             var folder = folder
-            // New files get the protection of their folder.
-            let protection = [FileAttributeKey.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: protection)
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try folder.setResourceValues(values)
-            guard try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
-                return nil
+            let fm = FileManager.default
+            if create {
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.protectionKey: protection])
+                guard isDirectory(folder) else { return nil }
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try folder.setResourceValues(values)
             }
-            return folder.appendingPathComponent("chat.context").path
+            guard try protected(folder, type: .typeDirectory),
+                  try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else { return nil }
+            do {
+                guard try protected(file, type: .typeRegular) else { return nil }
+            } catch CocoaError.fileReadNoSuchFile {
+                // No previous save.
+            }
+            return file.path
         } catch {
             return nil
         }
     }
 
-    /// Leaves the folder, which a loaded engine goes on using.
+    /// Rust creates the empty file exclusively, then asks before writing even the header.
+    static var canWritePart: Bool {
+        guard isDirectory(folder), (try? protected(part, type: .typeRegular)) == true else { return false }
+        return (try? folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) == true
+    }
+
     static func delete() {
-        let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-        files?.forEach { try? FileManager.default.removeItem(at: $0) }
+        guard isDirectory(folder) else { return }
+        // Never recurse into directories or follow links.
+        for url in [file, part] { _ = unlink(url.path) }
     }
 }

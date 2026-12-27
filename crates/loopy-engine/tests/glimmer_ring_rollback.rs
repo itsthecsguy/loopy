@@ -493,6 +493,88 @@ fn a_part_suffix_or_link_cannot_overwrite_the_live_file() {
 }
 
 #[test]
+fn a_save_cannot_publish_after_deletion_replacement_or_final_cancellation() {
+    use std::fs;
+    let _g = serial();
+    let path = context_path("publish");
+    let part = path.with_extension("ctx.part");
+    let mut e = shared(CTX, true, true);
+    feed(&mut e, &ids(100));
+    save(&e, &path, 100).unwrap();
+    let old = fs::read(&path).unwrap();
+    let res = e.save_context(&path, 100, "1", b"new", |done, total| done < total);
+    assert!(matches!(res, Err(EngineError::Cancelled)));
+    assert!(!part.exists());
+    assert_eq!(fs::read(&path).unwrap(), old);
+
+    for replaced in [&part, &path] {
+        let res = e.save_context(&path, 100, "1", b"new", |done, _| {
+            if done == 0 {
+                fs::remove_file(replaced).unwrap();
+                fs::write(replaced, b"other file").unwrap();
+            }
+            true
+        });
+        assert!(res.is_err());
+        assert_eq!(fs::read(replaced).unwrap(), b"other file");
+        if replaced == &part {
+            assert_eq!(fs::read(&path).unwrap(), old);
+            fs::remove_file(&part).unwrap();
+        }
+    }
+    let res = e.save_context(&path, 100, "1", b"new", |done, total| {
+        if done == total {
+            fs::remove_file(&path).unwrap();
+        }
+        true
+    });
+    assert!(res.is_err());
+    assert!(!path.exists() && !part.exists());
+}
+
+#[test]
+fn a_moved_or_interrupted_context_never_exposes_partial_kv() {
+    use std::fs;
+    let _g = serial();
+    let path = context_path("interrupted");
+    let other = path.with_extension("moved");
+    let mut e = shared(CTX, true, true);
+    let ids = ids(300);
+    feed(&mut e, &ids[..100]);
+    save(&e, &path, 100).unwrap();
+    std::os::unix::fs::symlink(&path, &other).unwrap();
+    assert!(e.open_context(&other, "1").is_err());
+    fs::remove_file(&other).unwrap();
+    fs::hard_link(&path, &other).unwrap();
+    assert!(e.open_context(&path, "1").is_err());
+    fs::remove_file(&other).unwrap();
+    let saved = e.open_context(&path, "1").unwrap().unwrap();
+    fs::rename(&path, &other).unwrap();
+    assert!(e.restore_context(saved).is_err());
+    assert_eq!(e.token_history(), &ids[..100]);
+    fs::rename(&other, &path).unwrap();
+
+    for moved in [true, false] {
+        let saved = e.open_context(&path, "1").unwrap().unwrap();
+        let mut calls = 0;
+        let res = e.restore_context_while(saved, || {
+            calls += 1;
+            if calls == 3 {
+                if !moved { return false }
+                fs::rename(&path, &other).unwrap();
+            }
+            true
+        });
+        assert!(res.is_err());
+        assert_eq!((e.seq_len(), e.token_history().len()), (0, 0));
+        if moved { fs::rename(&other, &path).unwrap() }
+    }
+    e.handle_memory_warning();
+    assert_eq!(turn(&mut e, &ids), turn(&mut shared(CTX, true, true), &ids));
+    remove_saved_context(&path);
+}
+
+#[test]
 fn a_progress_callback_can_save_the_same_context_to_another_file() {
     let _g = serial();
     let mut e = shared(0, true, true);

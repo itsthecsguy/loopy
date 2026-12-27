@@ -85,14 +85,16 @@ struct ContentView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            chat.loadIfNeeded()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
             monitor.enter(nil)
         }
         .confirmationDialog("Delete the model files?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
-                bridge.unload {
+                bridge.unload(discardContext: true) {
                     store.deleteFiles()
-                    ContextFile.delete()
                 }
             }
         } message: {

@@ -52,6 +52,8 @@ final class LoopyGlimmerBridge: ObservableObject {
     /// ~30 Hz so SwiftUI never re-lays out on every single token.
     private final class CallbackBox {
         let onPiece: (String, Bool) -> Void
+        // A warning or lock should abandon optional disk I/O without stopping the reply.
+        let context = ContextSaveJob()
         private let lock = NSLock()
         private var stopped = false
         private var reason: String?
@@ -140,7 +142,16 @@ final class LoopyGlimmerBridge: ObservableObject {
         didSet { UserDefaults.standard.set(drafterEnabled, forKey: "drafterEnabled") }
     }
     private(set) var telemetry = GlimmerTelemetry()
-    var inBackground = false
+    var inBackground = false {
+        didSet {
+            if !inBackground && deferredWarning {
+                deferredWarning = false
+                trimMemory()
+            }
+        }
+    }
+    private var deferredWarning = false
+    private var protectedDataAvailable: Bool
 
     var isWorking: Bool { state == .loading || state == .replying }
 
@@ -158,15 +169,28 @@ final class LoopyGlimmerBridge: ObservableObject {
         set { UserDefaults.standard.set(newValue, forKey: stepKey) }
     }
 
-    init() {
+    @MainActor init() {
+        protectedDataAvailable = UIApplication.shared.isProtectedDataAvailable
         if UserDefaults.standard.object(forKey: "drafterEnabled") == nil {
             UserDefaults.standard.set(true, forKey: "drafterEnabled")
         }
         drafterEnabled = UserDefaults.standard.bool(forKey: "drafterEnabled")
+        observePhoneState()
+    }
+
+    private func observePhoneState() {
         let center = NotificationCenter.default
         observers = [
-            center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) {
+            center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) {
                 [weak self] _ in self?.handleMemoryWarning()
+            },
+            center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) {
+                [weak self] _ in
+                self?.protectedDataAvailable = false
+                self?.stopContextIO()
+            },
+            center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) {
+                [weak self] _ in self?.protectedDataAvailable = true
             },
             center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) {
                 [weak self] _ in self?.syncThermalState()
@@ -198,6 +222,7 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     func load(modelPath: String, drafterPath: String? = nil) {
         guard !isWorking else { return }
+        saveJob?.stop()
         state = .loading
         let wantDrafter = drafterEnabled && drafterPath != nil
         let first = (step == 0 && !wantDrafter) ? 1 : step
@@ -284,16 +309,14 @@ final class LoopyGlimmerBridge: ObservableObject {
             loopy_glimmer_destroy(h)
             return .failure(LoadError(message: String(cString: err)))
         }
-        if let path = ContextFile.path() {
-            loopy_glimmer_set_context_file(h, path, Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
-        }
         return .success(h)
     }
 
     /// Frees the model, then calls `done`.
-    func unload(then done: @escaping () -> Void) {
+    func unload(discardContext: Bool = false, then done: @escaping () -> Void) {
         stop()
-        saveContext()
+        stopContextIO()
+        if !discardContext && !inBackground { saveContext() }
         queue.async { [self] in
             let old = handleLock.withLock { () -> OpaquePointer? in
                 let h = handle
@@ -301,6 +324,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                 return h
             }
             if let old { loopy_glimmer_destroy(old) }
+            if discardContext { ContextFile.delete() }
             DispatchQueue.main.async { [self] in
                 telemetry = GlimmerTelemetry()
                 stopping = false
@@ -315,6 +339,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     /// Answers the last of `turns`. `onPiece` gets new text and whether it belongs to the thinking.
     func reply(
         to turns: [(fromUser: Bool, text: String)],
+        useContext: Bool = true,
         onPiece: @escaping (String, Bool) -> Void,
         onDone: @escaping (Result) -> Void
     ) {
@@ -323,15 +348,21 @@ final class LoopyGlimmerBridge: ObservableObject {
         // This turn changes the context, so a save of the last one would only delay it.
         saveJob?.stop()
         let box = CallbackBox(onPiece)
+        if !protectedDataAvailable || !useContext { box.context.stop() }
         current = box
 
         queue.async { [self] in
+            if !box.context.isStopped, let path = ContextFile.path() {
+                loopy_glimmer_set_context_file(handle, path, Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
+            } else {
+                loopy_glimmer_set_context_file(handle, nil, nil)
+            }
             let texts = turns.map { strdup($0.text) }
             defer { texts.forEach { free($0) } }
             let messages = zip(turns, texts).map { LoopyChatMessage(from_user: $0.fromUser, text: $1) }
             var stats = LoopyGlimmerStats()
             var err = [CChar](repeating: 0, count: 1024)
-            let rc = loopy_glimmer_chat(
+            let rc = loopy_glimmer_chat_with_restore_check(
                 handle, messages, messages.count, Self.maxReplyTokens,
                 { piece, isThinking, user -> Bool in
                     guard let piece, let user else { return true }
@@ -340,6 +371,10 @@ final class LoopyGlimmerBridge: ObservableObject {
                     let text = String(cString: piece)
                     if !text.isEmpty { box.append(text, isThinking: isThinking) }
                     return true
+                },
+                { user in
+                    let box = Unmanaged<CallbackBox>.fromOpaque(user!).takeUnretainedValue()
+                    return !box.cancelled && !box.context.isStopped
                 },
                 Unmanaged.passUnretained(box).toOpaque(), &stats, &err, err.count)
             let context = contextReport()
@@ -352,7 +387,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                 telemetry.context = context
                 // Not at once: a quick next message would stop the save anyway. In the background
                 // `enterBackground` has asked for it already.
-                if !inBackground { saveContext(after: 3) }
+                if !inBackground && !box.context.isStopped { saveContext(after: 3) }
                 var result = Result()
                 if rc == 0 {
                     if stats.generated_tokens > 0 {
@@ -402,7 +437,8 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     func newChat() {
-        saveJob?.stop()
+        stop()
+        stopContextIO()
         telemetry.context = ""
         queue.async { [self] in
             if let h = handle { loopy_glimmer_reset(h) }
@@ -412,38 +448,48 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     // MARK: Saving the context
 
+    private func stopContextIO() {
+        saveJob?.stop()
+        current?.context.stop()
+    }
+
     /// iOS lets no app use the GPU in the background and often closes one this large there. So this stops the
     /// reply and keeps what the model has read of the chat, which needs no GPU.
     @MainActor func enterBackground() {
         inBackground = true
         stop(reason: "Paused in background.")
+        saveJob?.stop()
         // Nothing to save while loading, and no reason to go on with that in the background.
-        guard state == .ready || state == .replying else { return }
+        guard protectedDataAvailable, state == .ready || state == .replying else { return }
         let job = ContextSaveJob()
         let task = UIApplication.shared.beginBackgroundTask { job.expire() }
-        if task != .invalid {
-            job.endBackgroundTask = { UIApplication.shared.endBackgroundTask(task) }
-        }
+        guard task != .invalid else { return }
+        job.endBackgroundTask = { UIApplication.shared.endBackgroundTask(task) }
         saveContext(job: job)
     }
 
     /// Runs after the work already on the queue, or later.
     private func saveContext(job: ContextSaveJob = ContextSaveJob(), after delay: TimeInterval? = nil) {
         saveJob?.stop()
+        guard protectedDataAvailable else { return }
         saveJob = job
-        let work = { [self] in
-            if let h = handle, !job.isStopped {
+        let work = { [weak self] in
+            defer { DispatchQueue.main.async { job.finish() } }
+            guard let self, !job.isStopped else { return }
+            if let h = self.handle, ContextFile.path(create: false) != nil, !job.isStopped {
                 let saved = loopy_glimmer_save_context(
-                    h, { _, _, user in !Unmanaged<ContextSaveJob>.fromOpaque(user!).takeUnretainedValue().isStopped },
+                    h, { done, _, user in
+                        let job = Unmanaged<ContextSaveJob>.fromOpaque(user!).takeUnretainedValue()
+                        return !job.isStopped && (done != 0 || ContextFile.canWritePart)
+                    },
                     Unmanaged.passUnretained(job).toOpaque())
-                let context = contextReport()
+                let context = self.contextReport()
                 if saved != 1 {
                     DispatchQueue.main.async { [self] in
-                        if !job.isStopped { telemetry.context = context }
+                        if !job.isStopped { self.telemetry.context = context }
                     }
                 }
             }
-            DispatchQueue.main.async { job.finish() }
         }
         if let delay {
             queue.asyncAfter(deadline: .now() + delay, execute: work)
@@ -462,8 +508,19 @@ final class LoopyGlimmerBridge: ObservableObject {
     // MARK: Phone state
 
     private func handleMemoryWarning() {
+        stopContextIO()
+        // Shrinking long rings can submit a Metal blit. Wait until the app can do that.
+        if inBackground { deferredWarning = true } else { trimMemory() }
+    }
+
+    private func trimMemory() {
         queue.async { [weak self] in
-            guard let h = self?.handle else { return }
+            guard let self, let h = self.handle else { return }
+            let active = DispatchQueue.main.sync {
+                if self.inBackground { self.deferredWarning = true }
+                return !self.inBackground
+            }
+            guard active else { return }
             loopy_glimmer_memory_warning(h)
         }
     }
