@@ -197,6 +197,21 @@ fn full_view(buf: &Arc<MetalBuffer>) -> BufferView {
     BufferView { buffer: buf.clone(), offset: 0, len: buf.len() }
 }
 
+/// Number of draft or copy tokens that fit beside the anchor in a target pass.
+fn verification_capacity(max_tok: usize, max_head_tok: usize) -> usize {
+    max_tok.min(max_head_tok).saturating_sub(1)
+}
+
+fn validate_tree_len(n: usize, parents: usize, max_tok: usize) -> Result<()> {
+    let limit = max_tok.min(GLM_MAX_TREE);
+    if n == 0 || n > limit || parents != n {
+        return Err(EngineError::InvalidArgument(format!(
+            "forward_tree: n={n}, limit={limit}, parents={parents}"
+        )));
+    }
+    Ok(())
+}
+
 fn thermal_tree_nodes(is_ios: bool, streamed: bool, level: u32) -> usize {
     let base = if is_ios {
         7
@@ -1534,10 +1549,13 @@ impl MetalGlimmerEngine {
             None => (String::new(), None),
         };
         // Longer windows on the usual kernels (m4, mmh) and on the neural accelerators (na).
-        let mut long_str = na8_str + &format!(" | T16 m4 {:.1}", bench_mode("auto", 16, 4)?);
+        let mut long_str = na8_str;
         let nax = self.q4q.nax.as_ref().map(|n| n.n_types());
-        if nax.is_some_and(|(_, reg)| reg > 0) {
-            long_str += &format!(" na {:.1}", bench(&self.q4q, "auto", 16, 4)?);
+        if self.opts.max_tok >= 16 {
+            long_str += &format!(" | T16 m4 {:.1}", bench_mode("auto", 16, 4)?);
+            if nax.is_some_and(|(_, reg)| reg > 0) {
+                long_str += &format!(" na {:.1}", bench(&self.q4q, "auto", 16, 4)?);
+            }
         }
         if self.opts.max_tok >= 64 {
             long_str += &format!(", T64 mmh {:.1}", bench_mode("auto", 64, 4)?);
@@ -1903,6 +1921,7 @@ impl MetalGlimmerEngine {
 
     pub fn reset_all_slots(&mut self) {
         self.slot_seq_len.fill(0);
+        self.verify_ms.clear();
         self.history.clear();
         self.tree_pending_n = 0;
         self.kv_low = 0;
@@ -2196,7 +2215,10 @@ impl MetalGlimmerEngine {
         let head_secs = self.diag_target_head_secs.get();
         let t0 = Instant::now();
         let res = self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false);
-        if tokens.len() == VERIFY_TOKENS && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok() {
+        // An eight-token prompt chunk or a batch of independent slots is not a draft verification.
+        if tokens.len() == VERIFY_TOKENS && head == HeadMode::All && mode != 1
+            && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok()
+        {
             self.verify_ms.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         if let Some(before) = before {
@@ -3414,15 +3436,11 @@ impl MetalGlimmerEngine {
         Ok(res)
     }
 
-    /// Forward a tree pass (`tokens.len() <= GLM_MAX_TREE`) on slot 0 without committing KV yet.
+    /// Forward a tree on slot 0 without committing KV. The whole tree, including the anchor,
+    /// must fit in both target scratch and the tree metadata.
     pub fn forward_tree(&mut self, tokens: &[u32], parents: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
         let n = tokens.len();
-        if n == 0 || n > GLM_MAX_TREE || parents.len() != n {
-            return Err(EngineError::InvalidArgument(format!(
-                "forward_tree: n={n}, parents={}",
-                parents.len()
-            )));
-        }
+        validate_tree_len(n, parents.len(), self.opts.max_tok)?;
         let mut depth = vec![0u8; n];
         let mut anc = vec![0u32; 64 * GLM_METAL_TREE_DEPTH];
         let mut max_d = 0usize;
@@ -4802,6 +4820,8 @@ impl MetalGlimmerEngine {
         p_min: f32,
         mut on_token: F,
     ) -> Result<(Vec<u32>, GlimmerRunStats)> {
+        // Even a reply that ends on its first token starts a new measurement.
+        self.verify_ms.clear();
         let mut stats = GlimmerRunStats {
             prompt_tokens: prompt.len(),
             ..Default::default()
@@ -4826,15 +4846,16 @@ impl MetalGlimmerEngine {
         self.diag_target_head_secs.set(0.0);
         self.diag_head_misses.set(0);
         self.diag_sel_misses.set(0);
-        self.verify_ms.clear();
         self.diag_target_split_steps.set(0);
         self.diag_target_res_ms.set(0.0);
         self.diag_target_io_ms.set(0.0);
         self.diag.decode_begins();
-        let has_drafter = self.drafter.is_some() && draft_len > 0;
-        let max_d = draft_len.min(self.max_draft());
+        // Every verification pass needs one target slot for the anchor. A single-slot engine
+        // can still decode normally, but cannot verify even a one-token draft.
+        let verify_cap = verification_capacity(self.opts.max_tok, self.scratch.max_head_tok);
+        let max_d = draft_len.min(self.max_draft()).min(verify_cap);
 
-        if !has_drafter {
+        if max_d == 0 {
             // Target-only SAM copy-lookup self-speculation (0 extra GPU RAM, exact greedy parity!).
             // When the suffix of `history + anchor` matches an earlier span in the conversation or
             // prompt (e.g. code edits, structured lists, follow-ups), verify 7..24 copied tokens in
@@ -4854,8 +4875,7 @@ impl MetalGlimmerEngine {
                     if !cooldown && room >= 4 {
                         let max_cap = room
                             .min(self.opts.lookup)
-                            .min(self.opts.max_tok.saturating_sub(1))
-                            .min(self.scratch.max_head_tok.saturating_sub(1))
+                            .min(verify_cap)
                             .min(15);
                         let (copy_toks, copy_m) = sam.query(&self.history, &[anchor], 4, max_cap);
                         if copy_m >= 4 && copy_toks.len() >= 3 {
@@ -5062,10 +5082,7 @@ impl MetalGlimmerEngine {
             if let Some(cap) = skip_cap {
                 // Discard any prefetched lattice since we are skipping drafting on this copy streak.
                 pending_lattice = None;
-                let cap_len = cap
-                    .min(copy_toks.len())
-                    .min(room)
-                    .min(self.scratch.max_head_tok.saturating_sub(1));
+                let cap_len = cap.min(copy_toks.len()).min(room).min(verify_cap);
                 let mut pass = Vec::with_capacity(1 + cap_len);
                 pass.push(anchor);
                 pass.extend_from_slice(&copy_toks[..cap_len]);
@@ -5198,15 +5215,14 @@ impl MetalGlimmerEngine {
             let use_tree = self.opts.tree_nodes > 0 && room >= 2 && p_min == 0.0;
             if use_tree {
                 let max_depth = (GLM_TREE_DEPTH - 1).min(room);
+                let limit = verify_cap.min(GLM_MAX_TREE - 1).min(self.thermal_tree_cap);
                 let max_budget = if adaptive_tree {
                     self.opts.tree_nodes.max(tree_max)
                 } else {
                     self.opts.tree_nodes
                 }
-                .min(self.thermal_tree_cap)
-                .min(room)
-                .min(GLM_MAX_TREE - 1)
-                .min(self.scratch.max_head_tok - 1);
+                .min(limit)
+                .min(room);
 
                 // Optional tree-preserving 2-block speculative chaining when Block 1 is confident!
                 let can_chain = can_chain_tree_step(
@@ -5758,6 +5774,32 @@ mod tests {
         // Takes 0.3 s. If those reads block the queue, each load waits 5 s until Metal gives up on them.
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn verification_capacity_includes_the_anchor_on_cold_copies() {
+        // A 12-token suffix can offer seven drafts plus seven lookup tokens for an eight-row target.
+        let history: Vec<_> = (65..125).chain(65..76).collect();
+        let mut sam = SamLookup::new();
+        sam.update(&history);
+        let (copy, matched) = sam.query(&history, &[76], 4, 14);
+        let cap = skip_draft_limit_with_min_len(matched, copy.len(), 0, 0, 0, 12, 47, 7, 7, false).unwrap();
+        assert_eq!(cap, 14);
+        assert_eq!(1 + cap.min(verification_capacity(8, 64)), 8);
+        assert_eq!(verification_capacity(1, 64), 0);
+        assert_eq!(verification_capacity(512, 64), 63);
+    }
+
+    #[test]
+    fn tree_len_checks_scratch_and_metadata_before_dispatch() {
+        assert!(validate_tree_len(8, 8, 8).is_ok());
+        assert!(validate_tree_len(GLM_MAX_TREE, GLM_MAX_TREE, 512).is_ok());
+        for (n, parents, max_tok) in [(0, 0, 8), (8, 7, 8), (16, 16, 8), (65, 65, 512)] {
+            assert!(matches!(
+                validate_tree_len(n, parents, max_tok),
+                Err(EngineError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[test]

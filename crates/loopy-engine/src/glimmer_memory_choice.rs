@@ -445,6 +445,22 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_trial_can_reselect_after_reload() {
+        let mut c = fresh();
+        let interrupted = |n| if n == 52 { Err(EngineError::Cancelled) } else { Ok(400.0) };
+        assert_eq!(go(&mut c, Ok, interrupted), (44, vec![44, 52, 44]));
+        on_disk("retry", &c, |path| {
+            let mut c = MemoryChoice::load(path, "k", 44);
+            assert_eq!((c.layers, c.running, c.trials), (None, with_drafter(44), 1));
+            assert_eq!(go(&mut c, Ok, |n| Ok(if n == 52 { 130.0 } else { 400.0 })), (52, vec![44, 52]));
+            assert_eq!((c.layers, c.running, c.trials), (Some(52), with_drafter(52), 2));
+            c.save(path).unwrap();
+            let mut c = MemoryChoice::load(path, "k", 44);
+            assert_eq!(go(&mut c, Ok, no_measuring), (52, vec![52]));
+        });
+    }
+
+    #[test]
     fn trials_cut_short_do_not_repeat_forever() {
         let mut c = fresh();
         // Leaving the app makes every GPU call fail, first in the 44-layer half, then in the 52-layer half.
