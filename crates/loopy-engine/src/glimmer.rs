@@ -15,7 +15,7 @@ use std::time::Instant;
 use loopy_core::{
     DFlash2Config, GlimmerActQuant, GlimmerConfig, GLIMMER_POST_NORM_EPS,
 };
-use loopy_gguf::{dequantize_row, dot_row_f32, GgufFile};
+use loopy_gguf::{dequantize_row, GgufFile};
 use loopy_metal::glimmer_dflash2::{
     DflBlockAttnParams, DflConvParams, DflQkRopeParams, DflTopkParams, GlimmerDFlash2Ops,
     DFL_METAL_MAX_SPLITS, DFL_METAL_TOPK_TGS,
@@ -34,11 +34,13 @@ mod context;
 pub use context::{remove_saved_context, remove_unfinished_context, SavedContext};
 
 use crate::error::{EngineError, Result};
+use crate::glimmer_head::{dot_f32_fast, dot_row_f32_fast, mul_f32_fast};
 use crate::glimmer_memory_choice::{worth_trying, StepTime};
 use crate::glimmer_residency::{gpu_limit, ResidencyMode};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
-    guess_mat_types, DFlash2Weights, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
+    guess_mat_types, DFlash2LayerWeights, DFlash2WeightLoadOptions, DFlash2Weights, DflStreamItem,
+    GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
 };
 
 #[path = "glimmer_diag.rs"]
@@ -99,6 +101,14 @@ pub struct GlimmerMetalOptions {
     /// The kernels of another engine on this device with the same files. Skips the check of the neural
     /// accelerators, and `autotune_small_batch_kernel` need not be called.
     pub kernels: Option<KernelChoice>,
+    /// Stream DFlash-2 drafter weights (`fc` + layer bodies) via `MTLIOCommandQueue` so all 52
+    /// target layers stay resident in GPU RAM (`None` = auto when 52/52 target + streamed drafter
+    /// fits budget while full drafter exceeds it; `Some(true)` = force; `Some(false)` = disable).
+    pub stream_drafter: Option<bool>,
+    /// Optional explicit resident DFlash-2 layer count (`0..=dcfg.n_layers`).
+    pub drafter_resident_layers: Option<usize>,
+    /// Staging buffer count for streamed DFlash-2 (`0` = auto 1..=2, `1` saves ~614 MiB, `2` saves ~490 MiB).
+    pub drafter_stream_slots: usize,
 }
 
 impl Default for GlimmerMetalOptions {
@@ -124,6 +134,9 @@ impl Default for GlimmerMetalOptions {
             residency: ResidencyMode::Auto,
             nax: GlimmerNax::Auto,
             kernels: None,
+            stream_drafter: None,
+            drafter_resident_layers: None,
+            drafter_stream_slots: 0,
         }
     }
 }
@@ -162,6 +175,22 @@ impl GlimmerMetalOptions {
         let resident_layers_override = std::env::var("LOOPY_GLIMMER_RESIDENT_LAYERS")
             .ok()
             .and_then(|v| v.trim().parse().ok());
+        let stream_drafter = match std::env::var("LOOPY_GLIMMER_STREAM_DRAFTER")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1" | "true" | "TRUE" | "on") => Some(true),
+            Some("0" | "false" | "FALSE" | "off") => Some(false),
+            _ => None,
+        };
+        let drafter_resident_layers = std::env::var("LOOPY_GLIMMER_DFL_RESIDENT_LAYERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let drafter_stream_slots = std::env::var("LOOPY_GLIMMER_DFL_STREAM_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(0, |v| v.clamp(1, 2));
         Self {
             ctx_len,
             max_tok: num("LOOPY_GLIMMER_MAX_TOK", d.max_tok).clamp(1, GLM_MAX_TOK),
@@ -188,6 +217,9 @@ impl GlimmerMetalOptions {
                 _ => d.nax,
             },
             kernels: None,
+            stream_drafter,
+            drafter_resident_layers,
+            drafter_stream_slots,
         }
     }
 }
@@ -895,16 +927,81 @@ impl MetalGlimmerEngine {
             })
         }));
 
-        let dfl_reserve = drafter_gguf
-            .as_ref()
-            .map_or(0, |dg| DFlash2Weights::estimate_gpu_bytes(dg).saturating_add(256 << 20));
+        // Decide whether DFlash-2 should stream its heavy layer bodies + `fc` (~490-614 MiB saved)
+        // so all 52 target layers stay permanently resident inside the GPU working set.
+        let mut dfl_load_opts = DFlash2WeightLoadOptions::default();
+        let mut target_res_override = opts.resident_layers_override;
+        let mut target_max_res = opts.max_resident_bytes;
+        let dfl_reserve = if let Some(ref dg) = drafter_gguf {
+            let full_dfl = DFlash2Weights::estimate_gpu_bytes(dg);
+            let target_all = GlimmerWeights::estimate_all_resident_gpu_bytes(&gguf, opts.head_disk_refine);
+            let ws = device.recommended_max_working_set_size();
+            let explicit_stream = opts.stream_drafter == Some(true) || opts.drafter_resident_layers.is_some();
+            let auto_budget = if opts.stream_drafter.is_none() && target_res_override.is_none() {
+                target_max_res.or(if cfg!(target_os = "ios") && ws > 0 { Some(ws) } else { None })
+            } else {
+                None
+            };
+            let dfl_2 = DFlash2Weights::estimate_streamed_gpu_bytes(dg, true, 2);
+            let dfl_1 = DFlash2Weights::estimate_streamed_gpu_bytes(dg, true, 1);
+            if explicit_stream {
+                let slots = if opts.drafter_stream_slots != 0 {
+                    opts.drafter_stream_slots.clamp(1, 2)
+                } else if ws > 0 && target_all + dfl_2 > ws && target_all + dfl_1 <= ws {
+                    1
+                } else {
+                    2
+                };
+                dfl_load_opts = DFlash2WeightLoadOptions {
+                    resident_layers: Some(opts.drafter_resident_layers.unwrap_or(0)),
+                    stream_fc: true,
+                    stream_slots: slots,
+                };
+                let est = if slots == 1 { dfl_1 } else { dfl_2 };
+                est.saturating_add(96 << 20)
+            } else if let Some(budget) = auto_budget {
+                // If all target layers + full drafter exceed budget, but all target layers +
+                // streamed drafter fit, stream the drafter instead of evicting 8 target layers!
+                if target_all > 0
+                    && target_all + full_dfl + (96 << 20) > budget
+                    && target_all + dfl_1 <= budget
+                {
+                    let slots = if opts.drafter_stream_slots != 0 {
+                        opts.drafter_stream_slots.clamp(1, 2)
+                    } else if target_all + dfl_2 + (64 << 20) <= budget {
+                        2
+                    } else {
+                        1
+                    };
+                    dfl_load_opts = DFlash2WeightLoadOptions {
+                        resident_layers: Some(0),
+                        stream_fc: true,
+                        stream_slots: slots,
+                    };
+                    // Keep all target layers resident (we just freed 490-614 MiB from the drafter).
+                    if target_max_res.is_some() {
+                        target_max_res = Some(target_all.max(budget));
+                    } else if let Ok(tcfg) = GlimmerConfig::from_gguf(&gguf) {
+                        target_res_override = Some(tcfg.n_layers);
+                    }
+                    let est = if slots == 1 { dfl_1 } else { dfl_2 };
+                    est.saturating_add(64 << 20)
+                } else {
+                    full_dfl.saturating_add(256 << 20)
+                }
+            } else {
+                full_dfl.saturating_add(256 << 20)
+            }
+        } else {
+            0
+        };
         let weights = GlimmerWeights::load_from_gguf_file_with_options(
             device.clone(),
             gguf,
             GlimmerWeightLoadOptions {
                 head_disk_refine: opts.head_disk_refine,
-                max_resident_bytes: opts.max_resident_bytes,
-                resident_layers_override: opts.resident_layers_override,
+                max_resident_bytes: target_max_res,
+                resident_layers_override: target_res_override,
                 residency_reserve_bytes: dfl_reserve,
                 residency: opts.residency,
             },
@@ -1170,8 +1267,13 @@ impl MetalGlimmerEngine {
         let drafter = match drafter_gguf {
             Some(dg) => {
                 let head_extra = weights.head_1b_buffers();
-                let dweights =
-                    DFlash2Weights::load_from_gguf_file_with_extra(device.clone(), dg, vocab, &head_extra)?;
+                let dweights = DFlash2Weights::load_from_gguf_file_with_options(
+                    device.clone(),
+                    dg,
+                    vocab,
+                    &head_extra,
+                    dfl_load_opts,
+                )?;
                 let dcfg = dweights.config().clone();
                 if dcfg.hidden_size != cfg.hidden_size {
                     return Err(EngineError::InvalidArgument(format!(
@@ -1555,6 +1657,11 @@ impl MetalGlimmerEngine {
 
     pub fn hw_io_streaming(&self) -> bool {
         self.weights.streamer().is_some_and(|s| s.has_hw_io())
+            || self
+                .drafter
+                .as_ref()
+                .and_then(|d| d.weights.streamer())
+                .is_some_and(|s| s.has_hw_io())
     }
 
     /// Weight types on the neural accelerators, for windows from 17 and from 9 tokens, or why the
@@ -1756,9 +1863,12 @@ impl MetalGlimmerEngine {
             let nb = dfl.weights.config().block_size.min(8);
             let run_dfl = || -> Result<f64> {
                 let t0 = Instant::now();
-                let mut cmd = self.begin_drafter_cmd("glm_dfl_probe")?;
-                self.encode_draft_lattice(&mut cmd, nb, 0, 0)?;
+                let cmd = self.begin_drafter_cmd("glm_dfl_probe")?;
+                let cmd = self.encode_draft_lattice(cmd, nb, 0, 0, false)?;
                 cmd.commit_and_wait()?;
+                if let Some(st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
+                    st.mark_gpu_idle();
+                }
                 Ok(t0.elapsed().as_secs_f64() * 1e3)
             };
             let _ = run_dfl();
@@ -1767,9 +1877,14 @@ impl MetalGlimmerEngine {
                 (Ok(a), Err(_)) | (Err(_), Ok(a)) => Some(a),
                 _ => None,
             };
+            let dstr = if dfl.weights.n_streamed_layers() > 0 {
+                format!(", dstream {}L", dfl.weights.n_streamed_layers())
+            } else {
+                String::new()
+            };
             match dms {
-                Some(ms) => format!(", dfl8 {ms:.1} ms, dpack {dpack}"),
-                None => format!(", dpack {dpack}"),
+                Some(ms) => format!(", dfl8 {ms:.1} ms, dpack {dpack}{dstr}"),
+                None => format!(", dpack {dpack}{dstr}"),
             }
         } else {
             String::new()
@@ -1835,6 +1950,18 @@ impl MetalGlimmerEngine {
     #[doc(hidden)]
     pub fn stream_test_faults(&self) -> Option<&crate::glimmer_weights::StreamTestFaults> {
         self.weights.streamer().map(|st| &st.test_faults)
+    }
+
+    pub fn drafter_resident_layers(&self) -> usize {
+        self.drafter
+            .as_ref()
+            .map_or(0, |d| d.weights.n_resident_layers())
+    }
+
+    pub fn drafter_streamed_layers(&self) -> usize {
+        self.drafter
+            .as_ref()
+            .map_or(0, |d| d.weights.n_streamed_layers())
     }
 
     pub fn kv_q8_enabled(&self) -> bool {
@@ -2030,7 +2157,8 @@ impl MetalGlimmerEngine {
         self.ensure_kv_capacity(self.slot_seq_len[0] + tokens.len())?;
         self.note_target_write(self.slot_seq_len[0] + tokens.len());
         let capture_taps = !self.tap_layers.is_empty();
-        let (ot, _) = self.run_target_pass_inner(tokens, 0, 0, HeadMode::All, max_k, capture_taps, true)?;
+        let (ot, _) =
+            self.run_target_pass_inner(tokens, 0, 0, HeadMode::All, max_k, capture_taps, true, false)?;
         self.slot_seq_len[0] += tokens.len();
         self.history.extend_from_slice(tokens);
         self.tree_pending_n = 0;
@@ -2102,6 +2230,10 @@ impl MetalGlimmerEngine {
 
     /// Forgets the chat and its memory warning, and gives back the longer rings.
     pub fn reset(&mut self) -> Result<()> {
+        if let Some(st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
+            st.drain_pending_io();
+            st.mark_gpu_idle();
+        }
         self.reset_all_slots();
         self.allow_long_rings();
         Ok(())
@@ -2425,7 +2557,7 @@ impl MetalGlimmerEngine {
         let before = self.diag.begin_pass();
         let head_secs = self.diag_target_head_secs.get();
         let t0 = Instant::now();
-        let res = self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false);
+        let res = self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false, false);
         // An eight-token prompt chunk or a batch of independent slots is not a draft verification.
         if tokens.len() == VERIFY_TOKENS && head == HeadMode::All && mode != 1
             && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok()
@@ -2815,6 +2947,7 @@ impl MetalGlimmerEngine {
         max_keys_hint: u32,
         capture_taps: bool,
         force_full_logits: bool,
+        defer_disk_head: bool,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
         let mut retried = false;
         loop {
@@ -2884,6 +3017,16 @@ impl MetalGlimmerEngine {
         let n_taps = self.tap_layers.len() as u32;
 
         let n_res = self.weights.n_resident_layers();
+
+        // When target layers are 100% resident and DFlash-2 streams its weights via HW IO,
+        // prefetch `fc.weight` (+ `blk.0` in 2-slot mode) in parallel with the 52-layer target pass!
+        if self.weights.streamer().is_none() && (mode == 2 || head != HeadMode::None) {
+            if let Some(dfl_st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
+                if dfl_st.has_hw_io() {
+                    dfl_st.prefetch_for_next_step();
+                }
+            }
+        }
 
         // If hardware MTLIOCommandQueue streaming is active, kick off the first 2 streamed layers
         // right now so NVMe DMA overlaps with all resident layers 0..n_res!
@@ -3233,6 +3376,9 @@ impl MetalGlimmerEngine {
                 self.diag_target_io_ms.set(t0.elapsed().as_secs_f64() * 1e3);
             }
             if pending_disk_head {
+                if defer_disk_head {
+                    return Ok((Vec::new(), Vec::new()));
+                }
                 self.refine_head_from_disk(
                     &h_v,
                     &self.scratch.cand_ids,
@@ -3368,7 +3514,7 @@ impl MetalGlimmerEngine {
             let mut best: Vec<(u32, f32)> = Vec::with_capacity(k_want + 1);
             for &r in rows {
                 let raw = cache_ref.row(staged_ref, r)?;
-                let mut v = dot_row_f32(ggml_ty, raw, x_tok)?;
+                let mut v = dot_row_f32_fast(ggml_ty, raw, x_tok)?;
                 if logit_scale != 0.0 {
                     v *= logit_scale;
                 }
@@ -3443,7 +3589,52 @@ impl MetalGlimmerEngine {
                 }
             }
         } else if n_tok == 1 {
-            let best = score_rows(&x_all[0..d], &per_tok_rows[0])?;
+            let rows0 = &per_tok_rows[0];
+            let best = if n_threads > 1 && rows0.len() >= 16 {
+                let nt_use = n_threads.min(rows0.len() / 8).max(1);
+                let chunk = rows0.len().div_ceil(nt_use);
+                let partials: Vec<Result<Vec<(u32, f32)>>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(nt_use);
+                    let mut r0 = 0usize;
+                    while r0 < rows0.len() {
+                        let r1 = (r0 + chunk).min(rows0.len());
+                        let score_ref = &score_rows;
+                        let x0 = &x_all[0..d];
+                        let sub_rows = &rows0[r0..r1];
+                        handles.push(s.spawn(move || score_ref(x0, sub_rows)));
+                        r0 = r1;
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().map_err(|_| {
+                                EngineError::Unsupported("head refine worker panicked".into())
+                            })?
+                        })
+                        .collect()
+                });
+                let mut merged: Vec<(u32, f32)> = Vec::with_capacity(k_want + 1);
+                for res in partials {
+                    for (r, v) in res? {
+                        if merged.len() < k_want
+                            || v > merged.last().unwrap().1
+                            || (v == merged.last().unwrap().1 && r < merged.last().unwrap().0)
+                        {
+                            let pos = merged
+                                .iter()
+                                .position(|&(br, bv)| v > bv || (v == bv && r < br))
+                                .unwrap_or(merged.len());
+                            merged.insert(pos, (r, v));
+                            if merged.len() > k_want {
+                                merged.pop();
+                            }
+                        }
+                    }
+                }
+                merged
+            } else {
+                score_rows(&x_all[0..d], rows0)?
+            };
             let (toks, vals) = finalize_best(best);
             out_tok[0..k_want].copy_from_slice(&toks);
             out_val[0..k_want].copy_from_slice(&vals);
@@ -3458,6 +3649,133 @@ impl MetalGlimmerEngine {
             self.diag_target_head_secs.set(self.diag_target_head_secs.get() + elapsed);
         }
         Ok(())
+    }
+
+    /// Refines a single target verification node `node_idx` directly from the coarse shortlist
+    /// left by a deferred-head GPU pass (`defer_disk_head = true`), avoiding `pread`s, cache
+    /// evictions, and CPU dot products for unvisited tree/copy nodes (100% exact greedy parity).
+    fn refine_target_node_from_disk(&self, node_idx: usize) -> Result<u32> {
+        let t_head = Instant::now();
+        let h1b = self.weights.output_1b.as_ref().ok_or_else(|| {
+            EngineError::Unsupported("refine_target_node_from_disk without output_1b".into())
+        })?;
+        let cfg = self.weights.config();
+        let out_mat = &self.weights.output;
+        let vocab = out_mat.rows;
+        let d = out_mat.cols as usize;
+        let m_cand = (h1b.n_tg * h1b.k_tg) as usize;
+        let top_m = {
+            static TARGET_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *TARGET_M.get_or_init(|| {
+                std::env::var("LOOPY_GLIMMER_HEAD_TOPM")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(if cfg!(target_os = "ios") { 48 } else { 64 })
+            })
+        }
+        .max(2)
+        .min(m_cand);
+
+        let cand_off = node_idx * m_cand;
+        // Safety: the preceding command buffer completed via commit_and_wait.
+        let cand_ids = unsafe { &self.scratch.cand_ids.as_slice::<u32>()[cand_off..cand_off + m_cand] };
+        let cand_vals =
+            unsafe { &self.scratch.cand_logits.as_slice::<f32>()[cand_off..cand_off + m_cand] };
+        let x_tok = unsafe { &self.scratch.h.as_slice::<f32>()[node_idx * d..(node_idx + 1) * d] };
+
+        let mut scratch_pairs: Vec<(u32, f32)> = Vec::with_capacity(m_cand);
+        for i in 0..m_cand {
+            let r = cand_ids[i];
+            if r < vocab {
+                scratch_pairs.push((r, cand_vals[i]));
+            }
+        }
+        if scratch_pairs.len() > top_m {
+            scratch_pairs.select_nth_unstable_by(top_m, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            scratch_pairs.truncate(top_m);
+        }
+        let mut rows: Vec<u32> = scratch_pairs.iter().map(|&(r, _)| r).collect();
+        rows.sort_unstable();
+        rows.dedup();
+
+        let mut cache = self.scratch.head_row_cache.borrow_mut();
+        let gguf = self.weights.gguf();
+        let (staged, misses) = cache.load_parallel(&rows, &|r, dst| {
+            out_mat.read_row_bytes(gguf, r as usize, dst)
+        })?;
+        self.diag_head_misses.set(self.diag_head_misses.get() + misses);
+
+        let ggml_ty = out_mat.ggml_type;
+        let logit_scale = cfg.logit_scale;
+        let softcap = cfg.final_logit_softcap;
+        let cache_ref = &*cache;
+        let staged_ref = &staged;
+
+        let score_slice = |slice: &[u32]| -> Result<(u32, f32)> {
+            let mut best_r = u32::MAX;
+            let mut best_v = f32::NEG_INFINITY;
+            for &r in slice {
+                let raw = cache_ref.row(staged_ref, r)?;
+                let mut v = dot_row_f32_fast(ggml_ty, raw, x_tok)?;
+                if logit_scale != 0.0 {
+                    v *= logit_scale;
+                }
+                if softcap > 0.0 {
+                    v = softcap * (v / softcap).tanh();
+                }
+                if v > best_v || (v == best_v && r < best_r) {
+                    best_r = r;
+                    best_v = v;
+                }
+            }
+            Ok((best_r, best_v))
+        };
+
+        let max_workers = if cfg!(target_os = "ios") { 4 } else { 6 };
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, max_workers);
+
+        let (best_r, _) = if n_threads > 1 && rows.len() >= 16 {
+            let nt_use = n_threads.min(rows.len() / 8).max(1);
+            let chunk = rows.len().div_ceil(nt_use);
+            let partials: Vec<Result<(u32, f32)>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(nt_use);
+                let mut r0 = 0usize;
+                while r0 < rows.len() {
+                    let r1 = (r0 + chunk).min(rows.len());
+                    let sub = &rows[r0..r1];
+                    let score_ref = &score_slice;
+                    handles.push(s.spawn(move || score_ref(sub)));
+                    r0 = r1;
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            EngineError::Unsupported("head refine worker panicked".into())
+                        })?
+                    })
+                    .collect()
+            });
+            let mut best = (u32::MAX, f32::NEG_INFINITY);
+            for res in partials {
+                let (r, v) = res?;
+                if v > best.1 || (v == best.1 && r < best.0) {
+                    best = (r, v);
+                }
+            }
+            best
+        } else {
+            score_slice(&rows)?
+        };
+
+        self.diag_target_head_secs
+            .set(self.diag_target_head_secs.get() + t_head.elapsed().as_secs_f64());
+        Ok(best_r)
     }
 
     /// Makes the single-stream target and drafter KV buffers large enough before slot 0 reaches `end`.
@@ -3716,6 +4034,21 @@ impl MetalGlimmerEngine {
 
     /// Forward `tokens` into slot `slot` (contiguous, advancing `slot_seq_len[slot]`).
     pub fn forward_slot(&mut self, slot: usize, tokens: &[u32], head: HeadMode) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.forward_slot_inner(slot, tokens, head, false)
+    }
+
+    fn forward_slot_coarse(&mut self, slot: usize, tokens: &[u32]) -> Result<()> {
+        let _ = self.forward_slot_inner(slot, tokens, HeadMode::All, true)?;
+        Ok(())
+    }
+
+    fn forward_slot_inner(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        head: HeadMode,
+        defer_disk_head: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
         if slot >= self.max_batch || tokens.is_empty() || tokens.len() > self.opts.max_tok {
             return Err(EngineError::InvalidArgument(format!(
                 "forward_slot: slot={slot}, len={}, max_tok={}",
@@ -3736,7 +4069,16 @@ impl MetalGlimmerEngine {
         }
         let max_k = (self.slot_seq_len[slot] + tokens.len()) as u32;
         let capture_taps = slot == 0 && !self.tap_layers.is_empty();
-        let res = self.run_target_pass(tokens, slot, 0, head, max_k, capture_taps)?;
+        let res = self.run_target_pass_inner(
+            tokens,
+            slot,
+            0,
+            head,
+            max_k,
+            capture_taps,
+            false,
+            defer_disk_head,
+        )?;
         self.slot_seq_len[slot] += tokens.len();
         if slot == 0 {
             self.history.extend_from_slice(tokens);
@@ -3748,6 +4090,20 @@ impl MetalGlimmerEngine {
     /// Forward a tree on slot 0 without committing KV. The whole tree, including the anchor,
     /// must fit in both target scratch and the tree metadata.
     pub fn forward_tree(&mut self, tokens: &[u32], parents: &[u8]) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.forward_tree_inner(tokens, parents, false)
+    }
+
+    fn forward_tree_coarse(&mut self, tokens: &[u32], parents: &[u8]) -> Result<()> {
+        let _ = self.forward_tree_inner(tokens, parents, true)?;
+        Ok(())
+    }
+
+    fn forward_tree_inner(
+        &mut self,
+        tokens: &[u32],
+        parents: &[u8],
+        defer_disk_head: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
         let n = tokens.len();
         validate_tree_len(n, parents.len(), self.opts.max_tok)?;
         let mut depth = vec![0u8; n];
@@ -3788,7 +4144,16 @@ impl MetalGlimmerEngine {
 
         let max_k = (self.slot_seq_len[0] + max_d + 1) as u32;
         let capture_taps = !self.tap_layers.is_empty();
-        let res = self.run_target_pass(tokens, 0, 2, HeadMode::All, max_k, capture_taps)?;
+        let res = self.run_target_pass_inner(
+            tokens,
+            0,
+            2,
+            HeadMode::All,
+            max_k,
+            capture_taps,
+            false,
+            defer_disk_head,
+        )?;
         self.tree_pending_n = n;
         self.tree_parents = parents.to_vec();
         self.tree_depth = depth;
@@ -3881,11 +4246,11 @@ impl MetalGlimmerEngine {
         self.note_drafter_write(pos0 + n_keep);
         self.scratch.keep.write_slice(0, keep);
 
-        let cmd = self.begin_drafter_cmd("glm_tree_commit")?;
+        let mut cmd = self.begin_drafter_cmd("glm_tree_commit")?;
         self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
         if self.drafter.is_some() {
             cmd.memory_barrier_buffers();
-            self.encode_inject_drafter_selected(&cmd, keep, pos0)?;
+            self.encode_inject_drafter_selected(&mut cmd, keep, pos0)?;
         }
         cmd.commit_and_wait()?;
 
@@ -3895,6 +4260,9 @@ impl MetalGlimmerEngine {
         if let Some(dfl) = self.drafter.as_mut() {
             if pos0 + n_keep <= dfl.ctx_cap {
                 dfl.n_ctx = pos0 + n_keep;
+            }
+            if let Some(st) = dfl.weights.streamer() {
+                st.mark_gpu_idle();
             }
         }
         Ok(())
@@ -3997,7 +4365,7 @@ impl MetalGlimmerEngine {
     /// Encodes DFlash-2 tap injection from `taps_src` (`[n][fc_in]`) into `ctx_k/v[pos0..pos0+n]`.
     fn encode_inject_drafter_from(
         &self,
-        cmd: &CommandBatch<'_>,
+        cmd: &mut CommandBatch<'_>,
         taps_src: &BufferView,
         n: usize,
         pos0: usize,
@@ -4023,6 +4391,30 @@ impl MetalGlimmerEngine {
 
         // Process in chunks of <= 64 tokens so `dfl.xh` (4.2 MiB) enables fast `mmh` for fc & wk/wv!
         let mut off = 0usize;
+        let fc_mat_owned: Option<GlimmerMat> = if let Some(st) = dfl.weights.streamer() {
+            if st.fc.is_some() {
+                if st.has_hw_io() {
+                    let io_ev = st.io_done_event().unwrap();
+                    if st.slot_item(0) == Some(DflStreamItem::Fc) {
+                        if let Some(ev) = st.take_pending_io(0) {
+                            cmd.encode_wait_event(io_ev, ev)?;
+                        }
+                    } else {
+                        let ev = st.enqueue_hw_load_bg(DflStreamItem::Fc, 0).unwrap();
+                        cmd.encode_wait_event(io_ev, ev)?;
+                        let _ = st.take_pending_io(0);
+                    }
+                } else {
+                    st.load_item_cpu(dfl.weights.gguf(), dfl.weights.pack(), DflStreamItem::Fc, 0)?;
+                }
+                st.fc_view(0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let fc_mat = fc_mat_owned.as_ref().unwrap_or(&dfl.weights.fc);
         while off < n {
             let cnt = (n - off).min(64);
             let cnt_u32 = cnt as u32;
@@ -4036,7 +4428,7 @@ impl MetalGlimmerEngine {
                 &self.q4q,
                 &self.ink2q,
                 cmd,
-                &[(&dfl.weights.fc, h_v.clone(), d)],
+                &[(fc_mat, h_v.clone(), d)],
                 &src_chunk,
                 Some(&dfl_xh_v),
                 fc_in,
@@ -4064,12 +4456,12 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             for il in 0..dcfg.n_layers {
-                let dl = &dfl.weights.layers[il];
+                let (wk, wv, k_norm) = dfl.weights.layer_kv(il);
                 Self::dispatch_mats(
                     &self.q4q,
                     &self.ink2q,
                     cmd,
-                    &[(&dl.wk, k_v.clone(), kv_dim), (&dl.wv, v_v.clone(), kv_dim)],
+                    &[(wk, k_v.clone(), kv_dim), (wv, v_v.clone(), kv_dim)],
                     &fused_v,
                     Some(&dfl_xh_v),
                     d,
@@ -4098,8 +4490,8 @@ impl MetalGlimmerEngine {
                         &k_v,
                         &k_v,
                         &v_v,
-                        &dl.k_norm,
-                        &dl.k_norm,
+                        k_norm,
+                        k_norm,
                         &rope_v,
                         &full_view(&dfl.ctx_k[il]),
                         &full_view(&dfl.ctx_v[il]),
@@ -4113,8 +4505,8 @@ impl MetalGlimmerEngine {
                         &k_v,
                         &k_v,
                         &v_v,
-                        &dl.k_norm,
-                        &dl.k_norm,
+                        k_norm,
+                        k_norm,
                         &rope_v,
                         &full_view(&dfl.ctx_k[il]),
                         &full_view(&dfl.ctx_v[il]),
@@ -4131,7 +4523,7 @@ impl MetalGlimmerEngine {
     /// Encodes tap gather (when `keep` is non-contiguous) + drafter KV injection into `cmd`.
     fn encode_inject_drafter_selected(
         &self,
-        cmd: &CommandBatch<'_>,
+        cmd: &mut CommandBatch<'_>,
         keep: &[u32],
         pos0: usize,
     ) -> Result<()> {
@@ -4190,39 +4582,39 @@ impl MetalGlimmerEngine {
         }
         self.ensure_kv_capacity(pos0 + n)?;
         self.note_drafter_write(pos0 + n);
-        let cmd = self.begin_drafter_cmd("dfl_inject")?;
-        self.encode_inject_drafter_from(&cmd, &full_view(&self.scratch.taps), n, pos0)?;
+        let mut cmd = self.begin_drafter_cmd("dfl_inject")?;
+        self.encode_inject_drafter_from(&mut cmd, &full_view(&self.scratch.taps), n, pos0)?;
         cmd.commit_and_wait()?;
         if let Some(dfl) = self.drafter.as_mut() {
             dfl.n_ctx = pos0 + n;
+            if let Some(st) = dfl.weights.streamer() {
+                st.mark_gpu_idle();
+            }
         }
         Ok(())
     }
 
-    /// Writes `[anchor, <mask> * (n_block - 1)]` into `dfl.x` and encodes one DFlash-2 draft block pass
-    /// into `cmd`, using `n_ctx_eff` context tokens and RoPE position `rope_pos0`.
-    fn encode_draft_lattice(
+    #[allow(clippy::too_many_arguments)]
+    fn encode_draft_layer(
         &self,
-        cmd: &mut CommandBatch<'_>,
-        n_block: usize,
+        cmd: &CommandBatch<'_>,
+        dfl: &MetalDFlash2State,
+        il: usize,
+        dl: &DFlash2LayerWeights,
+        nb_u32: u32,
         n_ctx_eff: u32,
         rope_pos0: u32,
+        n_splits: u32,
+        attn_scale: f32,
+        act_q: u32,
     ) -> Result<()> {
-        let dfl = self
-            .drafter
-            .as_ref()
-            .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
         let dcfg = dfl.weights.config();
-        let n_slots = n_block - 1;
-        let top_k = dcfg.selector_top_k;
-        let rank = dcfg.selector_rank;
         let d = dcfg.hidden_size as u32;
         let q_dim = dcfg.q_dim() as u32;
         let kv_dim = dcfg.kv_dim() as u32;
         let ff = dcfg.ff_dim as u32;
-        let vocab = self.weights.config().vocab_size as u32;
-        let nb_u32 = n_block as u32;
-        let act_q = act_code(self.opts.drafter_act);
+        let conv_groups = dcfg.conv_groups() as u32;
+        let conv_proj_dim = dcfg.conv_proj_dim() as u32;
 
         let x_v = dfl.x.clone();
         let h_v = dfl.h.clone();
@@ -4238,6 +4630,397 @@ impl MetalGlimmerEngine {
         let ff_up_v = dfl.ff_up.clone();
         let ff_mid_v = dfl.ff_gate.clone();
         let rope_v = full_view(&dfl.rope_freq);
+        let xh_v = dfl.xh.clone();
+        let is_swa = u32::from(dcfg.sliding_window > 0 && dcfg.layer_is_swa[il]);
+
+        // 1. Attn RMSNorm + dyn conv proj + conv side 0
+        self.ops.rms_norm(
+            cmd,
+            &x_v,
+            &dl.attn_norm,
+            &h_v,
+            GlmRmsParams {
+                n_tok: nb_u32,
+                d,
+                x_stride: d,
+                out_stride: d,
+                act_quant: 0,
+                eps: dcfg.rms_norm_eps,
+                ..Default::default()
+            },
+        )?;
+        cmd.memory_barrier_buffers();
+
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[(&dl.attn_conv_proj, dyn_v.clone(), conv_proj_dim)],
+            &h_v,
+            Some(&xh_v),
+            d,
+            nb_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        dfl.dfl_ops.conv_side(
+            cmd,
+            &h_v,
+            &dyn_v,
+            &dl.attn_conv_base,
+            &x_v,
+            &conv_in_v,
+            DflConvParams {
+                n_block: nb_u32,
+                d,
+                kernel_sz: dcfg.conv_kernel as u32,
+                groups: conv_groups,
+                group_size: dcfg.conv_group_size as u32,
+                side: 0,
+                add_res: 0,
+                _pad0: 0,
+            },
+        )?;
+        if act_q != 0 {
+            cmd.memory_barrier_buffers();
+            self.ops.fake_quant(
+                cmd,
+                &conv_in_v,
+                GlmRmsParams {
+                    n_tok: nb_u32,
+                    d,
+                    x_stride: d,
+                    out_stride: d,
+                    act_quant: act_q,
+                    ..Default::default()
+                },
+            )?;
+        }
+        cmd.memory_barrier_buffers();
+
+        // 2. Q, K, V + QK norm + NeoX RoPE
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[
+                (&dl.wq, q_v.clone(), q_dim),
+                (&dl.wk, k_v.clone(), kv_dim),
+                (&dl.wv, v_v.clone(), kv_dim),
+            ],
+            &conv_in_v,
+            Some(&xh_v),
+            d,
+            nb_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        let blk_qk_p = DflQkRopeParams {
+            n_tok: nb_u32,
+            n_heads: dcfg.n_heads as u32,
+            n_kv_heads: dcfg.n_kv_heads as u32,
+            hd: dcfg.head_dim as u32,
+            rope_dim: dcfg.rope_dim as u32,
+            pos0: rope_pos0,
+            kv_dim,
+            inject_mode: 0,
+            eps: dcfg.rms_norm_eps,
+            ..Default::default()
+        };
+        let blk_attn_p = DflBlockAttnParams {
+            n_ctx: n_ctx_eff,
+            n_block: nb_u32,
+            n_heads: dcfg.n_heads as u32,
+            n_kv_heads: dcfg.n_kv_heads as u32,
+            hd: dcfg.head_dim as u32,
+            kv_dim,
+            sliding_window: dcfg.sliding_window as u32,
+            is_swa,
+            n_splits,
+            scale: attn_scale,
+            ctx_cap: dfl.ctx_cap_layer[il] as u32,
+            ..Default::default()
+        };
+        if dfl.ctx_kv_q8 {
+            let ctx_ks_v = full_view(dfl.ctx_ks[il].as_ref().unwrap());
+            let ctx_vs_v = full_view(dfl.ctx_vs[il].as_ref().unwrap());
+            dfl.dfl_ops.qk_norm_rope_neox_q8(
+                cmd,
+                &q_v,
+                &k_v,
+                &v_v,
+                &dl.q_norm,
+                &dl.k_norm,
+                &rope_v,
+                &full_view(&dfl.ctx_k[il]),
+                &full_view(&dfl.ctx_v[il]),
+                &ctx_ks_v,
+                &ctx_vs_v,
+                blk_qk_p,
+            )?;
+            cmd.memory_barrier_buffers();
+
+            // 3. Non-causal block attention over [ctx_k/v (INT8) || blk_k/v (F32)]
+            dfl.dfl_ops.block_attn_q8(
+                cmd,
+                &q_v,
+                &full_view(&dfl.ctx_k[il]),
+                &full_view(&dfl.ctx_v[il]),
+                &ctx_ks_v,
+                &ctx_vs_v,
+                &k_v,
+                &v_v,
+                &attn_part_v,
+                &attn_out_v,
+                blk_attn_p,
+            )?;
+        } else {
+            dfl.dfl_ops.qk_norm_rope_neox(
+                cmd,
+                &q_v,
+                &k_v,
+                &v_v,
+                &dl.q_norm,
+                &dl.k_norm,
+                &rope_v,
+                &full_view(&dfl.ctx_k[il]),
+                &full_view(&dfl.ctx_v[il]),
+                blk_qk_p,
+            )?;
+            cmd.memory_barrier_buffers();
+
+            // 3. Non-causal block attention over [ctx_k/v || blk_k/v]
+            dfl.dfl_ops.block_attn(
+                cmd,
+                &q_v,
+                &full_view(&dfl.ctx_k[il]),
+                &full_view(&dfl.ctx_v[il]),
+                &k_v,
+                &v_v,
+                &attn_part_v,
+                &attn_out_v,
+                blk_attn_p,
+            )?;
+        }
+        if act_q != 0 {
+            cmd.memory_barrier_buffers();
+            self.ops.fake_quant(
+                cmd,
+                &attn_out_v,
+                GlmRmsParams {
+                    n_tok: nb_u32,
+                    d: q_dim,
+                    x_stride: q_dim,
+                    out_stride: q_dim,
+                    act_quant: act_q,
+                    ..Default::default()
+                },
+            )?;
+        }
+        cmd.memory_barrier_buffers();
+
+        // 4. Attn output proj + conv side 1 + residual add
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[(&dl.wo, y_o_v.clone(), d)],
+            &attn_out_v,
+            Some(&xh_v),
+            q_dim,
+            nb_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        dfl.dfl_ops.conv_side(
+            cmd,
+            &y_o_v,
+            &dyn_v,
+            &dl.attn_conv_base,
+            &x_v,
+            &conv_in_v,
+            DflConvParams {
+                n_block: nb_u32,
+                d,
+                kernel_sz: dcfg.conv_kernel as u32,
+                groups: conv_groups,
+                group_size: dcfg.conv_group_size as u32,
+                side: 1,
+                add_res: 1,
+                _pad0: 0,
+            },
+        )?;
+        cmd.memory_barrier_buffers();
+
+        // 5. FFN RMSNorm + dyn conv proj + conv side 0
+        self.ops.rms_norm(
+            cmd,
+            &conv_in_v,
+            &dl.ffn_norm,
+            &h_v,
+            GlmRmsParams {
+                n_tok: nb_u32,
+                d,
+                x_stride: d,
+                out_stride: d,
+                act_quant: 0,
+                eps: dcfg.rms_norm_eps,
+                ..Default::default()
+            },
+        )?;
+        cmd.memory_barrier_buffers();
+
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[(&dl.ffn_conv_proj, dyn_v.clone(), conv_proj_dim)],
+            &h_v,
+            Some(&xh_v),
+            d,
+            nb_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        dfl.dfl_ops.conv_side(
+            cmd,
+            &h_v,
+            &dyn_v,
+            &dl.ffn_conv_base,
+            &conv_in_v,
+            &y_o_v,
+            DflConvParams {
+                n_block: nb_u32,
+                d,
+                kernel_sz: dcfg.conv_kernel as u32,
+                groups: conv_groups,
+                group_size: dcfg.conv_group_size as u32,
+                side: 0,
+                add_res: 0,
+                _pad0: 0,
+            },
+        )?;
+        if act_q != 0 {
+            cmd.memory_barrier_buffers();
+            self.ops.fake_quant(
+                cmd,
+                &y_o_v,
+                GlmRmsParams {
+                    n_tok: nb_u32,
+                    d,
+                    x_stride: d,
+                    out_stride: d,
+                    act_quant: act_q,
+                    ..Default::default()
+                },
+            )?;
+        }
+        cmd.memory_barrier_buffers();
+
+        // 6. Gate + Up + SwiGLU + Down -> h_v
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[
+                (&dl.gate, ff_gate_v.clone(), ff),
+                (&dl.up, ff_up_v.clone(), ff),
+            ],
+            &y_o_v,
+            Some(&xh_v),
+            d,
+            nb_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        self.ops.swiglu(
+            cmd,
+            &ff_gate_v,
+            &ff_up_v,
+            &ff_mid_v,
+            GlmSwigluParams {
+                n_tok: nb_u32,
+                ff,
+                gate_stride: ff,
+                up_stride: ff,
+                out_stride: ff,
+                act_quant: act_q,
+                ..Default::default()
+            },
+        )?;
+        cmd.memory_barrier_buffers();
+
+        Self::dispatch_mats(
+            &self.q4q,
+            &self.ink2q,
+            cmd,
+            &[(&dl.down, h_v.clone(), d)],
+            &ff_mid_v,
+            Some(&xh_v),
+            ff,
+            nb_u32,
+            &self.mat_mode,
+            self.mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        // 7. FFN conv side 1 + residual `conv_in_v` -> writes back into `x_v`!
+        dfl.dfl_ops.conv_side(
+            cmd,
+            &h_v,
+            &dyn_v,
+            &dl.ffn_conv_base,
+            &conv_in_v,
+            &x_v,
+            DflConvParams {
+                n_block: nb_u32,
+                d,
+                kernel_sz: dcfg.conv_kernel as u32,
+                groups: conv_groups,
+                group_size: dcfg.conv_group_size as u32,
+                side: 1,
+                add_res: 1,
+                _pad0: 0,
+            },
+        )?;
+        cmd.memory_barrier_buffers();
+        Ok(())
+    }
+
+    /// Writes `[anchor, <mask> * (n_block - 1)]` into `dfl.x` and encodes one DFlash-2 draft block pass
+    /// into `cmd`, using `n_ctx_eff` context tokens and RoPE position `rope_pos0`.
+    fn encode_draft_lattice<'a>(
+        &'a self,
+        mut cmd: CommandBatch<'a>,
+        n_block: usize,
+        n_ctx_eff: u32,
+        rope_pos0: u32,
+        fc_in_flight: bool,
+    ) -> Result<CommandBatch<'a>> {
+        let dfl = self
+            .drafter
+            .as_ref()
+            .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
+        let dcfg = dfl.weights.config();
+        let n_slots = n_block - 1;
+        let top_k = dcfg.selector_top_k;
+        let rank = dcfg.selector_rank;
+        let d = dcfg.hidden_size as u32;
+        let vocab = self.weights.config().vocab_size as u32;
+        let nb_u32 = n_block as u32;
+        let act_q = act_code(self.opts.drafter_act);
+
+        let h_v = dfl.h.clone();
         let hidden_v = dfl.hidden.clone();
         let xh_v = dfl.xh.clone();
 
@@ -4245,374 +5028,127 @@ impl MetalGlimmerEngine {
         let n_splits = GlimmerOps::choose_splits(total_keys.max(1), nb_u32, dcfg.n_heads as u32)
             .min(DFL_METAL_MAX_SPLITS);
         let attn_scale = 1.0f32 / (dcfg.head_dim as f32).sqrt();
-        let conv_groups = dcfg.conv_groups() as u32;
-        let conv_proj_dim = dcfg.conv_proj_dim() as u32;
 
-        for il in 0..dcfg.n_layers {
-            let dl = &dfl.weights.layers[il];
-            let is_swa = u32::from(dcfg.sliding_window > 0 && dcfg.layer_is_swa[il]);
-
-            // 1. Attn RMSNorm + dyn conv proj + conv side 0
-            self.ops.rms_norm(
-                cmd,
-                &x_v,
-                &dl.attn_norm,
-                &h_v,
-                GlmRmsParams {
-                    n_tok: nb_u32,
-                    d,
-                    x_stride: d,
-                    out_stride: d,
-                    act_quant: 0,
-                    eps: dcfg.rms_norm_eps,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                cmd,
-                &[(&dl.attn_conv_proj, dyn_v.clone(), conv_proj_dim)],
-                &h_v,
-                Some(&xh_v),
-                d,
+        let n_res = dfl.weights.n_resident_layers();
+        for il in 0..n_res {
+            self.encode_draft_layer(
+                &cmd,
+                dfl,
+                il,
+                &dfl.weights.layers[il],
                 nb_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            dfl.dfl_ops.conv_side(
-                cmd,
-                &h_v,
-                &dyn_v,
-                &dl.attn_conv_base,
-                &x_v,
-                &conv_in_v,
-                DflConvParams {
-                    n_block: nb_u32,
-                    d,
-                    kernel_sz: dcfg.conv_kernel as u32,
-                    groups: conv_groups,
-                    group_size: dcfg.conv_group_size as u32,
-                    side: 0,
-                    add_res: 0,
-                    _pad0: 0,
-                },
-            )?;
-            if act_q != 0 {
-                cmd.memory_barrier_buffers();
-                self.ops.fake_quant(
-                    cmd,
-                    &conv_in_v,
-                    GlmRmsParams {
-                        n_tok: nb_u32,
-                        d,
-                        x_stride: d,
-                        out_stride: d,
-                        act_quant: act_q,
-                        ..Default::default()
-                    },
-                )?;
-            }
-            cmd.memory_barrier_buffers();
-
-            // 2. Q, K, V + QK norm + NeoX RoPE
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                cmd,
-                &[
-                    (&dl.wq, q_v.clone(), q_dim),
-                    (&dl.wk, k_v.clone(), kv_dim),
-                    (&dl.wv, v_v.clone(), kv_dim),
-                ],
-                &conv_in_v,
-                Some(&xh_v),
-                d,
-                nb_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            let blk_qk_p = DflQkRopeParams {
-                n_tok: nb_u32,
-                n_heads: dcfg.n_heads as u32,
-                n_kv_heads: dcfg.n_kv_heads as u32,
-                hd: dcfg.head_dim as u32,
-                rope_dim: dcfg.rope_dim as u32,
-                pos0: rope_pos0,
-                kv_dim,
-                inject_mode: 0,
-                eps: dcfg.rms_norm_eps,
-                ..Default::default()
-            };
-            let blk_attn_p = DflBlockAttnParams {
-                n_ctx: n_ctx_eff,
-                n_block: nb_u32,
-                n_heads: dcfg.n_heads as u32,
-                n_kv_heads: dcfg.n_kv_heads as u32,
-                hd: dcfg.head_dim as u32,
-                kv_dim,
-                sliding_window: dcfg.sliding_window as u32,
-                is_swa,
+                n_ctx_eff,
+                rope_pos0,
                 n_splits,
-                scale: attn_scale,
-                ctx_cap: dfl.ctx_cap_layer[il] as u32,
-                ..Default::default()
-            };
-            if dfl.ctx_kv_q8 {
-                let ctx_ks_v = full_view(dfl.ctx_ks[il].as_ref().unwrap());
-                let ctx_vs_v = full_view(dfl.ctx_vs[il].as_ref().unwrap());
-                dfl.dfl_ops.qk_norm_rope_neox_q8(
-                    cmd,
-                    &q_v,
-                    &k_v,
-                    &v_v,
-                    &dl.q_norm,
-                    &dl.k_norm,
-                    &rope_v,
-                    &full_view(&dfl.ctx_k[il]),
-                    &full_view(&dfl.ctx_v[il]),
-                    &ctx_ks_v,
-                    &ctx_vs_v,
-                    blk_qk_p,
-                )?;
-                cmd.memory_barrier_buffers();
+                attn_scale,
+                act_q,
+            )?;
+        }
 
-                // 3. Non-causal block attention over [ctx_k/v (INT8) || blk_k/v (F32)]
-                dfl.dfl_ops.block_attn_q8(
-                    cmd,
-                    &q_v,
-                    &full_view(&dfl.ctx_k[il]),
-                    &full_view(&dfl.ctx_v[il]),
-                    &ctx_ks_v,
-                    &ctx_vs_v,
-                    &k_v,
-                    &v_v,
-                    &attn_part_v,
-                    &attn_out_v,
-                    blk_attn_p,
-                )?;
-            } else {
-                dfl.dfl_ops.qk_norm_rope_neox(
-                    cmd,
-                    &q_v,
-                    &k_v,
-                    &v_v,
-                    &dl.q_norm,
-                    &dl.k_norm,
-                    &rope_v,
-                    &full_view(&dfl.ctx_k[il]),
-                    &full_view(&dfl.ctx_v[il]),
-                    blk_qk_p,
-                )?;
-                cmd.memory_barrier_buffers();
-
-                // 3. Non-causal block attention over [ctx_k/v || blk_k/v]
-                dfl.dfl_ops.block_attn(
-                    cmd,
-                    &q_v,
-                    &full_view(&dfl.ctx_k[il]),
-                    &full_view(&dfl.ctx_v[il]),
-                    &k_v,
-                    &v_v,
-                    &attn_part_v,
-                    &attn_out_v,
-                    blk_attn_p,
-                )?;
+        if let Some(st) = dfl.weights.streamer() {
+            let ns = st.layers.len();
+            if ns > 0 {
+                if st.has_hw_io() {
+                    let io_ev = st.io_done_event().unwrap();
+                    let free_ev = st.slot_free_event().unwrap();
+                    let n_buf_slots = st.n_slots();
+                    // If `dfl_inject` just read `fc.weight` from slot 0 in this CB, signal slot 0
+                    // free and flush asynchronously before any streamed layer overwrites slot 0!
+                    if fc_in_flight && st.fc.is_some() {
+                        let free_v = st.next_event_value();
+                        cmd.encode_signal_event(free_ev, free_v)?;
+                        cmd.flush_async("dfl_inj_free")?;
+                        st.record_slot_free(0, free_v);
+                    }
+                    let base_slot = if n_buf_slots >= 2
+                        && st.slot_item(1) == Some(DflStreamItem::Layer(0))
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    // Overlap prefetch of the first 1..2 streamed drafter layers ahead of compute!
+                    if n_buf_slots >= 2 {
+                        let s0_slot = base_slot;
+                        if st.slot_item(s0_slot) != Some(DflStreamItem::Layer(0)) {
+                            let _ = st.enqueue_hw_load_bg(DflStreamItem::Layer(0), s0_slot);
+                        }
+                        if ns > 1 {
+                            let s1_slot = (base_slot + 1) % n_buf_slots;
+                            if st.slot_item(s1_slot) != Some(DflStreamItem::Layer(1)) {
+                                let _ = st.enqueue_hw_load_bg(DflStreamItem::Layer(1), s1_slot);
+                            }
+                        }
+                    }
+                    for s in 0..ns {
+                        let il = n_res + s;
+                        let buf_slot = (base_slot + s) % n_buf_slots;
+                        if st.slot_item(buf_slot) == Some(DflStreamItem::Layer(s)) {
+                            if let Some(ev) = st.take_pending_io(buf_slot) {
+                                cmd.encode_wait_event(io_ev, ev)?;
+                            }
+                        } else {
+                            let ev = st.enqueue_hw_load_bg(DflStreamItem::Layer(s), buf_slot).unwrap();
+                            cmd.encode_wait_event(io_ev, ev)?;
+                            let _ = st.take_pending_io(buf_slot);
+                        }
+                        let dl = st.layer_views(s, buf_slot);
+                        self.encode_draft_layer(
+                            &cmd,
+                            dfl,
+                            il,
+                            &dl,
+                            nb_u32,
+                            n_ctx_eff,
+                            rope_pos0,
+                            n_splits,
+                            attn_scale,
+                            act_q,
+                        )?;
+                        if s + n_buf_slots < ns {
+                            let free_v = st.next_event_value();
+                            cmd.encode_signal_event(free_ev, free_v)?;
+                            cmd.flush_async("dfl_stream_next")?;
+                            st.record_slot_free(buf_slot, free_v);
+                            let _ = st.enqueue_hw_load_bg(
+                                DflStreamItem::Layer(s + n_buf_slots),
+                                buf_slot,
+                            );
+                        }
+                    }
+                } else {
+                    // CPU fallback: drain any prior GPU work reading `staging[0]`, then stream
+                    // each layer synchronously into its staging buffer.
+                    cmd.commit_and_wait()?;
+                    st.mark_gpu_idle();
+                    for s in 0..ns {
+                        let il = n_res + s;
+                        let buf_slot = s % st.n_slots();
+                        st.load_item_cpu(
+                            dfl.weights.gguf(),
+                            dfl.weights.pack(),
+                            DflStreamItem::Layer(s),
+                            buf_slot,
+                        )?;
+                        let dl = st.layer_views(s, buf_slot);
+                        let lcmd = self.begin_drafter_cmd("dfl_stream_layer")?;
+                        self.encode_draft_layer(
+                            &lcmd,
+                            dfl,
+                            il,
+                            &dl,
+                            nb_u32,
+                            n_ctx_eff,
+                            rope_pos0,
+                            n_splits,
+                            attn_scale,
+                            act_q,
+                        )?;
+                        lcmd.commit_and_wait()?;
+                    }
+                    cmd = self.begin_drafter_cmd("dfl_stream_tail")?;
+                }
             }
-            if act_q != 0 {
-                cmd.memory_barrier_buffers();
-                self.ops.fake_quant(
-                    cmd,
-                    &attn_out_v,
-                    GlmRmsParams {
-                        n_tok: nb_u32,
-                        d: q_dim,
-                        x_stride: q_dim,
-                        out_stride: q_dim,
-                        act_quant: act_q,
-                        ..Default::default()
-                    },
-                )?;
-            }
-            cmd.memory_barrier_buffers();
-
-            // 4. Attn output proj + conv side 1 + residual add
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                cmd,
-                &[(&dl.wo, y_o_v.clone(), d)],
-                &attn_out_v,
-                Some(&xh_v),
-                q_dim,
-                nb_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            dfl.dfl_ops.conv_side(
-                cmd,
-                &y_o_v,
-                &dyn_v,
-                &dl.attn_conv_base,
-                &x_v,
-                &conv_in_v,
-                DflConvParams {
-                    n_block: nb_u32,
-                    d,
-                    kernel_sz: dcfg.conv_kernel as u32,
-                    groups: conv_groups,
-                    group_size: dcfg.conv_group_size as u32,
-                    side: 1,
-                    add_res: 1,
-                    _pad0: 0,
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
-            // 5. FFN RMSNorm + dyn conv proj + conv side 0
-            self.ops.rms_norm(
-                cmd,
-                &conv_in_v,
-                &dl.ffn_norm,
-                &h_v,
-                GlmRmsParams {
-                    n_tok: nb_u32,
-                    d,
-                    x_stride: d,
-                    out_stride: d,
-                    act_quant: 0,
-                    eps: dcfg.rms_norm_eps,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                cmd,
-                &[(&dl.ffn_conv_proj, dyn_v.clone(), conv_proj_dim)],
-                &h_v,
-                Some(&xh_v),
-                d,
-                nb_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            dfl.dfl_ops.conv_side(
-                cmd,
-                &h_v,
-                &dyn_v,
-                &dl.ffn_conv_base,
-                &conv_in_v,
-                &y_o_v,
-                DflConvParams {
-                    n_block: nb_u32,
-                    d,
-                    kernel_sz: dcfg.conv_kernel as u32,
-                    groups: conv_groups,
-                    group_size: dcfg.conv_group_size as u32,
-                    side: 0,
-                    add_res: 0,
-                    _pad0: 0,
-                },
-            )?;
-            if act_q != 0 {
-                cmd.memory_barrier_buffers();
-                self.ops.fake_quant(
-                    cmd,
-                    &y_o_v,
-                    GlmRmsParams {
-                        n_tok: nb_u32,
-                        d,
-                        x_stride: d,
-                        out_stride: d,
-                        act_quant: act_q,
-                        ..Default::default()
-                    },
-                )?;
-            }
-            cmd.memory_barrier_buffers();
-
-            // 6. Gate + Up + SwiGLU + Down -> h_v
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                cmd,
-                &[
-                    (&dl.gate, ff_gate_v.clone(), ff),
-                    (&dl.up, ff_up_v.clone(), ff),
-                ],
-                &y_o_v,
-                Some(&xh_v),
-                d,
-                nb_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            self.ops.swiglu(
-                cmd,
-                &ff_gate_v,
-                &ff_up_v,
-                &ff_mid_v,
-                GlmSwigluParams {
-                    n_tok: nb_u32,
-                    ff,
-                    gate_stride: ff,
-                    up_stride: ff,
-                    out_stride: ff,
-                    act_quant: act_q,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
-            Self::dispatch_mats(
-                &self.q4q,
-                &self.ink2q,
-                cmd,
-                &[(&dl.down, h_v.clone(), d)],
-                &ff_mid_v,
-                Some(&xh_v),
-                ff,
-                nb_u32,
-                &self.mat_mode,
-                self.mma_nsg,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            // 7. FFN conv side 1 + residual `conv_in_v` -> writes back into `x_v`!
-            dfl.dfl_ops.conv_side(
-                cmd,
-                &h_v,
-                &dyn_v,
-                &dl.ffn_conv_base,
-                &conv_in_v,
-                &x_v,
-                DflConvParams {
-                    n_block: nb_u32,
-                    d,
-                    kernel_sz: dcfg.conv_kernel as u32,
-                    groups: conv_groups,
-                    group_size: dcfg.conv_group_size as u32,
-                    side: 1,
-                    add_res: 1,
-                    _pad0: 0,
-                },
-            )?;
-            cmd.memory_barrier_buffers();
         }
 
         // Final output norm on slots 1..n_block (skipping slot 0!)
@@ -4622,7 +5158,7 @@ impl MetalGlimmerEngine {
             len: n_slots * (d as usize) * 4,
         };
         self.ops.rms_norm(
-            cmd,
+            &cmd,
             &x_slots,
             &dfl.weights.output_norm,
             &hidden_v,
@@ -4642,7 +5178,7 @@ impl MetalGlimmerEngine {
         Self::dispatch_mats(
             &self.q4q,
             &self.ink2q,
-            cmd,
+            &cmd,
             &[(&dfl.weights.selector_hidden, full_view(&dfl.sel_gate), rank as u32)],
             &hidden_v,
             Some(&xh_v),
@@ -4658,7 +5194,7 @@ impl MetalGlimmerEngine {
 
         let head_in = if act_q != 0 {
             self.ops.rms_norm(
-                cmd,
+                &cmd,
                 &x_slots,
                 &dfl.weights.output_norm,
                 &h_v,
@@ -4687,7 +5223,7 @@ impl MetalGlimmerEngine {
         if let Some(ref h1b) = self.weights.output_1b {
             if self.weights.output_disk_backed {
                 self.q4q.head_coarse_1b(
-                    cmd,
+                    &cmd,
                     vocab,
                     d,
                     &h1b.w_bits,
@@ -4703,7 +5239,7 @@ impl MetalGlimmerEngine {
             } else {
                 let w_exact = self.weights.output.to_q4_mat(full_view(&dfl.logits), vocab);
                 self.q4q.head_2stage_1b(
-                    cmd,
+                    &cmd,
                     &w_exact,
                     &h1b.w_bits,
                     &h1b.rnorm,
@@ -4727,7 +5263,7 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
-                cmd,
+                &cmd,
                 &[(&self.weights.output, logits_v.clone(), vocab)],
                 head_in,
                 Some(&xh_v),
@@ -4739,7 +5275,7 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             dfl.dfl_ops.topk(
-                cmd,
+                &cmd,
                 &logits_v,
                 &dfl.part_tok,
                 &dfl.part_val,
@@ -4756,7 +5292,7 @@ impl MetalGlimmerEngine {
                 },
             )?;
         }
-        Ok(())
+        Ok(cmd)
     }
 
     /// Reads back `(cand, unary, gates)` after a drafter CB completes and builds pairwise scores.
@@ -4839,40 +5375,94 @@ impl MetalGlimmerEngine {
 
         let prev_ty = dfl.weights.selector_prev.ggml_type;
         let next_ty = dfl.weights.selector_next.ggml_type;
+        let prev_cache_ref = &*prev_cache;
+        let next_cache_ref = &*next_cache;
+        let prev_staged_ref = &prev_staged;
+        let next_staged_ref = &next_staged;
         let mut scores = vec![0.0f32; n_slots * top_k * top_k];
-        let mut pred_buf = vec![0.0f32; rank];
-        let mut succ_buf = vec![0.0f32; rank];
-        let mut pred_rows = vec![vec![0.0f32; rank]; top_k];
 
-        for s in 0..n_slots {
+        let score_slot = |s: usize, sc_out: &mut [f32]| -> Result<()> {
             let g_row = &gates[s * rank..(s + 1) * rank];
             let n_preds = if s == 0 { 1 } else { top_k };
+            let mut pred_buf = vec![0.0f32; rank];
+            let mut succ_buf = vec![0.0f32; rank];
+            let mut pred_rows = vec![0.0f32; n_preds * rank];
             for j in 0..n_preds {
                 let ptok = if s == 0 { anchor } else { cand[(s - 1) * top_k + j] };
-                let raw = prev_cache.row(&prev_staged, ptok)?;
+                let raw = prev_cache_ref.row(prev_staged_ref, ptok)?;
                 dequantize_row(prev_ty, raw, &mut pred_buf)?;
-                for r in 0..rank {
-                    pred_rows[j][r] = pred_buf[r] * g_row[r];
-                }
+                mul_f32_fast(&pred_buf, g_row, &mut pred_rows[j * rank..(j + 1) * rank]);
             }
-            let sc_out = &mut scores[s * top_k * top_k..(s + 1) * top_k * top_k];
             for ci in 0..top_k {
                 let ctok = cand[s * top_k + ci];
-                let raw = next_cache.row(&next_staged, ctok)?;
+                let raw = next_cache_ref.row(next_staged_ref, ctok)?;
                 dequantize_row(next_ty, raw, &mut succ_buf)?;
                 let u = unary[s * top_k + ci];
-                for j in 0..top_k {
-                    let pr = &pred_rows[if s == 0 { 0 } else { j }];
-                    let mut dot = 0.0f32;
-                    for r in 0..rank {
-                        dot += succ_buf[r] * pr[r];
-                    }
+                if s == 0 {
+                    let dot = dot_f32_fast(&succ_buf, &pred_rows[0..rank]);
                     let mut sc = u + dot;
                     if softcap_post > 0.0 {
                         sc = softcap_post * (sc / softcap_post).tanh();
                     }
-                    sc_out[ci + top_k * j] = sc;
+                    for j in 0..top_k {
+                        sc_out[ci + top_k * j] = sc;
+                    }
+                } else {
+                    for j in 0..top_k {
+                        let dot = dot_f32_fast(&succ_buf, &pred_rows[j * rank..(j + 1) * rank]);
+                        let mut sc = u + dot;
+                        if softcap_post > 0.0 {
+                            sc = softcap_post * (sc / softcap_post).tanh();
+                        }
+                        sc_out[ci + top_k * j] = sc;
+                    }
                 }
+            }
+            Ok(())
+        };
+
+        let max_workers = if cfg!(target_os = "ios") { 4 } else { 6 };
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, max_workers);
+        if n_slots >= 4 && n_threads > 1 {
+            let slot_stride = top_k * top_k;
+            let nt_use = n_threads.min(n_slots);
+            let slots_per_worker = n_slots.div_ceil(nt_use);
+            let results: Vec<Result<()>> = std::thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(nt_use);
+                let mut s_base = 0usize;
+                for chunk in scores.chunks_mut(slots_per_worker * slot_stride) {
+                    let s0 = s_base;
+                    let cnt = chunk.len() / slot_stride;
+                    s_base += cnt;
+                    let score_ref = &score_slot;
+                    handles.push(sc.spawn(move || -> Result<()> {
+                        for local_s in 0..cnt {
+                            score_ref(
+                                s0 + local_s,
+                                &mut chunk[local_s * slot_stride..(local_s + 1) * slot_stride],
+                            )?;
+                        }
+                        Ok(())
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| EngineError::Unsupported("selector worker panicked".into()))?
+                    })
+                    .collect()
+            });
+            for res in results {
+                res?;
+            }
+        } else {
+            let slot_stride = top_k * top_k;
+            for s in 0..n_slots {
+                score_slot(s, &mut scores[s * slot_stride..(s + 1) * slot_stride])?;
             }
         }
         self.diag_draft_head_secs
@@ -4917,9 +5507,12 @@ impl MetalGlimmerEngine {
             (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
         };
         self.write_drafter_anchor(anchor, n_block)?;
-        let mut cmd = self.begin_drafter_cmd("dfl_draft")?;
-        self.encode_draft_lattice(&mut cmd, n_block, n_ctx, n_ctx)?;
+        let cmd = self.begin_drafter_cmd("dfl_draft")?;
+        let cmd = self.encode_draft_lattice(cmd, n_block, n_ctx, n_ctx, false)?;
         cmd.commit_and_wait()?;
+        if let Some(st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
+            st.mark_gpu_idle();
+        }
         self.finish_draft_lattice(anchor, n_block)
     }
 
@@ -4940,9 +5533,12 @@ impl MetalGlimmerEngine {
             (n_block.clamp(2, dfl.weights.config().block_size), dfl.n_ctx as u32)
         };
         self.write_drafter_anchor(spine_leaf, n_block)?;
-        let mut cmd = self.begin_drafter_cmd("dfl_chain")?;
-        self.encode_draft_lattice(&mut cmd, n_block, n_ctx, n_ctx + pos_offset as u32)?;
+        let cmd = self.begin_drafter_cmd("dfl_chain")?;
+        let cmd = self.encode_draft_lattice(cmd, n_block, n_ctx, n_ctx + pos_offset as u32, false)?;
         cmd.commit_and_wait()?;
+        if let Some(st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
+            st.mark_gpu_idle();
+        }
         self.finish_draft_lattice(spine_leaf, n_block)
     }
 
@@ -4979,16 +5575,19 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
         }
         if let Some(keep) = keep_tree {
-            self.encode_inject_drafter_selected(&cmd, keep, pos0)?;
+            self.encode_inject_drafter_selected(&mut cmd, keep, pos0)?;
         } else {
-            self.encode_inject_drafter_from(&cmd, &full_view(&self.scratch.taps), n_keep, pos0)?;
+            self.encode_inject_drafter_from(&mut cmd, &full_view(&self.scratch.taps), n_keep, pos0)?;
         }
         let new_n_ctx = (pos0 + n_keep) as u32;
         if let Some(nb) = next_nb {
             cmd.memory_barrier_buffers();
-            self.encode_draft_lattice(&mut cmd, nb, new_n_ctx, new_n_ctx)?;
+            cmd = self.encode_draft_lattice(cmd, nb, new_n_ctx, new_n_ctx, true)?;
         }
         cmd.commit_and_wait()?;
+        if let Some(st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
+            st.mark_gpu_idle();
+        }
 
         if keep_tree.is_some() {
             self.slot_seq_len[0] += n_keep;
@@ -5163,6 +5762,9 @@ impl MetalGlimmerEngine {
         // can still decode normally, but cannot verify even a one-token draft.
         let verify_cap = verification_capacity(self.opts.max_tok, self.scratch.max_head_tok);
         let max_d = draft_len.min(self.max_draft()).min(verify_cap);
+        let lazy_disk_head = self.weights.output_disk_backed
+            && self.weights.output_1b.is_some()
+            && env_flag("LOOPY_GLIMMER_LAZY_HEAD", true);
 
         if max_d == 0 {
             // Target-only SAM copy-lookup self-speculation (0 extra GPU RAM, exact greedy parity!).
@@ -5199,18 +5801,32 @@ impl MetalGlimmerEngine {
                             pass.extend_from_slice(&copy_toks[..cap_len]);
                             let pos_before = self.seq_len();
                             let tt = Instant::now();
-                            let (preds, _) = self.forward_slot(0, &pass, HeadMode::All)?;
+                            let (matched, next_anchor) = if lazy_disk_head {
+                                self.forward_slot_coarse(0, &pass)?;
+                                let mut m = 0usize;
+                                let next_a = loop {
+                                    let pred = self.refine_target_node_from_disk(m)?;
+                                    if m < cap_len && pred == copy_toks[m] {
+                                        m += 1;
+                                    } else {
+                                        break pred;
+                                    }
+                                };
+                                (m, next_a)
+                            } else {
+                                let (preds, _) = self.forward_slot(0, &pass, HeadMode::All)?;
+                                let mut m = 0usize;
+                                while m < cap_len && preds[m] == copy_toks[m] {
+                                    m += 1;
+                                }
+                                (m, preds[m])
+                            };
                             stats.target_secs += tt.elapsed().as_secs_f64();
                             stats.pass_tokens += pass.len();
                             stats.spec.steps += 1;
                             stats.spec.drafted += cap_len;
                             stats.lookup_drafted += cap_len;
 
-                            let mut matched = 0usize;
-                            while matched < cap_len && preds[matched] == copy_toks[matched] {
-                                matched += 1;
-                            }
-                            let next_anchor = preds[matched];
                             let keep_pos = pos_before + matched + 1;
                             if keep_pos < self.seq_len() {
                                 self.truncate(keep_pos)?;
@@ -5397,7 +6013,26 @@ impl MetalGlimmerEngine {
                 pass.extend_from_slice(&copy_toks[..cap_len]);
                 let pos_before = self.seq_len();
                 let tt = Instant::now();
-                let (preds, _) = self.forward_slot(0, &pass, HeadMode::All)?;
+                let (matched, next_anchor) = if lazy_disk_head {
+                    self.forward_slot_coarse(0, &pass)?;
+                    let mut m = 0usize;
+                    let next_a = loop {
+                        let pred = self.refine_target_node_from_disk(m)?;
+                        if m < cap_len && pred == copy_toks[m] {
+                            m += 1;
+                        } else {
+                            break pred;
+                        }
+                    };
+                    (m, next_a)
+                } else {
+                    let (preds, _) = self.forward_slot(0, &pass, HeadMode::All)?;
+                    let mut m = 0usize;
+                    while m < cap_len && preds[m] == copy_toks[m] {
+                        m += 1;
+                    }
+                    (m, preds[m])
+                };
                 stats.target_secs += tt.elapsed().as_secs_f64();
                 stats.draft_skipped_steps += 1;
                 stats.pass_tokens += pass.len();
@@ -5405,11 +6040,6 @@ impl MetalGlimmerEngine {
                 stats.spec.drafted += cap_len;
                 stats.lookup_drafted += cap_len;
 
-                let mut matched = 0usize;
-                while matched < cap_len && preds[matched] == copy_toks[matched] {
-                    matched += 1;
-                }
-                let next_anchor = preds[matched];
                 let accept_total = matched + 1;
                 let keep_pos = pos_before + accept_total;
                 if keep_pos < self.seq_len() {
@@ -5457,11 +6087,25 @@ impl MetalGlimmerEngine {
                     nm >= eff_skip_min
                 };
                 let want_prefetch = lookup_level == 0 && !next_has_skip && rem_room >= 2;
+                let eff_tree_cap = if self.opts.tree_nodes > 0 && p_min == 0.0 {
+                    (if adaptive_tree {
+                        self.opts.tree_nodes.max(tree_max)
+                    } else {
+                        self.opts.tree_nodes
+                    })
+                    .min(self.thermal_tree_cap)
+                    .min(GLM_MAX_TREE - 1)
+                    .min(self.scratch.max_head_tok - 1)
+                    .max(1)
+                } else {
+                    max_d
+                };
                 let pref_d = if dyn_block && adaptive_tree && tree_min_k <= 7 && ema < 0.45 && lookup_level == 0 {
                     7usize.min(max_d)
                 } else {
                     max_d
-                };
+                }
+                .min(eff_tree_cap);
                 let next_nb = if want_prefetch {
                     Some((pref_d + 1).min(rem_room + 1))
                 } else {
@@ -5478,11 +6122,26 @@ impl MetalGlimmerEngine {
 
             // Dynamic draft block size on M6: draft 8 tokens (mma_f32 + T8 head = ~8ms) when EMA
             // is low and adaptive_tree_cut targets T=8; expand to 16 tokens when confident.
+            // Never draft slots past the active tree budget (unreachable in a `tree_cap`-node tree).
+            let eff_tree_cap = if self.opts.tree_nodes > 0 && room >= 2 && p_min == 0.0 {
+                (if adaptive_tree {
+                    self.opts.tree_nodes.max(tree_max)
+                } else {
+                    self.opts.tree_nodes
+                })
+                .min(self.thermal_tree_cap)
+                .min(GLM_MAX_TREE - 1)
+                .min(self.scratch.max_head_tok - 1)
+                .max(1)
+            } else {
+                max_d
+            };
             let step_d = if dyn_block && self.opts.tree_nodes > 0 && adaptive_tree && tree_min_k <= 7 && ema < 0.45 && lookup_level == 0 {
                 7usize.min(max_d)
             } else {
                 max_d
-            };
+            }
+            .min(eff_tree_cap);
             let n_block = (step_d + 1).min(room + 1);
             let (cand, _unary, scores, top_k) = match pending_lattice.take() {
                 Some((pa, pnb, c, u, sc, tk)) if pa == anchor && pnb == n_block => (c, u, sc, tk),
@@ -5629,37 +6288,65 @@ impl MetalGlimmerEngine {
 
                 let pos_before = self.seq_len();
                 let tt = Instant::now();
-                let (preds, _) = self.forward_tree(&pass_toks, &pass_parents)?;
+                let mut keep = vec![0u32];
+                let mut accepted_pass = vec![anchor];
+                let mut accepted_drafts = Vec::new();
+                let mut lk_acc = 0usize;
+                let next_anchor = if lazy_disk_head {
+                    self.forward_tree_coarse(&pass_toks, &pass_parents)?;
+                    let mut cur = 0usize;
+                    let mut final_pred = None;
+                    while accepted_drafts.len() < room {
+                        let want = self.refine_target_node_from_disk(cur)?;
+                        let child = (cur + 1..pass_toks.len())
+                            .find(|&i| pass_parents[i] as usize == cur && pass_toks[i] == want);
+                        match child {
+                            Some(ch) => {
+                                keep.push(ch as u32);
+                                accepted_pass.push(want);
+                                accepted_drafts.push(want);
+                                if tree_is_lookup[ch - 1] {
+                                    lk_acc += 1;
+                                }
+                                cur = ch;
+                            }
+                            None => {
+                                final_pred = Some(want);
+                                break;
+                            }
+                        }
+                    }
+                    match final_pred {
+                        Some(p) => p,
+                        None => self.refine_target_node_from_disk(cur)?,
+                    }
+                } else {
+                    let (preds, _) = self.forward_tree(&pass_toks, &pass_parents)?;
+                    let mut cur = 0usize;
+                    while accepted_drafts.len() < room {
+                        let want = preds[cur];
+                        let child = (cur + 1..pass_toks.len())
+                            .find(|&i| pass_parents[i] as usize == cur && pass_toks[i] == want);
+                        match child {
+                            Some(ch) => {
+                                keep.push(ch as u32);
+                                accepted_pass.push(want);
+                                accepted_drafts.push(want);
+                                if tree_is_lookup[ch - 1] {
+                                    lk_acc += 1;
+                                }
+                                cur = ch;
+                            }
+                            None => break,
+                        }
+                    }
+                    preds[cur]
+                };
                 stats.target_secs += tt.elapsed().as_secs_f64();
                 stats.pass_tokens += pass_toks.len();
                 stats.spec.steps += 1;
                 stats.spec.drafted += tree_toks.len();
                 stats.lookup_drafted += grafted;
-
-                // Walk the accepted greedy path down the tree!
-                let mut keep = vec![0u32];
-                let mut accepted_pass = vec![anchor];
-                let mut cur = 0usize;
-                let mut accepted_drafts = Vec::new();
-                let mut lk_acc = 0usize;
-                while accepted_drafts.len() < room {
-                    let want = preds[cur];
-                    let child = (cur + 1..pass_toks.len())
-                        .find(|&i| pass_parents[i] as usize == cur && pass_toks[i] == want);
-                    match child {
-                        Some(ch) => {
-                            keep.push(ch as u32);
-                            accepted_pass.push(want);
-                            accepted_drafts.push(want);
-                            if tree_is_lookup[ch - 1] {
-                                lk_acc += 1;
-                            }
-                            cur = ch;
-                        }
-                        None => break,
-                    }
-                }
-                let next_anchor = preds[cur];
                 let matched = accepted_drafts.len();
                 stats.spec.accepted += matched;
                 stats.lookup_accepted += lk_acc;
@@ -5698,11 +6385,25 @@ impl MetalGlimmerEngine {
                     let (_, nm) = sam.query(&self.history, &tail, self.opts.lookup_min_match.max(4), 1);
                     nm >= eff_skip_min
                 };
+                let eff_tree_cap = if self.opts.tree_nodes > 0 && p_min == 0.0 {
+                    (if adaptive_tree {
+                        self.opts.tree_nodes.max(tree_max)
+                    } else {
+                        self.opts.tree_nodes
+                    })
+                    .min(self.thermal_tree_cap)
+                    .min(GLM_MAX_TREE - 1)
+                    .min(self.scratch.max_head_tok - 1)
+                    .max(1)
+                } else {
+                    max_d
+                };
                 let pref_d = if dyn_block && adaptive_tree && tree_min_k <= 7 && ema < 0.45 && lookup_level == 0 {
                     7usize.min(max_d)
                 } else {
                     max_d
-                };
+                }
+                .min(eff_tree_cap);
                 let next_nb = if !will_stop && !next_has_skip && next_room >= 2 {
                     Some((pref_d + 1).min(next_room + 1))
                 } else {
@@ -5732,17 +6433,31 @@ impl MetalGlimmerEngine {
                 pass.extend_from_slice(&draft);
                 let pos_before = self.seq_len();
                 let tt = Instant::now();
-                let (preds, _) = self.forward_slot(0, &pass, HeadMode::All)?;
+                let (matched, next_anchor) = if lazy_disk_head {
+                    self.forward_slot_coarse(0, &pass)?;
+                    let mut m = 0usize;
+                    let next_a = loop {
+                        let pred = self.refine_target_node_from_disk(m)?;
+                        if m < draft.len() && pred == draft[m] {
+                            m += 1;
+                        } else {
+                            break pred;
+                        }
+                    };
+                    (m, next_a)
+                } else {
+                    let (preds, _) = self.forward_slot(0, &pass, HeadMode::All)?;
+                    let mut m = 0usize;
+                    while m < draft.len() && preds[m] == draft[m] {
+                        m += 1;
+                    }
+                    (m, preds[m])
+                };
                 stats.target_secs += tt.elapsed().as_secs_f64();
                 stats.pass_tokens += pass.len();
                 stats.spec.steps += 1;
                 stats.spec.drafted += draft.len();
 
-                let mut matched = 0usize;
-                while matched < draft.len() && preds[matched] == draft[matched] {
-                    matched += 1;
-                }
-                let next_anchor = preds[matched];
                 let accept_total = matched + 1;
                 let keep_pos = pos_before + accept_total;
                 if keep_pos < self.seq_len() {

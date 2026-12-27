@@ -186,3 +186,107 @@ fn glimmer_ios_disk_head_mtlio_streaming_and_kv_q8_parity() {
     let _ = std::fs::remove_file(&model_path);
     let _ = std::fs::remove_file(&draft_path);
 }
+
+#[test]
+fn glimmer_streamed_drafter_and_lazy_disk_head_exact_parity() {
+    let dev = MetalDevice::system_default().expect("Metal device");
+
+    let spec = MiniGlimmerSpec {
+        n_layers: 8,
+        layer_is_swa: vec![true, true, true, false, true, true, true, false],
+        ..MiniGlimmerSpec::default()
+    };
+    let dspec = MiniDFlash2Spec {
+        n_layers: 4,
+        ..MiniDFlash2Spec::default()
+    };
+    let model_path = write_temp_gguf("dfl_stream_target", &build_mini_glimmer_gguf(&spec));
+    let draft_path = write_temp_gguf("dfl_stream_drafter", &build_mini_dflash2_gguf(&dspec));
+
+    let gguf = Arc::new(GgufFile::open(&model_path).unwrap());
+    let dgguf = Arc::new(GgufFile::open(&draft_path).unwrap());
+    let prompt = vec![MINI_GLIMMER_BOS, 65, 66, 67, 68, 69, 70, 71, 65, 66, 67, 68];
+    let n_gen = 20usize;
+
+    // 1. Reference: all 8 target layers + all 4 drafter layers resident, disk head + KV Q8.
+    let base_opts = GlimmerMetalOptions {
+        ctx_len: 128,
+        max_tok: 64,
+        head_disk_refine: true,
+        kv_q8: true,
+        stream_drafter: Some(false),
+        ..GlimmerMetalOptions::default()
+    };
+    let mut ref_eng =
+        MetalGlimmerEngine::load_with_drafter(dev.clone(), gguf.clone(), dgguf.clone(), base_opts.clone())
+            .unwrap();
+    let max_d = ref_eng.max_draft();
+    let ref_bytes = ref_eng.device_bytes().unwrap();
+    assert_eq!(ref_eng.n_resident_layers(), 8);
+    assert_eq!(ref_eng.n_streamed_layers(), 0);
+    assert_eq!(ref_eng.drafter_resident_layers(), 4);
+    assert_eq!(ref_eng.drafter_streamed_layers(), 0);
+
+    // Compare eager disk-head vs lazy path-walking disk-head (must be 100% bit-exact!).
+    std::env::set_var("LOOPY_GLIMMER_LAZY_HEAD", "0");
+    let (eager_toks, _) = ref_eng.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    std::env::remove_var("LOOPY_GLIMMER_LAZY_HEAD");
+    ref_eng.reset().unwrap();
+    let (lazy_toks, _) = ref_eng.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(lazy_toks, eager_toks, "Lazy path-walking disk-head diverged from eager disk-head!");
+
+    // 2. All 8 target layers resident + 2-slot streamed DFlash-2 (0 resident drafter layers + streamed fc)
+    let mut sd2_opts = base_opts.clone();
+    sd2_opts.stream_drafter = Some(true);
+    sd2_opts.drafter_stream_slots = 2;
+    let mut eng_sd2 =
+        MetalGlimmerEngine::load_with_drafter(dev.clone(), gguf.clone(), dgguf.clone(), sd2_opts).unwrap();
+    assert_eq!(eng_sd2.n_resident_layers(), 8);
+    assert_eq!(eng_sd2.n_streamed_layers(), 0);
+    assert_eq!(eng_sd2.drafter_resident_layers(), 0);
+    assert_eq!(eng_sd2.drafter_streamed_layers(), 4);
+    let sd2_bytes = eng_sd2.device_bytes().unwrap();
+    let (sd2_toks, _) = eng_sd2.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(sd2_toks, eager_toks, "2-slot streamed DFlash-2 diverged from resident DFlash-2!");
+    // Also exercise multi-chunk prefill (`feed`) + second turn reset to verify cached `fc` reuse!
+    eng_sd2.reset().unwrap();
+    eng_sd2.feed(&prompt[..6]).unwrap();
+    let (sd2_turn2, _) = eng_sd2
+        .generate_dflash2(&prompt[6..], n_gen, &[], max_d, 0.0, |_| {})
+        .unwrap();
+    assert_eq!(sd2_turn2, eager_toks, "2-slot streamed DFlash-2 multi-chunk feed diverged!");
+
+    // 3. All 8 target layers resident + 1-slot streamed DFlash-2 (smallest GPU RAM footprint!)
+    let mut sd1_opts = base_opts.clone();
+    sd1_opts.stream_drafter = Some(true);
+    sd1_opts.drafter_stream_slots = 1;
+    let mut eng_sd1 =
+        MetalGlimmerEngine::load_with_drafter(dev.clone(), gguf.clone(), dgguf.clone(), sd1_opts).unwrap();
+    assert_eq!(eng_sd1.n_resident_layers(), 8);
+    assert_eq!(eng_sd1.drafter_streamed_layers(), 4);
+    let sd1_bytes = eng_sd1.device_bytes().unwrap();
+    assert!(
+        sd1_bytes <= sd2_bytes,
+        "1-slot streamed drafter ({sd1_bytes}) should use <= 2-slot ({sd2_bytes})"
+    );
+    let (sd1_toks, _) = eng_sd1.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(sd1_toks, eager_toks, "1-slot streamed DFlash-2 diverged from resident DFlash-2!");
+
+    // 4. CPU fallback path for streamed DFlash-2 (exercises `load_item_cpu` cleanly).
+    std::env::set_var("LOOPY_GLIMMER_STREAM_CPU", "1");
+    let mut sd_cpu_opts = base_opts;
+    sd_cpu_opts.stream_drafter = Some(true);
+    sd_cpu_opts.drafter_stream_slots = 2;
+    let mut eng_sd_cpu =
+        MetalGlimmerEngine::load_with_drafter(dev, gguf, dgguf, sd_cpu_opts).unwrap();
+    std::env::remove_var("LOOPY_GLIMMER_STREAM_CPU");
+    let (sd_cpu_toks, _) = eng_sd_cpu.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(sd_cpu_toks, eager_toks, "CPU-fallback streamed DFlash-2 diverged!");
+
+    eprintln!(
+        "[glimmer_streamed_drafter] PASS! ref={ref_bytes} B, sd2={sd2_bytes} B, sd1={sd1_bytes} B"
+    );
+
+    let _ = std::fs::remove_file(&model_path);
+    let _ = std::fs::remove_file(&draft_path);
+}

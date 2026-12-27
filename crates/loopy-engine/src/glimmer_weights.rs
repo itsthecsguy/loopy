@@ -13,7 +13,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use loopy_core::{DFlash2Config, GlimmerConfig, ParamStats};
 use loopy_gguf::{
@@ -36,6 +36,20 @@ const CHUNK_GAP_SPLIT: usize = 64 << 20;
 // On iOS, cap weight buffer chunks at 512 MiB so `MTLResidencySet` can pin right up to the
 // device working set budget (e.g. 8 GiB on iPhone 17 Pro) when a drafter is also loaded.
 const MAX_CHUNK: usize = if cfg!(target_os = "ios") { 512 << 20 } else { 7 << 30 };
+
+/// Shares one process-wide `MTLIOCommandQueue` per Metal device across all target and drafter
+/// streamers (Metal does not release `MTLIOCommandQueue`s, and creating >8 per process can hang).
+fn shared_io_queue(device: &MetalDevice) -> Option<Arc<MetalIoQueue>> {
+    static QUEUES: Mutex<Vec<(usize, Arc<MetalIoQueue>)>> = Mutex::new(Vec::new());
+    let key = device.raw() as *const _ as *const () as usize;
+    let mut guard = QUEUES.lock().ok()?;
+    if let Some((_, q)) = guard.iter().find(|&&(k, _)| k == key) {
+        return Some(q.clone());
+    }
+    let q = Arc::new(MetalIoQueue::new(device, Some("glm_shared_io_queue")).ok()?);
+    guard.push((key, q.clone()));
+    Some(q)
+}
 
 /// Returns `true` when host-side row reads should use `pread` (`FileExt::read_exact_at`)
 /// instead of touching the GGUF `mmap`, avoiding clean page-cache growth on iOS Jetsam.
@@ -577,6 +591,319 @@ pub struct DFlash2LayerWeights {
     pub ffn_conv_proj: GlimmerMat,
 }
 
+/// Item that can occupy a DFlash-2 streaming staging slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DflStreamItem {
+    /// Tap projection `fc.weight` (~119 MiB; cached across prefill chunks and prefetched during target verify).
+    Fc,
+    /// Draft-only heavy matrices of streamed drafter layer `s` (`0..n_streamed_layers`).
+    Layer(usize),
+}
+
+/// Resident norms + `wk`/`wv` (~5.6 MiB/layer) + file offsets of the 7 heavy draft-only matrices
+/// (~124 MiB/layer) for one streamed DFlash-2 drafter layer.
+#[derive(Clone, Debug)]
+pub struct StreamedDFlash2LayerSpec {
+    pub attn_norm: BufferView,
+    pub ffn_norm: BufferView,
+    pub q_norm: BufferView,
+    pub k_norm: BufferView,
+    pub wk: GlimmerMat,
+    pub wv: GlimmerMat,
+    pub attn_conv_base: BufferView,
+    pub ffn_conv_base: BufferView,
+    pub wq: StreamedMatSpec,
+    pub wo: StreamedMatSpec,
+    pub gate: StreamedMatSpec,
+    pub up: StreamedMatSpec,
+    pub down: StreamedMatSpec,
+    pub attn_conv_proj: StreamedMatSpec,
+    pub ffn_conv_proj: StreamedMatSpec,
+    pub total_staging_bytes: usize,
+}
+
+impl StreamedDFlash2LayerSpec {
+    fn all_mats(&self) -> [&StreamedMatSpec; 7] {
+        [
+            &self.wq,
+            &self.wo,
+            &self.gate,
+            &self.up,
+            &self.down,
+            &self.attn_conv_proj,
+            &self.ffn_conv_proj,
+        ]
+    }
+
+    pub fn to_layer_weights(&self, staging: &Arc<MetalBuffer>) -> DFlash2LayerWeights {
+        DFlash2LayerWeights {
+            attn_norm: self.attn_norm.clone(),
+            ffn_norm: self.ffn_norm.clone(),
+            q_norm: self.q_norm.clone(),
+            k_norm: self.k_norm.clone(),
+            wq: self.wq.to_mat(staging),
+            wk: self.wk.clone(),
+            wv: self.wv.clone(),
+            wo: self.wo.to_mat(staging),
+            gate: self.gate.to_mat(staging),
+            up: self.up.to_mat(staging),
+            down: self.down.to_mat(staging),
+            attn_conv_base: self.attn_conv_base.clone(),
+            attn_conv_proj: self.attn_conv_proj.to_mat(staging),
+            ffn_conv_base: self.ffn_conv_base.clone(),
+            ffn_conv_proj: self.ffn_conv_proj.to_mat(staging),
+        }
+    }
+}
+
+/// Async 1- or 2-slot streamer for DFlash-2 drafter weights (`fc.weight` + draft-only layer bodies),
+/// letting all 52 target layers stay permanently resident in GPU RAM while saving ~490–614 MiB.
+pub struct DFlash2LayerStreamer {
+    pub n_resident_layers: usize,
+    pub staging: Vec<Arc<MetalBuffer>>,
+    pub fc: Option<StreamedMatSpec>,
+    pub layers: Vec<StreamedDFlash2LayerSpec>,
+    slot_item: Cell<[Option<DflStreamItem>; 2]>,
+    slot_pending_io: Cell<[u64; 2]>,
+    slot_last_free: Cell<[u64; 2]>,
+    io_queue: Option<Arc<MetalIoQueue>>,
+    io_file: Option<MetalIoFileHandle>,
+    io_done_ev: Option<MetalSharedEvent>,
+    slot_free_ev: Option<MetalSharedEvent>,
+    ev_counter: Cell<u64>,
+    use_pack_file: bool,
+    pub staging_bytes: usize,
+}
+
+impl DFlash2LayerStreamer {
+    #[inline]
+    pub fn has_hw_io(&self) -> bool {
+        self.io_queue.is_some()
+            && self.io_file.is_some()
+            && self.io_done_ev.is_some()
+            && self.slot_free_ev.is_some()
+    }
+
+    #[inline]
+    pub fn n_slots(&self) -> usize {
+        self.staging.len()
+    }
+
+    #[inline]
+    pub fn io_done_event(&self) -> Option<&MetalSharedEvent> {
+        self.io_done_ev.as_ref()
+    }
+
+    #[inline]
+    pub fn slot_free_event(&self) -> Option<&MetalSharedEvent> {
+        self.slot_free_ev.as_ref()
+    }
+
+    #[inline]
+    pub fn next_event_value(&self) -> u64 {
+        let v = self.ev_counter.get() + 1;
+        self.ev_counter.set(v);
+        v
+    }
+
+    #[inline]
+    pub fn slot_item(&self, slot: usize) -> Option<DflStreamItem> {
+        self.slot_item.get()[slot % self.staging.len()]
+    }
+
+    #[inline]
+    pub fn take_pending_io(&self, slot: usize) -> Option<u64> {
+        let s = slot % self.staging.len();
+        let mut p = self.slot_pending_io.get();
+        let v = p[s];
+        if v > 0 {
+            p[s] = 0;
+            self.slot_pending_io.set(p);
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn record_slot_free(&self, slot: usize, free_ev_val: u64) {
+        let s = slot % self.staging.len();
+        let mut f = self.slot_last_free.get();
+        f[s] = free_ev_val;
+        self.slot_last_free.set(f);
+    }
+
+    /// Clears recorded GPU slot-free barriers after a `commit_and_wait()` completes on the drafter.
+    #[inline]
+    pub fn mark_gpu_idle(&self) {
+        self.slot_last_free.set([0, 0]);
+    }
+
+    #[inline]
+    pub fn fc_view(&self, slot: usize) -> Option<GlimmerMat> {
+        self.fc
+            .as_ref()
+            .map(|spec| spec.to_mat(&self.staging[slot % self.staging.len()]))
+    }
+
+    #[inline]
+    pub fn layer_views(&self, streamed_idx: usize, slot: usize) -> DFlash2LayerWeights {
+        self.layers[streamed_idx].to_layer_weights(&self.staging[slot % self.staging.len()])
+    }
+
+    /// Enqueues an async `MTLIOCommandBuffer` loading `item` into `staging[slot]` (waiting on any
+    /// prior committed GPU signal for `slot`), recording it as pending so the next GPU consumer
+    /// waits on `io_done_ev = returned_val`.
+    pub fn enqueue_hw_load_bg(&self, item: DflStreamItem, slot: usize) -> Option<u64> {
+        let (Some(q), Some(file), Some(io_ev), Some(free_ev)) = (
+            self.io_queue.as_ref(),
+            self.io_file.as_ref(),
+            self.io_done_ev.as_ref(),
+            self.slot_free_ev.as_ref(),
+        ) else {
+            return None;
+        };
+        let s = slot % self.staging.len();
+        let mut frees = self.slot_last_free.get();
+        let wait_free = frees[s];
+        frees[s] = 0;
+        self.slot_last_free.set(frees);
+
+        let done_val = self.next_event_value();
+        let batch = q.begin_batch();
+        if wait_free > 0 {
+            batch.wait_event(free_ev, wait_free);
+        }
+        let dst = &self.staging[s];
+        match item {
+            DflStreamItem::Fc => {
+                if let Some(ref m) = self.fc {
+                    batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset);
+                }
+            }
+            DflStreamItem::Layer(idx) => {
+                for m in self.layers[idx].all_mats() {
+                    batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset);
+                }
+            }
+        }
+        batch.signal_event(io_ev, done_val);
+        batch.commit();
+
+        let mut items = self.slot_item.get();
+        items[s] = Some(item);
+        self.slot_item.set(items);
+        let mut pending = self.slot_pending_io.get();
+        pending[s] = done_val;
+        self.slot_pending_io.set(pending);
+        Some(done_val)
+    }
+
+    /// Prefetches `fc.weight` (slot 0) and streamed `Layer(0)` (slot 1 when 2 slots exist) in the
+    /// background while the 52-layer resident target model executes on GPU.
+    pub fn prefetch_for_next_step(&self) {
+        if !self.has_hw_io() {
+            return;
+        }
+        if self.fc.is_some() && self.slot_item(0) != Some(DflStreamItem::Fc) {
+            let _ = self.enqueue_hw_load_bg(DflStreamItem::Fc, 0);
+        }
+        if self.staging.len() >= 2 && !self.layers.is_empty() {
+            let l0_slot = usize::from(self.fc.is_some());
+            if self.slot_item(l0_slot) != Some(DflStreamItem::Layer(0)) {
+                let _ = self.enqueue_hw_load_bg(DflStreamItem::Layer(0), l0_slot);
+            }
+        }
+    }
+
+    /// Drains any in-flight background DMA loads on the serial IO queue (safe before drop/reset).
+    pub fn drain_pending_io(&self) {
+        let p = self.slot_pending_io.get();
+        if p[0] == 0 && p[1] == 0 {
+            return;
+        }
+        if let Some(q) = self.io_queue.as_ref() {
+            let _ = q.begin_batch().commit_and_wait();
+        }
+        self.slot_pending_io.set([0, 0]);
+    }
+
+    /// Synchronous CPU fallback loader (`pread` or mmap slice copy) when `MTLIOCommandQueue` is
+    /// unavailable (e.g. synthetic in-memory GGUFs or paravirtual GPUs).
+    pub fn load_item_cpu(
+        &self,
+        gguf: &GgufFile,
+        pack: Option<&LoopyPack>,
+        item: DflStreamItem,
+        slot: usize,
+    ) -> Result<()> {
+        let s = slot % self.staging.len();
+        if self.slot_item(s) == Some(item) {
+            return Ok(());
+        }
+        let dst_buf = &self.staging[s];
+        // Safety: caller ensures GPU is idle on `staging[s]`.
+        let dst_all = unsafe { std::slice::from_raw_parts_mut(dst_buf.contents_ptr(), dst_buf.len()) };
+
+        let backing_file = if self.use_pack_file {
+            pack.and_then(|p| p.backing_file())
+        } else {
+            gguf.backing_file()
+        };
+        let fallback_slice = if self.use_pack_file {
+            pack.map(|p| p.data_slice()).unwrap_or(&[])
+        } else {
+            gguf.gguf_data_slice()
+        };
+
+        let mut copy_mat = |m: &StreamedMatSpec| -> Result<()> {
+            let dst = &mut dst_all[m.staging_offset..m.staging_offset + m.byte_size];
+            #[cfg(unix)]
+            if let Some(f) = backing_file {
+                f.read_exact_at(dst, m.file_offset as u64)
+                    .map_err(|e| EngineError::Unsupported(format!("dfl stream pread failed: {e}")))?;
+                return Ok(());
+            }
+            dst.copy_from_slice(&fallback_slice[m.data_offset..m.data_offset + m.byte_size]);
+            Ok(())
+        };
+
+        match item {
+            DflStreamItem::Fc => {
+                if let Some(ref m) = self.fc {
+                    copy_mat(m)?;
+                }
+            }
+            DflStreamItem::Layer(idx) => {
+                for m in self.layers[idx].all_mats() {
+                    copy_mat(m)?;
+                }
+            }
+        }
+        let mut items = self.slot_item.get();
+        items[s] = Some(item);
+        self.slot_item.set(items);
+        Ok(())
+    }
+}
+
+impl Drop for DFlash2LayerStreamer {
+    fn drop(&mut self) {
+        self.drain_pending_io();
+    }
+}
+
+/// Options controlling how [`DFlash2Weights`] maps or streams drafter weights.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DFlash2WeightLoadOptions {
+    /// Number of drafter layers kept resident (`None` = all layers resident).
+    pub resident_layers: Option<usize>,
+    /// Also stream `fc.weight` (~119 MiB) into the same staging buffer (cached across prefill).
+    pub stream_fc: bool,
+    /// Staging buffer count (`1` or `2`; `0` defaults to `2`).
+    pub stream_slots: usize,
+}
+
 pub struct DFlash2Weights {
     gguf: Arc<GgufFile>,
     _pack: Option<Arc<LoopyPack>>,
@@ -593,6 +920,7 @@ pub struct DFlash2Weights {
     pub selector_prev: GlimmerMat,
     pub selector_next: GlimmerMat,
     pub layers: Vec<DFlash2LayerWeights>,
+    pub streamer: Option<DFlash2LayerStreamer>,
 }
 
 fn map_gguf_chunks(
@@ -1489,6 +1817,25 @@ const STREAMED_LAYER_MAT_SUFFIXES: [&str; 8] = [
     "ffn_down",
 ];
 
+const DFL_STREAMED_LAYER_MAT_SUFFIXES: [&str; 7] = [
+    "attn_q",
+    "attn_output",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
+    "attn_conv_proj",
+    "ffn_conv_proj",
+];
+
+fn dfl_tensor_bytes(gguf: &GgufFile, pack: Option<&LoopyPack>, name: &str) -> usize {
+    if let Some(p) = pack {
+        if let Some(e) = p.entry(name) {
+            return e.layout.total_bytes();
+        }
+    }
+    gguf.tensor(name).map_or(0, |t| t.byte_size)
+}
+
 fn layer_mat_bytes(gguf: &GgufFile, pack: Option<&LoopyPack>, il: usize) -> usize {
     let mut sum = 0usize;
     for sfx in STREAMED_LAYER_MAT_SUFFIXES {
@@ -1758,7 +2105,7 @@ impl GlimmerWeights {
                         MetalSharedEvent::new(&device, Some("glm_io_done")),
                         MetalSharedEvent::new(&device, Some("glm_slot_free")),
                     ) {
-                        (Ok(q), Ok(f), Ok(ev1), Ok(ev2)) => (Some(q), Some(f), Some(ev1), Some(ev2)),
+                        (Some(q), Ok(f), Ok(ev1), Ok(ev2)) => (Some(q), Some(f), Some(ev1), Some(ev2)),
                         _ => (None, None, None, None),
                     }
                 } else {
@@ -1927,6 +2274,33 @@ impl GlimmerWeights {
         self.layer_residency.as_ref()
     }
 
+    /// Estimates total GPU weight bytes for all target layers resident (with optional disk head).
+    pub fn estimate_all_resident_gpu_bytes(gguf: &GgufFile, head_disk_refine: bool) -> usize {
+        let Ok(config) = GlimmerConfig::from_gguf(gguf) else {
+            return 0;
+        };
+        let pack = resolve_glimmer_pack(gguf);
+        let has_separate_output = gguf.tensor("output.weight").is_some();
+        let disk_head_eligible = head_disk_refine
+            && has_separate_output
+            && config.hidden_size.is_multiple_of(256)
+            && gguf
+                .tensor("output.weight")
+                .and_then(|t| QuantType::try_from(t.ggml_type).ok())
+                .is_some_and(Qwen4QuantKernels::supports);
+        let fixed_head_bytes = if disk_head_eligible {
+            (config.vocab_size.next_multiple_of(128) * (config.hidden_size / 8))
+                + config.vocab_size * 4
+                + (16 << 20)
+        } else {
+            gguf.tensor("output.weight").map_or(0, |t| t.byte_size) + (16 << 20)
+        };
+        let layers_sum: usize = (0..config.n_layers)
+            .map(|il| layer_mat_bytes(gguf, pack.as_deref(), il))
+            .sum();
+        fixed_head_bytes + layers_sum
+    }
+
     /// Unique Metal buffers backing the 1-bit coarse LM head (`output_1b`), so a drafter
     /// residency set can include them without binding the full target weight chunks.
     pub fn head_1b_buffers(&self) -> Vec<&MetalBuffer> {
@@ -1985,6 +2359,41 @@ impl DFlash2Weights {
         }
     }
 
+    /// Estimates the GPU weight bytes required when streaming `fc` (optional) and all drafter
+    /// layer bodies through `n_slots` (`1` or `2`) staging buffers while keeping `wk`/`wv` and
+    /// `selector_hidden` resident (~156 MiB for 1 slot, ~280 MiB for 2 slots on Q2_K_S-MIX).
+    pub fn estimate_streamed_gpu_bytes(gguf: &GgufFile, stream_fc: bool, n_slots: usize) -> usize {
+        let Ok(config) = DFlash2Config::from_gguf(gguf) else {
+            return Self::estimate_gpu_bytes(gguf);
+        };
+        let pack = resolve_glimmer_pack(gguf);
+        let p = pack.as_deref();
+        let slots = n_slots.clamp(1, 2);
+        let mut max_stage = if stream_fc {
+            align_up(dfl_tensor_bytes(gguf, p, "fc.weight"), 64)
+        } else {
+            0
+        };
+        let mut resident = dfl_tensor_bytes(gguf, p, "selector_hidden.weight")
+            + dfl_tensor_bytes(gguf, p, "enc.output_norm.weight")
+            + dfl_tensor_bytes(gguf, p, "output_norm.weight");
+        if !stream_fc {
+            resident += dfl_tensor_bytes(gguf, p, "fc.weight");
+        }
+        for il in 0..config.n_layers {
+            let mut layer_stage = 0usize;
+            for sfx in DFL_STREAMED_LAYER_MAT_SUFFIXES {
+                layer_stage = align_up(layer_stage, 64)
+                    + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.{sfx}.weight"));
+            }
+            max_stage = max_stage.max(align_up(layer_stage, 16384));
+            resident += dfl_tensor_bytes(gguf, p, &format!("blk.{il}.attn_k.weight"))
+                + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.attn_v.weight"))
+                + (512 << 10);
+        }
+        resident + slots * align_up(max_stage, 16384)
+    }
+
     pub fn load_from_gguf(device: MetalDevice, path: impl AsRef<Path>, vocab: usize) -> Result<Self> {
         let gguf = Arc::new(GgufFile::open(path)?);
         Self::load_from_gguf_file(device, gguf, vocab)
@@ -2004,20 +2413,50 @@ impl DFlash2Weights {
         vocab: usize,
         extra_residency: &[&MetalBuffer],
     ) -> Result<Self> {
+        Self::load_from_gguf_file_with_options(
+            device,
+            gguf,
+            vocab,
+            extra_residency,
+            DFlash2WeightLoadOptions::default(),
+        )
+    }
+
+    pub fn load_from_gguf_file_with_options(
+        device: MetalDevice,
+        gguf: Arc<GgufFile>,
+        vocab: usize,
+        extra_residency: &[&MetalBuffer],
+        dopts: DFlash2WeightLoadOptions,
+    ) -> Result<Self> {
         let config = DFlash2Config::from_gguf(&gguf)?;
-        let skip: HashSet<String> = [
+        let n_res = dopts
+            .resident_layers
+            .unwrap_or(config.n_layers)
+            .min(config.n_layers);
+        let stream_fc = dopts.stream_fc && n_res < config.n_layers;
+        let has_streaming = n_res < config.n_layers || stream_fc;
+
+        let mut skip: HashSet<String> = [
             "selector_predecessor.weight".to_string(),
             "selector_successor.weight".to_string(),
         ]
         .into_iter()
         .collect();
+        if stream_fc {
+            skip.insert("fc.weight".to_string());
+        }
+        for il in n_res..config.n_layers {
+            for sfx in DFL_STREAMED_LAYER_MAT_SUFFIXES {
+                skip.insert(format!("blk.{il}.{sfx}.weight"));
+            }
+        }
         let pack = resolve_glimmer_pack(&gguf);
-        let (chunks, gpu_bytes) = if let Some(ref p) = pack {
+        let (chunks, mut gpu_bytes) = if let Some(ref p) = pack {
             map_pack_chunks(&device, p, &skip, "glimmer_dflash2_pack", MAX_CHUNK)?
         } else {
             map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2", MAX_CHUNK)?
         };
-        let residency = make_residency(&device, &chunks, extra_residency, "glimmer_dflash2", 0);
 
         let d = config.hidden_size;
         let hd = config.head_dim;
@@ -2036,15 +2475,14 @@ impl DFlash2Weights {
             extra: Vec::new(),
         };
 
-        let fc = l.mat("fc.weight", config.fc_in(), d)?;
         let enc_norm = l.f32_vec("enc.output_norm.weight", d)?;
         let output_norm = l.f32_vec("output_norm.weight", d)?;
         let selector_hidden = l.mat("selector_hidden.weight", d, rank)?;
         let selector_prev = l.mat_cpu_only("selector_predecessor.weight", rank, vocab)?;
         let selector_next = l.mat_cpu_only("selector_successor.weight", rank, vocab)?;
 
-        let mut layers = Vec::with_capacity(config.n_layers);
-        for il in 0..config.n_layers {
+        let mut layers = Vec::with_capacity(n_res);
+        for il in 0..n_res {
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             layers.push(DFlash2LayerWeights {
                 attn_norm: l.f32_vec(&n("attn_norm"), d)?,
@@ -2064,6 +2502,124 @@ impl DFlash2Weights {
                 ffn_conv_proj: l.mat(&n("ffn_conv_proj"), d, conv_proj_dim)?,
             });
         }
+
+        let (fc, streamer) = if has_streaming {
+            let mut max_stage = 0usize;
+            let fc_spec = if stream_fc {
+                let mut cur = 0usize;
+                let spec = l.streamed_mat_spec("fc.weight", config.fc_in(), d, &mut cur)?;
+                max_stage = max_stage.max(align_up(cur, 16384));
+                Some(spec)
+            } else {
+                None
+            };
+            let mut streamed = Vec::with_capacity(config.n_layers - n_res);
+            for il in n_res..config.n_layers {
+                let n = |s: &str| format!("blk.{il}.{s}.weight");
+                let mut cursor = 0usize;
+                let wq = l.streamed_mat_spec(&n("attn_q"), d, q_dim, &mut cursor)?;
+                let wo = l.streamed_mat_spec(&n("attn_output"), q_dim, d, &mut cursor)?;
+                let gate = l.streamed_mat_spec(&n("ffn_gate"), d, ff, &mut cursor)?;
+                let up = l.streamed_mat_spec(&n("ffn_up"), d, ff, &mut cursor)?;
+                let down = l.streamed_mat_spec(&n("ffn_down"), ff, d, &mut cursor)?;
+                let attn_conv_proj =
+                    l.streamed_mat_spec(&n("attn_conv_proj"), d, conv_proj_dim, &mut cursor)?;
+                let ffn_conv_proj =
+                    l.streamed_mat_spec(&n("ffn_conv_proj"), d, conv_proj_dim, &mut cursor)?;
+                let total_staging_bytes = align_up(cursor, 16384);
+                max_stage = max_stage.max(total_staging_bytes);
+                streamed.push(StreamedDFlash2LayerSpec {
+                    attn_norm: l.f32_vec(&n("attn_norm"), d)?,
+                    ffn_norm: l.f32_vec(&n("ffn_norm"), d)?,
+                    q_norm: l.f32_vec(&n("attn_q_norm"), hd)?,
+                    k_norm: l.f32_vec(&n("attn_k_norm"), hd)?,
+                    wk: l.mat(&n("attn_k"), d, kv_dim)?,
+                    wv: l.mat(&n("attn_v"), d, kv_dim)?,
+                    attn_conv_base: l.f32_vec(&format!("blk.{il}.attn_conv_base"), conv_base_len)?,
+                    ffn_conv_base: l.f32_vec(&format!("blk.{il}.ffn_conv_base"), conv_base_len)?,
+                    wq,
+                    wo,
+                    gate,
+                    up,
+                    down,
+                    attn_conv_proj,
+                    ffn_conv_proj,
+                    total_staging_bytes,
+                });
+            }
+            let n_slots = if dopts.stream_slots == 0 {
+                2
+            } else {
+                dopts.stream_slots.clamp(1, 2)
+            };
+            let mut staging = Vec::with_capacity(n_slots);
+            let mut staging_bytes = 0usize;
+            for s in 0..n_slots {
+                let buf =
+                    device.alloc_shared(max_stage.max(16384), Some(&format!("dfl_stream_slot{s}")))?;
+                staging_bytes += buf.len();
+                staging.push(buf);
+            }
+            gpu_bytes += staging_bytes;
+
+            let use_pack_file = pack.is_some();
+            let io_path = if use_pack_file {
+                pack.as_deref().and_then(|p| p.path())
+            } else {
+                gguf.path()
+            };
+            let force_cpu_io = std::env::var("LOOPY_GLIMMER_STREAM_CPU").as_deref() == Ok("1");
+            let (io_queue, io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
+                if let Some(p) = io_path {
+                    match (
+                        shared_io_queue(&device),
+                        MetalIoFileHandle::open(&device, p),
+                        MetalSharedEvent::new(&device, Some("dfl_io_done")),
+                        MetalSharedEvent::new(&device, Some("dfl_slot_free")),
+                    ) {
+                        (Some(q), Ok(f), Ok(ev1), Ok(ev2)) => (Some(q), Some(f), Some(ev1), Some(ev2)),
+                        _ => (None, None, None, None),
+                    }
+                } else {
+                    (None, None, None, None)
+                }
+            } else {
+                (None, None, None, None)
+            };
+
+            let fc_mat = if let Some(ref spec) = fc_spec {
+                spec.to_mat(&staging[0])
+            } else {
+                l.mat("fc.weight", config.fc_in(), d)?
+            };
+            let st = DFlash2LayerStreamer {
+                n_resident_layers: n_res,
+                staging,
+                fc: fc_spec,
+                layers: streamed,
+                slot_item: Cell::new([None, None]),
+                slot_pending_io: Cell::new([0, 0]),
+                slot_last_free: Cell::new([0, 0]),
+                io_queue,
+                io_file,
+                io_done_ev,
+                slot_free_ev,
+                ev_counter: Cell::new(0),
+                use_pack_file,
+                staging_bytes,
+            };
+            (fc_mat, Some(st))
+        } else {
+            (l.mat("fc.weight", config.fc_in(), d)?, None)
+        };
+
+        let mut res_extra: Vec<&MetalBuffer> = extra_residency.to_vec();
+        if let Some(ref st) = streamer {
+            for sb in &st.staging {
+                res_extra.push(sb.as_ref());
+            }
+        }
+        let residency = make_residency(&device, &chunks, &res_extra, "glimmer_dflash2", 0);
         let extra_buffers = l.extra;
 
         Ok(Self {
@@ -2082,7 +2638,40 @@ impl DFlash2Weights {
             selector_prev,
             selector_next,
             layers,
+            streamer,
         })
+    }
+
+    pub fn pack(&self) -> Option<&LoopyPack> {
+        self._pack.as_deref()
+    }
+
+    pub fn n_resident_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn n_streamed_layers(&self) -> usize {
+        self.streamer.as_ref().map_or(0, |s| s.layers.len())
+    }
+
+    pub fn has_streamed_weights(&self) -> bool {
+        self.streamer.is_some()
+    }
+
+    pub fn streamer(&self) -> Option<&DFlash2LayerStreamer> {
+        self.streamer.as_ref()
+    }
+
+    /// Returns resident `(wk, wv, k_norm)` for layer `il` (always resident even when draft layers stream).
+    pub fn layer_kv(&self, il: usize) -> (&GlimmerMat, &GlimmerMat, &BufferView) {
+        if il < self.layers.len() {
+            let dl = &self.layers[il];
+            (&dl.wk, &dl.wv, &dl.k_norm)
+        } else {
+            let st = self.streamer.as_ref().expect("streamed drafter layer");
+            let sl = &st.layers[il - self.layers.len()];
+            (&sl.wk, &sl.wv, &sl.k_norm)
+        }
     }
 
     pub fn config(&self) -> &DFlash2Config {
