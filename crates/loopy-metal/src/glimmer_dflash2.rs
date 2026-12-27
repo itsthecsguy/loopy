@@ -162,7 +162,10 @@ impl GlimmerDFlash2Ops {
         let use_flash = p.hd == 128
             && matches!(gqa, 2 | 4)
             && p.n_block <= 16
-            && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
+            && {
+                static FLASH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *FLASH_ON.get_or_init(|| std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0"))
+            };
         if use_flash {
             let ty = if gqa == 4 { p.n_block.div_ceil(8) } else { 1 };
             let total_k = p.n_ctx + p.n_block;
@@ -324,7 +327,10 @@ impl GlimmerDFlash2Ops {
         let use_flash = p.hd == 128
             && matches!(gqa, 2 | 4)
             && p.n_block <= 16
-            && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
+            && {
+                static FLASH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *FLASH_ON.get_or_init(|| std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0"))
+            };
         if use_flash {
             let ty = if gqa == 4 { p.n_block.div_ceil(8) } else { 1 };
             let total_k = p.n_ctx + p.n_block;

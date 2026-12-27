@@ -168,12 +168,12 @@ impl GlimmerOps {
         mode: u32,
     ) -> u32 {
         if hd == 128 && n_kv_heads > 0 && n_heads == n_kv_heads * 16 {
-            let t_tiles = if mode == 1 { n_tok } else { n_tok.div_ceil(4) };
+            let t_tiles = if mode == 1 { n_tok } else { n_tok.div_ceil(2) };
             let base_tgs = (n_kv_heads * t_tiles).max(1);
-            if base_tgs >= 24 || max_keys <= 128 {
+            if base_tgs >= 32 || max_keys <= 64 {
                 return 1;
             }
-            let by_keys = max_keys.div_ceil(128);
+            let by_keys = max_keys.div_ceil(64);
             let by_cores = 48u32.div_ceil(base_tgs);
             return by_keys.min(by_cores).clamp(1, GLM_METAL_MAX_SPLITS);
         }
@@ -326,7 +326,10 @@ impl GlimmerOps {
         let use_flash = p.hd == 128
             && p.n_kv_heads > 0
             && p.n_heads == p.n_kv_heads * 16
-            && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
+            && {
+                static FLASH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *FLASH_ON.get_or_init(|| std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0"))
+            };
         if use_flash {
             let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_gqa16_flash"))?;
             cmd.set_pipeline(&pso_f);
@@ -340,7 +343,7 @@ impl GlimmerOps {
             cmd.set_view(7, gate);
             cmd.set_view(8, out);
             cmd.set_bytes(9, &p);
-            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(4) };
+            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(2) };
             cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
             if p.n_splits == 1 {
                 return Ok(());
@@ -512,7 +515,10 @@ impl GlimmerOps {
         let use_flash = p.hd == 128
             && p.n_kv_heads > 0
             && p.n_heads == p.n_kv_heads * 16
-            && std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0");
+            && {
+                static FLASH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *FLASH_ON.get_or_init(|| std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0"))
+            };
         if use_flash {
             let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_gqa16_flash_q8"))?;
             cmd.set_pipeline(&pso_f);
@@ -530,7 +536,7 @@ impl GlimmerOps {
             cmd.set_view(11, gate);
             cmd.set_view(12, out);
             cmd.set_bytes(13, &p);
-            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(4) };
+            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(2) };
             cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
             if p.n_splits == 1 {
                 return Ok(());

@@ -394,9 +394,10 @@ pub fn grid_bytes(ty: QuantType) -> usize {
 
 /// Threadgroup bytes of the half-float table `q4q_load_hgrid` fills: 8 per uint grid word for
 /// IQ3_S and 16 for IQ3_XXS, a 2 KB value table plus 2 bytes per grid entry for the IQ2 types,
-/// 2 KB for Q3_K. IQ1_S decodes directly from `constant q4q_iq1s_grid` (0 KB TG memory).
+/// 4 KB grid copy for IQ1_S, and 2 KB for Q3_K.
 pub(crate) fn hgrid_bytes(ty: QuantType) -> usize {
     match ty {
+        QuantType::IQ1S => 4096,
         QuantType::IQ2XXS => 2048 + 2 * 256,
         QuantType::IQ2XS => 2048 + 2 * 512,
         QuantType::IQ2S => 2048 + 2 * 1024,
@@ -961,10 +962,30 @@ impl Qwen4QuantKernels {
                 return Err(invalid(format!("mma_multi: x_stride {x_stride} < cols {}", m.cols)));
             }
         }
+        // For RT=2 (T=9..16) with FP16 MMA on deferred-scale IQ*/Q6_K or Q4_K, NR=4 spills
+        // registers while NR=2 fits cleanly with identical output bits (~1.8x faster).
+        let eff_nr = if half && nr == 4 && rt == 2 && mats.iter().all(|m| {
+            matches!(
+                m.ty,
+                QuantType::IQ1S
+                    | QuantType::IQ2XXS
+                    | QuantType::IQ2XS
+                    | QuantType::IQ2S
+                    | QuantType::IQ3XXS
+                    | QuantType::IQ3S
+                    | QuantType::IQ4XS
+                    | QuantType::Q6K
+                    | QuantType::Q4K
+            )
+        }) {
+            2
+        } else {
+            nr
+        };
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
         let mut tg = 0u32;
         for (i, m) in mats.iter().enumerate() {
-            let count = m.rows.div_ceil(8 * nr);
+            let count = m.rows.div_ceil(8 * eff_nr);
             p.m[i] = Q4qMatDesc {
                 rows: m.rows,
                 cols: m.cols,
@@ -977,7 +998,7 @@ impl Qwen4QuantKernels {
             };
             tg += count;
         }
-        let mut pk = self.key("q4q_mma", qt, qt2, nr + 16 * rt);
+        let mut pk = self.key("q4q_mma", qt, qt2, eff_nr + 16 * rt);
         pk.fp16_acc = half;
         pk.ilv = mats_ilv("mma_multi", mats)?;
         let pso = self.cache.get_pipeline(pk)?;
@@ -990,7 +1011,7 @@ impl Qwen4QuantKernels {
         cmd.set_view(4, x);
         cmd.set_bytes(10, &p);
         cmd.set_threadgroup_memory(0, hgrid_bytes(qt).max(hgrid_bytes(qt2)));
-        cmd.set_threadgroup_memory(1, (nsg * nr * rt * 64 * 4) as usize);
+        cmd.set_threadgroup_memory(1, (nsg * eff_nr * rt * 64 * 4) as usize);
         cmd.dispatch_threadgroups([tg, n_tok.div_ceil(8 * rt), 1], [32 * nsg, 1, 1]);
         Ok(())
     }
@@ -3201,11 +3222,11 @@ impl Qwen4QuantKernels {
         let (nt_blk, lut_bytes) = if n_tok == 1 {
             (1u32, 2 * 256 * 4)
         } else if n_tok <= 4 {
-            (4u32, 2 * 256 * 8)
+            (4u32, 2 * 328 * 8)
         } else if n_tok <= 8 {
-            (8u32, 2 * 2 * 256 * 8)
+            (8u32, 2 * 2 * 328 * 8)
         } else {
-            (16u32, 2 * 4 * 256 * 8)
+            (16u32, 4 * 328 * 8)
         };
         self.bind(cmd, "q4q_head_coarse_1b", QuantType::F32, QuantType::F32, nt_blk)?;
         cmd.set_view(0, w_bits);
@@ -3286,11 +3307,11 @@ impl Qwen4QuantKernels {
         let (nt_blk, lut_bytes) = if n_tok == 1 {
             (1u32, 2 * 256 * 4)
         } else if n_tok <= 4 {
-            (4u32, 2 * 256 * 8)
+            (4u32, 2 * 328 * 8)
         } else if n_tok <= 8 {
-            (8u32, 2 * 2 * 256 * 8)
+            (8u32, 2 * 2 * 328 * 8)
         } else {
-            (16u32, 2 * 4 * 256 * 8)
+            (16u32, 4 * 328 * 8)
         };
         self.bind(cmd, "q4q_head_coarse_1b", QuantType::F32, QuantType::F32, nt_blk)?;
         cmd.set_view(0, w_bits);
