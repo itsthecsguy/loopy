@@ -38,4 +38,15 @@ pub enum EngineError {
     Cancelled,
 }
 
+impl EngineError {
+    /// The GPU ran out of memory, so a setup that needs less may still work.
+    pub fn is_out_of_memory(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Self::Metal(e) = self {
+            return e.is_out_of_memory();
+        }
+        false
+    }
+}
+
 pub type Result<T> = std::result::Result<T, EngineError>;

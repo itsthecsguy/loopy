@@ -52,6 +52,10 @@ pub struct CommandBatch<'a> {
     concurrent: bool,
     profile: ProfileReport,
     suppress: std::cell::Cell<bool>,
+    /// Sets given to the current command buffer by `use_residency_set`.
+    used_sets: std::cell::RefCell<Vec<*const c_void>>,
+    /// Buffers committed by `flush_async`, whose status nobody has looked at yet.
+    flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
 }
 
 impl<'a> CommandBatch<'a> {
@@ -91,6 +95,18 @@ impl<'a> CommandBatch<'a> {
         }
     }
 
+    /// Makes `set` resident for the current command buffer only; the ones `flush_async`,
+    /// `sync_point` or `end_stage` open later do not get it. Repeated calls do nothing.
+    pub fn use_residency_set(&self, set: &'a ResidencySet) {
+        let (Some(cb), Some(raw)) = (self.cb.as_ref(), set.raw()) else { return };
+        let id = std::ptr::from_ref(raw).cast::<c_void>();
+        let mut used = self.used_sets.borrow_mut();
+        if !used.contains(&id) {
+            used.push(id);
+            cb.useResidencySet(raw);
+        }
+    }
+
     #[inline]
     pub fn is_concurrent(&self) -> bool {
         self.concurrent
@@ -115,6 +131,8 @@ impl<'a> CommandBatch<'a> {
             concurrent,
             profile: ProfileReport::default(),
             suppress: std::cell::Cell::new(false),
+            used_sets: std::cell::RefCell::new(Vec::new()),
+            flushed: Vec::new(),
         })
     }
 
@@ -349,6 +367,7 @@ impl<'a> CommandBatch<'a> {
             }
         }
         self.cb = Some(cb);
+        self.used_sets.borrow_mut().clear();
         self.enc = Some(enc);
         self.start_instant = Instant::now();
         Ok(())
@@ -380,6 +399,7 @@ impl<'a> CommandBatch<'a> {
             }
         }
         self.cb = Some(cb);
+        self.used_sets.borrow_mut().clear();
         self.enc = Some(enc);
         Ok(())
     }
@@ -393,6 +413,7 @@ impl<'a> CommandBatch<'a> {
         }
         if let Some(cb) = self.cb.take() {
             cb.commit();
+            self.flushed.push(cb);
         }
         let (cb, enc) = Self::new_cb_and_encoder(self.device, self.residency_set, Some(label), self.concurrent)?;
         if let Some(extra) = self.extra_residency {
@@ -401,6 +422,7 @@ impl<'a> CommandBatch<'a> {
             }
         }
         self.cb = Some(cb);
+        self.used_sets.borrow_mut().clear();
         self.enc = Some(enc);
         Ok(())
     }
@@ -432,6 +454,7 @@ impl<'a> CommandBatch<'a> {
         let cb = self.cb.take().expect("command buffer active");
         PreparedCommandBatch {
             cb,
+            flushed: std::mem::take(&mut self.flushed),
             profile: std::mem::take(&mut self.profile),
         }
     }
@@ -446,6 +469,7 @@ impl<'a> CommandBatch<'a> {
         cb.commit();
         Ok(PendingCommandBatch {
             cb,
+            flushed: std::mem::take(&mut self.flushed),
             start_instant: self.start_instant,
             profile: std::mem::take(&mut self.profile),
         })
@@ -460,6 +484,7 @@ impl<'a> CommandBatch<'a> {
 /// immediate submission via `commit_async`.
 pub struct PreparedCommandBatch {
     cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     profile: ProfileReport,
 }
 
@@ -469,6 +494,7 @@ impl PreparedCommandBatch {
         self.cb.commit();
         Ok(PendingCommandBatch {
             cb: self.cb,
+            flushed: self.flushed,
             start_instant,
             profile: self.profile,
         })
@@ -486,6 +512,7 @@ impl Drop for CommandBatch<'_> {
 /// In-flight Metal command buffer submitted via `CommandBatch::commit_async`.
 pub struct PendingCommandBatch {
     cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     start_instant: Instant,
     profile: ProfileReport,
 }
@@ -498,6 +525,12 @@ impl PendingCommandBatch {
 
     pub fn wait(self) -> Result<(CommandTiming, ProfileReport), MetalError> {
         self.cb.waitUntilCompleted();
+        // A buffer that ran out of memory does not stop the ones after it: without this check a pass
+        // that skipped layers would look like a success.
+        for cb in &self.flushed {
+            cb.waitUntilCompleted();
+            CommandBatch::check_cb_status(cb)?;
+        }
         CommandBatch::check_cb_status(&self.cb)?;
         let gpu_ms = (self.cb.GPUEndTime() - self.cb.GPUStartTime()).max(0.0) * 1000.0;
         let kernel_ms = (self.cb.kernelEndTime() - self.cb.kernelStartTime()).max(0.0) * 1000.0;

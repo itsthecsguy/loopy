@@ -68,7 +68,8 @@ struct ChatView: View {
         case .idle, .loading:
             HStack(spacing: 8) {
                 ProgressView()
-                Text("Loading the model…").font(.footnote).foregroundStyle(.secondary)
+                Text(bridge.findingSetup ? "Finding the fastest setup for this iPhone (once)…" : "Loading the model…")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
         case .failed(let message):
             VStack(spacing: 8) {

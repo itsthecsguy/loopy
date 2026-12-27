@@ -13,6 +13,10 @@ pub mod gemma4;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod glimmer;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod glimmer_memory_choice;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod glimmer_residency;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod glimmer_weights;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod kv_cache;
