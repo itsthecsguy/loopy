@@ -784,6 +784,22 @@ fn nax_tree_verify_matches_plain_greedy() {
 }
 
 #[test]
+fn kernel_profile_respects_the_allocated_window() {
+    let gguf = target_gguf();
+    for cap in [8, 15, 16] {
+        let opts = opts(GlimmerActQuant::None, cap);
+        let mut e = MetalGlimmerEngine::load(Device::system_default().unwrap(), gguf.clone(), opts, &[]).unwrap();
+        let profile = e.autotune_small_batch_kernel().unwrap();
+        assert!(profile.contains("T8("), "{profile}");
+        assert_eq!(profile.contains("T16 "), cap >= 16, "{profile}");
+        assert!(!profile.contains("T64 "), "{profile}");
+        if !e.nax_status().is_ok_and(|(_, reg)| reg > 0) {
+            assert!(!profile.contains(" used"), "{profile}");
+        }
+    }
+}
+
+#[test]
 fn kernel_profile_reports_long_windows() {
     let mut e = MetalGlimmerEngine::load(Device::system_default().unwrap(), target_gguf(), opts(GlimmerActQuant::None, 64), &[]).unwrap();
     let on = e.autotune_small_batch_kernel().unwrap();

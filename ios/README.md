@@ -122,6 +122,13 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
 On an A19 or later with iOS 26, prompts are read on the neural accelerators inside the GPU cores.
 While the weights load, the engine multiplies a small matrix of each weight type on them and compares
 the result with the CPU. A type that fails, an older phone or an older iOS uses the usual kernels.
+The app times both paths on one layer, alternating which goes first. A gain must exceed 5% by
+the median time ratio. At 8 tokens the accelerators must also win at least four of five pairs.
+At 16 and 64 tokens the app takes four extra samples if the first three pairs show too little gain.
+A command failure immediately rules out that path and appears as `inf` in the report. A slow or
+failed 16-token check disables the register kernel, including the 8-token path. A slow or failed
+64-token check disables all weight acceleration until the next load.
+
 The kernel line of the test report shows both times (`m4` / `mmh` against `na`), or `na off` and the
 reason. iOS 26.0 and 26.1 have one of the two kernels, for windows of 17 tokens and more.
 
