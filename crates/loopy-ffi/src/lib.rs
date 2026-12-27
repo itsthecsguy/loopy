@@ -1478,6 +1478,73 @@ mod tests {
     }
 
     #[test]
+    fn only_verified_replies_can_trigger_a_persisted_fallback() {
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_fallback_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.gguf"), build_mini_glimmer_gguf(&Default::default())).unwrap();
+        std::fs::write(dir.join("d.gguf"), build_mini_dflash2_gguf(&Default::default())).unwrap();
+        let c = |name: &str| CString::new(dir.join(name).to_str().unwrap()).unwrap();
+        let (model, draft, state) = (c("t.gguf"), c("d.gguf"), c("choice.json"));
+        let path = dir.join("choice.json");
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 2048;
+        cfg.resident_layers_override = 4;
+        cfg.max_tok = 8; // Prompt chunks are as wide as the passes measured for fallback.
+        let mut files = unsafe { GlimmerFiles::open(model.as_ptr(), draft.as_ptr(), &cfg) }.unwrap();
+        files.opts.tree_nodes = 7;
+        let mut choice = MemoryChoice::load(&path, &files.choice_key(), 4);
+        choice.layers = Some(8);
+        // A fast reference makes every actual mini-model verification unambiguously slow.
+        choice.measured = vec![(4, StepTime { target: 0.01, ..Default::default() })];
+        choice.save(&path).unwrap();
+        let load = || {
+            let mut h = files.load_measured(&path, true, &mut || panic!("already measured")).unwrap();
+            h.stop_ids.clear();
+            h
+        };
+
+        extern "C" fn progress(_: *const c_char, _: bool, ud: *mut c_void) -> bool {
+            let remaining = unsafe { &mut *ud.cast::<usize>() };
+            *remaining -= 1;
+            *remaining > 0
+        }
+        let reply = |h: &mut LoopyGlimmerHandle, limit, hot, cancel, streak| {
+            h.new_chat();
+            let text = CString::new(if cancel || limit == 1 { "a".repeat(128) } else { "one".into() }).unwrap();
+            let msg = LoopyChatMessage { from_user: true, text: text.as_ptr() };
+            let mut st = LoopyGlimmerStats::default();
+            let mut err = [0 as c_char; 512];
+            let mut remaining = if cancel { 10 } else { usize::MAX };
+            let ud = (&mut remaining as *mut usize).cast();
+            let rc = unsafe { loopy_glimmer_chat(h, &msg, 1, limit, Some(progress), ud, &mut st, err.as_mut_ptr(), err.len()) };
+            assert_eq!(rc, 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+            let expected = if cancel { (FINISH_CANCELLED, 0) } else { (FINISH_LENGTH, limit) };
+            assert_eq!((st.finish_reason, st.generated_tokens), expected);
+            assert!(st.avg_verify_tokens <= 8.0);
+            let switched = unsafe { loopy_glimmer_note_reply(h, state.as_ptr(), hot) };
+            assert_eq!(switched, streak == 3 && st.n_resident_layers == 8);
+            let c = MemoryChoice::read(&path).unwrap();
+            assert_eq!(c.slow_replies, streak);
+            assert_eq!(c.layers, Some(if streak == 3 { 4 } else { 8 }));
+        };
+        let mut h = load();
+        reply(&mut h, 1, false, false, 0);
+        reply(&mut h, 40, false, false, 1);
+        reply(&mut h, 40, true, false, 1);
+        reply(&mut h, 3, false, false, 1);
+        reply(&mut h, 40, false, false, 2);
+        reply(&mut h, 40, false, true, 2);
+        reply(&mut h, 40, false, false, 3);
+        assert_eq!(h.engine.n_resident_layers(), 8);
+        drop(h);
+        let mut h = load();
+        assert_eq!(h.engine.n_streamed_layers(), 4);
+        reply(&mut h, 40, false, false, 3);
+        drop(h);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_chat_longer_than_the_window_keeps_its_context() {
         let dir = std::env::temp_dir().join(format!("loopy_ffi_long_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
