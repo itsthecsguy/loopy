@@ -7,6 +7,7 @@ struct ChatView: View {
     let retry: () -> Void
     @Environment(\.scenePhase) private var scene
     @State private var draft = ""
+    @State private var longestDraft = 0
     @State private var position = ScrollPosition(edge: .bottom)
     @FocusState private var typing: Bool
 
@@ -44,13 +45,15 @@ struct ChatView: View {
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollPosition($position)
         .scrollDismissesKeyboard(.interactively)
-        .task(id: composing ? draft : nil) {
+        .task(id: composing ? max(longestDraft, draft.utf8.count) : 0) {
             guard !Task.isCancelled else { return }
             guard composing, UIApplication.shared.applicationState == .active else {
+                longestDraft = 0
                 return bridge.cancelReadAhead()
             }
+            // Replacing or erasing the same few characters must not keep extending the timer.
+            longestDraft = draft.utf8.count
             bridge.draftEdited(chat.turns)
-            // Another edit replaces this timer. Don't keep reading for an abandoned draft.
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             if !Task.isCancelled { bridge.cancelReadAhead() }
         }
