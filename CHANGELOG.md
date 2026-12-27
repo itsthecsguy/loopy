@@ -16,7 +16,7 @@ All notable changes to loopy live in this file.
 
 ### Fixed
 
-- In the iOS bindings, sending a message in a very long chat no longer tokenizes the whole chat once per dropped turn. A very long message is shortened in the turns after it instead of being dropped with everything before the newest message.
+- In the iOS bindings, sending a message in a very long chat no longer tokenizes the whole chat once per dropped turn. The new `shorten_long_messages` setting, off by default, shortens a very long message in the turns after it instead of dropping it with everything before the newest message.
 - The GPT-2 style tokenizers no longer take seconds for long runs of spaces, symbols or Chinese text without punctuation.
 
 ## [0.2.0] - 2026-12-18

@@ -32,6 +32,12 @@ typedef struct LoopyGlimmerConfig {
     uint32_t reasoning_strength;
     /** 1 = send the prompt as raw text instead of Muse Glimmer's chat format. */
     uint8_t raw_prompt;
+    /**
+     * 0 (default) = a very long message is dropped like any other when the chat outgrows the context, even if
+     * hardly anything remains. 1 = the middle of it is left out instead. The model then still sees part of it, but
+     * up to half the context is read again.
+     */
+    uint8_t shorten_long_messages;
 } LoopyGlimmerConfig;
 
 typedef struct LoopyGlimmerStats {
@@ -265,8 +271,8 @@ int32_t loopy_glimmer_generate(
 
 /**
  * Answers the last message of a conversation, oldest message first. The part of the context shared with the
- * previous call is reused. When the conversation outgrows the context, its oldest turns are left out. If that
- * would leave almost nothing because one message is very long, the middle of that message is left out instead.
+ * previous call is reused. When the conversation outgrows the context, its oldest turns are left out. With
+ * `shorten_long_messages`, the middle of a very long message may be left out instead.
  * The date in the system prompt is the local date of the first call; it stays until `loopy_glimmer_reset`,
  * which must be called before starting a different conversation. Otherwise like `loopy_glimmer_generate`.
  * Returns -5 when the message is too long and -6 when the GPU ran out of memory.
