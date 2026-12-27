@@ -18,6 +18,10 @@ All notable changes to loopy live in this file.
 
 - In the iOS bindings, sending a message in a very long chat no longer tokenizes the whole chat once per dropped turn. The new `shorten_long_messages` setting, off by default, shortens a very long message in the turns after it instead of dropping it with everything before the newest message.
 - The GPT-2 style tokenizers no longer take seconds for long runs of spaces, symbols or Chinese text without punctuation.
+### Fixed
+
+- Loading a streaming Muse Glimmer model more than 8 times in one process no longer hangs the GPU. All streamers now share one Metal I/O queue.
+- A streamed layer that could not be read is read again once and then reported as an error. A weight file that got shorter is reported too. Both could give wrong tokens before.
 
 ## [0.2.0] - 2026-12-18
 
