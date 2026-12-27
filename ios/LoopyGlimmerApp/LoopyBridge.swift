@@ -305,10 +305,12 @@ final class LoopyGlimmerBridge: ObservableObject {
                 if let dp = drafterPath {
                     return dp.withCString { dPtr in
                         // Measures once whether all layers in RAM are faster here than streaming the last ones.
-                        let hot = ProcessInfo.processInfo.thermalState.rawValue
+                        // Not in low power mode: later replies are compared with these times.
+                        let slow = ProcessInfo.processInfo.isLowPowerModeEnabled
+                            || ProcessInfo.processInfo.thermalState.rawValue
                             >= ProcessInfo.ThermalState.serious.rawValue
                         return loopy_glimmer_create_measured(
-                            modelPath, dPtr, &cfg, Self.memoryChoicePath, !hot,
+                            modelPath, dPtr, &cfg, Self.memoryChoicePath, !slow,
                             { user in
                                 guard let user else { return }
                                 let bridge = Unmanaged<LoopyGlimmerBridge>.fromOpaque(user).takeUnretainedValue()
