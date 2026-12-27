@@ -4,6 +4,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use loopy_core::GlimmerConfig;
@@ -11,7 +12,8 @@ use loopy_engine::glimmer::KernelChoice;
 use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, Setup, Setups, StepTime, MIN_AVAILABLE_BYTES};
 use loopy_engine::glimmer_residency::gpu_limit;
 use loopy_engine::{
-    prebuild_glimmer_head_1b, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats, MetalGlimmerEngine,
+    prebuild_glimmer_head_1b, remove_saved_context, remove_unfinished_context, GlimmerHeadMode, GlimmerMetalOptions,
+    GlimmerRunStats, MetalGlimmerEngine,
 };
 use loopy_gguf::{
     glimmer_reasoning_strength, ChatMessage, ChatRole, GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer,
@@ -87,6 +89,14 @@ pub struct LoopyGlimmerHandle {
     prompt: ChatPrompt,
     stop_ids: Vec<u32>,
     raw_prompt: bool,
+    /// Where the context is kept while the app is closed, and the version of the app that may read it.
+    context_file: Option<(PathBuf, String)>,
+    /// The file has not been looked at since loading.
+    restore_pending: bool,
+    /// Length and note from the same successful chat call. A subsequent failed fit may change
+    /// the live prompt state. The reply is sent again without its thinking on the next turn.
+    unsaved: Option<(usize, Vec<u8>)>,
+    context_report: String,
     /// Lock-free cancellation flag checked at command-buffer chunk boundaries (~20 ms on iOS).
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Memory state just before the model was loaded, for the test report.
@@ -140,6 +150,48 @@ impl LoopyGlimmerHandle {
         let _ = self.engine.reset();
     }
 
+    /// Prompt for the conversation. The first one after loading goes on with the saved context if that belongs
+    /// to this conversation.
+    fn chat_prompt(&mut self, chat: &[(ChatRole, &str)], keep_restoring: impl FnMut() -> bool) -> Result<Vec<u32>, (i32, String)> {
+        let ctx = self.engine.options().ctx_len;
+        if std::mem::take(&mut self.restore_pending) {
+            let start = std::time::Instant::now();
+            let fresh = self.prompt.state();
+            match self.restore(chat, ctx, keep_restoring) {
+                Ok(ids) => {
+                    let ms = start.elapsed().as_secs_f64() * 1e3;
+                    self.context_report = format!("restored {} tokens in {ms:.0} ms", self.engine.seq_len());
+                    return Ok(ids);
+                }
+                Err(why) => {
+                    self.context_report = why;
+                    self.prompt.restore_state(&fresh);
+                }
+            }
+        }
+        self.prompt.fit(chat, ctx)
+    }
+
+    /// The error says why the file is not used. The context is then as before or empty.
+    fn restore(&mut self, chat: &[(ChatRole, &str)], ctx: usize, mut keep_restoring: impl FnMut() -> bool) -> Result<Vec<u32>, String> {
+        if !keep_restoring() {
+            return Err("restore skipped".into());
+        }
+        let (path, version) = self.context_file.as_ref().ok_or("no context file")?;
+        let saved = self.engine.open_context(path, version).map_err(|e| e.to_string())?.ok_or("nothing saved")?;
+        if !self.prompt.restore_note(saved.note(), chat) {
+            return Err("saved context is of another chat or has invalid state".into());
+        }
+        let ids = self.prompt.fit(chat, ctx).map_err(|e| e.1)?;
+        // The warm-up has read the system prompt, and any two chats share a few tokens more.
+        let have = self.engine.token_history().iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        if saved.reusable(&ids) <= have + SPARE_TOKENS {
+            return Err("saved context has too few reusable tokens".into());
+        }
+        self.engine.restore_context_while(saved, keep_restoring).map_err(|e| e.to_string())?;
+        Ok(ids)
+    }
+
     /// Answers `ids`, reusing the part of the context they share with the previous call.
     unsafe fn run(
         &mut self,
@@ -188,6 +240,7 @@ impl LoopyGlimmerHandle {
 
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         self.engine.set_active(true);
+        self.unsaved = None;
         let cached = self.engine.reuse_prefix(ids)?;
         self.engine.diag_prompt(ids.len(), cached);
         let mut rest = &ids[cached..];
@@ -724,6 +777,10 @@ impl GlimmerFiles {
         if std::env::var_os("LOOPY_GLIMMER_RING_ROLLBACK").is_none() {
             opts.ring_rollback = opts.ctx_len;
         }
+        // Saving a chat in the background must not submit GPU work.
+        if std::env::var_os("LOOPY_GLIMMER_SHARED_KV").is_none() {
+            opts.shared_kv = true;
+        }
         if c.max_resident_mb > 0 {
             opts.max_resident_bytes = Some((c.max_resident_mb as usize) << 20);
         }
@@ -774,6 +831,10 @@ impl GlimmerFiles {
             prompt,
             stop_ids,
             raw_prompt: self.cfg.raw_prompt != 0,
+            context_file: None,
+            restore_pending: false,
+            unsaved: None,
+            context_report: String::new(),
             cancel,
             before_load: self.before_load,
         })
@@ -1097,6 +1158,7 @@ pub unsafe extern "C" fn loopy_glimmer_warm_up(
         return -1;
     }
     let h = &mut *handle;
+    h.unsaved = None;
     h.autotune();
     let res = h.start_ids().and_then(|ids| {
         h.warm_up(&ids).map_err(|e| (error_code(&e), format!("warm-up failed: {e}")))
@@ -1117,6 +1179,24 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
+    loopy_glimmer_chat_with_restore_check(
+        handle, messages, n_messages, max_new_tokens, on_token, None, user_data, out_stats, err_buf, err_buf_len,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_chat_with_restore_check(
+    handle: *mut LoopyGlimmerHandle,
+    messages: *const LoopyChatMessage,
+    n_messages: usize,
+    max_new_tokens: u32,
+    on_token: LoopyTokenCallback,
+    keep_restoring: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+    user_data: *mut c_void,
+    out_stats: *mut LoopyGlimmerStats,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> i32 {
     if handle.is_null() || messages.is_null() || n_messages == 0 {
         write_err(err_buf, err_buf_len, "handle or messages missing");
         return -1;
@@ -1131,10 +1211,12 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
         chat.push((role, text));
     }
     let h = &mut *handle;
-    let res = h
-        .prompt
-        .fit(&chat, h.engine.options().ctx_len)
-        .and_then(|ids| h.run(&ids, max_new_tokens, on_token, user_data, out_stats));
+    let check = || keep_restoring.is_none_or(|cb| cb(user_data));
+    let res = h.chat_prompt(&chat, check).and_then(|ids| {
+        h.run(&ids, max_new_tokens, on_token, user_data, out_stats)?;
+        h.unsaved = h.context_file.as_ref().map(|_| (ids.len(), h.prompt.context_note(&chat)));
+        Ok(())
+    });
     finish_call(res, err_buf, err_buf_len)
 }
 
@@ -1170,7 +1252,82 @@ pub unsafe extern "C" fn loopy_glimmer_diagnostics(
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_reset(handle: *mut LoopyGlimmerHandle) {
     if !handle.is_null() {
-        (*handle).new_chat();
+        let h = &mut *handle;
+        h.new_chat();
+        h.unsaved = None;
+        h.restore_pending = false;
+        h.context_report.clear();
+        if let Some((path, _)) = &h.context_file {
+            remove_saved_context(path);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_set_context_file(
+    handle: *mut LoopyGlimmerHandle,
+    path: *const c_char,
+    app_version: *const c_char,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let h = &mut *handle;
+    let file = cstr_to_str(path).filter(|p| !p.is_empty()).map(|p| {
+        (p.into(), cstr_to_str(app_version).unwrap_or_default().into())
+    });
+    if h.context_file != file {
+        // Never write a pending save into a newly selected file.
+        h.unsaved = None;
+        h.context_report.clear();
+        h.context_file = file;
+        h.restore_pending = h.context_file.is_some();
+        if let Some((path, _)) = &h.context_file {
+            // Left over if the app was closed while it saved.
+            remove_unfinished_context(path);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_save_context(
+    handle: *mut LoopyGlimmerHandle,
+    keep_going: LoopyProgressCallback,
+    user_data: *mut c_void,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let (Some((path, version)), Some((keep, note))) = (&h.context_file, &h.unsaved) else {
+        return 1;
+    };
+    let start = std::time::Instant::now();
+    let go_on = |done, total| keep_going.is_none_or(|cb| cb(done, total, user_data));
+    let (code, report) = match h.engine.save_context(path, *keep, version, note, go_on) {
+        Ok(Some(bytes)) => {
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            (0, format!("saved {keep} tokens, {:.0} MB in {ms:.0} ms", bytes as f64 / 1e6))
+        }
+        Ok(None) => (1, "not saved: no use for the next turn, or the disk is nearly full".into()),
+        Err(loopy_engine::EngineError::Cancelled) => (2, "saving was cancelled".into()),
+        Err(e) => (-4, e.to_string()),
+    };
+    if code == 0 {
+        h.unsaved = None;
+    }
+    h.context_report = report;
+    code
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_context_report(
+    handle: *const LoopyGlimmerHandle,
+    out_buf: *mut c_char,
+    out_len: usize,
+) {
+    if !handle.is_null() {
+        write_err(out_buf, out_len, &(*handle).context_report);
     }
 }
 
@@ -1874,6 +2031,230 @@ mod tests {
             assert_eq!(ask(&["one"]).0, first);
             unsafe { loopy_glimmer_destroy(h) };
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a small model with a drafter to `dir`.
+    fn mini_models(dir: &std::path::Path, sliding_window: usize) -> [CString; 2] {
+        let model = build_mini_glimmer_gguf(&MiniGlimmerSpec { sliding_window, ..Default::default() });
+        let draft = build_mini_dflash2_gguf(&MiniDFlash2Spec { sliding_window, ..Default::default() });
+        std::fs::create_dir_all(dir).unwrap();
+        [("m.gguf", model), ("d.gguf", draft)].map(|(name, bytes)| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            CString::new(dir.join(name).to_str().unwrap()).unwrap()
+        })
+    }
+
+    /// The app from launch to exit, with its context file.
+    struct App(*mut LoopyGlimmerHandle);
+
+    impl App {
+        fn launch(dir: &std::path::Path, models: &[CString; 2], drafter: bool, version: &CStr) -> Self {
+            Self::launch_configured(dir, models, drafter, version, false)
+        }
+
+        fn launch_configured(dir: &std::path::Path, models: &[CString; 2], drafter: bool, version: &CStr, shorten: bool) -> Self {
+            let mut cfg = loopy_glimmer_default_config();
+            cfg.ctx_len = 2048;
+            cfg.resident_layers_override = 8;
+            assert_eq!(cfg.shorten_long_messages, 0);
+            cfg.shorten_long_messages = u8::from(shorten);
+            let mut err = [0 as c_char; 512];
+            let draft = if drafter { models[1].as_ptr() } else { std::ptr::null() };
+            let file = CString::new(dir.join("chat.ctx").to_str().unwrap()).unwrap();
+            unsafe {
+                let h = loopy_glimmer_create(models[0].as_ptr(), draft, &cfg, err.as_mut_ptr(), err.len());
+                assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+                assert_eq!(loopy_glimmer_warm_up(h, std::ptr::null_mut(), 0), 0);
+                loopy_glimmer_set_context_file(h, file.as_ptr(), version.as_ptr());
+                Self(h)
+            }
+        }
+
+        fn ask(&self, turns: &[&str]) -> (String, LoopyGlimmerStats) {
+            self.ask_with_check(turns, None)
+        }
+
+        fn ask_with_check(
+            &self, turns: &[&str], check: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+        ) -> (String, LoopyGlimmerStats) {
+            extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
+                unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
+                true
+            }
+            let texts: Vec<CString> = turns.iter().map(|t| CString::new(*t).unwrap()).collect();
+            let message = |(i, t): (usize, &CString)| LoopyChatMessage { from_user: i % 2 == 0, text: t.as_ptr() };
+            let msgs: Vec<_> = texts.iter().enumerate().map(message).collect();
+            let (mut out, mut st, mut err) = (String::new(), LoopyGlimmerStats::default(), [0 as c_char; 512]);
+            let ud = (&mut out as *mut String).cast::<c_void>();
+            let rc = unsafe {
+                loopy_glimmer_chat_with_restore_check(
+                    self.0, msgs.as_ptr(), msgs.len(), 8, Some(collect), check, ud, &mut st, err.as_mut_ptr(), 512,
+                )
+            };
+            assert_eq!(rc, 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+            (out, st)
+        }
+
+        fn save(&self) -> i32 {
+            unsafe { loopy_glimmer_save_context(self.0, None, std::ptr::null_mut()) }
+        }
+
+        fn report(&self) -> String {
+            let mut buf = [0 as c_char; 256];
+            unsafe {
+                loopy_glimmer_context_report(self.0, buf.as_mut_ptr(), buf.len());
+                CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    impl Drop for App {
+        fn drop(&mut self) {
+            unsafe { loopy_glimmer_destroy(self.0) };
+        }
+    }
+
+    #[test]
+    fn a_chat_goes_on_after_a_relaunch() {
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_relaunch_{}", std::process::id()));
+        let (long, huge) = ("word ".repeat(60), "word ".repeat(300));
+        let mut many = vec!["word word word"; 45];
+        many.push("two");
+        many.push("three");
+        // Short, longer than the window, with dropped turns and with a shortened message.
+        let chats = [&["one", "two", "three"][..], &[&long, "two", "three"], &many, &["one", "two", &huge, "four", "five", "six", "seven"]];
+        let mut kinds = [0; 3];
+        for window in [64, 1024] {
+            let models = mini_models(&dir, window);
+            // Exercise the longest exchange both with the default and with shortening enabled.
+            let cases = chats.map(|c| (c, false)).into_iter().chain([(chats[3], true)]);
+            for (drafter, (turns, shorten)) in [true, false].into_iter().flat_map(|d| cases.clone().map(move |c| (d, c))) {
+                let launch = || App::launch_configured(&dir, &models, drafter, c"1", shorten);
+                let app = launch();
+                unsafe { (*app.0).prompt.date = Some("2001-01-01".into()) };
+                for n in (1..turns.len()).step_by(2).skip(turns.len().saturating_sub(5) / 2) {
+                    app.ask(&turns[..n]);
+                }
+                assert_eq!((app.save(), app.save()), (0, 1), "saved once: {}", app.report());
+                assert!(app.report().starts_with("saved"), "{}", app.report());
+                // What the app shows without a relaunch, and after it on the next day.
+                let (want, st) = app.ask(turns);
+                assert!(st.cached_tokens > st.prompt_tokens / 2, "{} of {}", st.cached_tokens, st.prompt_tokens);
+                let state = unsafe { (*app.0).prompt.state() };
+                drop(app);
+                let app = launch();
+                let (got, again) = app.ask(turns);
+                assert_eq!(state, unsafe { (*app.0).prompt.state() });
+                assert!(app.report().starts_with("restored"), "{}", app.report());
+                assert_eq!((got, again.cached_tokens, again.prompt_tokens), (want, st.cached_tokens, st.prompt_tokens));
+                assert_eq!(app.save(), 0, "the next turn is saved again");
+                // The date, the number of dropped messages and three numbers per shortened one.
+                let numbers = state.split(|&b| b == b' ').count();
+                assert_eq!(numbers > 2, shorten, "shortening should require explicit opt-in");
+                kinds[if numbers > 2 { 2 } else { usize::from(!state.ends_with(b" 0")) }] += 1;
+            }
+        }
+        assert!(kinds.iter().all(|&n| n > 0), "whole, dropped, shortened: {kinds:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_chat_with_the_same_first_turn_cannot_change_todays_prompt() {
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_next_day_{}", std::process::id()));
+        let models = mini_models(&dir, 1024);
+        let launch = || App::launch(&dir, &models, true, c"1");
+        let shared = "an identical first question that is longer than the spare token count";
+        let app = launch();
+        unsafe { (*app.0).prompt.date = Some("2001-01-01".into()) };
+        app.ask(&[shared, "old answer", "old question"]);
+        assert_eq!(app.save(), 0);
+        drop(app);
+
+        for first in [shared, "a completely different first message"] {
+            let app = launch();
+            let turns = [first, "new answer", "new question"];
+            let (got, stats) = app.ask(&turns);
+            assert!(app.report().contains("another chat"), "{}", app.report());
+            let state = unsafe { (*app.0).prompt.state() };
+            drop(app);
+            let fresh = launch();
+            unsafe { loopy_glimmer_set_context_file(fresh.0, std::ptr::null(), std::ptr::null()) };
+            let (want, expected) = fresh.ask(&turns);
+            assert_eq!(state, unsafe { (*fresh.0).prompt.state() });
+            assert_eq!((got, stats.prompt_tokens, stats.cached_tokens), (want, expected.prompt_tokens, expected.cached_tokens));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_context_file_is_only_used_for_its_own_chat() {
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_own_chat_{}", std::process::id()));
+        let models = mini_models(&dir, 1024);
+        let file = dir.join("chat.ctx");
+        let launch = |version: &CStr| App::launch(&dir, &models, true, version);
+        let app = launch(c"1");
+        assert_eq!(app.save(), 1, "nothing was asked yet");
+        app.ask(&["one", "two", "three"]);
+        assert_eq!(app.save(), 0);
+        let saved = std::fs::read(&file).unwrap();
+        let next = ["one", "two", "three", "four", "five"];
+        let other = ["another chat that is a good deal longer", "two", "three"];
+        unsafe { loopy_glimmer_reset(app.0) };
+        assert!(!file.exists(), "a new chat deletes the file");
+        assert_eq!(app.report(), "");
+        assert_eq!(app.save(), 1, "and nothing brings it back");
+        assert!(!file.exists());
+        let ((want_next, _), (want_other, _)) = (app.ask(&next), { unsafe { loopy_glimmer_reset(app.0) }; app.ask(&other) });
+        drop(app);
+
+        // Stop only the disk read after the first KV piece. The normal reply and next save still work.
+        static POLLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        extern "C" fn interrupt(_: *mut c_void) -> bool {
+            POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+        }
+        std::fs::write(&file, &saved).unwrap();
+        let interrupted = launch(c"1");
+        assert_eq!(interrupted.ask_with_check(&next, Some(interrupt)).0, want_next);
+        assert_eq!(POLLS.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert!(!interrupted.report().starts_with("restored"));
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        assert_eq!(interrupted.save(), 0);
+        drop(interrupted);
+
+        let mut damaged = saved.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let cut = &saved[..saved.len() / 2];
+        // File, app version, messages, right answer and what the report says.
+        for (bytes, version, turns, want, why) in [
+            (&saved[..], c"1", &next[..], &want_next, "restored"),
+            (&saved, c"1", &other, &want_other, "another chat"),
+            (&saved, c"2", &next, &want_next, "app version"),
+            (&damaged, c"1", &next, &want_next, "damaged"),
+            (cut, c"1", &next, &want_next, "size"),
+            (b"", c"1", &next, &want_next, "not a context file"),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            // Left by an app that was closed while it saved.
+            std::fs::write(file.with_extension("ctx.part"), cut).unwrap();
+            let app = launch(version);
+            assert!(!file.with_extension("ctx.part").exists());
+            assert_eq!(&app.ask(turns).0, want, "{why}");
+            assert!(app.report().contains(why), "{why}: {}", app.report());
+            assert_eq!(app.save(), 0, "and the file is replaced");
+            assert_ne!(std::fs::read(&file).unwrap(), bytes);
+        }
+        // Cleared before anything was asked.
+        let app = launch(c"1");
+        unsafe { loopy_glimmer_reset(app.0) };
+        assert!(!file.exists());
+        app.ask(&next);
+        assert_eq!(app.report(), "");
+        let switched = dir.join("other.ctx");
+        let path = CString::new(switched.to_str().unwrap()).unwrap();
+        unsafe { loopy_glimmer_set_context_file(app.0, path.as_ptr(), c"1".as_ptr()) };
+        assert_eq!(app.save(), 1);
+        assert!(!switched.exists(), "a pending save belongs to its original file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

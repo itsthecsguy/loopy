@@ -21,6 +21,7 @@ serde_json.workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 loopy-metal.workspace = true
 memmap2.workspace = true
+libc = "0.2"
 
 [target.'cfg(not(any(target_os = "macos", target_os = "ios")))'.dependencies]
 loopy-cuda = { workspace = true, features = ["cuda"] }

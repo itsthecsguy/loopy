@@ -144,6 +144,7 @@ final class RunMonitor: ObservableObject {
         if !t.diagnostics.isEmpty { lines.insert(t.diagnostics, at: 2) }
         if let kp = t.kernelProfile, !kp.isEmpty { lines.append("Kernel: \(kp)") }
         if let choice = LoopyGlimmerBridge.memoryChoice { lines.append("Memory choice: \(choice)") }
+        if !t.context.isEmpty { lines.append("Context file: \(t.context)") }
         if let fb = t.loadFallback { lines.append("Fallback: \(fb)") }
         if let lastCrash { lines.append("Previous run closed \(lastCrash)") }
         return lines.joined(separator: "\n")
