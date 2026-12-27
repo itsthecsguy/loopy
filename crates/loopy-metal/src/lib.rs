@@ -13,6 +13,8 @@ pub mod qwen4_ops;
 pub mod qwen4_quant;
 /// Dense quantized matmuls on the GPU neural accelerators (Apple10 and later).
 pub mod q4q_nax;
+/// Muse Glimmer 1.5 attention on the GPU neural accelerators (Apple10 and later).
+pub mod glimmer_nax;
 /// Inkling 2 non-weight kernels.
 pub mod inkling2_ops;
 /// Inkling 2 weight kernels.

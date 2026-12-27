@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLAllocation, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLResidencySet,
     MTLResidencySetDescriptor, MTLResourceOptions,
@@ -289,6 +289,31 @@ impl MetalDevice {
             return Err(MetalError::CommandExecution { status: cb.status().0, message: format!("touch_resident: {msg}") });
         }
         Ok(t0.elapsed().as_secs_f64() * 1e3)
+    }
+
+    /// Zeroes every buffer from its byte offset (a multiple of 4) to the end.
+    pub fn zero_buffers(&self, tails: &[(&MetalBuffer, usize)]) -> Result<(), MetalError> {
+        if tails.is_empty() {
+            return Ok(());
+        }
+        if tails.iter().any(|(buf, from)| *from > buf.len() || !from.is_multiple_of(4) || !buf.len().is_multiple_of(4)) {
+            return Err(MetalError::InvalidParams("zero_buffers requires aligned, in-bounds ranges".into()));
+        }
+        let cb = self.queue.commandBuffer().ok_or(MetalError::CommandBufferCreation)?;
+        let blit = cb.blitCommandEncoder().ok_or(MetalError::CommandBufferCreation)?;
+        for &(buf, from) in tails {
+            if from < buf.len() {
+                blit.fillBuffer_range_value(buf.raw(), NSRange::new(from, buf.len() - from), 0);
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if cb.status() != objc2_metal::MTLCommandBufferStatus::Completed {
+            let msg = cb.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
+            return Err(MetalError::CommandExecution { status: cb.status().0, message: format!("zero_buffers: {msg}") });
+        }
+        Ok(())
     }
 
     /// Blit-copies `(src, dst, byte_len)` pairs from offset 0 in a single GPU command buffer.
