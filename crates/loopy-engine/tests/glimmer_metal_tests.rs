@@ -205,6 +205,51 @@ fn speculative_dflash2_trees_and_lookup_match_plain_greedy() {
 }
 
 #[test]
+fn tree_verification_respects_target_scratch_capacity() {
+    let prompt = test_tokens(24, MiniGlimmerSpec::default().vocab_size, 77);
+    let options = GlimmerMetalOptions {
+        tree_nodes: 15,
+        lookup: 48,
+        ..opts(GlimmerActQuant::None, 8)
+    };
+    let mut engine = MetalGlimmerEngine::load_with_drafter(
+        Device::system_default().unwrap(),
+        target_gguf(),
+        drafter_gguf(),
+        options,
+    )
+    .unwrap();
+    let profile = engine.autotune_small_batch_kernel().unwrap();
+    assert!(profile.contains("T8(") && !profile.contains("T16"), "{profile}");
+    let (expected, _) = engine.bench_target(&prompt, 40, &[]).unwrap();
+    engine.reset().unwrap();
+    let (tokens, stats) = engine.generate_dflash2(&prompt, 40, &[], 7, 0.0, |_| {}).unwrap();
+    assert_eq!(tokens, expected);
+    assert!(stats.spec.steps > 1);
+    assert!(stats.pass_tokens <= 8 * stats.spec.steps);
+}
+
+#[test]
+fn linear_draft_leaves_room_for_the_anchor() {
+    let prompt = test_tokens(8, MiniGlimmerSpec::default().vocab_size, 77);
+    for max_tok in [1, 4] {
+        let mut engine = MetalGlimmerEngine::load_with_drafter(
+            Device::system_default().unwrap(),
+            target_gguf(),
+            drafter_gguf(),
+            opts(GlimmerActQuant::None, max_tok),
+        )
+        .unwrap();
+        let (expected, _) = engine.bench_target(&prompt, 12, &[]).unwrap();
+        engine.reset().unwrap();
+        let (tokens, stats) = engine.generate_dflash2(&prompt, 12, &[], 7, 0.0, |_| {}).unwrap();
+        assert_eq!(tokens, expected);
+        assert_eq!(stats.spec.steps == 0, max_tok == 1);
+        assert!(stats.pass_tokens <= max_tok * stats.spec.steps);
+    }
+}
+
+#[test]
 fn multi_user_batch_matches_single_stream_exact() {
     let tg = target_gguf();
     let vocab = MiniGlimmerSpec::default().vocab_size;
