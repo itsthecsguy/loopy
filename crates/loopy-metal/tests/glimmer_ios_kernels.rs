@@ -585,3 +585,142 @@ fn iq1s_raw_and_ilv4_gemv_mma_mmh() {
         assert!((y32[i] - ref32[i]).abs() < 1e-2, "iq1s mmh32 mismatch at {i}: {} vs {}", y32[i], ref32[i]);
     }
 }
+
+#[test]
+fn q4q_ilv4_pair_matches_raw_and_ilv4_bit_exact_all_types() {
+    use loopy_metal::qwen4_quant::{
+        ilv4_bytes, ilv_pair_bytes, pack_q4q_ilv4_pair_groups, unpack_q4q_ilv4_pair_row,
+    };
+    let dev = MetalDevice::system_default().expect("Metal device");
+    let cache = Arc::new(PipelineCache::new(dev.clone()));
+    let q4q = Qwen4QuantKernels::new(cache);
+    let mut rng = Rng::new(0x5A17_9C23);
+
+    let rows = 64usize;
+    let cols = 1024usize; // 4 blocks (2 pairs)
+    let n_blocks = cols / 256;
+    let x1 = rng.vec(cols, 1.0);
+    let x16 = rng.vec(16 * cols, 1.0);
+    let x32 = rng.vec(32 * cols, 1.0);
+    let x1_buf = dev.alloc_shared_init(&x1, None).unwrap();
+    let x16_buf = dev.alloc_shared_init(&x16, None).unwrap();
+    let x32_buf = dev.alloc_shared_init(&x32, None).unwrap();
+    let xh32_buf = dev.alloc_private(Qwen4QuantKernels::mmh_halves(cols as u32, 32) * 2, None).unwrap();
+
+    let types = [
+        (QuantType::IQ1S, GgmlType::IQ1_S, 50usize),
+        (QuantType::IQ2XXS, GgmlType::IQ2_XXS, 66usize),
+        (QuantType::IQ2XS, GgmlType::IQ2_XS, 74usize),
+        (QuantType::IQ2S, GgmlType::IQ2_S, 82usize),
+        (QuantType::IQ3XXS, GgmlType::IQ3_XXS, 98usize),
+        (QuantType::IQ3S, GgmlType::IQ3_S, 110usize),
+    ];
+
+    for &(ty, gty, bb) in &types {
+        let mut raw = vec![0u8; rows * n_blocks * bb];
+        rng.fill(&mut raw);
+        for r in 0..rows {
+            for b in 0..n_blocks {
+                let off = (r * n_blocks + b) * bb;
+                let d = f16::from_f32(rng.sym(0.05) + 0.02);
+                raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+            }
+        }
+
+        // Verify zero-pad size and lossless CPU roundtrip
+        let pbytes = ilv_pair_bytes(ty, rows as u32, cols as u32).unwrap();
+        let ibytes = ilv4_bytes(ty, rows as u32, cols as u32).unwrap();
+        assert_eq!(pbytes, raw.len(), "{ty:?} Q4qIlv4Pair must have 0 bytes padding");
+        assert!(pbytes < ibytes, "{ty:?} Q4qIlv4Pair must be strictly smaller than Q4qIlv4");
+
+        let mut pair_packed = vec![0u8; pbytes];
+        pack_q4q_ilv4_pair_groups(&raw, bb, n_blocks, rows / 4, &mut pair_packed);
+        let mut unpacked = vec![0u8; n_blocks * bb];
+        for r in 0..rows {
+            unpack_q4q_ilv4_pair_row(&pair_packed, bb, n_blocks, r, &mut unpacked);
+            assert_eq!(
+                &unpacked[..],
+                &raw[r * n_blocks * bb..(r + 1) * n_blocks * bb],
+                "{ty:?} unpack mismatch at row {r}"
+            );
+        }
+
+        let words = q4q_ilv4_words(gty).unwrap();
+        let mut ilv4_packed = vec![0u8; ibytes];
+        pack_q4q_ilv4_groups(&raw, bb, n_blocks, words, rows / 4, &mut ilv4_packed);
+
+        let w_raw = dev.alloc_shared_init(&raw, None).unwrap();
+        let w_ilv = dev.alloc_shared_init(&ilv4_packed, None).unwrap();
+        let w_pair = dev.alloc_shared_init(&pair_packed, None).unwrap();
+        let view_pair = w_pair.full_view().slice(0, pbytes);
+        let view_ilv = w_ilv.full_view().slice(0, ibytes);
+        let view_raw = w_raw.full_view().slice(0, raw.len());
+
+        // Helper to run and compare bit-exact across raw, Q4qIlv4, and Q4qIlv4Pair
+        let run_case = |w: loopy_metal::BufferView, ilv: bool, kind: u32| -> Vec<f32> {
+            let n_tok = match kind {
+                0..=2 => 1usize,
+                3 | 5 => 8usize,
+                4 | 6 => 16usize,
+                _ => 32usize,
+            };
+            let out_buf = dev.alloc_shared_zeroed(n_tok * rows * 4, None).unwrap();
+            let mat = Q4Mat {
+                w,
+                ty,
+                rows: rows as u32,
+                cols: cols as u32,
+                out: out_buf.full_view(),
+                out_stride: rows as u32,
+                ilv,
+            };
+            let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+            match kind {
+                0 => q4q.gemv_multi(&cmd, &[mat], &x1_buf.full_view(), cols as u32, 1, &Q4Epilogue::None).unwrap(),
+                1 => q4q.gemv_wide(&cmd, &[mat], &x1_buf.full_view(), cols as u32, 4).unwrap(),
+                2 => q4q.gemv_wide(&cmd, &[mat], &x1_buf.full_view(), cols as u32, 8).unwrap(),
+                3 => q4q.mma_multi_tiled(&cmd, &[mat], &x16_buf.full_view(), cols as u32, 8, 4, 1, 4, true).unwrap(),
+                4 => q4q.mma_multi_tiled(&cmd, &[mat], &x16_buf.full_view(), cols as u32, 16, 4, 2, 4, true).unwrap(),
+                5 => {
+                    q4q.to_half(&cmd, &x16_buf.full_view(), &xh32_buf.full_view(), cols as u32, 8).unwrap();
+                    cmd.memory_barrier_buffers();
+                    q4q.mmh_small_multi(&cmd, &[mat], &xh32_buf.full_view(), cols as u32, 8, 8).unwrap();
+                }
+                6 => {
+                    q4q.to_half(&cmd, &x16_buf.full_view(), &xh32_buf.full_view(), cols as u32, 16).unwrap();
+                    cmd.memory_barrier_buffers();
+                    q4q.mmh_small_multi(&cmd, &[mat], &xh32_buf.full_view(), cols as u32, 16, 16).unwrap();
+                }
+                _ => {
+                    q4q.to_half(&cmd, &x32_buf.full_view(), &xh32_buf.full_view(), cols as u32, 32).unwrap();
+                    cmd.memory_barrier_buffers();
+                    q4q.mmh_multi(&cmd, &[mat], &xh32_buf.full_view(), cols as u32, 32, 1, 4, 1, None).unwrap();
+                }
+            }
+            cmd.commit_and_wait().unwrap();
+            out_buf.read_vec::<f32>(n_tok * rows)
+        };
+
+        for kind in 0..=7u32 {
+            let y_raw = run_case(view_raw.clone(), false, kind);
+            let y_ilv = run_case(view_ilv.clone(), true, kind);
+            let y_pair = run_case(view_pair.clone(), true, kind);
+            for i in 0..y_raw.len() {
+                assert_eq!(
+                    y_raw[i].to_bits(),
+                    y_pair[i].to_bits(),
+                    "{ty:?} kind={kind} pair != raw at {i}: {} vs {}",
+                    y_pair[i],
+                    y_raw[i]
+                );
+                assert_eq!(
+                    y_ilv[i].to_bits(),
+                    y_pair[i].to_bits(),
+                    "{ty:?} kind={kind} pair != ilv4 at {i}: {} vs {}",
+                    y_pair[i],
+                    y_ilv[i]
+                );
+            }
+        }
+    }
+}

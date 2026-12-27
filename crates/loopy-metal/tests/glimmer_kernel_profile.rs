@@ -456,3 +456,103 @@ fn profile_glimmer_attn_and_misc() {
     }
     let _ = Q4Epilogue::None;
 }
+
+#[test]
+#[ignore]
+fn profile_ilv4_vs_ilv4_pair() {
+    use loopy_metal::qwen4_quant::{ilv4_bytes, ilv_pair_bytes, pack_q4q_ilv4_pair_groups};
+    let dev = MetalDevice::system_default().expect("Metal device");
+    let cache = Arc::new(PipelineCache::new(dev.clone()));
+    let q4q = Qwen4QuantKernels::new(cache);
+    let mut rng = Rng::new(0x1122_3344);
+
+    let rows = 19968usize;
+    let cols = 6656usize;
+    let n_blocks = cols / 256;
+    let x_data: Vec<f32> = (0..64 * cols).map(|i| ((i % 97) as f32 - 48.0) * 0.01).collect();
+    let x_buf = dev.alloc_shared_init(&x_data, None).unwrap();
+    let xh_buf = dev
+        .alloc_private(Qwen4QuantKernels::mmh_halves(cols as u32, 64) * 2, None)
+        .unwrap();
+    let out_buf = dev.alloc_private(64 * rows * 4, None).unwrap();
+
+    println!("\n=== Q4qIlv4 vs Q4qIlv4Pair (0-pad) [19968 x 6656] ===");
+    println!(
+        "{:<10} {:>6} {:>6} {:>6} | {:>13} | {:>13} | {:>13} | {:>13} | {:>13}",
+        "Quant", "IlvMB", "PrMB", "Save%", "T1 w4 (i/p)", "T1 w8 (i/p)", "T8 m44 (i/p)", "T16 m44 (i/p)", "T64 mmh (i/p)"
+    );
+
+    for &(ty, gty, label) in &[
+        (QuantType::IQ1S, GgmlType::IQ1_S, "IQ1_S"),
+        (QuantType::IQ2XXS, GgmlType::IQ2_XXS, "IQ2_XXS"),
+        (QuantType::IQ2XS, GgmlType::IQ2_XS, "IQ2_XS"),
+        (QuantType::IQ2S, GgmlType::IQ2_S, "IQ2_S"),
+        (QuantType::IQ3XXS, GgmlType::IQ3_XXS, "IQ3_XXS"),
+        (QuantType::IQ3S, GgmlType::IQ3_S, "IQ3_S"),
+    ] {
+        let bb = gty.type_size();
+        let mut raw = vec![0u8; rows * n_blocks * bb];
+        rng.fill(&mut raw);
+        for r in 0..rows {
+            for b in 0..n_blocks {
+                let off = (r * n_blocks + b) * bb;
+                raw[off] = 0x1f;
+                raw[off + 1] = 0x21;
+            }
+        }
+        let ib = ilv4_bytes(ty, rows as u32, cols as u32).unwrap();
+        let pb = ilv_pair_bytes(ty, rows as u32, cols as u32).unwrap();
+        let words = q4q_ilv4_words(gty).unwrap();
+        let mut ilv4_data = vec![0u8; ib];
+        pack_q4q_ilv4_groups(&raw, bb, n_blocks, words, rows / 4, &mut ilv4_data);
+        let mut pair_data = vec![0u8; pb];
+        pack_q4q_ilv4_pair_groups(&raw, bb, n_blocks, rows / 4, &mut pair_data);
+
+        let w_ilv = dev.alloc_shared_init(&ilv4_data, None).unwrap();
+        let w_pair = dev.alloc_shared_init(&pair_data, None).unwrap();
+        let mat_i = Q4Mat {
+            w: w_ilv.full_view().slice(0, ib),
+            ty,
+            rows: rows as u32,
+            cols: cols as u32,
+            out: out_buf.full_view(),
+            out_stride: rows as u32,
+            ilv: true,
+        };
+        let mat_p = Q4Mat {
+            w: w_pair.full_view().slice(0, pb),
+            ty,
+            rows: rows as u32,
+            cols: cols as u32,
+            out: out_buf.full_view(),
+            out_stride: rows as u32,
+            ilv: true,
+        };
+
+        let w4_i = batched_gpu_ms(&dev, 6, |c| q4q.gemv_wide(c, std::slice::from_ref(&mat_i), &x_buf.full_view(), cols as u32, 4).unwrap());
+        let w4_p = batched_gpu_ms(&dev, 6, |c| q4q.gemv_wide(c, std::slice::from_ref(&mat_p), &x_buf.full_view(), cols as u32, 4).unwrap());
+        let w8_i = batched_gpu_ms(&dev, 6, |c| q4q.gemv_wide(c, std::slice::from_ref(&mat_i), &x_buf.full_view(), cols as u32, 8).unwrap());
+        let w8_p = batched_gpu_ms(&dev, 6, |c| q4q.gemv_wide(c, std::slice::from_ref(&mat_p), &x_buf.full_view(), cols as u32, 8).unwrap());
+        let t8_i = batched_gpu_ms(&dev, 6, |c| q4q.mma_multi_tiled(c, std::slice::from_ref(&mat_i), &x_buf.full_view(), cols as u32, 8, 4, 1, 4, true).unwrap());
+        let t8_p = batched_gpu_ms(&dev, 6, |c| q4q.mma_multi_tiled(c, std::slice::from_ref(&mat_p), &x_buf.full_view(), cols as u32, 8, 4, 1, 4, true).unwrap());
+        let t16_i = batched_gpu_ms(&dev, 4, |c| q4q.mma_multi_tiled(c, std::slice::from_ref(&mat_i), &x_buf.full_view(), cols as u32, 16, 4, 2, 4, true).unwrap());
+        let t16_p = batched_gpu_ms(&dev, 4, |c| q4q.mma_multi_tiled(c, std::slice::from_ref(&mat_p), &x_buf.full_view(), cols as u32, 16, 4, 2, 4, true).unwrap());
+        let t64_i = batched_gpu_ms(&dev, 2, |c| {
+            q4q.to_half(c, &x_buf.full_view(), &xh_buf.full_view(), cols as u32, 64).unwrap();
+            c.memory_barrier_buffers();
+            q4q.mmh_multi(c, std::slice::from_ref(&mat_i), &xh_buf.full_view(), cols as u32, 64, 1, 4, 1, None).unwrap();
+        });
+        let t64_p = batched_gpu_ms(&dev, 2, |c| {
+            q4q.to_half(c, &x_buf.full_view(), &xh_buf.full_view(), cols as u32, 64).unwrap();
+            c.memory_barrier_buffers();
+            q4q.mmh_multi(c, std::slice::from_ref(&mat_p), &xh_buf.full_view(), cols as u32, 64, 1, 4, 1, None).unwrap();
+        });
+
+        let save_pct = 100.0 * (1.0 - (pb as f64 / ib as f64));
+        println!(
+            "{:<10} {:>6.1} {:>6.1} {:>5.2}% | {:>5.3}/{:>5.3} | {:>5.3}/{:>5.3} | {:>5.3}/{:>5.3} | {:>5.3}/{:>5.3} | {:>5.3}/{:>5.3}",
+            label, ib as f64 / 1e6, pb as f64 / 1e6, save_pct,
+            w4_i, w4_p, w8_i, w8_p, t8_i, t8_p, t16_i, t16_p, t64_i, t64_p
+        );
+    }
+}

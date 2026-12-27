@@ -834,7 +834,7 @@ kernel void q4q_init_dev_grids(device uint* dst [[buffer(0)]], uint tid [[thread
 #endif  // LOOPY_DECODE_ONLY
 
 inline uint q4q_ld32(device const uchar* p) {
-    if (FC_ILV) return *(device const uint*)p;
+    if (FC_ILV || FC_ILV_PAIR) return *(device const uint*)p;
     device const ushort* u = (device const ushort*)p;
     return uint(u[0]) | (uint(u[1]) << 16);
 }
@@ -1121,21 +1121,42 @@ inline uint q4q_ilv_words() {
          : QT == Q4T_IQ3S ? 28u : 0u;
 }
 
-// Offset of byte `off` of a block from the row pointer (q4q_rowp) under FC_ILV.
+// Offset of byte `off` of a block from the block body anchor under FC_ILV / FC_ILV_PAIR.
 inline uint q4q_io(uint off) {
-    return (FC_ILV && off >= 2u) ? (16u * ((off - 2u) >> 2) + 16u + ((off - 2u) & 3u)) : off;
+    return ((FC_ILV || FC_ILV_PAIR) && off >= 2u) ? (16u * ((off - 2u) >> 2) + 16u + ((off - 2u) & 3u)) : off;
 }
 
-// Distance between consecutive blocks of a row.
+// Distance between consecutive blocks of a row (non-paired layouts).
 template <uint QT>
 inline uint q4q_bbs() {
     return FC_ILV ? 16u * q4q_ilv_words<QT>() : q4q_bb<QT>();
 }
 
-// Start of `row`. Under FC_ILV row_bytes is 4 * words per block, so a 4-row group spans
-// 4 * row_bytes and row r of it starts 4 r bytes in.
+// Start of `row`. Under FC_ILV / FC_ILV_PAIR, a 4-row group spans 4 * row_bytes and row r starts
+// 4 * r bytes in. Under FC_ILV_PAIR, row_bytes equals the raw GGUF row byte size (0% padding),
+// and consecutive blocks (2p, 2p+1) share a 16B scale header [d_even, d_odd] per row followed by
+// both 16B-aligned interleaved payloads.
 inline device const uchar* q4q_rowp(device const uchar* w, uint row, uint row_bytes) {
-    return FC_ILV ? (w + (row >> 2) * (row_bytes << 2) + ((row & 3u) << 2)) : (w + row * row_bytes);
+    return (FC_ILV || FC_ILV_PAIR) ? (w + (row >> 2) * (row_bytes << 2) + ((row & 3u) << 2)) : (w + row * row_bytes);
+}
+
+// Block body anchor for block `b` of a row pointer `rp`. Under FC_ILV_PAIR, byte `off >= 2` of
+// block `b` lies at `q4q_blk_ptr<QT>(rp, b) + q4q_io(off)`, identical to FC_ILV.
+template <uint QT>
+inline device const uchar* q4q_blk_ptr(device const uchar* rp, uint b) {
+    if (FC_ILV_PAIR) {
+        return rp + (b >> 1) * (8u * q4q_bb<QT>()) + (b & 1u) * (16u * (q4q_ilv_words<QT>() - 1u));
+    }
+    return rp + b * q4q_bbs<QT>();
+}
+
+// Half block scale `d` of block `b` from row pointer `rp`.
+template <uint QT>
+inline float q4q_blk_d(device const uchar* rp, uint b) {
+    if (FC_ILV_PAIR) {
+        return q4q_f16(rp + (b >> 1) * (8u * q4q_bb<QT>()) + 2u * (b & 1u));
+    }
+    return q4q_f16(rp + b * q4q_bbs<QT>());
 }
 
 // ============================================================================
@@ -1227,7 +1248,7 @@ inline void q4q_rawk_decode(thread const Q4qRawK& r, uint sub, thread Q4qW& w) {
 }
 
 template <uint QT, typename GP>
-inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& w) {
+inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& w, float d_pair = 0.0f) {
     if (QT == Q4T_Q6K) {
         uint h = sub >> 3, lg = sub & 7u, is = lg >> 2;
         uint ql_off = h * 64u + lg * 4u;
@@ -1256,7 +1277,7 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
     } else if (QT == Q4T_IQ1S) {
         uint ib = sub >> 1, hh = sub & 1u;
         uint l0 = 2u * hh;
-        float d = q4q_f16(blk);
+        float d = FC_ILV_PAIR ? d_pair : q4q_f16(blk);
         uint qh = *(device const ushort*)(blk + q4q_io(34u + 2u * ib));
         uint qab = *(device const ushort*)(blk + q4q_io(2u + 4u * ib + l0));
         uint i0 = (qab & 0xFFu) | (((qh >> (3u * l0)) & 7u) << 8);
@@ -1269,7 +1290,7 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
     } else if (QT == Q4T_IQ2XXS) {
         uint ib = sub >> 1, hh = sub & 1u;
         uint l0 = 2u * hh;
-        float d = q4q_f16(blk);
+        float d = FC_ILV_PAIR ? d_pair : q4q_f16(blk);
         uint aux0 = q4q_ld32(blk + q4q_io(2u + 8u * ib));
         uint aux1 = q4q_ld32(blk + q4q_io(6u + 8u * ib));
         float s = d * (0.5f + float(aux1 >> 28)) * 0.25f;
@@ -1282,7 +1303,7 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         w.s[0] = s;
     } else if (QT == Q4T_IQ2XS) {
         uint ib = sub >> 1, hh = sub & 1u;
-        float d = q4q_f16(blk);
+        float d = FC_ILV_PAIR ? d_pair : q4q_f16(blk);
         uint qs32 = q4q_ld32(blk + q4q_io(2u + 8u * ib + 4u * hh));
         uint q0 = qs32 & 0xFFFFu, q1 = qs32 >> 16;
         uint sc = blk[q4q_io(66u + ib)];
@@ -1293,7 +1314,7 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         w.s[0] = s;
     } else if (QT == Q4T_IQ2S) {
         uint ib = sub >> 1, hh = sub & 1u;
-        float d = q4q_f16(blk);
+        float d = FC_ILV_PAIR ? d_pair : q4q_f16(blk);
         uint l0 = 2u * hh;
         uint qab = *(device const ushort*)(blk + q4q_io(2u + 4u * ib + l0));
         uint sab = *(device const ushort*)(blk + q4q_io(34u + 4u * ib + l0));
@@ -1310,7 +1331,7 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         w.s[0] = s;
     } else if (QT == Q4T_IQ3XXS) {
         uint ib = sub >> 1, hh = sub & 1u;
-        float d = q4q_f16(blk);
+        float d = FC_ILV_PAIR ? d_pair : q4q_f16(blk);
         uint qs32 = q4q_ld32(blk + q4q_io(2u + 8u * ib + 4u * hh));
         uint q01 = qs32 & 0xFFFFu, q23 = qs32 >> 16;
         uint aux = q4q_ld32(blk + q4q_io(66u + 4u * ib));
@@ -1325,7 +1346,7 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         w.s[0] = s;
     } else if (QT == Q4T_IQ3S) {
         uint ib = sub >> 1, hh = sub & 1u;
-        float d = q4q_f16(blk);
+        float d = FC_ILV_PAIR ? d_pair : q4q_f16(blk);
         uint qs4 = q4q_ld32(blk + q4q_io(2u + 8u * ib + 4u * hh));
         uint qh = blk[q4q_io(66u + ib)];
         uint sg = *(device const ushort*)(blk + q4q_io(74u + 4u * ib + 2u * hh));
@@ -1555,7 +1576,10 @@ inline void q4q_core_impl(
     const uint bb = q4q_bbs<QT>();
     for (uint b = kb0; b < nblk; b += kstep) {
         uint kb = b * 256u;
-        uint boff = STREAMED ? ((b >> s_shift) * stream_stride + (b & s_mask) * bb) : (b * bb);
+        uint pair_off = (b >> 1) * (8u * q4q_bb<QT>());
+        uint d_off = pair_off + 2u * (b & 1u);
+        uint boff = STREAMED ? ((b >> s_shift) * stream_stride + (b & s_mask) * bb)
+                             : (FC_ILV_PAIR ? (pair_off + (b & 1u) * (16u * (q4q_ilv_words<QT>() - 1u))) : (b * bb));
         if (NT == 1u) {
             float4 x0 = q4q_xld(xs, 0u, kb + off[0]);
             float4 x1 = q4q_xld(xs, 0u, kb + off[1]);
@@ -1563,14 +1587,17 @@ inline void q4q_core_impl(
             float4 x3 = q4q_xld(xs, 0u, kb + off[3]);
             for (uint r = 0u; r < R; ++r) {
                 Q4qW w;
-                q4q_decode<QT>(rp[r] + boff, sub, grid, w);
+                float dp = (!STREAMED && FC_ILV_PAIR) ? q4q_f16(rp[r] + d_off) : 0.0f;
+                q4q_decode<QT>(rp[r] + boff, sub, grid, w, dp);
                 acc[r] += q4q_partial<QT>(w, x0, x1, x2, x3);
             }
         } else if (R == 2u) {
             // Two rows: keep both decoded and load each token's x once per block.
             Q4qW w0, w1;
-            q4q_decode<QT>(rp[0] + boff, sub, grid, w0);
-            q4q_decode<QT>(rp[1] + boff, sub, grid, w1);
+            float dp0 = (!STREAMED && FC_ILV_PAIR) ? q4q_f16(rp[0] + d_off) : 0.0f;
+            float dp1 = (!STREAMED && FC_ILV_PAIR) ? q4q_f16(rp[1] + d_off) : 0.0f;
+            q4q_decode<QT>(rp[0] + boff, sub, grid, w0, dp0);
+            q4q_decode<QT>(rp[1] + boff, sub, grid, w1, dp1);
             for (uint t = 0u; t < NT; ++t) {
                 if (t < nt) {
                     float4 x0 = q4q_xld(xs, t, kb + off[0]);
@@ -1584,8 +1611,10 @@ inline void q4q_core_impl(
         } else if (R == 4u) {
             for (uint rg = 0u; rg < 2u; ++rg) {
                 Q4qW w0, w1;
-                q4q_decode<QT>(rp[rg * 2u] + boff, sub, grid, w0);
-                q4q_decode<QT>(rp[rg * 2u + 1u] + boff, sub, grid, w1);
+                float dp0 = (!STREAMED && FC_ILV_PAIR) ? q4q_f16(rp[rg * 2u] + d_off) : 0.0f;
+                float dp1 = (!STREAMED && FC_ILV_PAIR) ? q4q_f16(rp[rg * 2u + 1u] + d_off) : 0.0f;
+                q4q_decode<QT>(rp[rg * 2u] + boff, sub, grid, w0, dp0);
+                q4q_decode<QT>(rp[rg * 2u + 1u] + boff, sub, grid, w1, dp1);
                 for (uint t = 0u; t < NT; ++t) {
                     if (t < nt) {
                         float4 x0 = q4q_xld(xs, t, kb + off[0]);
@@ -1600,7 +1629,8 @@ inline void q4q_core_impl(
         } else {
             for (uint r = 0u; r < R; ++r) {
                 Q4qW w;
-                q4q_decode<QT>(rp[r] + boff, sub, grid, w);
+                float dp = (!STREAMED && FC_ILV_PAIR) ? q4q_f16(rp[r] + d_off) : 0.0f;
+                q4q_decode<QT>(rp[r] + boff, sub, grid, w, dp);
                 for (uint t = 0u; t < NT; ++t) {
                     if (t < nt) {
                         float4 x0 = q4q_xld(xs, t, kb + off[0]);
@@ -1892,6 +1922,9 @@ inline void q4q_mma_body(
     for (uint g = sgid; g < nstep; g += nsg) {
         uint b = g >> 2, gc = (g & 3u) * 4u;
         uint kb = b * 256u;
+        uint pair_off = (b >> 1) * (8u * q4q_bb<QT>());
+        uint boff = FC_ILV_PAIR ? (pair_off + (b & 1u) * (16u * (q4q_ilv_words<QT>() - 1u))) : (b * bb);
+        uint doff = pair_off + 2u * (b & 1u);
         uint off[4];
         q4q_offsets<QT>(gc + cb, off);
         uint klo = kb + off[2u * eb], khi = kb + off[2u * eb + 1u];
@@ -1908,7 +1941,8 @@ inline void q4q_mma_body(
             }
             Q4Q_UNROLL for (uint t = 0u; t < NR; ++t) {
                 Q4qW wv;
-                q4q_decode<QT>(rp[t] + b * bb, gc + ca, grid, wv);
+                float dp = FC_ILV_PAIR ? q4q_f16(rp[t] + doff) : 0.0f;
+                q4q_decode<QT>(rp[t] + boff, gc + ca, grid, wv, dp);
                 float4 v[4];
                 q4q_w16<QT>(wv, v);
                 Q4Q_UNROLL for (uint s = 0u; s < 8u; ++s) {
@@ -1925,7 +1959,8 @@ inline void q4q_mma_body(
             vec<S, 4> v[NR * 4u];
             Q4Q_UNROLL for (uint t = 0u; t < NR; ++t) {
                 Q4qW wv;
-                q4q_decode<QT>(rp[t] + b * bb, gc + ca, grid, wv);
+                float dp = FC_ILV_PAIR ? q4q_f16(rp[t] + doff) : 0.0f;
+                q4q_decode<QT>(rp[t] + boff, gc + ca, grid, wv, dp);
                 float4 vf[4];
                 q4q_w16<QT>(wv, vf);
                 Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) v[t * 4u + i] = vec<S, 4>(vf[i]);
@@ -2018,6 +2053,15 @@ template <uint QT>
 inline float q4q_hq_scale(device const uchar* blk) {
     if (QT == Q4T_Q6K) return q4q_f16(blk + 208u);
     float d = q4q_f16(blk);
+    if (QT == Q4T_IQ2XXS || QT == Q4T_IQ2XS || QT == Q4T_IQ2S) return d * 0.125f;
+    if (QT == Q4T_IQ3XXS) return d * 0.25f;
+    return d;
+}
+
+template <uint QT>
+inline float q4q_hq_scale_b(device const uchar* rp, uint b) {
+    if (QT == Q4T_Q6K) return q4q_f16(rp + b * q4q_bbs<QT>() + 208u);
+    float d = q4q_blk_d<QT>(rp, b);
     if (QT == Q4T_IQ2XXS || QT == Q4T_IQ2XS || QT == Q4T_IQ2S) return d * 0.125f;
     if (QT == Q4T_IQ3XXS) return d * 0.25f;
     return d;
@@ -2162,6 +2206,9 @@ inline void q4q_mma_hq_body(
 
     for (uint b = sgid; b < nblocks; b += nsg) {
         uint kb = b * 256u;
+        uint boff = FC_ILV_PAIR
+            ? ((b >> 1) * (8u * q4q_bb<QT>()) + (b & 1u) * (16u * (q4q_ilv_words<QT>() - 1u)))
+            : (b * bb);
         simdgroup_float8x8 T[NR * RT];
         Q4Q_UNROLL for (uint i = 0u; i < NR * RT; ++i) T[i] = simdgroup_float8x8(0.0f);
 
@@ -2180,7 +2227,7 @@ inline void q4q_mma_hq_body(
             }
             Q4Q_UNROLL for (uint t = 0u; t < NR; ++t) {
                 half4 v[4];
-                q4q_decode_hq<QT>(rp[t] + b * bb, gc + ca, grid, v);
+                q4q_decode_hq<QT>(rp[t] + boff, gc + ca, grid, v);
                 Q4Q_UNROLL for (uint s = 0u; s < 8u; ++s) {
                     simdgroup_half8x8 A;
                     A.thread_elements()[0] = v[s >> 2][s & 3u];
@@ -2192,8 +2239,11 @@ inline void q4q_mma_hq_body(
             }
         }
 
+        uint doff = FC_ILV_PAIR
+            ? ((b >> 1) * (8u * q4q_bb<QT>()) + 2u * (b & 1u))
+            : (b * bb);
         Q4Q_UNROLL for (uint t = 0u; t < NR; ++t) {
-            float sc = q4q_hq_scale<QT>(rp[t] + b * bb);
+            float sc = q4q_hq_scale<QT>(rp[t] + doff);
             Q4Q_UNROLL for (uint rt = 0u; rt < RT; ++rt) {
                 C[t * RT + rt].thread_elements()[0] += sc * T[t * RT + rt].thread_elements()[0];
                 C[t * RT + rt].thread_elements()[1] += sc * T[t * RT + rt].thread_elements()[1];
@@ -2428,9 +2478,9 @@ inline void q4q_x_decode(device const uchar* rp, uint sl, Q4qHGrid grid, thread 
         v[2] = half4(q4q_bytes4((q4.z >> sh4) & 0x0F0F0F0Fu)) * s_h - m_h;
         v[3] = half4(q4q_bytes4((q4.w >> sh4) & 0x0F0F0F0Fu)) * s_h - m_h;
     } else if (q4q_hq_defer<QT>()) {
-        q4q_decode_hq<QT>(rp + (sl >> 4) * q4q_bbs<QT>(), sl & 15u, grid, v);
+        q4q_decode_hq<QT>(q4q_blk_ptr<QT>(rp, sl >> 4), sl & 15u, grid, v);
     } else {
-        q4q_decode_h16<QT>(rp + (sl >> 4) * q4q_bbs<QT>(), sl & 15u, grid, v);
+        q4q_decode_h16<QT>(q4q_blk_ptr<QT>(rp, sl >> 4), sl & 15u, grid, v);
     }
 }
 
@@ -2499,9 +2549,9 @@ inline void q4q_mmh_body(
             }
         }
         if (live && DEFER && ((g + 1u) * SW & 255u) == 0u) {
-            uint boff = ((g * SW) >> 8) * bb;
+            uint blk_idx = (g * SW) >> 8;
             Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
-                float sc = q4q_hq_scale<QT>(rs[i] + boff);
+                float sc = q4q_hq_scale_b<QT>(rs[i], blk_idx);
                 Q4Q_UNROLL for (uint j = 0u; j < 2u; ++j) {
                     float t0 = T[2u * i + j].thread_elements()[0], t1 = T[2u * i + j].thread_elements()[1];
                     C[2u * i + j].thread_elements()[0] += sc * t0;
@@ -2596,9 +2646,9 @@ inline void q4q_mmh_small_body(
             }
         }
         if (live && DEFER && ((g + 1u) * SW & 255u) == 0u) {
-            uint boff = ((g * SW) >> 8) * bb;
+            uint blk_idx = (g * SW) >> 8;
             Q4Q_UNROLL for (uint i = 0u; i < NR8; ++i) {
-                float sc = q4q_hq_scale<QT>(rs[i] + boff);
+                float sc = q4q_hq_scale_b<QT>(rs[i], blk_idx);
                 Q4Q_UNROLL for (uint j = 0u; j < NT8; ++j) {
                     float t0 = T[i * NT8 + j].thread_elements()[0], t1 = T[i * NT8 + j].thread_elements()[1];
                     C[i * NT8 + j].thread_elements()[0] += sc * t0;

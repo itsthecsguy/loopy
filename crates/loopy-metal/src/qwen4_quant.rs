@@ -425,27 +425,134 @@ pub fn ilv_words(ty: QuantType) -> Option<u32> {
     }
 }
 
-/// Row stride the kernels see: in the interleaved layout a 4-row group spans 4 times this.
+/// Byte size of the zero-padding paired 4-row interleaved layout (`Q4qIlv4Pair`, `FC_ILV_PAIR`),
+/// equal to raw GGUF bytes (`rows * n_blocks * block_bytes`) when `ty` supports `ilv_words`,
+/// `rows` is a multiple of 4, and `cols` is a multiple of 512 (even `n_blocks`).
+pub fn ilv_pair_bytes(ty: QuantType, rows: u32, cols: u32) -> Option<usize> {
+    if ilv_words(ty).is_some() && rows.is_multiple_of(4) && cols.is_multiple_of(512) {
+        Some(rows as usize * row_bytes(ty, cols) as usize)
+    } else {
+        None
+    }
+}
+
+/// Byte size of the legacy padded 4-row interleaved layout (`Q4qIlv4`, `FC_ILV`).
+pub fn ilv4_bytes(ty: QuantType, rows: u32, cols: u32) -> Option<usize> {
+    ilv_words(ty).filter(|_| rows.is_multiple_of(4) && cols.is_multiple_of(256)).map(|w| {
+        (rows as usize / 4) * (cols as usize / 256) * w as usize * 16
+    })
+}
+
+/// Packs `group_count` 4-row groups of raw GGUF rows (`src`, even `n_blocks` blocks of
+/// `block_bytes` each per row) into the zero-padding 16B-aligned `Q4qIlv4Pair` layout.
+/// Each pair `(2p, 2p+1)` stores `[d_even, d_odd]` per row in the first 16 bytes, followed by
+/// the 16B-aligned interleaved 32-bit payload words of block `2p`, then block `2p+1`.
+pub fn pack_q4q_ilv4_pair_groups(
+    src: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    group_count: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2), "Q4qIlv4Pair requires even n_blocks, got {n_blocks}");
+    assert!(block_bytes >= 6 && (block_bytes - 2).is_multiple_of(4));
+    let w_body = (block_bytes - 2) / 4;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    let row_bytes = n_blocks * block_bytes;
+    assert!(dst.len() >= group_count * n_pairs * pair_bytes);
+    for g in 0..group_count {
+        for p in 0..n_pairs {
+            let pb = (g * n_pairs + p) * pair_bytes;
+            for r in 0..4 {
+                let b0 = &src[(g * 4 + r) * row_bytes + (2 * p) * block_bytes..][..block_bytes];
+                let b1 = &src[(g * 4 + r) * row_bytes + (2 * p + 1) * block_bytes..][..block_bytes];
+                // 16B scale header: [d_even, d_odd] for row r at pb + 4*r
+                let ho = pb + 4 * r;
+                dst[ho..ho + 2].copy_from_slice(&b0[0..2]);
+                dst[ho + 2..ho + 4].copy_from_slice(&b1[0..2]);
+                // Interleaved body words for block 2p, then 2p+1
+                let body0 = pb + 16;
+                let body1 = pb + 16 + w_body * 16;
+                for w in 0..w_body {
+                    let o0 = body0 + w * 16 + 4 * r;
+                    let o1 = body1 + w * 16 + 4 * r;
+                    dst[o0..o0 + 4].copy_from_slice(&b0[2 + 4 * w..6 + 4 * w]);
+                    dst[o1..o1 + 4].copy_from_slice(&b1[2 + 4 * w..6 + 4 * w]);
+                }
+            }
+        }
+    }
+}
+
+/// Inverse of `pack_q4q_ilv4_pair_groups`: recovers raw GGUF bytes of `row`.
+pub fn unpack_q4q_ilv4_pair_row(
+    packed: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    row: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2));
+    let w_body = (block_bytes - 2) / 4;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    let (g, r) = (row / 4, row % 4);
+    for p in 0..n_pairs {
+        let pb = (g * n_pairs + p) * pair_bytes;
+        let b0 = &mut dst[(2 * p) * block_bytes..][..block_bytes];
+        b0[0..2].copy_from_slice(&packed[pb + 4 * r..pb + 4 * r + 2]);
+        let body0 = pb + 16;
+        for w in 0..w_body {
+            let o0 = body0 + w * 16 + 4 * r;
+            b0[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o0..o0 + 4]);
+        }
+        let b1 = &mut dst[(2 * p + 1) * block_bytes..][..block_bytes];
+        b1[0..2].copy_from_slice(&packed[pb + 4 * r + 2..pb + 4 * r + 4]);
+        let body1 = pb + 16 + w_body * 16;
+        for w in 0..w_body {
+            let o1 = body1 + w * 16 + 4 * r;
+            b1[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o1..o1 + 4]);
+        }
+    }
+}
+
+/// True when `m` is backed by the zero-padding paired layout (`Q4qIlv4Pair`, `FC_ILV_PAIR`),
+/// detected unambiguously from `m.ilv` + `m.w.len` (`pair_bytes <= len < ilv4_bytes`).
+fn is_ilv_pair(m: &Q4Mat) -> bool {
+    if !m.ilv {
+        return false;
+    }
+    match (ilv_pair_bytes(m.ty, m.rows, m.cols), ilv4_bytes(m.ty, m.rows, m.cols)) {
+        (Some(pb), Some(ib)) => m.w.len >= pb && m.w.len < ib,
+        _ => false,
+    }
+}
+
+/// Row stride the kernels see: in `Q4qIlv4` / `Q4qIlv4Pair`, a 4-row group spans 4 times this.
 pub(crate) fn mat_row_bytes(m: &Q4Mat) -> u32 {
+    if is_ilv_pair(m) {
+        return row_bytes(m.ty, m.cols);
+    }
     match (m.ilv, ilv_words(m.ty)) {
         (true, Some(w)) => (m.cols / 256) * 4 * w,
         _ => row_bytes(m.ty, m.cols),
     }
 }
 
-/// Layout of a call's matrices: all raw or all interleaved (types with `ilv_words`, rows a
-/// multiple of 4).
-fn mats_ilv(op: &str, mats: &[Q4Mat]) -> Result<bool, MetalError> {
-    let ilv = mats.first().is_some_and(|m| m.ilv);
+/// Layout of a call's matrices: `(ilv, ilv_pair)` — all raw, all `Q4qIlv4`, or all `Q4qIlv4Pair`.
+fn mats_ilv_mode(op: &str, mats: &[Q4Mat]) -> Result<(bool, bool), MetalError> {
+    let any_ilv = mats.first().is_some_and(|m| m.ilv);
+    let pair = mats.first().is_some_and(is_ilv_pair);
     for m in mats {
-        if m.ilv != ilv {
-            return Err(invalid(format!("{op}: interleaved and raw matrices in one call")));
+        if m.ilv != any_ilv || is_ilv_pair(m) != pair {
+            return Err(invalid(format!("{op}: mixed raw/Q4qIlv4/Q4qIlv4Pair matrices in one call")));
         }
         if m.ilv && (ilv_words(m.ty).is_none() || !m.rows.is_multiple_of(4)) {
             return Err(invalid(format!("{op}: no interleaved layout for {:?} with {} rows", m.ty, m.rows)));
         }
     }
-    Ok(ilv)
+    Ok((any_ilv && !pair, pair))
 }
 
 fn invalid(msg: String) -> MetalError {
@@ -849,7 +956,7 @@ impl Qwen4QuantKernels {
                 return Err(invalid(format!("gemv_multi: x_stride {x_stride} < cols {}", m.cols)));
             }
         }
-        let ilv = mats_ilv("gemv_multi", mats)?;
+        let (ilv, ilv_pair) = mats_ilv_mode("gemv_multi", mats)?;
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
         let mut tg = 0u32;
         for (i, m) in mats.iter().enumerate() {
@@ -888,6 +995,7 @@ impl Qwen4QuantKernels {
         pk.fp16_acc = wide;
         pk.use_softcap = pe;
         pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -999,8 +1107,10 @@ impl Qwen4QuantKernels {
             tg += count;
         }
         let mut pk = self.key("q4q_mma", qt, qt2, eff_nr + 16 * rt);
+        let (ilv, ilv_pair) = mats_ilv_mode("mma_multi", mats)?;
         pk.fp16_acc = half;
-        pk.ilv = mats_ilv("mma_multi", mats)?;
+        pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -1152,7 +1262,9 @@ impl Qwen4QuantKernels {
             tg += count;
         }
         let mut pk = self.key("q4q_mmh", qt, qt2, rg + 16 * ks + 256 * (tt - 1));
-        pk.ilv = mats_ilv("mmh_multi", mats)?;
+        let (ilv, ilv_pair) = mats_ilv_mode("mmh_multi", mats)?;
+        pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -1234,7 +1346,9 @@ impl Qwen4QuantKernels {
             tg += count;
         }
         let mut pk = self.key("q4q_mmh", qt, qt2, mode_id);
-        pk.ilv = mats_ilv("mmh_small_multi", mats)?;
+        let (ilv, ilv_pair) = mats_ilv_mode("mmh_small_multi", mats)?;
+        pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -3240,8 +3354,10 @@ impl Qwen4QuantKernels {
         cmd.memory_barrier_buffers();
 
         // 2. Exact quantized dot product ONLY on shortlisted candidate rows.
+        let (ilv, ilv_pair) = mats_ilv_mode("head_2stage_1b", std::slice::from_ref(w_exact))?;
         let mut pk = self.key("q4q_head_refine_exact", w_exact.ty, w_exact.ty, 1);
-        pk.ilv = w_exact.ilv;
+        pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, &w_exact.w);

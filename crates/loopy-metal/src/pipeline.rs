@@ -169,6 +169,8 @@ pub struct PipelineKey {
     pub indirect_pos: bool,
     /// Function constant 9 (`FC_ILV`): dense Qwen4 quant weights in the 4-row interleaved layout.
     pub ilv: bool,
+    /// Function constant 10 (`FC_ILV_PAIR`): zero-pad 2-block paired 4-row interleaved layout.
+    pub ilv_pair: bool,
 }
 
 impl Default for PipelineKey {
@@ -186,6 +188,7 @@ impl Default for PipelineKey {
             use_softcap: false,
             indirect_pos: false,
             ilv: false,
+            ilv_pair: false,
         }
     }
 }
@@ -504,6 +507,7 @@ impl PipelineCache {
         let softcap = key.use_softcap;
         let indirect_pos = key.indirect_pos;
         let ilv = key.ilv;
+        let ilv_pair = key.ilv_pair;
 
         unsafe {
             fc.setConstantValue_type_atIndex(
@@ -555,6 +559,11 @@ impl PipelineCache {
                 NonNull::from(&ilv).cast::<c_void>(),
                 MTLDataType::Bool,
                 9,
+            );
+            fc.setConstantValue_type_atIndex(
+                NonNull::from(&ilv_pair).cast::<c_void>(),
+                MTLDataType::Bool,
+                10,
             );
         }
 
