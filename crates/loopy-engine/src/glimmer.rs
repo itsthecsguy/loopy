@@ -661,7 +661,7 @@ pub struct MetalGlimmerEngine {
     tree_depth: Vec<u8>,
     mat_mode: String,
     mma_nsg: u32,
-    thermal_tree_cap: usize,
+    thermal_level: u32,
     /// See `set_active`.
     active: bool,
     /// See `take_verify_median_ms`.
@@ -734,9 +734,9 @@ impl DraftSizing {
     }
 }
 
-/// Keep the first eligible draft trees comparable with the smaller memory setup's T8 trial.
-/// Copy passes keep their own sizes, and any T8 copies also count towards the median.
-fn measured_tree_limit(limit: usize, monitor: bool, pos: usize, samples: usize) -> usize {
+/// Reserve room for the anchor while collecting comparable passes for the T8 memory trial.
+/// This only shortens proposals. A short pass never counts as a T8 sample.
+fn measured_verify_limit(limit: usize, monitor: bool, pos: usize, samples: usize) -> usize {
     if monitor && pos <= VERIFY_MAX_CONTEXT && samples < VERIFY_SAMPLES {
         limit.min(VERIFY_TOKENS - 1)
     } else {
@@ -1431,7 +1431,7 @@ impl MetalGlimmerEngine {
             tree_depth: Vec::new(),
             mat_mode,
             mma_nsg,
-            thermal_tree_cap: GLM_MAX_TREE - 1,
+            thermal_level: 0,
             active: true,
             verify_ms: Vec::new(),
             monitor_memory_choice: false,
@@ -1809,9 +1809,17 @@ impl MetalGlimmerEngine {
         Ok(StepTime { step, target, plain })
     }
 
-    /// Reserve comparable draft passes on replies that can trigger a memory fallback.
+    /// Reserve comparable verification passes on replies that can trigger a memory fallback.
     pub fn monitor_memory_choice(&mut self, on: bool) {
         self.monitor_memory_choice = on;
+    }
+
+    fn measured_copy_len(&self, matched: usize, available: usize) -> Option<usize> {
+        // Keep the copy decision (also used for prefetch), then limit its verification width.
+        // The app ignores memory samples from a warm or hot phone.
+        let len = self.pass_costs.copy_len(matched, available)?;
+        let monitor = self.monitor_memory_choice && self.thermal_level == 0;
+        Some(measured_verify_limit(len, monitor, self.seq_len(), self.verify_ms.len()))
     }
 
     /// Median ms of the 8-token target passes since the last call or the start of the last reply, `None`
@@ -1851,9 +1859,8 @@ impl MetalGlimmerEngine {
     /// - `2` (serious): cap tree nodes at 8 (or 7 on iOS) to hold steady thermals
     /// - `3` (critical): cap tree nodes at 4
     pub fn set_thermal_level(&mut self, level: u32) {
-        let nodes = thermal_tree_nodes(cfg!(target_os = "ios"), self.weights.has_streamed_layers(), level);
-        self.opts.tree_nodes = nodes;
-        self.thermal_tree_cap = if level >= 2 { nodes } else { GLM_MAX_TREE - 1 };
+        self.thermal_level = level;
+        self.opts.tree_nodes = thermal_tree_nodes(cfg!(target_os = "ios"), self.weights.has_streamed_layers(), level);
     }
 
     /// Runs a window of tokens on slot 0 and keeps the full logits buffer valid for `last_logits`.
@@ -5136,7 +5143,7 @@ impl MetalGlimmerEngine {
             );
             let skip_cap = if measured {
                 let avail = copy_toks.len().min(lookup_max);
-                (!cooldown).then(|| self.pass_costs.copy_len(copy_m, avail)).flatten()
+                (!cooldown).then(|| self.measured_copy_len(copy_m, avail)).flatten()
             } else if lookup_max > 0 {
                 skip_draft_limit_with_min_len(
                     copy_m,
@@ -5304,9 +5311,10 @@ impl MetalGlimmerEngine {
             let use_tree = self.opts.tree_nodes > 0 && room >= 2 && p_min == 0.0;
             if use_tree {
                 let max_depth = (GLM_TREE_DEPTH - 1).min(room);
-                let limit = verify_cap.min(GLM_MAX_TREE - 1).min(self.thermal_tree_cap);
+                let thermal_cap = if self.thermal_level >= 2 { self.opts.tree_nodes } else { GLM_MAX_TREE - 1 };
+                let limit = verify_cap.min(GLM_MAX_TREE - 1).min(thermal_cap);
                 let max_budget = if measured {
-                    let cap = measured_tree_limit(
+                    let cap = measured_verify_limit(
                         tree_max.min(limit), self.monitor_memory_choice, self.seq_len(), self.verify_ms.len(),
                     );
                     self.pass_costs.tree_nodes(tree_min_k, cap)
@@ -5952,7 +5960,14 @@ mod tests {
             ).unwrap();
             assert_eq!(e.weights.has_streamed_layers(), streamed);
             let active = opted_in && !streamed;
+            if active {
+                assert_eq!(e.measured_copy_len(200, 63), e.pass_costs.copy_len(200, 63));
+            }
             e.monitor_memory_choice(true);
+            if active {
+                assert_eq!(e.measured_copy_len(200, 63), Some(VERIFY_TOKENS - 1));
+                assert_eq!(e.measured_copy_len(0, 0), None);
+            }
             let initial = e.pass_costs.summary();
             e.feed(&[65; 16]).unwrap();
             let fed = e.pass_costs.summary();
@@ -5963,7 +5978,12 @@ mod tests {
             assert_eq!(e.kernel_profile().contains(" | pass "), active);
             if active {
                 assert!(stats.spec.steps > VERIFY_SAMPLES);
+                assert_eq!(e.measured_copy_len(200, 63), e.pass_costs.copy_len(200, 63));
                 assert!(e.take_verify_median_ms().is_some());
+                for level in 1..=3 {
+                    e.set_thermal_level(level);
+                    assert_eq!(e.measured_copy_len(200, 63), e.pass_costs.copy_len(200, 63));
+                }
             } else {
                 assert_eq!(e.pass_costs.summary(), initial);
             }
@@ -5972,10 +5992,29 @@ mod tests {
     }
 
     #[test]
+    fn monitored_copies_leave_room_for_the_anchor_and_release_the_limit() {
+        let costs = PassCosts::new();
+        let long = costs.copy_len(200, 63).unwrap();
+        assert!(long > VERIFY_TOKENS - 1);
+        // Seven real T8 passes are insufficient if the next proposal is a long copy.
+        for samples in 0..VERIFY_SAMPLES {
+            assert_eq!(1 + measured_verify_limit(long, true, 200, samples), VERIFY_TOKENS);
+        }
+        assert_eq!(measured_verify_limit(long, true, 200, VERIFY_SAMPLES), long);
+        assert_eq!(measured_verify_limit(long, false, 200, 0), long);
+        assert_eq!(measured_verify_limit(long, true, VERIFY_MAX_CONTEXT, 7), 7);
+        assert_eq!(measured_verify_limit(long, true, VERIFY_MAX_CONTEXT + 1, 7), long);
+        // Never pad a partial proposal to manufacture a sample.
+        for available in 0..VERIFY_TOKENS {
+            assert_eq!(measured_verify_limit(available, true, 200, 0), available);
+        }
+    }
+
+    #[test]
     fn wider_trees_leave_the_memory_trial_enough_samples() {
         let mut costs = PassCosts::new();
         let mut step = |monitor, samples| {
-            let cap = measured_tree_limit(15, monitor, 200, samples);
+            let cap = measured_verify_limit(15, monitor, 200, samples);
             let n = costs.tree_nodes(7, cap) + 1;
             costs.note_pass(n, if n == 8 { 114.0 } else { 107.0 });
             n
@@ -5989,9 +6028,9 @@ mod tests {
             }
             assert_eq!(step(true, VERIFY_SAMPLES), 16);
         }
-        assert_eq!(measured_tree_limit(15, true, VERIFY_MAX_CONTEXT, 7), 7);
-        assert_eq!(measured_tree_limit(15, true, VERIFY_MAX_CONTEXT + 1, 0), 15);
-        assert_eq!(measured_tree_limit(4, true, 200, 0), 4);
+        assert_eq!(measured_verify_limit(15, true, VERIFY_MAX_CONTEXT, 7), 7);
+        assert_eq!(measured_verify_limit(15, true, VERIFY_MAX_CONTEXT + 1, 0), 15);
+        assert_eq!(measured_verify_limit(4, true, 200, 0), 4);
     }
 
     #[test]

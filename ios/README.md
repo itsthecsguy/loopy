@@ -129,9 +129,9 @@ With the experiment active, the engine times 8- and 16-token passes and chooses 
 higher estimated token rate. At heat level 2 or above, draft trees stay at 8 tokens or fewer.
 The target scratch limit always applies.
 
-When the app is checking whether keeping all layers in RAM has become slower, draft trees stay
-at 8 tokens until the reply has eight comparable samples or its context passes 1,024 tokens.
-Long copies still run at their chosen size.
+When the app checks whether keeping all layers in RAM has become slower, draft trees are capped at
+8 tokens until the reply has eight comparable samples or its context passes 1,024 tokens. At nominal
+temperature, the same cap applies to copies. Only full 8-token passes count toward the median.
 
 When the reply repeats earlier text, the engine can verify up to 63 copied tokens instead of drafting.
 It learns how long copies last within the chat, so it copies less from logs with many similar lines.
