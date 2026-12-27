@@ -42,6 +42,7 @@ if xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
     compile_suite inkling2_quant  -fno-fast-math common.metal inkling2_quant.metal
     compile_suite glimmer_ops     -ffast-math    common.metal glimmer_ops.metal
     compile_suite glimmer_dflash2 -ffast-math    common.metal glimmer_dflash2.metal
+    "${ROOT}/ios/build_nax_metallibs.sh" "${METALLIB_DIR}"
 else
     echo "==> [2/3] Full Xcode iphoneos SDK not found; skipping AOT .metallib build (runtime shader compile fallback remains active)."
 fi

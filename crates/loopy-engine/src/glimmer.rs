@@ -26,14 +26,27 @@ use loopy_metal::glimmer_ops::{
     GLM_METAL_TREE_DEPTH,
 };
 use loopy_metal::inkling2_quant::Inkling2QuantKernels;
+use loopy_metal::q4q_nax::NaxQuant;
 use loopy_metal::qwen4_quant::{Q4Epilogue, Q4Mat, Qwen4QuantKernels};
 use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice, PipelineCache};
 
 use crate::error::{EngineError, Result};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
-    DFlash2Weights, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
+    guess_mat_types, DFlash2Weights, GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
 };
+
+/// Use of the GPU neural accelerators (A19, M5 and later) for windows of 9 tokens and more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlimmerNax {
+    /// `LOOPY_GLIMMER_NAX=0`.
+    Off,
+    /// Only the kernel that runs on iOS / macOS 26.0 and 26.1 (`LOOPY_GLIMMER_NAX=tile`).
+    TileOnly,
+    /// What the device, the OS and the numeric check at load allow.
+    #[default]
+    Auto,
+}
 
 /// Load and run options of [`MetalGlimmerEngine`].
 #[derive(Clone, Debug)]
@@ -67,6 +80,7 @@ pub struct GlimmerMetalOptions {
     pub max_resident_bytes: Option<usize>,
     /// Optional explicit resident layer count (`0..=n_layers`), e.g. `LOOPY_GLIMMER_RESIDENT_LAYERS`.
     pub resident_layers_override: Option<usize>,
+    pub nax: GlimmerNax,
 }
 
 impl Default for GlimmerMetalOptions {
@@ -87,6 +101,7 @@ impl Default for GlimmerMetalOptions {
             kv_q8_hybrid: true,
             max_resident_bytes: None,
             resident_layers_override: None,
+            nax: GlimmerNax::Auto,
         }
     }
 }
@@ -142,6 +157,11 @@ impl GlimmerMetalOptions {
             kv_q8_hybrid,
             max_resident_bytes: None,
             resident_layers_override,
+            nax: match std::env::var("LOOPY_GLIMMER_NAX").ok().as_deref().map(str::trim) {
+                Some("0" | "false" | "FALSE" | "off") => GlimmerNax::Off,
+                Some("tile") => GlimmerNax::TileOnly,
+                _ => d.nax,
+            },
         }
     }
 }
@@ -152,6 +172,42 @@ fn act_code(act: GlimmerActQuant) -> u32 {
         GlimmerActQuant::Int8 => 1,
         GlimmerActQuant::Int16 => 2,
     }
+}
+
+/// The middle value, the upper one of an even number.
+fn median(v: impl IntoIterator<Item = f64>) -> f64 {
+    let mut v: Vec<f64> = v.into_iter().collect();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Warm up both paths, then alternate which goes first. Return the decision and both times in ms.
+/// A failed accelerator command is a fallback even if all the other samples were fast.
+fn time_accelerator(
+    short: bool,
+    mut usual: impl FnMut() -> Result<f64>,
+    mut accelerated: impl FnMut() -> Result<f64>,
+) -> Result<(bool, f64, f64)> {
+    let warm = usual()?;
+    if accelerated().is_err() {
+        return Ok((false, warm, f64::INFINITY));
+    }
+    let mut pairs = Vec::with_capacity(7);
+    for i in 0..if short { 5 } else { 7 } {
+        let (base, candidate) = if i % 2 == 0 {
+            (usual()?, accelerated())
+        } else {
+            let fast = accelerated();
+            (usual()?, fast)
+        };
+        let Ok(ms) = candidate else { return Ok((false, base, f64::INFINITY)) };
+        pairs.push((base, ms));
+        if !short && pairs.len() == 3 && NaxQuant::clearly_faster(&pairs, 3) {
+            break;
+        }
+    }
+    let on = NaxQuant::clearly_faster(&pairs, if short { 1 } else { pairs.len() });
+    Ok((on, median(pairs.iter().map(|p| p.0)), median(pairs.iter().map(|p| p.1))))
 }
 
 fn full_view(buf: &Arc<MetalBuffer>) -> BufferView {
@@ -523,6 +579,10 @@ pub enum HeadMode {
 pub struct MetalGlimmerEngine {
     weights: GlimmerWeights,
     q4q: Qwen4QuantKernels,
+    /// The checked neural accelerator kernels, which [`MetalGlimmerEngine::set_nax`] puts in `q4q`.
+    nax: Option<Arc<NaxQuant>>,
+    /// Why there are none, else empty.
+    nax_off: String,
     ink2q: Inkling2QuantKernels,
     ops: GlimmerOps,
     scratch: TargetScratch,
@@ -596,9 +656,21 @@ impl MetalGlimmerEngine {
         // multi-GB weight files, so any on-device Metal compiler fallback runs with full memory
         // headroom and errors return cleanly instead of panicking.
         let pipelines = Arc::new(PipelineCache::new(device.clone()));
-        let q4q = Qwen4QuantKernels::try_new(pipelines.clone())?;
+        let mut q4q = Qwen4QuantKernels::try_new(pipelines.clone())?;
         let ink2q = Inkling2QuantKernels::new(pipelines.clone())?;
         let ops = GlimmerOps::new(pipelines.clone());
+        // Checks the neural accelerator kernels while the weights load. The first launch after an
+        // install or OS update also compiles their pipelines, which takes a few seconds.
+        let nax_check = (opts.nax != GlimmerNax::Off).then(|| {
+            let (gguf, dgguf) = (gguf.clone(), drafter_gguf.clone());
+            let (cache, tile_only) = (pipelines.clone(), opts.nax == GlimmerNax::TileOnly);
+            std::thread::spawn(move || {
+                let mut nax = NaxQuant::new(cache, tile_only)?;
+                let files: Vec<&GgufFile> = std::iter::once(&gguf).chain(&dgguf).map(|g| &**g).collect();
+                nax.check_weights(&guess_mat_types(&files));
+                Ok::<_, String>(nax)
+            })
+        });
 
         let dfl_reserve = drafter_gguf
             .as_ref()
@@ -1162,9 +1234,33 @@ impl MetalGlimmerEngine {
             .unwrap_or(4u32)
             .clamp(1, 8);
 
+        let nax_off = match nax_check.map(|t| t.join()) {
+            None => "LOOPY_GLIMMER_NAX=0".to_string(),
+            Some(Err(_)) => "check panicked".to_string(),
+            Some(Ok(checked)) => {
+                let checked = checked.and_then(|mut nax| {
+                    // Nothing left to do here unless the guess above missed a type.
+                    nax.check_weights(&weights.layer_mat_types());
+                    if let Some(d) = &drafter {
+                        nax.check_weights(&d.weights.mat_types());
+                    }
+                    nax.ready()
+                });
+                match checked {
+                    Ok(k) => {
+                        q4q.nax = Some(Arc::new(k));
+                        String::new()
+                    }
+                    Err(why) => why,
+                }
+            }
+        };
+
         Ok(Self {
             weights,
+            nax: q4q.nax.clone(),
             q4q,
+            nax_off,
             ink2q,
             ops,
             scratch,
@@ -1194,6 +1290,17 @@ impl MetalGlimmerEngine {
 
     pub fn hw_io_streaming(&self) -> bool {
         self.weights.streamer().is_some_and(|s| s.has_hw_io())
+    }
+
+    /// Weight types on the neural accelerators, for windows from 17 and from 9 tokens, or why the
+    /// engine does not use them.
+    pub fn nax_status(&self) -> std::result::Result<(usize, usize), &str> {
+        self.nax.as_ref().map(|n| n.n_types()).ok_or(&self.nax_off)
+    }
+
+    /// Switches the neural accelerators off, or on again if the engine has them.
+    pub fn set_nax(&mut self, on: bool) {
+        self.q4q.nax = self.nax.clone().filter(|_| on);
     }
 
     pub fn kernel_profile(&self) -> &str {
@@ -1257,49 +1364,61 @@ impl MetalGlimmerEngine {
         let up_v = self.scratch.ff_up.clone();
         let x_v = full_view(&self.scratch.x);
 
+        let mut usual = self.q4q.clone();
+        usual.nax = None;
+        let run_once = |q4q: &Qwen4QuantKernels, mode: &str, n_tok: u32, nsg: u32| -> Result<f64> {
+            let t0 = Instant::now();
+            let cmd = CommandBatch::begin(
+                self.weights.device(),
+                self.weights.residency(),
+                Some("glm_autotune"),
+            )?;
+            Self::dispatch_mats(
+                q4q,
+                &self.ink2q,
+                &cmd,
+                &[
+                    (&lm.ffn_gate, gate_v.clone(), ff),
+                    (&lm.ffn_up, up_v.clone(), ff),
+                ],
+                &h_v,
+                Some(&xh_v),
+                d,
+                n_tok,
+                mode,
+                nsg,
+            )?;
+            cmd.memory_barrier_buffers();
+            Self::dispatch_mats(
+                q4q,
+                &self.ink2q,
+                &cmd,
+                &[(&lm.ffn_down, x_v.clone(), d)],
+                &gate_v,
+                Some(&xh_v),
+                ff,
+                n_tok,
+                mode,
+                nsg,
+            )?;
+            cmd.commit_and_wait()?;
+            Ok(t0.elapsed().as_secs_f64() * 1e3)
+        };
         let bench_mode = |mode: &str, n_tok: u32, nsg: u32| -> Result<f64> {
-            let run_once = || -> Result<f64> {
-                let t0 = Instant::now();
-                let cmd = CommandBatch::begin(
-                    self.weights.device(),
-                    self.weights.residency(),
-                    Some("glm_autotune"),
-                )?;
-                Self::dispatch_mats(
-                    &self.q4q,
-                    &self.ink2q,
-                    &cmd,
-                    &[
-                        (&lm.ffn_gate, gate_v.clone(), ff),
-                        (&lm.ffn_up, up_v.clone(), ff),
-                    ],
-                    &h_v,
-                    Some(&xh_v),
-                    d,
-                    n_tok,
-                    mode,
-                    nsg,
-                )?;
-                cmd.memory_barrier_buffers();
-                Self::dispatch_mats(
-                    &self.q4q,
-                    &self.ink2q,
-                    &cmd,
-                    &[(&lm.ffn_down, x_v.clone(), d)],
-                    &gate_v,
-                    Some(&xh_v),
-                    ff,
-                    n_tok,
-                    mode,
-                    nsg,
-                )?;
-                cmd.commit_and_wait()?;
-                Ok(t0.elapsed().as_secs_f64() * 1e3)
-            };
-            let _ = run_once()?; // warm up pipeline & caches
-            let mut ts = [run_once()?, run_once()?, run_once()?];
-            ts.sort_by(f64::total_cmp);
-            Ok(ts[1])
+            let _ = run_once(&usual, mode, n_tok, nsg)?; // warm up pipeline & caches
+            let mut ts = [0.0; 3];
+            for t in &mut ts {
+                *t = run_once(&usual, mode, n_tok, nsg)?;
+            }
+            Ok(median(ts))
+        };
+        let long_window = |na: &Qwen4QuantKernels, n_tok: u32| -> Result<(bool, String)> {
+            let (fast, base, ms) = time_accelerator(
+                false,
+                || run_once(&usual, "auto", n_tok, 4),
+                || run_once(na, "auto", n_tok, 4),
+            )?;
+            Ok((fast, format!("{base:.1} na {ms:.1}")))
         };
 
         let t1_ms = bench_mode("auto", 1, self.mma_nsg)?;
@@ -1352,6 +1471,21 @@ impl MetalGlimmerEngine {
         if std::env::var("LOOPY_GLIMMER_METAL_NSG").is_err() {
             self.mma_nsg = win_nsg;
         }
+        // Use the winning ordinary kernel for weights that cannot use the accelerators.
+        let na8 = match self.nax.as_ref().filter(|n| self.q4q.nax.is_some() && n.n_types().1 > 0) {
+            Some(nax) => {
+                let mut q = self.q4q.clone();
+                q.nax = Some(Arc::new(nax.with_short_windows()));
+                let (on, _, ms) = time_accelerator(
+                    true,
+                    || run_once(&usual, &self.mat_mode, 8, self.mma_nsg),
+                    || run_once(&q, &self.mat_mode, 8, self.mma_nsg),
+                )?;
+                self.q4q.nax = if on { q.nax } else { self.nax.clone() };
+                Some((on, ms))
+            }
+            None => None,
+        };
         // Also measure one warm T=8 drafter pass with the winning kernel + pack status.
         let dfl_str = if let Some(dfl) = self.drafter.as_ref() {
             let dpack = if dfl.weights.packed_weights() { "y" } else { "n" };
@@ -1380,8 +1514,50 @@ impl MetalGlimmerEngine {
             Some(ms) => format!(", io1 {ms:.1} ms"),
             None => String::new(),
         };
+        // Longer windows on the usual kernels (m4, mmh) and on the neural accelerators (na). A kernel
+        // that is right but slow on this GPU goes the way of one that failed its check.
+        let mut long_str = String::new();
+        if self.opts.max_tok >= 16 {
+            long_str += " | T16 m4 ";
+            match self.q4q.nax.clone().filter(|n| n.n_types().1 > 0) {
+                Some(nax) => {
+                    let (fast, times) = long_window(&self.q4q, 16)?;
+                    long_str += &times;
+                    if !fast {
+                        long_str += " slow";
+                        self.nax = Some(Arc::new(nax.without_reg()));
+                        self.q4q.nax = self.nax.clone();
+                    }
+                }
+                None => long_str += &format!("{:.1}", bench_mode("auto", 16, 4)?),
+            }
+        }
+        if self.opts.max_tok >= 64 {
+            long_str += ", T64 mmh ";
+            if self.q4q.nax.is_some() {
+                let (fast, times) = long_window(&self.q4q, 64)?;
+                long_str += &times;
+                if !fast {
+                    self.nax_off = "slow or failing in the speed check".into();
+                    self.nax = None;
+                    self.q4q.nax = None;
+                }
+            } else {
+                long_str += &format!("{:.1}", bench_mode("auto", 64, 4)?);
+            }
+        }
+        let nax = self.q4q.nax.as_ref().map(|n| n.n_types());
+        if let Some((on, ms)) = na8 {
+            // A slower T16 or T64 path can also remove the short-window kernel.
+            let used = on && nax.is_some_and(|(_, reg)| reg > 0);
+            long_str.insert_str(0, &format!(" | T8 na {ms:.1}{}", if used { " used" } else { "" }));
+        }
+        long_str += &match nax {
+            Some((tile, reg)) => format!(", na types {tile}/{reg}"),
+            None => format!(", na off: {:.40}", self.nax_off),
+        };
         self.kernel_profile = format!(
-            "T8(L{l_idx} FFN): m4/4 {m4_4:.1}, m2/4 {m2_4:.1}, m4/2 {m4_2:.1}, m2/2 {m2_2:.1}, mmh8 {mmh8_ms:.1}, g8 {gemv8_ms:.1} (T1 {t1_ms:.1} ms{io_str}{dfl_str}) -> {}/{}",
+            "T8(L{l_idx} FFN): m4/4 {m4_4:.1}, m2/4 {m2_4:.1}, m4/2 {m4_2:.1}, m2/2 {m2_2:.1}, mmh8 {mmh8_ms:.1}, g8 {gemv8_ms:.1} (T1 {t1_ms:.1} ms{io_str}{dfl_str}) -> {}/{}{long_str}",
             self.mat_mode, self.mma_nsg
         );
         Ok(self.kernel_profile.clone())
@@ -1620,6 +1796,9 @@ impl MetalGlimmerEngine {
     /// - `q4q_mma` (`simdgroup_matrix`, same bits for any `n_tok` at fixed `nsg`) for `n_tok = 2..=32`
     /// - `q4q_mmh` (half-staged `simdgroup_matrix` GEMM) for prefill `n_tok > 32` when supported
     ///
+    /// Windows of 9 tokens and more run on the neural accelerators instead ([`NaxQuant`]) when the
+    /// device has them and the weight type passed its check.
+    ///
     /// Falls back cleanly to `Inkling2Quant` (`IQ2_XXS`, `Q8_0`, `F16`, `NVFP4`).
     #[allow(clippy::too_many_arguments)]
     fn dispatch_mats(
@@ -1641,6 +1820,25 @@ impl MetalGlimmerEngine {
                 q4_list.push(m.to_q4_mat(out.clone(), stride));
             } else {
                 ink_list.push((m, out.clone(), stride));
+            }
+        }
+
+        // Long windows go to the neural accelerators, for the types that passed their check.
+        if let (Some(nax), Some(xhv)) = (&q4q.nax, xh) {
+            if !matches!(mat_mode, "gemv" | "gemm_pf" | "mma_f16" | "mmh64")
+                && NaxQuant::can_stage(x, xhv, x_stride, n_tok)
+            {
+                let (on_nax, rest): (Vec<_>, Vec<_>) = q4_list.into_iter().partition(|m| nax.takes(m, n_tok));
+                q4_list = rest;
+                if !on_nax.is_empty() {
+                    nax.stage(cmd, x, xhv, x_stride, n_tok)?;
+                    cmd.memory_barrier_buffers();
+                    nax.mats(cmd, &on_nax, xhv, x_stride, n_tok)?;
+                    if !q4_list.is_empty() {
+                        // `to_half` below writes the same buffer in another layout.
+                        cmd.memory_barrier_buffers();
+                    }
+                }
             }
         }
 
@@ -3944,6 +4142,10 @@ impl MetalGlimmerEngine {
             &self.mat_mode,
             self.mma_nsg,
         )?;
+        if self.q4q.nax.is_some() {
+            // The head below stages its own input into `xh_v`.
+            cmd.memory_barrier_buffers();
+        }
 
         let head_in = if act_q != 0 {
             self.ops.rms_norm(
@@ -5166,6 +5368,26 @@ impl MetalGlimmerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accelerator_timing_distinguishes_slow_passes_from_failed_commands() {
+        for (short, slow, rounds, use_fast) in [(true, false, 5, true), (false, false, 3, true), (false, true, 7, false)] {
+            for fail in 0..=rounds + 1 {
+                let mut calls = 0;
+                let (on, _, ms) = time_accelerator(short, || Ok(1.0), || {
+                    calls += 1;
+                    if calls == fail {
+                        return Err(EngineError::InvalidConfig("injected failure".into()));
+                    }
+                    Ok(if slow { 1.2 } else { 0.5 })
+                }).unwrap();
+                assert_eq!(calls, if fail == 0 { rounds + 1 } else { fail });
+                assert_eq!(on, fail == 0 && use_fast);
+                assert_eq!(ms.is_infinite(), fail != 0);
+            }
+        }
+        assert!(time_accelerator(false, || Err(EngineError::Cancelled), || Ok(0.1)).is_err());
+    }
 
     fn fill(row: u32, dst: &mut [u8]) -> Result<()> {
         dst.fill(row as u8);
