@@ -1994,6 +1994,7 @@ impl MetalGlimmerEngine {
     pub fn reset_all_slots(&mut self) {
         self.slot_seq_len.fill(0);
         self.reset_copy_history();
+        self.verify_ms.clear();
         self.history.clear();
         self.tree_pending_n = 0;
         self.kv_low = 0;
@@ -2287,7 +2288,10 @@ impl MetalGlimmerEngine {
         let head_secs = self.diag_target_head_secs.get();
         let t0 = Instant::now();
         let res = self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false);
-        if tokens.len() == VERIFY_TOKENS && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok() {
+        // An eight-token prompt chunk or a batch of independent slots is not a draft verification.
+        if tokens.len() == VERIFY_TOKENS && head == HeadMode::All && mode != 1
+            && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok()
+        {
             self.verify_ms.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         if let Some(before) = before {
@@ -4898,6 +4902,8 @@ impl MetalGlimmerEngine {
         p_min: f32,
         mut on_token: F,
     ) -> Result<(Vec<u32>, GlimmerRunStats)> {
+        // Even a reply that ends on its first token starts a new measurement.
+        self.verify_ms.clear();
         let mut stats = GlimmerRunStats {
             prompt_tokens: prompt.len(),
             ..Default::default()
@@ -4922,7 +4928,6 @@ impl MetalGlimmerEngine {
         self.diag_target_head_secs.set(0.0);
         self.diag_head_misses.set(0);
         self.diag_sel_misses.set(0);
-        self.verify_ms.clear();
         self.diag_target_split_steps.set(0);
         self.diag_target_res_ms.set(0.0);
         self.diag_target_io_ms.set(0.0);
@@ -5966,6 +5971,8 @@ mod tests {
             e.monitor_memory_choice(true);
             if active {
                 assert_eq!(e.measured_copy_len(200, 63), Some(VERIFY_TOKENS - 1));
+                assert_eq!(e.measured_copy_len(200, 6), Some(6));
+                assert_eq!(e.measured_copy_len(200, 2), None);
                 assert_eq!(e.measured_copy_len(0, 0), None);
             }
             let initial = e.pass_costs.summary();
@@ -5974,12 +5981,13 @@ mod tests {
             assert_eq!(fed != initial, active);
             e.prefill(&[66; 8]).unwrap();
             assert_eq!(e.pass_costs.summary() != fed, active);
+            assert!(e.verify_ms.is_empty(), "prompt chunks cannot verify a draft");
             let (_, stats) = e.generate_dflash2(&[67; 4], 32, &[], 7, 0.0, |_| {}).unwrap();
             assert_eq!(e.kernel_profile().contains(" | pass "), active);
             if active {
                 assert!(stats.spec.steps > VERIFY_SAMPLES);
                 assert_eq!(e.measured_copy_len(200, 63), e.pass_costs.copy_len(200, 63));
-                assert!(e.take_verify_median_ms().is_some());
+                assert!(e.verify_ms.len() >= VERIFY_SAMPLES);
                 for level in 1..=3 {
                     e.set_thermal_level(level);
                     assert_eq!(e.measured_copy_len(200, 63), e.pass_costs.copy_len(200, 63));
@@ -5987,6 +5995,8 @@ mod tests {
             } else {
                 assert_eq!(e.pass_costs.summary(), initial);
             }
+            e.generate_dflash2(&[68; 8], 1, &[], 7, 0.0, |_| {}).unwrap();
+            assert!(e.take_verify_median_ms().is_none(), "the previous reply must not count");
         }
         std::fs::remove_file(path).unwrap();
     }
