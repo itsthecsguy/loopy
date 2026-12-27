@@ -5,11 +5,19 @@ struct ChatView: View {
     @ObservedObject var chat: Chat
     @ObservedObject var bridge: LoopyGlimmerBridge
     let retry: () -> Void
+    @Environment(\.scenePhase) private var scene
     @State private var draft = ""
+    @State private var longestDraft = 0
     @State private var position = ScrollPosition(edge: .bottom)
     @FocusState private var typing: Bool
 
     private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    // Start only when someone is typing a follow-up. A paste can change which turns fit.
+    private var composing: Bool {
+        scene == .active && bridge.state == .ready && typing && draft.utf8.count <= 128
+            && !text.isEmpty && chat.messages.count <= 1024
+    }
 
     var body: some View {
         ScrollView {
@@ -37,6 +45,19 @@ struct ChatView: View {
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollPosition($position)
         .scrollDismissesKeyboard(.interactively)
+        .task(id: composing ? max(longestDraft, draft.utf8.count) : 0) {
+            guard !Task.isCancelled else { return }
+            guard composing, UIApplication.shared.applicationState == .active else {
+                longestDraft = 0
+                return bridge.cancelReadAhead()
+            }
+            // Replacing or erasing the same few characters must not keep extending the timer.
+            longestDraft = draft.utf8.count
+            bridge.draftEdited(chat.turns)
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            if !Task.isCancelled { bridge.cancelReadAhead() }
+        }
+        .onDisappear { bridge.cancelReadAhead() }
         .onChange(of: chat.messages.last?.note) { _, note in
             if note == "Paused in background." {
                 position.scrollTo(edge: .bottom)

@@ -149,6 +149,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     var inBackground = false {
         didSet {
             guard inBackground != oldValue else { return }
+            if inBackground { cancelReadAhead() }
             let active = !inBackground
             queue.async { [weak self] in
                 guard let h = self?.handle else { return }
@@ -165,6 +166,11 @@ final class LoopyGlimmerBridge: ObservableObject {
     /// Set while the one-off measurements for the test report are queued or running.
     private var probing = false
     private var probed = false
+    private var mayReadAhead = false
+    private var firstEdit: ContinuousClock.Instant?
+    /// Protected by handleLock. Keep cancellation on the main thread in sync with the engine queue.
+    private enum ReadAhead { case off, queued, running }
+    private var readAheadState: ReadAhead = .off
     private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .default)
     private var observers: [NSObjectProtocol] = []
 
@@ -182,11 +188,20 @@ final class LoopyGlimmerBridge: ObservableObject {
         drafterEnabled = UserDefaults.standard.bool(forKey: "drafterEnabled")
         let center = NotificationCenter.default
         observers = [
-            center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) {
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) {
+                [weak self] _ in self?.cancelReadAhead()
+            },
+            center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) {
                 [weak self] _ in self?.handleMemoryWarning()
             },
-            center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) {
-                [weak self] _ in self?.syncThermalState()
+            center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) {
+                [weak self] _ in
+                if Self.slowedDown { self?.cancelReadAhead() }
+                self?.syncThermalState()
+            },
+            center.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) {
+                [weak self] _ in
+                if Self.slowedDown { self?.cancelReadAhead() }
             },
         ]
     }
@@ -233,7 +248,7 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     func load(modelPath: String, drafterPath: String? = nil) {
         guard !isWorking else { return }
-        cancelProbes()
+        cancelIdleWork()
         probed = false
         state = .loading
         let wantDrafter = drafterEnabled && drafterPath != nil
@@ -368,7 +383,7 @@ final class LoopyGlimmerBridge: ObservableObject {
         onDone: @escaping (Result) -> Void
     ) {
         guard state == .ready else { return onDone(Result(note: "The model is not ready.")) }
-        cancelProbes()
+        cancelIdleWork()
         state = .replying
         let heatBefore = ProcessInfo.processInfo.heat
         let slowedDown = Self.slowedDown
@@ -443,6 +458,9 @@ final class LoopyGlimmerBridge: ObservableObject {
                 } else {
                     result.note = "Something went wrong: \(String(cString: err))"
                 }
+                if rc == 0, !box.cancelled, stats.finish_reason != 2, stats.generated_tokens > 0 {
+                    mayReadAhead = true
+                }
                 onDone(result)
                 if rc == 0, stats.finish_reason != 2 { startProbes() }
             }
@@ -465,7 +483,49 @@ final class LoopyGlimmerBridge: ObservableObject {
         }
     }
 
-    private func cancelProbes() {
+    /// Wait for another edit after 400 ms. A single tap or paste never starts the GPU.
+    /// Only collect the completed turns when needed. The draft stays in the view until Send.
+    func draftEdited(_ history: @autoclosure () -> [(fromUser: Bool, text: String)]) {
+        guard mayReadAhead, state == .ready, !probing, !inBackground, !Self.slowedDown else { return }
+        let now = ContinuousClock.now
+        guard let firstEdit else {
+            firstEdit = now
+            return
+        }
+        guard firstEdit.duration(to: now) >= .milliseconds(400) else { return }
+        mayReadAhead = false
+        let turns = history()
+        guard turns.last?.fromUser == false, turns.count <= 1024 else { return }
+        // Bound the work and the extra copy even if a chat contains a very large paste.
+        guard turns.reduce(0, { $0 + $1.text.utf8.count }) <= 64 * 1024 else { return }
+        handleLock.withLock { readAheadState = .queued }
+        queue.async { [self] in
+            let start = handleLock.withLock {
+                guard readAheadState == .queued else { return false }
+                readAheadState = .running
+                return true
+            }
+            guard start else { return }
+            let texts = turns.map { strdup($0.text) }
+            defer { texts.forEach { free($0) } }
+            let messages = zip(turns, texts).map { LoopyChatMessage(from_user: $0.fromUser, text: $1) }
+            _ = loopy_glimmer_read_ahead(handle, messages, messages.count)
+            // Finish before the queue can start the next reply, even when the main thread is busy.
+            handleLock.withLock { readAheadState = .off }
+        }
+    }
+
+    func cancelReadAhead() {
+        firstEdit = nil
+        handleLock.withLock {
+            if readAheadState == .running, let h = handle { loopy_glimmer_cancel(h) }
+            readAheadState = .off
+        }
+    }
+
+    private func cancelIdleWork() {
+        mayReadAhead = false
+        cancelReadAhead()
         guard probing else { return }
         handleLock.withLock {
             if let h = handle { loopy_glimmer_cancel(h) }
@@ -478,7 +538,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     func stop(reason: String = "Stopped.") {
-        cancelProbes()
+        cancelIdleWork()
         guard let cur = current else { return }
         cur.cancel(reason: reason)
         stopping = true
@@ -488,7 +548,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     func newChat() {
-        cancelProbes()
+        cancelIdleWork()
         queue.async { [self] in
             if let h = handle { loopy_glimmer_reset(h) }
         }
@@ -502,7 +562,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     private func handleMemoryWarning() {
-        cancelProbes()
+        cancelIdleWork()
         queue.async { [weak self] in
             guard let h = self?.handle else { return }
             loopy_glimmer_memory_warning(h)
