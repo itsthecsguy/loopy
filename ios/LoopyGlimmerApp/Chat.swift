@@ -28,7 +28,6 @@ final class LiveReply: ObservableObject {
 /// The conversation on screen. It is saved on the phone, because iOS often closes an app this large in the
 /// background.
 @MainActor final class Chat: ObservableObject {
-    let objectWillChange = ObservableObjectPublisher()
     /// Always up to date, but not @Published: the text of a growing reply is announced by `live` alone.
     private(set) var messages: [Message] = []
     let live = LiveReply()
@@ -40,7 +39,7 @@ final class LiveReply: ObservableObject {
     private var extraTime = UIBackgroundTaskIdentifier.invalid
     private var saves = 0
 
-    private var loaded = false
+    @Published private var loaded = false
 
     init() {
         if UIApplication.shared.isProtectedDataAvailable { loadIfNeeded() }
@@ -52,7 +51,6 @@ final class LiveReply: ObservableObject {
         guard !loaded, messages.isEmpty else { return }
         do {
             let saved = try file.loadIfReadable() ?? []
-            objectWillChange.send()
             messages = saved
         } catch {
             return
