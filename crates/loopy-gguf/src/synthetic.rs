@@ -54,6 +54,10 @@ impl GgufBuilder {
         self
     }
 
+    pub fn push_kv(&mut self, k: impl Into<String>, v: GgufValue) {
+        self.kv.push((k.into(), v));
+    }
+
     pub fn add_f32_tensor(&mut self, name: impl Into<String>, dims: &[u64], values: &[f32]) {
         let mut bytes = Vec::with_capacity(values.len() * 4);
         for &v in values {

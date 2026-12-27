@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use loopy_engine::{GlimmerMetalOptions, MetalGlimmerEngine};
 use loopy_gguf::synthetic::{
-    build_mini_dflash2_gguf, build_mini_glimmer_gguf, MiniDFlash2Spec, MiniGlimmerSpec,
-    MINI_GLIMMER_BOS,
+    build_mini_dflash2_gguf, build_mini_glimmer_gguf, GgufBuilder, MiniDFlash2Spec,
+    MiniGlimmerSpec, MINI_GLIMMER_BOS,
 };
-use loopy_gguf::GgufFile;
+use loopy_gguf::{GgmlType, GgufFile, LoopyPack, PackedLayout};
 use loopy_metal::MetalDevice;
 
 fn write_temp_gguf(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -289,4 +289,170 @@ fn glimmer_streamed_drafter_and_lazy_disk_head_exact_parity() {
 
     let _ = std::fs::remove_file(&model_path);
     let _ = std::fs::remove_file(&draft_path);
+}
+
+#[test]
+fn glimmer_q4q_ilv4_pair_lpack_roundtrip_and_backward_compat() {
+    let dev = MetalDevice::system_default().expect("Metal device");
+
+    // Build a synthetic 4-layer Glimmer GGUF with cols=512 (even n_blocks) whose layer weights
+    // use real IQ quant types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) so LoopyPack emits
+    // zero-padding Q4qIlv4Pair entries (and legacy Q4qIlv4 when LOOPY_PACK_ILV4_LEGACY=1).
+    let base_spec = MiniGlimmerSpec {
+        hidden_size: 512,
+        ff_dim: 512,
+        n_heads: 8,
+        n_kv_heads: 2,
+        head_dim: 64,
+        n_layers: 4,
+        layer_is_swa: vec![true, true, true, false],
+        ..MiniGlimmerSpec::default()
+    };
+    let base_gguf = GgufFile::from_bytes(build_mini_glimmer_gguf(&base_spec)).unwrap();
+    let iq_cycle = [
+        (GgmlType::IQ1_S, 50usize),
+        (GgmlType::IQ2_XXS, 66usize),
+        (GgmlType::IQ2_XS, 74usize),
+        (GgmlType::IQ2_S, 82usize),
+        (GgmlType::IQ3_XXS, 98usize),
+        (GgmlType::IQ3_S, 110usize),
+    ];
+
+    let mut builder = GgufBuilder::new();
+    for (k, v) in base_gguf.metadata() {
+        builder.push_kv(k, v.clone());
+    }
+    let mut iq_idx = 0usize;
+    let mut iq_tensor_names = Vec::new();
+    for t in base_gguf.tensors() {
+        let is_layer_mat = t.name.starts_with("blk.")
+            && t.name.ends_with(".weight")
+            && t.ndims == 2
+            && t.dims[0] == 512
+            && t.dims[1].is_multiple_of(4)
+            && !t.name.contains("norm");
+        if is_layer_mat {
+            let (iq_ty, bb) = iq_cycle[iq_idx % iq_cycle.len()];
+            iq_idx += 1;
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            let n_blocks = cols / 256;
+            let mut raw = vec![0u8; rows * n_blocks * bb];
+            // Small finite f16 scales (~1/64 = 0x2400) so activations stay well-scaled across layers.
+            for blk_i in 0..(rows * n_blocks) {
+                let off = blk_i * bb;
+                let sign = if (blk_i + iq_idx).is_multiple_of(2) { 0x00u8 } else { 0x80u8 };
+                raw[off] = 0x00;
+                raw[off + 1] = 0x24 | sign;
+                for j in 2..bb {
+                    raw[off + j] = ((blk_i.wrapping_mul(37) + j.wrapping_mul(17) + iq_idx) & 0xff) as u8;
+                }
+            }
+            let raw_len = raw.len();
+            builder.add_raw_tensor(&t.name, &t.dims[..t.ndims as usize], iq_ty, raw);
+            iq_tensor_names.push((t.name.clone(), iq_ty, raw_len));
+        } else {
+            builder.add_raw_tensor(
+                &t.name,
+                &t.dims[..t.ndims as usize],
+                t.ggml_type,
+                base_gguf.tensor_data(t).to_vec(),
+            );
+        }
+    }
+    assert!(!iq_tensor_names.is_empty());
+
+    let model_path = write_temp_gguf("ilv4_pair_target", &builder.build());
+    let gguf = Arc::new(GgufFile::open(&model_path).unwrap());
+
+    let pack_dir_pair = std::env::temp_dir().join(format!("loopy_pair_pack_{}", std::process::id()));
+    let pack_dir_legacy = std::env::temp_dir().join(format!("loopy_legacy_pack_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pack_dir_pair);
+    let _ = std::fs::remove_dir_all(&pack_dir_legacy);
+    std::fs::create_dir_all(&pack_dir_pair).unwrap();
+    std::fs::create_dir_all(&pack_dir_legacy).unwrap();
+
+    let fp_hex = LoopyPack::fingerprint_hex(&LoopyPack::effective_fingerprint(&gguf));
+    let pair_lpack_path = pack_dir_pair.join(format!("{fp_hex}.lpack"));
+    let legacy_lpack_path = pack_dir_legacy.join(format!("{fp_hex}.lpack"));
+
+    // Build default Q4qIlv4Pair pack and legacy Q4qIlv4 pack from the exact same GGUF.
+    std::env::remove_var("LOOPY_PACK_ILV4_LEGACY");
+    LoopyPack::build_to_path(&gguf, &pair_lpack_path).unwrap();
+    std::env::set_var("LOOPY_PACK_ILV4_LEGACY", "1");
+    LoopyPack::build_to_path(&gguf, &legacy_lpack_path).unwrap();
+    std::env::remove_var("LOOPY_PACK_ILV4_LEGACY");
+
+    let pair_pack = LoopyPack::open(&pair_lpack_path).unwrap();
+    let legacy_pack = LoopyPack::open(&legacy_lpack_path).unwrap();
+    let pair_file_bytes = std::fs::metadata(&pair_lpack_path).unwrap().len();
+    let legacy_file_bytes = std::fs::metadata(&legacy_lpack_path).unwrap().len();
+    assert!(
+        pair_file_bytes < legacy_file_bytes,
+        "Q4qIlv4Pair .lpack ({pair_file_bytes}) must be strictly smaller than Q4qIlv4 ({legacy_file_bytes})"
+    );
+    for (name, ty, raw_len) in &iq_tensor_names {
+        match pair_pack.entry(name).unwrap().layout {
+            PackedLayout::Q4qIlv4Pair { ggml_type, byte_size, .. } => {
+                assert_eq!(ggml_type, *ty);
+                assert_eq!(byte_size, *raw_len, "{name}: Q4qIlv4Pair must have 0 bytes padding");
+            }
+            ref other => panic!("expected Q4qIlv4Pair for {name}, got {other:?}"),
+        }
+        assert!(
+            matches!(legacy_pack.entry(name).unwrap().layout, PackedLayout::Q4qIlv4 { .. }),
+            "expected legacy Q4qIlv4 for {name}"
+        );
+    }
+
+    let prompt = vec![MINI_GLIMMER_BOS, 65, 66, 67, 68, 69, 70, 71, 72, 73];
+    let n_gen = 16usize;
+    let opts = GlimmerMetalOptions {
+        ctx_len: 128,
+        max_tok: 64,
+        head_disk_refine: false,
+        kv_q8: true,
+        ..GlimmerMetalOptions::default()
+    };
+
+    // 1. Raw GGUF reference (no pack)
+    std::env::set_var("LOOPY_NO_PACK", "1");
+    let mut eng_raw = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), opts.clone(), &[]).unwrap();
+    std::env::remove_var("LOOPY_NO_PACK");
+    let (raw_toks, _) = eng_raw.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+
+    // 2. Legacy Q4qIlv4 .lpack (backward compatibility)
+    std::env::set_var("LOOPY_PACK_DIR", &pack_dir_legacy);
+    let mut eng_legacy = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), opts.clone(), &[]).unwrap();
+    std::env::remove_var("LOOPY_PACK_DIR");
+    let legacy_gpu = eng_legacy.device_bytes().unwrap();
+    let (legacy_toks, _) = eng_legacy.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+    assert_eq!(legacy_toks, raw_toks, "Legacy Q4qIlv4 .lpack diverged from raw GGUF!");
+
+    // 3. New Q4qIlv4Pair .lpack (all-resident)
+    std::env::set_var("LOOPY_PACK_DIR", &pack_dir_pair);
+    let mut eng_pair = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), opts.clone(), &[]).unwrap();
+    let pair_gpu = eng_pair.device_bytes().unwrap();
+    assert!(
+        pair_gpu < legacy_gpu,
+        "Q4qIlv4Pair GPU bytes ({pair_gpu}) should be < Q4qIlv4 ({legacy_gpu})"
+    );
+    let (pair_toks, _) = eng_pair.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+    assert_eq!(pair_toks, raw_toks, "Q4qIlv4Pair resident .lpack diverged from raw GGUF!");
+
+    // 4. New Q4qIlv4Pair .lpack with MTLIO layer streaming (2 resident / 2 streamed)
+    let mut stream_opts = opts;
+    stream_opts.resident_layers_override = Some(2);
+    let mut eng_pair_st = MetalGlimmerEngine::load(dev, gguf, stream_opts, &[]).unwrap();
+    std::env::remove_var("LOOPY_PACK_DIR");
+    let (pair_st_toks, _) = eng_pair_st.generate_greedy(&prompt, n_gen, &[], |_| {}).unwrap();
+    assert_eq!(pair_st_toks, raw_toks, "Q4qIlv4Pair streamed .lpack diverged from raw GGUF!");
+
+    eprintln!(
+        "[glimmer_q4q_ilv4_pair_lpack] PASS! lpack_bytes: legacy={legacy_file_bytes} -> pair={pair_file_bytes}, gpu_bytes: legacy={legacy_gpu} -> pair={pair_gpu}"
+    );
+
+    let _ = std::fs::remove_file(&model_path);
+    let _ = std::fs::remove_dir_all(&pack_dir_pair);
+    let _ = std::fs::remove_dir_all(&pack_dir_legacy);
 }

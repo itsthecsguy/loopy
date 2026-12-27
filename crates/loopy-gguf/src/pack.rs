@@ -214,6 +214,17 @@ pub enum PackedLayout {
         offset: usize,
         byte_size: usize,
     },
+    /// Zero-padding paired 4-row interleaved IQ layout (`FC_ILV_PAIR`, 16B aligned, 0% bloat).
+    /// Requires even `n_blocks = n_cols / 256` (`n_cols % 512 == 0`). Each pair `(2p, 2p+1)` of
+    /// a 4-row group stores `[d_even, d_odd]` per row in the first 16 bytes, followed by the
+    /// 16B-aligned interleaved 32-bit payload words of block `2p`, then block `2p+1`.
+    Q4qIlv4Pair {
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        offset: usize,
+        byte_size: usize,
+    },
     /// Packed Inkling 2 routed IQ4_NL down expert slabs (`blk.{layer_idx}.moe_down_packed`).
     Inkling2MoeDownIq4Nl {
         layer_idx: usize,
@@ -277,6 +288,7 @@ impl PackedLayout {
             | Self::RouterF16 { byte_size, .. }
             | Self::Inkling2Bf16Mat { byte_size, .. }
             | Self::Q4qIlv4 { byte_size, .. }
+            | Self::Q4qIlv4Pair { byte_size, .. }
             | Self::Raw { byte_size, .. } => byte_size,
         }
     }
@@ -296,6 +308,7 @@ impl PackedLayout {
             | Self::RouterF16 { offset, .. }
             | Self::Inkling2Bf16Mat { offset, .. }
             | Self::Q4qIlv4 { offset, .. }
+            | Self::Q4qIlv4Pair { offset, .. }
             | Self::Raw { offset, .. } => offset,
         }
     }
@@ -867,6 +880,24 @@ impl LoopyPack {
                 }
                 Ok(out)
             }
+            PackedLayout::Q4qIlv4Pair {
+                ggml_type,
+                n_rows,
+                n_cols,
+                offset,
+                byte_size,
+            } => {
+                let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+                let n_blocks = n_cols / 256;
+                let packed = &data[offset..offset + byte_size];
+                let mut raw = vec![0u8; n_blocks * block_bytes];
+                let mut out = Vec::with_capacity(n_rows * n_cols);
+                for row in 0..n_rows {
+                    unpack_q4q_ilv4_pair_row(packed, block_bytes, n_blocks, row, &mut raw);
+                    out.extend(crate::quant::dequantize_tensor_to_f32(ggml_type, &raw, n_cols)?);
+                }
+                Ok(out)
+            }
             PackedLayout::Raw {
                 ggml_type,
                 dims,
@@ -1337,6 +1368,13 @@ enum JobKind {
         group_start: usize,
         group_count: usize,
     },
+    Q4qIlv4PairChunk {
+        src_offset: usize,
+        block_bytes: usize,
+        n_blocks: usize,
+        group_start: usize,
+        group_count: usize,
+    },
     RouterF16 {
         src_offset: usize,
         n_elems: usize,
@@ -1683,13 +1721,22 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
             continue;
         }
 
-        // Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> Q4qIlv4
+        // Dense IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices ->
+        // Q4qIlv4Pair (0% padding, 16B aligned) when n_cols % 512 == 0, else Q4qIlv4.
         if let Some(words) = q4q_ilv4_words(t.ggml_type).filter(|_| q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)) {
             let n_cols = t.dims[0] as usize;
             let n_rows = t.dims[1] as usize;
             let n_blocks = n_cols / 256;
             let n_groups = n_rows / 4;
-            let group_bytes = n_blocks * words * 16;
+            let block_bytes = q4q_ilv4_block_bytes(t.ggml_type);
+            let force_legacy_ilv4 = std::env::var("LOOPY_PACK_ILV4_LEGACY")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            let use_pair = !force_legacy_ilv4 && n_blocks.is_multiple_of(2);
+            let group_bytes = if use_pair {
+                4 * n_blocks * block_bytes
+            } else {
+                n_blocks * words * 16
+            };
             let offset = cur_off;
             let byte_size = n_groups * group_bytes;
             let chunk_groups = 1024usize;
@@ -1699,26 +1746,46 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
                 jobs.push(PlannedJob {
                     range_start: offset + gs * group_bytes,
                     range_end: offset + (gs + gc) * group_bytes,
-                    kind: JobKind::Q4qIlv4Chunk {
-                        src_offset: t.byte_offset as usize,
-                        block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
-                        n_blocks,
-                        words,
-                        group_start: gs,
-                        group_count: gc,
+                    kind: if use_pair {
+                        JobKind::Q4qIlv4PairChunk {
+                            src_offset: t.byte_offset as usize,
+                            block_bytes,
+                            n_blocks,
+                            group_start: gs,
+                            group_count: gc,
+                        }
+                    } else {
+                        JobKind::Q4qIlv4Chunk {
+                            src_offset: t.byte_offset as usize,
+                            block_bytes,
+                            n_blocks,
+                            words,
+                            group_start: gs,
+                            group_count: gc,
+                        }
                     },
                 });
                 gs += gc;
             }
             entries.push(PackedEntry {
                 name: t.name.clone(),
-                layout: PackedLayout::Q4qIlv4 {
-                    ggml_type: t.ggml_type,
-                    n_rows,
-                    n_cols,
-                    words,
-                    offset,
-                    byte_size,
+                layout: if use_pair {
+                    PackedLayout::Q4qIlv4Pair {
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        offset,
+                        byte_size,
+                    }
+                } else {
+                    PackedLayout::Q4qIlv4 {
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        words,
+                        offset,
+                        byte_size,
+                    }
                 },
             });
             cur_off = offset + byte_size;
@@ -2027,6 +2094,17 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
             let row_bytes = n_blocks * block_bytes;
             let src = &gguf_data[src_offset + group_start * 4 * row_bytes..src_offset + (group_start + group_count) * 4 * row_bytes];
             pack_q4q_ilv4_groups(src, block_bytes, n_blocks, words, group_count, dst);
+        }
+        JobKind::Q4qIlv4PairChunk {
+            src_offset,
+            block_bytes,
+            n_blocks,
+            group_start,
+            group_count,
+        } => {
+            let row_bytes = n_blocks * block_bytes;
+            let src = &gguf_data[src_offset + group_start * 4 * row_bytes..src_offset + (group_start + group_count) * 4 * row_bytes];
+            pack_q4q_ilv4_pair_groups(src, block_bytes, n_blocks, group_count, dst);
         }
         JobKind::Q6kPlaneChunk {
             src_offset,
@@ -2399,6 +2477,76 @@ pub fn unpack_q4q_ilv4_row(packed: &[u8], block_bytes: usize, n_blocks: usize, w
         for w in 1..words {
             let o = gb + w * 16 + 4 * r;
             blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)].copy_from_slice(&packed[o..o + 4]);
+        }
+    }
+}
+
+/// Packs `group_count` 4-row groups of raw GGUF rows (`src`, even `n_blocks` blocks of
+/// `block_bytes` each per row) into the zero-padding 16B-aligned `PackedLayout::Q4qIlv4Pair` layout.
+pub fn pack_q4q_ilv4_pair_groups(
+    src: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    group_count: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2), "Q4qIlv4Pair requires even n_blocks, got {n_blocks}");
+    assert!(block_bytes >= 6 && (block_bytes - 2).is_multiple_of(4));
+    let w_body = (block_bytes - 2) / 4;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    let row_bytes = n_blocks * block_bytes;
+    debug_assert!(dst.len() >= group_count * n_pairs * pair_bytes);
+    for g in 0..group_count {
+        for p in 0..n_pairs {
+            let pb = (g * n_pairs + p) * pair_bytes;
+            for r in 0..4 {
+                let b0 = &src[(g * 4 + r) * row_bytes + (2 * p) * block_bytes..][..block_bytes];
+                let b1 = &src[(g * 4 + r) * row_bytes + (2 * p + 1) * block_bytes..][..block_bytes];
+                let ho = pb + 4 * r;
+                dst[ho..ho + 2].copy_from_slice(&b0[0..2]);
+                dst[ho + 2..ho + 4].copy_from_slice(&b1[0..2]);
+                let body0 = pb + 16;
+                let body1 = pb + 16 + w_body * 16;
+                for w in 0..w_body {
+                    let o0 = body0 + w * 16 + 4 * r;
+                    let o1 = body1 + w * 16 + 4 * r;
+                    dst[o0..o0 + 4].copy_from_slice(&b0[2 + 4 * w..6 + 4 * w]);
+                    dst[o1..o1 + 4].copy_from_slice(&b1[2 + 4 * w..6 + 4 * w]);
+                }
+            }
+        }
+    }
+}
+
+/// Inverse of `pack_q4q_ilv4_pair_groups`: recovers raw GGUF bytes of `row`.
+pub fn unpack_q4q_ilv4_pair_row(
+    packed: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    row: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2));
+    let w_body = (block_bytes - 2) / 4;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    let (g, r) = (row / 4, row % 4);
+    for p in 0..n_pairs {
+        let pb = (g * n_pairs + p) * pair_bytes;
+        let b0 = &mut dst[(2 * p) * block_bytes..][..block_bytes];
+        b0[0..2].copy_from_slice(&packed[pb + 4 * r..pb + 4 * r + 2]);
+        let body0 = pb + 16;
+        for w in 0..w_body {
+            let o0 = body0 + w * 16 + 4 * r;
+            b0[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o0..o0 + 4]);
+        }
+        let b1 = &mut dst[(2 * p + 1) * block_bytes..][..block_bytes];
+        b1[0..2].copy_from_slice(&packed[pb + 4 * r + 2..pb + 4 * r + 4]);
+        let body1 = pb + 16 + w_body * 16;
+        for w in 0..w_body {
+            let o1 = body1 + w * 16 + 4 * r;
+            b1[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o1..o1 + 4]);
         }
     }
 }
@@ -3977,6 +4125,84 @@ mod cache_tests {
                 bad[field..field + 8].copy_from_slice(&value.to_le_bytes());
                 assert!(LoopyPack::from_bytes(bad).is_err(), "field {field} value {value}");
             }
+        }
+    }
+
+    #[test]
+    fn q4q_ilv4_pair_pack_roundtrip_all_iq_types() {
+        use crate::synthetic::GgufBuilder;
+
+        let types = [
+            GgmlType::IQ1_S,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+        ];
+        let mut b = GgufBuilder::new().kv_str("general.architecture", "glimmer");
+        let rows = 8usize;
+        let cols_even = 512usize;
+        let cols_odd = 256usize;
+        let mut raw_even: Vec<(String, GgmlType, Vec<u8>)> = Vec::new();
+        for (idx, &ty) in types.iter().enumerate() {
+            let bb = q4q_ilv4_block_bytes(ty);
+            let mut data = vec![0u8; rows * (cols_even / 256) * bb];
+            for (k, byte) in data.iter_mut().enumerate() {
+                // Keep f16 d fields finite/non-NaN (exponent < 0x1f).
+                let in_blk = k % bb;
+                *byte = if in_blk == 1 {
+                    0x38 | ((idx as u8) & 0x03)
+                } else {
+                    ((k * 31 + idx * 17 + 7) & 0xff) as u8
+                };
+            }
+            let name = format!("blk.{idx}.attn_q.weight");
+            b.add_raw_tensor(&name, &[cols_even as u64, rows as u64], ty, data.clone());
+            raw_even.push((name, ty, data));
+        }
+        // Odd n_blocks (cols = 256) must fall back to legacy Q4qIlv4.
+        let bb_odd = q4q_ilv4_block_bytes(GgmlType::IQ3_XXS);
+        let mut data_odd = vec![0u8; rows * bb_odd];
+        for (k, byte) in data_odd.iter_mut().enumerate() {
+            *byte = if k % bb_odd == 1 { 0x3c } else { (k as u8).wrapping_mul(13) };
+        }
+        b.add_raw_tensor("blk.99.attn_k.weight", &[cols_odd as u64, rows as u64], GgmlType::IQ3_XXS, data_odd.clone());
+
+        let gguf = GgufFile::from_bytes(b.build()).unwrap();
+        let packed_bytes = LoopyPack::build_to_bytes(&gguf).unwrap();
+        let pack = LoopyPack::from_bytes(packed_bytes).unwrap();
+
+        for (name, ty, raw) in &raw_even {
+            let entry = pack.entry(name).expect("entry in pack");
+            match entry.layout {
+                PackedLayout::Q4qIlv4Pair { ggml_type, n_rows, n_cols, byte_size, .. } => {
+                    assert_eq!(ggml_type, *ty);
+                    assert_eq!((n_rows, n_cols), (rows, cols_even));
+                    assert_eq!(byte_size, raw.len(), "{ty:?} Q4qIlv4Pair must have 0 bytes padding");
+                }
+                ref other => panic!("expected Q4qIlv4Pair for {name}, got {other:?}"),
+            }
+            let expected = crate::quant::dequantize_tensor_to_f32(*ty, raw, rows * cols_even).unwrap();
+            let got = pack.dequantize_entry_to_f32(name).unwrap();
+            assert_eq!(got.len(), expected.len());
+            for (i, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{name} elem {i}: {a} != {b}");
+            }
+        }
+
+        let odd_entry = pack.entry("blk.99.attn_k.weight").expect("odd entry");
+        assert!(
+            matches!(odd_entry.layout, PackedLayout::Q4qIlv4 { .. }),
+            "odd n_blocks should fall back to Q4qIlv4, got {:?}",
+            odd_entry.layout
+        );
+        let expected_odd =
+            crate::quant::dequantize_tensor_to_f32(GgmlType::IQ3_XXS, &data_odd, rows * cols_odd)
+                .unwrap();
+        let got_odd = pack.dequantize_entry_to_f32("blk.99.attn_k.weight").unwrap();
+        for (i, (a, b)) in got_odd.iter().zip(expected_odd.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "odd elem {i}: {a} != {b}");
         }
     }
 }

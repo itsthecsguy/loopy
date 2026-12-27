@@ -73,7 +73,8 @@ pub struct GlimmerMat {
     pub cols: u32,
     pub byte_offset: usize,
     pub byte_size: usize,
-    /// `true` when backed by 4-row interleaved `PackedLayout::Q4qIlv4` (`FC_ILV`).
+    /// `true` when backed by 4-row interleaved `PackedLayout::Q4qIlv4` (`FC_ILV`) or zero-pad
+    /// `PackedLayout::Q4qIlv4Pair` (`FC_ILV_PAIR`, auto-detected from exact `view.len`).
     pub ilv: bool,
 }
 
@@ -1567,7 +1568,8 @@ impl<'a> ChunkLookup<'a> {
         if let Some(pack) = self.pack {
             if let Some(entry) = pack.entry(name) {
                 match entry.layout {
-                    PackedLayout::Q4qIlv4 { ggml_type, n_rows, n_cols, offset, byte_size, .. } => {
+                    PackedLayout::Q4qIlv4 { ggml_type, n_rows, n_cols, offset, byte_size, .. }
+                    | PackedLayout::Q4qIlv4Pair { ggml_type, n_rows, n_cols, offset, byte_size } => {
                         if n_cols != cols || n_rows != rows {
                             return Err(EngineError::TensorError {
                                 name: name.to_string(),
@@ -1727,7 +1729,8 @@ impl<'a> ChunkLookup<'a> {
         if let Some(pack) = self.pack {
             if let Some(entry) = pack.entry(name) {
                 match entry.layout {
-                    PackedLayout::Q4qIlv4 { ggml_type, n_rows, n_cols, offset, byte_size, .. } => {
+                    PackedLayout::Q4qIlv4 { ggml_type, n_rows, n_cols, offset, byte_size, .. }
+                    | PackedLayout::Q4qIlv4Pair { ggml_type, n_rows, n_cols, offset, byte_size } => {
                         if n_cols != cols || n_rows != rows {
                             return Err(EngineError::TensorError {
                                 name: name.to_string(),
