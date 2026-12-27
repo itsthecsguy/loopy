@@ -129,6 +129,7 @@ impl LoopyGlimmerHandle {
     /// long chat it is only kept if the sliding-window layers still hold all of it.
     fn new_chat(&mut self) {
         self.prompt.new_chat();
+        self.engine.reset_copy_history();
         if let Ok(mut ids) = self.start_ids() {
             // `reuse_prefix` always leaves the last token to be read.
             ids.push(0);
@@ -801,7 +802,10 @@ impl GlimmerFiles {
         let mut choice = MemoryChoice::load(state, &self.choice_key(), base);
         let enough_memory = self.device.available_memory_bytes() >= MIN_AVAILABLE_BYTES;
         let mut setups = PhoneSetups { files: self, state, on_trial, kernel: None };
-        let h = load_best(&mut choice, all, enough_memory, may_measure, &mut setups).map_err(failed)?;
+        let mut h = load_best(&mut choice, all, enough_memory, may_measure, &mut setups).map_err(failed)?;
+        let monitor = h.engine.max_draft() > 0 && h.engine.n_resident_layers() > base
+            && choice.measured.iter().any(|&(layers, _)| layers == base);
+        h.engine.monitor_memory_choice(monitor);
         // Counts everything since before the first engine, the trial included.
         h.engine.diag_loaded(h.before_load);
         Ok(h)
@@ -1536,10 +1540,13 @@ mod tests {
         reply(&mut h, 40, false, true, 2);
         reply(&mut h, 40, false, false, 3);
         assert_eq!(h.engine.n_resident_layers(), 8);
+        let opted_in = std::env::var("LOOPY_GLIMMER_MEASURED_SIZES").as_deref() == Ok("1");
+        assert_eq!(h.engine.kernel_profile().contains(" | pass "), opted_in);
         drop(h);
         let mut h = load();
         assert_eq!(h.engine.n_streamed_layers(), 4);
         reply(&mut h, 40, false, false, 3);
+        assert!(!h.engine.kernel_profile().contains(" | pass "));
         drop(h);
         std::fs::remove_dir_all(&dir).unwrap();
     }

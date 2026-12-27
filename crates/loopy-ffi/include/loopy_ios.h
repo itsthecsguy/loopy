@@ -235,6 +235,7 @@ void loopy_glimmer_info(const LoopyGlimmerHandle* handle, LoopyGlimmerStats* out
 
 /**
  * Copies the startup kernel autotune summary string (if any) into `out_buf` (NUL-terminated).
+ * With adaptive draft sizing enabled, replies append measured pass times and the preferred size.
  * Returns the length written, or 0 if no profile was recorded.
  */
 int32_t loopy_glimmer_kernel_profile(const LoopyGlimmerHandle* handle, char* out_buf, size_t out_len);

@@ -651,6 +651,245 @@ pub(crate) fn promote_lookup_level(used: usize, lookup_level: usize, ramp: usize
     (used.max(lookup_level) + ramp).min(cap)
 }
 
+/// The last few times of one kind of pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct RecentMs {
+    ms: [f32; 8],
+    n: usize,
+}
+
+impl RecentMs {
+    fn push(&mut self, ms: f32) {
+        self.ms[self.n % self.ms.len()] = ms;
+        self.n += 1;
+    }
+
+    /// The second fastest of the last eight passes, or the fastest of fewer than five: other work on
+    /// the device can only make a pass slower.
+    fn typical(&self) -> Option<f32> {
+        let mut v = self.ms;
+        let v = &mut v[..self.n.min(self.ms.len())];
+        v.sort_by(f32::total_cmp);
+        v.get(v.len() / 5).copied()
+    }
+}
+
+/// Times of whole target passes and of drafting as measured on this device, and the draft tree and copy
+/// lengths that bring the most expected tokens per ms at those times.
+///
+/// The tree has 7 or 15 nodes (passes of 8 or 16 tokens). The engine times both sizes during the first
+/// steps, then stays with the faster one and times the other once in a while. It changes the size only
+/// for a gain of 5%, so noise does not switch it back and forth.
+#[derive(Clone, Debug)]
+pub(crate) struct PassCosts {
+    /// Passes of up to 8, 16, 32 and 64 tokens.
+    passes: [RecentMs; 4],
+    draft: RecentMs,
+    /// Index of the tree size in use.
+    tree: usize,
+    /// Recent tokens per step from draft trees, the target's own token included.
+    tree_tokens: f32,
+    /// Passes of the other tree size to time before the next comparison.
+    trials: u32,
+    steps: u32,
+    /// Steps between two single trials.
+    gap: u32,
+    /// Pass time of the size in use at the last comparison.
+    compared_ms: f32,
+    /// Recent copies that broke off, and the log growth of the match they and the others survived.
+    copy_ends: f32,
+    copy_growth: f32,
+}
+
+impl PassCosts {
+    const WINDOWS: [usize; 4] = [8, 16, 32, 64];
+    /// Pass times relative to 8 tokens until measured (M6, without the neural accelerators).
+    const START: [f32; 4] = [1.0, 1.9, 3.4, 6.4];
+    pub(crate) const TREE_NODES: [usize; 2] = [7, 15];
+    /// Mean tokens per step of those trees over 37 phone-style prompts (12,985 tokens).
+    const TREE_TOKENS: [f32; 2] = [3.4, 3.75];
+    const COPY_MIN_MATCH: usize = 4;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            passes: Default::default(),
+            draft: RecentMs::default(),
+            tree: 0,
+            tree_tokens: Self::TREE_TOKENS[0],
+            trials: 3,
+            steps: 0,
+            gap: 64,
+            compared_ms: 0.0,
+            copy_ends: 0.0,
+            copy_growth: 0.0,
+        }
+    }
+
+    /// Forgets how well the drafter did on the previous reply. The times stay.
+    pub(crate) fn start_reply(&mut self) {
+        self.tree_tokens = Self::TREE_TOKENS[self.tree];
+    }
+
+    /// Device timings survive a chat reset, but the previous conversation's repetition does not.
+    pub(crate) fn new_chat(&mut self) {
+        self.copy_ends = 0.0;
+        self.copy_growth = 0.0;
+        self.start_reply();
+    }
+
+    pub(crate) fn note_pass(&mut self, n_tok: usize, ms: f32) {
+        // One or two tokens use other kernels, and a partly filled long window says little about a full one.
+        if !(3..=64).contains(&n_tok) || (33..57).contains(&n_tok) {
+            return;
+        }
+        let w = Self::WINDOWS.iter().position(|&w| n_tok <= w).unwrap();
+        self.passes[w].push(ms);
+        if self.trials > 0 && w == 1 - self.tree {
+            self.trials -= 1;
+            if self.trials == 0 {
+                self.compare_trees();
+            }
+        }
+    }
+
+    pub(crate) fn note_draft(&mut self, ms: f32) {
+        self.draft.push(ms);
+    }
+
+    /// Outcome of a draft tree: `nodes` drafted, `tokens` gained.
+    pub(crate) fn note_tree(&mut self, nodes: usize, tokens: usize) {
+        let used = usize::from(nodes > Self::TREE_NODES[0]);
+        let same_size = tokens as f32 * Self::TREE_TOKENS[self.tree] / Self::TREE_TOKENS[used];
+        self.tree_tokens += 0.1 * (same_size - self.tree_tokens);
+    }
+
+    /// Compares what followed an earlier match of `matched` tokens with the tokens of this step, whether
+    /// the step copied or drafted. This is how text that only looks repeated, such as a log, is found out.
+    pub(crate) fn note_copy(&mut self, matched: usize, copy: &[u32], tokens: impl Iterator<Item = u32>) {
+        if matched < Self::COPY_MIN_MATCH || copy.len() < 3 {
+            return;
+        }
+        let (mut seen, mut ended) = (0, false);
+        for (&c, t) in copy.iter().zip(tokens) {
+            seen += 1;
+            if c != t {
+                ended = true;
+                break;
+            }
+        }
+        self.copy_ends = 0.95 * self.copy_ends + f32::from(ended);
+        self.copy_growth = 0.95 * self.copy_growth + (1.0 + seen as f32 / matched as f32).ln();
+    }
+
+    /// Copies continue past token `i` after `m` matched tokens with probability `(m / (m + i))^decay`. The
+    /// usual decay in chat, code and editing replies is 1.5. It counts as much as one recent copy.
+    fn copy_decay(&self) -> f32 {
+        let decay = (1.0 + self.copy_ends) / (1.0 / 1.5 + self.copy_growth);
+        // The integral in `copy_len` has no such form at exactly 1.
+        if (decay - 1.0).abs() < 0.01 { 1.01 } else { decay }
+    }
+
+    fn window_ms(&self, w: usize) -> f32 {
+        if let Some(ms) = self.passes[w].typical() {
+            return ms;
+        }
+        let known = |i: usize| self.passes[i].typical().map(|ms| (i, ms));
+        match ((0..w).rev().find_map(known), (w + 1..4).find_map(known)) {
+            (Some((a, lo)), Some((b, hi))) => {
+                let at = |i: usize| Self::WINDOWS[i] as f32;
+                lo + (hi - lo) * (at(w) - at(a)) / (at(b) - at(a))
+            }
+            (Some((i, ms)), None) | (None, Some((i, ms))) => ms * Self::START[w] / Self::START[i],
+            (None, None) => 100.0 * Self::START[w],
+        }
+    }
+
+    fn pass_ms(&self, n_tok: usize) -> f32 {
+        match n_tok {
+            0..=8 => self.window_ms(0),
+            9..=16 => self.window_ms(1),
+            17..=32 => self.window_ms(2),
+            _ => {
+                let lo = self.window_ms(2);
+                lo + (self.window_ms(3) - lo) * (n_tok as f32 - 32.0) / 32.0
+            }
+        }
+    }
+
+    /// Tokens per ms of a step that drafts tree size `i` and gains `tokens`.
+    fn tree_rate(&self, i: usize, tokens: f32) -> f32 {
+        let draft = self.draft.typical().unwrap_or(0.15 * self.window_ms(0));
+        tokens / (draft + self.window_ms(i))
+    }
+
+    fn compare_trees(&mut self) {
+        let other = 1 - self.tree;
+        let rate = |i: usize| self.tree_rate(i, Self::TREE_TOKENS[i]);
+        if rate(other) > 1.05 * rate(self.tree) {
+            self.tree_tokens *= Self::TREE_TOKENS[other] / Self::TREE_TOKENS[self.tree];
+            self.tree = other;
+            self.gap = 64;
+        } else {
+            self.gap = (2 * self.gap).min(512);
+        }
+        self.compared_ms = self.window_ms(self.tree);
+        self.steps = 0;
+    }
+
+    /// Nodes to draft in the coming step, between the limits `min` and `max`.
+    pub(crate) fn tree_nodes(&mut self, min: usize, max: usize) -> usize {
+        let [small, large] = Self::TREE_NODES;
+        if max < large || min > small {
+            return if max < large { small.min(max) } else { large };
+        }
+        self.steps += 1;
+        if self.trials == 0 {
+            let ms = self.window_ms(self.tree);
+            if (ms / self.compared_ms - 1.0).abs() > 0.25 {
+                // Heat, memory or a longer context changed the times, so the old trials do not count.
+                self.passes[1 - self.tree] = RecentMs::default();
+                self.trials = 3;
+                self.gap = 64;
+            } else if self.steps >= self.gap {
+                self.trials = 1;
+            }
+        }
+        // Trials alternate with the size in use, so that both see the same conditions.
+        let trial = self.trials > 0 && self.steps.is_multiple_of(2);
+        Self::TREE_NODES[if trial { 1 - self.tree } else { self.tree }]
+    }
+
+    /// Tokens to copy without drafting when `matched` tokens before them match earlier text and `avail`
+    /// follow there, or `None` if a draft tree is the better step. The expected tokens are the integral of
+    /// the probability in `copy_decay`, which is close to its sum.
+    pub(crate) fn copy_len(&self, matched: usize, avail: usize) -> Option<usize> {
+        if matched < Self::COPY_MIN_MATCH || avail < 3 {
+            return None;
+        }
+        let m = matched as f32;
+        let k = self.copy_decay() - 1.0;
+        let (len, rate) = Self::WINDOWS
+            .map(|w| {
+                let len = (w - 1).min(avail);
+                let copied = m / k * ((m / (m + 0.5)).powf(k) - (m / (m + len as f32 + 0.5)).powf(k));
+                (len, (1.0 + copied) / self.pass_ms(len + 1))
+            })
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        (rate > 1.15 * self.tree_rate(self.tree, self.tree_tokens)).then_some(len)
+    }
+
+    /// For the test report: measured ms per window, drafting, and the chosen pass size.
+    pub(crate) fn summary(&self) -> String {
+        let ms = |r: &RecentMs| r.typical().map_or("-".to_string(), |v| format!("{v:.0}"));
+        let p = &self.passes;
+        format!(
+            "{}/{}/{}/{} dr {} -> T{}",
+            ms(&p[0]), ms(&p[1]), ms(&p[2]), ms(&p[3]), ms(&self.draft), Self::TREE_NODES[self.tree] + 1
+        )
+    }
+}
+
 /// Legacy graft helper retained for unit tests.
 pub(crate) fn graft_with_budget(nodes: &mut Vec<u32>, parents: &mut Vec<u8>, copy: &[u32], max_budget: usize) -> usize {
     let orig = nodes.len();
@@ -827,13 +1066,17 @@ impl TreeCalibration {
     }
 
     pub(crate) fn from_env() -> Self {
+        Self::from_env_with_temp(1.0)
+    }
+
+    pub(crate) fn from_env_with_temp(default_temp: f32) -> Self {
         let raw_depth0 = tuning("LOOPY_GLIMMER_DEPTH0_TEMP", 0.0);
         let raw_shallow = tuning("LOOPY_GLIMMER_TREE_SHALLOW_TEMP", 1.35);
         Self {
             // Avoid double-penalizing alongside `lse_topM` tail mass (v4.1 eval showed
             // temp=0.85 + depth_penalty=0.08 + lse_weight=1.0 shrank pass_tok 33.1 -> 24.5;
             // Wave 3 audit showed 0.20 still mildly shrank R032 -> R024 on prose, so default 0.05).
-            temp: tuning("LOOPY_GLIMMER_TREE_TEMP", 1.0).clamp(0.05, 10.0),
+            temp: tuning("LOOPY_GLIMMER_TREE_TEMP", default_temp).clamp(0.05, 10.0),
             depth0_temp: if raw_depth0 > 0.0 { raw_depth0.clamp(0.05, 10.0) } else { 0.0 },
             shallow_temp: if raw_shallow > 0.0 { raw_shallow.clamp(0.05, 10.0) } else { 0.0 },
             entropy_temp: tuning("LOOPY_GLIMMER_TREE_ENTROPY_TEMP", 0.0).clamp(-1.0, 2.0),
@@ -2234,3 +2477,146 @@ pub(crate) fn classify_tree_rejection(
     TreeRejectKind::OutOfTopK
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Full passes on an M6 in ms: usual kernels and neural accelerators.
+    const USUAL: [f32; 4] = [112.0, 212.0, 380.0, 715.0];
+    const NAX: [f32; 4] = [114.0, 107.0, 192.0, 316.0];
+
+    fn window(n_tok: usize) -> usize {
+        PassCosts::WINDOWS.iter().position(|&w| n_tok <= w).unwrap()
+    }
+
+    /// Runs `steps` tree steps, returns the nodes of each. `noise` is the largest relative error. With
+    /// noise, one pass in 16 also takes three times as long.
+    fn run(c: &mut PassCosts, ms: [f32; 4], noise: f32, steps: usize, seed: &mut u32) -> Vec<usize> {
+        (0..steps)
+            .map(|_| {
+                let nodes = c.tree_nodes(7, 15);
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 17;
+                *seed ^= *seed << 5;
+                let mut err = 1.0 + noise * ((*seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0);
+                if noise > 0.0 && (*seed >> 4).is_multiple_of(16) {
+                    err *= 3.0;
+                }
+                c.note_pass(nodes + 1, ms[window(nodes + 1)] * err);
+                c.note_draft(16.0);
+                c.note_tree(nodes, 4);
+                nodes
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tree_size_follows_the_measured_passes() {
+        // Slow storage or memory adds the same time to every pass.
+        let stall = |ms: [f32; 4], extra: f32| ms.map(|v| v + extra);
+        for (ms, nodes) in [
+            (USUAL, 7),
+            (NAX, 15),
+            (stall(USUAL, 700.0), 7),
+            (stall(NAX, 1200.0), 15),
+        ] {
+            let mut c = PassCosts::new();
+            let used = run(&mut c, ms, 0.0, 200, &mut 1);
+            assert_eq!(used[0], 7, "starts with the small tree");
+            let trials = used[6..].iter().filter(|&&n| n != nodes).count();
+            assert!(trials <= 2, "{ms:?}: {trials} steps with the other size, {}", c.summary());
+        }
+    }
+
+    #[test]
+    fn noise_does_not_switch_the_tree_size() {
+        for (ms, right) in [(USUAL, 0), (NAX, 1)] {
+            // 200 loads of 2,000 steps each.
+            let (mut wrong_steps, mut switches) = (0, 0);
+            for load in 1..=200u32 {
+                let mut seed = load.wrapping_mul(0x9E37_79B9);
+                let mut c = PassCosts::new();
+                run(&mut c, ms, 0.15, 10, &mut seed);
+                for _ in 0..1990 {
+                    let before = c.tree;
+                    run(&mut c, ms, 0.15, 1, &mut seed);
+                    switches += usize::from(c.tree != before);
+                    wrong_steps += usize::from(c.tree != right);
+                }
+            }
+            assert!(switches <= 20 && wrong_steps < 8000, "{switches} switches, {wrong_steps} of 398,000 steps wrong");
+        }
+    }
+
+    #[test]
+    fn tree_size_adapts_when_the_device_changes() {
+        let mut c = PassCosts::new();
+        run(&mut c, NAX, 0.05, 300, &mut 7);
+        assert_eq!(c.tree, 1);
+        run(&mut c, USUAL, 0.05, 30, &mut 7);
+        assert_eq!(c.tree, 0, "16-token passes became slow: {}", c.summary());
+        // Limits from heat or the environment come first.
+        run(&mut c, NAX, 0.05, 1500, &mut 7);
+        assert_eq!(c.tree, 1);
+        assert_eq!((c.tree_nodes(7, 7), c.tree_nodes(7, 4), c.tree_nodes(15, 15)), (7, 4, 15));
+    }
+
+    #[test]
+    fn copy_length_follows_the_match_and_the_pass_times() {
+        let costs = |ms: [f32; 4]| {
+            let mut c = PassCosts::new();
+            run(&mut c, ms, 0.0, 20, &mut 1);
+            for (w, ms) in PassCosts::WINDOWS.into_iter().zip(ms) {
+                (0..5).for_each(|_| c.note_pass(w, ms));
+            }
+            c.start_reply();
+            c
+        };
+        let (usual, nax) = (costs(USUAL), costs(NAX));
+        for c in [&usual, &nax] {
+            assert_eq!(c.copy_len(3, 63), None);
+            assert_eq!(c.copy_len(100, 2), None);
+            let lens: Vec<_> = [8, 16, 64, 256, 2000].iter().map(|&m| c.copy_len(m, 63).unwrap_or(0)).collect();
+            assert!(lens.is_sorted() && lens[4] == 63, "{lens:?}");
+            assert_eq!(c.copy_len(2000, 31), Some(31));
+            assert_eq!(c.copy_len(2000, 20), Some(15), "20 tokens do not fill a 32-token pass");
+        }
+        // A 16-token pass is as fast as an 8-token one only on the accelerators.
+        assert_eq!((usual.copy_len(20, 63), nax.copy_len(20, 63)), (Some(7), Some(15)));
+        // A drafter that already gets everything right beats a short copy.
+        let mut c = nax.clone();
+        (0..60).for_each(|_| c.note_tree(15, 16));
+        assert_eq!(c.copy_len(12, 63), None);
+    }
+
+    #[test]
+    fn copy_length_follows_the_copies_of_this_chat() {
+        let mut c = PassCosts::new();
+        run(&mut c, NAX, 0.0, 20, &mut 1);
+        c.start_reply();
+        let (copy, len) = ([5; 63], c.copy_len(20, 63).unwrap());
+        // Log lines match for a while and then differ.
+        let mut log = c.clone();
+        (0..20).for_each(|_| log.note_copy(20, &copy, [5, 9, 9].into_iter()));
+        assert_eq!(log.copy_len(20, 63), None);
+        assert!(log.copy_len(2000, 63).is_some(), "a very long match is still worth it");
+        log.start_reply();
+        assert_eq!(log.copy_len(20, 63), None, "the same chat keeps its copy history");
+        let mut next = log.clone();
+        next.new_chat();
+        assert_eq!(next.copy_len(20, 63), Some(len));
+        assert_eq!(next.summary(), c.summary(), "device calibration survives a new chat");
+        // Edited code goes on as before.
+        let mut edit = c.clone();
+        (0..20).for_each(|_| edit.note_copy(20, &copy, [5; 16].into_iter()));
+        assert!(edit.copy_len(20, 63).unwrap() > len, "{len}");
+        edit.new_chat();
+        assert_eq!(edit.copy_len(20, 63), Some(len));
+        // It recovers, and short matches do not count.
+        (0..60).for_each(|_| log.note_copy(20, &copy, [5; 16].into_iter()));
+        assert!(log.copy_len(20, 63).unwrap() >= len);
+        c.note_copy(3, &copy, [9].into_iter());
+        assert_eq!(c.copy_ends, 0.0);
+    }
+}

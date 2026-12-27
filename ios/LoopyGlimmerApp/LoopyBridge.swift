@@ -361,6 +361,8 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     // MARK: Chatting
 
+    private static let measuredSizes = ProcessInfo.processInfo.environment["LOOPY_GLIMMER_MEASURED_SIZES"] == "1"
+
     /// Answers the last of `turns`. `onPiece` gets new text and whether it belongs to the thinking.
     func reply(
         to turns: [(fromUser: Bool, text: String)],
@@ -398,6 +400,14 @@ final class LoopyGlimmerBridge: ObservableObject {
                 _ = loopy_glimmer_note_reply(handle, Self.memoryChoicePath, slowedDown || Self.slowedDown)
             }
 
+            // An opted-in resident engine adds pass times to its startup kernel profile.
+            let kernelProfile: String? = {
+                guard rc == 0, stats.n_streamed_layers == 0, Self.measuredSizes else { return nil }
+                var buf = [CChar](repeating: 0, count: 512)
+                guard loopy_glimmer_kernel_profile(handle, &buf, buf.count) > 0 else { return nil }
+                return String(cString: buf)
+            }()
+
             DispatchQueue.main.async { [self] in
                 box.flushNow()
                 current = nil
@@ -405,6 +415,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                 state = .ready
                 var result = Result()
                 if rc == 0 {
+                    if let kernelProfile { telemetry.kernelProfile = kernelProfile }
                     if stats.generated_tokens > 0 {
                         telemetry.diagnostics = diagnostics
                         telemetry.replyHeat = "\(heatBefore) to \(ProcessInfo.processInfo.heat)"
