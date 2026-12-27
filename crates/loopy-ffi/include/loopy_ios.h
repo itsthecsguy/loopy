@@ -254,6 +254,12 @@ void loopy_glimmer_info(const LoopyGlimmerHandle* handle, LoopyGlimmerStats* out
 int32_t loopy_glimmer_kernel_profile(const LoopyGlimmerHandle* handle, char* out_buf, size_t out_len);
 
 /**
+ * Describes how much of a long chat the next turn can take back without reading it again, and why it is
+ * not more: low memory, a failed allocation or a memory warning. Same result as above.
+ */
+int32_t loopy_glimmer_ring_report(const LoopyGlimmerHandle* handle, char* out_buf, size_t out_len);
+
+/**
  * Answers `prompt_utf8` as a new single-turn conversation, invoking `on_token` for each decoded UTF-8
  * chunk. `max_new_tokens` counts thinking and answer, and is capped to the context left after the
  * prompt. Returns 0 on success, non-zero on error.
@@ -323,6 +329,13 @@ void loopy_glimmer_cancel(LoopyGlimmerHandle* handle);
 
 /** Call from UIApplication.didReceiveMemoryWarningNotification to release caches and let iOS unwire the weights. */
 void loopy_glimmer_memory_warning(LoopyGlimmerHandle* handle);
+
+/**
+ * Thread-safe: every handle gives back its longer context rings before its next pass, also while a prompt
+ * or reply is running, which would otherwise go on taking memory until it is done. Call this first, then
+ * loopy_glimmer_memory_warning once the handle is idle.
+ */
+void loopy_glimmer_signal_memory_warning(void);
 
 /**
  * Call when ProcessInfo.processInfo.thermalState changes:

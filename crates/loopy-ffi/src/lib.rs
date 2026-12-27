@@ -133,7 +133,7 @@ impl LoopyGlimmerHandle {
         if let Ok(mut ids) = self.start_ids() {
             // `reuse_prefix` always leaves the last token to be read.
             ids.push(0);
-            if self.engine.reuse_prefix(&ids).is_ok() {
+            if self.engine.reuse_prefix(&ids).is_ok_and(|kept| kept > 0) {
                 return;
             }
         }
@@ -1029,6 +1029,20 @@ pub unsafe extern "C" fn loopy_glimmer_kernel_profile(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_ring_report(
+    handle: *const LoopyGlimmerHandle,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    if handle.is_null() || out_buf.is_null() || out_len == 0 {
+        return 0;
+    }
+    let report = (*handle).engine.ring_report();
+    write_err(out_buf, out_len, &report);
+    report.len().min(out_len - 1) as i32
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_generate(
     handle: *mut LoopyGlimmerHandle,
     prompt_utf8: *const c_char,
@@ -1175,6 +1189,11 @@ pub unsafe extern "C" fn loopy_glimmer_memory_warning(handle: *mut LoopyGlimmerH
 }
 
 #[no_mangle]
+pub extern "C" fn loopy_glimmer_signal_memory_warning() {
+    loopy_engine::glimmer::signal_memory_warning();
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_set_thermal_state(
     handle: *mut LoopyGlimmerHandle,
     thermal_state: u32,
@@ -1206,6 +1225,52 @@ mod tests {
         }
         put(stream.finish());
         (reasoning, answer)
+    }
+
+    /// The random weights would end a reply after a few tokens.
+    fn never_stop(h: *mut LoopyGlimmerHandle) {
+        unsafe { (*h).stop_ids.clear() };
+    }
+
+    #[test]
+    fn the_ring_report_says_why_a_chat_is_read_again() {
+        let path = std::env::temp_dir().join(format!("loopy_ffi_rings_{}.gguf", std::process::id()));
+        let spec = MiniGlimmerSpec { sliding_window: 64, ..Default::default() };
+        std::fs::write(&path, build_mini_glimmer_gguf(&spec)).unwrap();
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 2048;
+        cfg.resident_layers_override = 8;
+        let mut err = [0 as c_char; 512];
+        let h = unsafe { loopy_glimmer_create(path_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len()) };
+        assert!(!h.is_null(), "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+        never_stop(h);
+        let long = CString::new("word ".repeat(40)).unwrap();
+        let mut ask = |max: u32| unsafe {
+            let msg = LoopyChatMessage { from_user: true, text: long.as_ptr() };
+            let (mut st, null) = (LoopyGlimmerStats::default(), std::ptr::null_mut());
+            assert_eq!(loopy_glimmer_chat(h, &msg, 1, max, None, null, &mut st, err.as_mut_ptr(), err.len()), 0);
+            st.cached_tokens
+        };
+        let report = || {
+            let mut buf = [0 as c_char; 256];
+            let len = unsafe { loopy_glimmer_ring_report(h, buf.as_mut_ptr(), buf.len()) };
+            let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+            assert_eq!(len as usize, text.len());
+            text
+        };
+        ask(100);
+        assert!(ask(8) > 0 && !report().contains("held back"), "{}", report());
+        // For this engine only: the signal would reach those of the tests that run at the same time.
+        unsafe { loopy_glimmer_memory_warning(h) };
+        ask(100);
+        assert_eq!(ask(8), 0);
+        assert!(report().contains("held back (memory warning), turns read again: 1"), "{}", report());
+        unsafe { loopy_glimmer_reset(h) };
+        ask(100);
+        assert!(ask(8) > 0 && !report().contains("held back"), "{}", report());
+        unsafe { loopy_glimmer_destroy(h) };
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1604,7 +1669,9 @@ mod tests {
             };
             let long = CString::new("word ".repeat(40)).unwrap();
             let first = chat(&[&long], 8);
-            // This drops more than the 64 spare positions of a normal ring.
+            never_stop(h);
+            assert_eq!(chat(&[c"one"], 100).generated_tokens, 100);
+            // Asking again takes back more than the 64 spare positions of a normal ring.
             let next = chat(&[c"one"], 8);
             assert!(first.prompt_tokens > next.prompt_tokens + 100, "{} {}", first.prompt_tokens, next.prompt_tokens);
             assert!(next.cached_tokens + 30 > next.prompt_tokens, "{how}: {} of {}", next.cached_tokens, next.prompt_tokens);
@@ -1783,14 +1850,14 @@ mod tests {
                 assert_eq!((again.as_str(), st.cached_tokens as usize), (first.as_str(), system));
             }
 
-            // Also after a chat that went past the sliding window: the longer rings still hold it.
+            // Once a prompt has gone past the sliding window, the system prompt is read again.
             let long = "word ".repeat(300);
             let (_, st) = ask(&[&long]);
             assert!(st.prompt_tokens as usize > sliding_window);
             unsafe { loopy_glimmer_reset(h) };
-            assert_eq!(seq_len(), system);
+            assert_eq!(seq_len(), 0);
             let (again, st) = ask(&["one"]);
-            assert_eq!((again.as_str(), st.cached_tokens as usize), (first.as_str(), system));
+            assert_eq!((again.as_str(), st.cached_tokens as usize), (first.as_str(), 0));
 
             // A chat that began on another day keeps its date, and with it the cache.
             unsafe {

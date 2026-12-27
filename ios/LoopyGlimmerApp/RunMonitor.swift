@@ -134,6 +134,7 @@ final class RunMonitor: ObservableObject {
                    t.deviceGiB, modeDesc, t.packedWeights ? "yes" : "no", t.loadSeconds),
             String(format: "Last reply: %.1f tok/s%@, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
                    t.decodeTokS, specDetail, t.generatedTokens, t.prefillTokS, t.promptTokens, t.cachedTokens),
+            "Chat cache: \(t.ringReport)",
             "Drafter: \(drafterStatus), enabled \(drafterEnabled ? "yes" : "no"), step \(t.memoryStep)",
             "Heat: \(ProcessInfo.processInfo.heat), low power mode \(ProcessInfo.processInfo.isLowPowerModeEnabled ? "on" : "off")"
                 + (t.replyHeat.map { ", last reply \($0)" } ?? ""),

@@ -43,6 +43,12 @@ fn ids(n: usize) -> Vec<u32> {
     (0..n as u32).map(|i| 20 + (i * 37 + i * i * 5) % 230).collect()
 }
 
+/// Reads up to `end` like the reply to a prompt.
+fn reply(e: &mut MetalGlimmerEngine, ids: &[u32], end: usize) {
+    let at = e.seq_len();
+    feed(e, &ids[at..end]);
+}
+
 fn feed(e: &mut MetalGlimmerEngine, tokens: &[u32]) {
     for c in tokens.chunks(PASS) {
         e.feed(c).unwrap();
@@ -139,16 +145,19 @@ fn rollbacks_match_a_fresh_context() {
     for (rollback, q8) in [(0, true), (0, false), (CTX, true), (CTX, false)] {
         let (mut a, mut b) = (engine(rollback, q8), engine(0, q8));
         let long = rollback > 0;
-        turn(&mut a, &ids[..300]);
-        // Each step alone fits the spare pass of the short ring, together they do not.
-        for (n, reused) in [(261, true), (216, long), (170, true), (90, long)] {
+        turn(&mut a, &ids[..180]);
+        reply(&mut a, &ids, 300);
+        // The prompt of each turn and the end of its reply. The short ring can take back 64 tokens.
+        for (n, end, reused) in [(200, 261, long), (205, 400, true), (300, 300, long), (206, 330, long), (90, 90, false)] {
             let got = turn(&mut a, &ids[..n]);
             assert_eq!(got.cached == n - 1, reused, "rollback {rollback}: {n} reused {}", got.cached);
             assert_fresh(&format!("rollback {rollback} to {n}"), &mut b, &ids[..n], &got);
+            reply(&mut a, &ids, end);
         }
         // Rejected drafts are written past the kept length.
         a.reset().unwrap();
-        turn(&mut a, &ids[..300]);
+        turn(&mut a, &ids[..240]);
+        reply(&mut a, &ids, 300);
         a.forward_slot(0, &ids[300..300 + PASS], GlimmerHeadMode::None).unwrap();
         a.truncate(301).unwrap();
         let got = turn(&mut a, &ids[..250]);
@@ -183,6 +192,211 @@ fn rings_grow_only_past_the_window_and_keep_the_context() {
     assert_fresh("after growing", &mut short, &ids[..150], &got);
 }
 
+/// The rings follow the length of the reply, not the length of the chat.
+#[test]
+fn rings_only_grow_for_what_the_next_turn_takes_back() {
+    let _g = serial();
+    let ids = ids(500);
+    let (mut a, mut b) = (engine(CTX, true), engine(0, true));
+    turn(&mut a, &ids[..380]);
+    assert_eq!(a.ring_capacity(), SHORT, "reading a prompt needs no longer rings");
+    for (n, end, most) in [(380, 390, 10), (385, 480, 95), (390, 420, 95)] {
+        assert_eq!(turn(&mut a, &ids[..n]).cached, n - 1);
+        reply(&mut a, &ids, end);
+        let rows = a.ring_capacity();
+        assert!((SHORT + most..SHORT + most + WINDOW / 4).contains(&rows), "{rows} rows for {most} tokens");
+    }
+    let got = turn(&mut a, &ids[..391]);
+    assert_eq!(got.cached, 390);
+    assert_fresh("after three replies", &mut b, &ids[..391], &got);
+}
+
+/// The app gets the warning on another thread while a reply runs. The rings must shrink before the
+/// next pass and must not grow again.
+#[test]
+fn a_memory_warning_during_a_reply_does_not_wait_for_its_end() {
+    let _g = serial();
+    let ids = ids(110);
+    let (mut a, mut b) = (engine(CTX, true), engine(0, true));
+    for e in [&mut a, &mut b] {
+        e.set_mat_mode("gemv");
+    }
+    let (want, _) = b.generate_greedy(&ids, 150, &[], |_| {}).unwrap();
+    // Before the first growth, and between two.
+    for at in [5, 60] {
+        a.reset().unwrap();
+        a.reuse_prefix(&ids).unwrap();
+        let mut n = 0;
+        let draft = a.max_draft();
+        let on_token = |_| {
+            n += 1;
+            if n == at {
+                std::thread::spawn(loopy_engine::glimmer::signal_memory_warning).join().unwrap();
+            }
+            true
+        };
+        let (got, _) = a.generate_until(&ids, 150, &[], draft, on_token).unwrap();
+        assert_eq!(got, want, "warning after {at} tokens");
+        assert_eq!(a.ring_capacity(), SHORT);
+    }
+}
+
+/// Every allocation and copy of a growth fails once, or it and all after it. The reply must go on, no
+/// ring may stay longer for nothing, and all later turns must be right.
+#[test]
+fn a_growth_that_fails_at_any_step_keeps_the_context() {
+    let _g = serial();
+    let ids = ids(400);
+    let (mut a, mut b) = (engine(CTX, true), engine(0, true));
+    turn(&mut a, &ids[..180]);
+    reply(&mut a, &ids, 200);
+    let short = a.context_bytes();
+    let before = |e: &mut MetalGlimmerEngine, len: usize| {
+        e.reset().unwrap();
+        turn(e, &ids[..180]);
+        reply(e, &ids, len);
+    };
+    // One pass that grows the rings from their normal size, and one that grows longer ones.
+    for len in [180, 200] {
+        before(&mut a, len);
+        let first = a.resize_faults.steps;
+        reply(&mut a, &ids, len + 40);
+        let steps = a.resize_faults.steps - first;
+        assert!(steps >= 38, "{steps} steps for 8 layers");
+        for k in 0..steps {
+            for forever in [false, true] {
+                let what = format!("from {len}, step {k} of {steps}, forever {forever}");
+                before(&mut a, len);
+                let step = a.resize_faults.steps + k;
+                a.resize_faults.fail = step..if forever { usize::MAX } else { step + 1 };
+                reply(&mut a, &ids, len + 40);
+                assert!(a.ring_report().contains("out of memory"), "{what}: {}", a.ring_report());
+                reply(&mut a, &ids, len + 50);
+                // A ring that could not be copied back gets its next try with the next pass.
+                a.resize_faults.fail = 0..0;
+                reply(&mut a, &ids, len + 60);
+                assert_eq!(a.ring_capacity(), SHORT, "{what}");
+                assert!(a.context_bytes() < short, "{what}: rings stayed longer");
+                let got = turn(&mut a, &ids[..len + 70]);
+                assert_eq!(got.cached, len + 60, "{what}");
+                if k % 5 == 0 {
+                    assert_fresh(&what, &mut b, &ids[..len + 70], &got);
+                    let got = turn(&mut a, &ids[..181]);
+                    assert_fresh(&what, &mut b, &ids[..181], &got);
+                }
+            }
+        }
+    }
+    before(&mut a, 300);
+    assert_eq!(turn(&mut a, &ids[..185]).cached, 184, "a new chat has the longer rings again");
+}
+
+/// The same for the growth that no pass can do without. It is tried again without the longer rings, and
+/// when that fails too the pass fails before it changed anything.
+#[test]
+fn a_needed_growth_that_fails_can_be_tried_again() {
+    let _g = serial();
+    let ids = ids(300);
+    std::env::set_var("LOOPY_GLIMMER_KV_INIT", "40");
+    let (mut a, mut b) = (engine(CTX, true), engine(0, true));
+    let mut steps = 0;
+    for k in (0..).step_by(13) {
+        for forever in [false, true] {
+            let what = format!("step {k}, forever {forever}");
+            a = engine(CTX, true);
+            a.resize_faults.fail = k..if forever { usize::MAX } else { k + 1 };
+            a.reuse_prefix(&ids[..100]).unwrap();
+            let mut failed = 0;
+            while a.seq_len() < 220 {
+                let at = a.seq_len();
+                if a.feed(&ids[at..at + 20]).is_err() {
+                    assert_eq!((a.seq_len(), a.token_history()), (at, &ids[..at]), "{what}");
+                    a.resize_faults.fail = 0..0;
+                    failed += 1;
+                }
+            }
+            assert!(failed <= usize::from(forever), "{what}: {failed} passes failed");
+            steps = steps.max(a.resize_faults.steps);
+            a.resize_faults.fail = 0..0;
+            let got = turn(&mut a, &ids[..230]);
+            assert_eq!(got.cached, 220);
+            assert_fresh(&what, &mut b, &ids[..230], &got);
+        }
+        if k > steps {
+            break;
+        }
+    }
+    std::env::remove_var("LOOPY_GLIMMER_KV_INIT");
+    assert!(a.resize_faults.steps > 100);
+}
+
+/// Less and less memory: the buffers stay within it, and every turn is right.
+#[test]
+fn growing_stays_within_any_budget() {
+    let _g = serial();
+    let ids = ids(400);
+    let (mut a, mut b) = (engine(CTX, true), engine(0, true));
+    let short = a.context_bytes();
+    turn(&mut a, &ids[..150]);
+    (170..=390).step_by(20).for_each(|end| reply(&mut a, &ids, end));
+    let most = a.resize_faults.peak;
+    let mut reused = Vec::new();
+    for i in 0..=12 {
+        let budget = short + (most - short) * i / 12;
+        a.resize_faults = Default::default();
+        a.reset().unwrap();
+        a.resize_faults.budget = budget;
+        a.resize_faults.peak = 0;
+        turn(&mut a, &ids[..150]);
+        for end in (170..=390).step_by(20) {
+            reply(&mut a, &ids, end);
+            assert!(a.context_bytes().max(a.resize_faults.peak) <= budget, "{i}: over the budget at {end}");
+        }
+        let got = turn(&mut a, &ids[..160]);
+        assert_fresh(&format!("budget {i} of 12"), &mut b, &ids[..160], &got);
+        reused.push(got.cached == 159);
+        assert_eq!(got.cached == 159, !a.ring_report().contains("held back"), "{}", a.ring_report());
+    }
+    assert!(reused.is_sorted() && !reused[0] && reused[12], "{reused:?}");
+}
+
+/// `all` starts every chat with rings that are long enough for all of it. So it has nothing to lose, and
+/// after the same passes every bit must be equal.
+#[test]
+fn shrinking_and_growing_again_loses_nothing() {
+    let _g = serial();
+    let ids = ids(400);
+    let (mut a, mut all) = (engine(CTX, true), engine(CTX, true));
+    let short = a.context_bytes();
+    // Without `reuse_prefix` no position may be lost.
+    feed(&mut all, &ids);
+    let long = all.context_bytes();
+    for i in 0..12 {
+        a.reset().unwrap();
+        assert_eq!(a.context_bytes(), short, "chat {i}");
+        all.truncate(0).unwrap();
+        assert_eq!(turn(&mut a, &ids[..WINDOW + 20 + i]), turn(&mut all, &ids[..WINDOW + 20 + i]));
+        // Two replies over the size of the short ring, each taken back in full.
+        for (n, end) in [(100 + i, 260), (101 + i, 300 + 7 * i)] {
+            for e in [&mut a, &mut all] {
+                reply(e, &ids, end);
+            }
+            let got = turn(&mut a, &ids[..n]);
+            assert_eq!(got.cached, n - 1, "chat {i}");
+            assert_eq!(got, turn(&mut all, &ids[..n]), "chat {i} back to {n}");
+        }
+        assert!((short + 1..long).contains(&a.context_bytes()));
+        for e in [&mut a, &mut all] {
+            reply(e, &ids, 330);
+        }
+        a.handle_memory_warning();
+        assert_eq!((a.context_bytes(), all.context_bytes()), (short, long), "chat {i}");
+        let got = turn(&mut a, &ids[..340]);
+        assert_eq!(got.cached, 330);
+        assert_eq!(got, turn(&mut all, &ids[..340]), "chat {i} after the warning");
+    }
+}
+
 #[test]
 fn replies_across_the_growth_match_a_fresh_read() {
     let _g = serial();
@@ -204,29 +418,46 @@ fn replies_across_the_growth_match_a_fresh_read() {
 }
 
 #[test]
-fn short_memory_keeps_todays_rings() {
+fn short_memory_keeps_the_short_rings_until_there_is_more() {
     let _g = serial();
     let ids = ids(400);
     let (mut a, mut b) = (engine(CTX, true), engine(0, true));
     std::env::set_var("LOOPY_MEM_HEADROOM_MB", "1");
-    let got = turn(&mut a, &ids[..300]);
+    for e in [&mut a, &mut b] {
+        turn(e, &ids[..200]);
+        reply(e, &ids, 260);
+    }
     assert_eq!(a.ring_capacity(), SHORT);
-    assert_fresh("no headroom", &mut b, &ids[..300], &got);
-    assert_eq!(turn(&mut a, &ids[..200]).cached, 0, "the short ring cannot go back 100 tokens");
-    turn(&mut a, &ids[..300]);
-    b.reset().unwrap();
-    turn(&mut b, &ids[..200]);
-    turn(&mut b, &ids[..300]);
-
+    assert!(a.ring_report().contains("1 MiB free"), "{}", a.ring_report());
     // Memory is back: a ring that has wrapped grows with what it still holds.
     std::env::remove_var("LOOPY_MEM_HEADROOM_MB");
-    let got = turn(&mut a, &ids[..340]);
-    assert_eq!(got.cached, 300);
+    for e in [&mut a, &mut b] {
+        reply(e, &ids, 340);
+    }
     assert!(a.ring_capacity() > SHORT);
-    assert_eq!(got, turn(&mut b, &ids[..340]), "the same reads without growing give the same bits");
-    let got = turn(&mut a, &ids[..200]);
-    assert_eq!(got.cached, 0, "positions lost before growing stay lost");
-    assert_fresh("read again", &mut b, &ids[..200], &got);
+    assert!(!a.ring_report().contains("held back"), "{}", a.ring_report());
+    assert_eq!(turn(&mut a, &ids[..341]), turn(&mut b, &ids[..341]), "growing changes no bit");
+    let got = turn(&mut a, &ids[..340]);
+    assert_eq!(got.cached, 339);
+    let got_back = turn(&mut a, &ids[..210]);
+    assert_eq!(got_back.cached, 209);
+    assert_fresh("back over the growth", &mut b, &ids[..210], &got_back);
+
+    // What was lost before memory came back stays lost, so growing is put off to the next turn.
+    a.reset().unwrap();
+    assert_eq!(a.ring_capacity(), SHORT);
+    std::env::set_var("LOOPY_MEM_HEADROOM_MB", "1");
+    turn(&mut a, &ids[..200]);
+    reply(&mut a, &ids, 300);
+    std::env::remove_var("LOOPY_MEM_HEADROOM_MB");
+    reply(&mut a, &ids, 340);
+    assert_eq!(a.ring_capacity(), SHORT);
+    let got = turn(&mut a, &ids[..210]);
+    assert_eq!(got.cached, 0);
+    assert!(a.ring_report().contains("turns read again: 1"), "{}", a.ring_report());
+    assert_fresh("read again", &mut b, &ids[..210], &got);
+    reply(&mut a, &ids, 340);
+    assert_eq!(turn(&mut a, &ids[..220]).cached, 219, "the next turn has the longer rings");
 }
 
 #[test]
@@ -234,21 +465,30 @@ fn memory_warning_shrinks_the_rings_without_losing_the_context() {
     let _g = serial();
     let ids = ids(400);
     let (mut a, mut b) = (engine(CTX, true), engine(0, true));
-    turn(&mut a, &ids[..300]);
-    turn(&mut b, &ids[..300]);
-    let long_bytes = a.device_bytes().unwrap();
+    let normal = a.device_bytes().unwrap();
+    for e in [&mut a, &mut b] {
+        turn(e, &ids[..200]);
+        reply(e, &ids, 300);
+    }
+    assert!(a.device_bytes().unwrap() > normal);
     a.handle_memory_warning();
-    assert_eq!(a.ring_capacity(), SHORT);
-    assert!(a.device_bytes().unwrap() < long_bytes);
+    assert_eq!((a.ring_capacity(), a.device_bytes().unwrap()), (SHORT, normal));
+    assert!(a.ring_report().contains("memory warning"), "{}", a.ring_report());
     let got = turn(&mut a, &ids[..330]);
     assert_eq!(got.cached, 300);
-    assert_eq!(a.ring_capacity(), SHORT, "no growth after a warning");
     assert_eq!(got, turn(&mut b, &ids[..330]), "the same reads without shrinking give the same bits");
+    reply(&mut a, &ids, 400);
+    assert_eq!(a.ring_capacity(), SHORT, "no growth after a warning");
     // Not even after it was read again from the start. Only a new chat may use the longer rings.
     assert_eq!(turn(&mut a, &ids[..60]).cached, 0);
-    turn(&mut a, &ids[..300]);
+    reply(&mut a, &ids, 300);
     assert_eq!(a.ring_capacity(), SHORT);
+    a.reset().unwrap();
+    turn(&mut a, &ids[..200]);
+    reply(&mut a, &ids, 300);
+    assert!(a.ring_capacity() > SHORT);
+    a.handle_memory_warning();
     turn(&mut a, &ids[..WINDOW / 4]);
-    turn(&mut a, &ids[..300]);
+    reply(&mut a, &ids, 300);
     assert!(a.ring_capacity() > SHORT);
 }
