@@ -84,8 +84,6 @@ pub struct LoopyGlimmerHandle {
     dropped: usize,
     /// Lock-free cancellation flag checked at command-buffer chunk boundaries (~20 ms on iOS).
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    /// Memory warning for the engine's next pass.
-    memory_warning: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LoopyGlimmerHandle {
@@ -732,7 +730,6 @@ pub unsafe extern "C" fn loopy_glimmer_create(
             return std::ptr::null_mut();
         }
     };
-    let memory_warning = engine.memory_warning_flag();
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     engine.set_cancel_flag(Some(cancel.clone()));
 
@@ -759,7 +756,6 @@ pub unsafe extern "C" fn loopy_glimmer_create(
         raw_prompt: c.raw_prompt != 0,
         dropped: 0,
         cancel,
-        memory_warning,
     }))
 }
 
@@ -808,7 +804,7 @@ pub unsafe extern "C" fn loopy_glimmer_kernel_profile(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn loopy_glimmer_context_report(
+pub unsafe extern "C" fn loopy_glimmer_ring_report(
     handle: *const LoopyGlimmerHandle,
     out_buf: *mut c_char,
     out_len: usize,
@@ -816,7 +812,7 @@ pub unsafe extern "C" fn loopy_glimmer_context_report(
     if handle.is_null() || out_buf.is_null() || out_len == 0 {
         return 0;
     }
-    let report = (*handle).engine.context_report();
+    let report = (*handle).engine.ring_report();
     write_err(out_buf, out_len, &report);
     report.len().min(out_len - 1) as i32
 }
@@ -938,7 +934,7 @@ pub unsafe extern "C" fn loopy_glimmer_chat(
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_reset(handle: *mut LoopyGlimmerHandle) {
     if !handle.is_null() {
-        (*handle).engine.start_new_chat();
+        let _ = (*handle).engine.reset();
         (*handle).dropped = 0;
     }
 }
@@ -958,10 +954,8 @@ pub unsafe extern "C" fn loopy_glimmer_memory_warning(handle: *mut LoopyGlimmerH
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn loopy_glimmer_signal_memory_warning(handle: *mut LoopyGlimmerHandle) {
-    if !handle.is_null() {
-        (*handle).memory_warning.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+pub extern "C" fn loopy_glimmer_signal_memory_warning() {
+    loopy_engine::glimmer::signal_memory_warning();
 }
 
 #[no_mangle]
@@ -993,6 +987,52 @@ mod tests {
         }
         put(stream.finish());
         (reasoning, answer)
+    }
+
+    /// The random weights would end a reply after a few tokens.
+    fn never_stop(h: *mut LoopyGlimmerHandle) {
+        unsafe { (*h).stop_ids.clear() };
+    }
+
+    #[test]
+    fn the_ring_report_says_why_a_chat_is_read_again() {
+        let path = std::env::temp_dir().join(format!("loopy_ffi_rings_{}.gguf", std::process::id()));
+        let spec = MiniGlimmerSpec { sliding_window: 64, ..Default::default() };
+        std::fs::write(&path, build_mini_glimmer_gguf(&spec)).unwrap();
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 2048;
+        cfg.resident_layers_override = 8;
+        let mut err = [0 as c_char; 512];
+        let h = unsafe { loopy_glimmer_create(path_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len()) };
+        assert!(!h.is_null(), "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+        never_stop(h);
+        let long = CString::new("word ".repeat(40)).unwrap();
+        let mut ask = |max: u32| unsafe {
+            let msg = LoopyChatMessage { from_user: true, text: long.as_ptr() };
+            let (mut st, null) = (LoopyGlimmerStats::default(), std::ptr::null_mut());
+            assert_eq!(loopy_glimmer_chat(h, &msg, 1, max, None, null, &mut st, err.as_mut_ptr(), err.len()), 0);
+            st.cached_tokens
+        };
+        let report = || {
+            let mut buf = [0 as c_char; 256];
+            let len = unsafe { loopy_glimmer_ring_report(h, buf.as_mut_ptr(), buf.len()) };
+            let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+            assert_eq!(len as usize, text.len());
+            text
+        };
+        ask(100);
+        assert!(ask(8) > 0 && !report().contains("held back"), "{}", report());
+        // For this engine only: the signal would reach those of the tests that run at the same time.
+        unsafe { loopy_glimmer_memory_warning(h) };
+        ask(100);
+        assert_eq!(ask(8), 0);
+        assert!(report().contains("held back (memory warning), turns read again: 1"), "{}", report());
+        unsafe { loopy_glimmer_reset(h) };
+        ask(100);
+        assert!(ask(8) > 0 && !report().contains("held back"), "{}", report());
+        unsafe { loopy_glimmer_destroy(h) };
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1118,8 +1158,6 @@ mod tests {
         unsafe {
             let h = loopy_glimmer_create(path_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len());
             assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
-            // The random weights would end a reply after a few tokens.
-            (*h).stop_ids.clear();
             let mut chat = |turns: &[&CStr], max: u32| {
                 let msgs: Vec<LoopyChatMessage> =
                     turns.iter().enumerate().map(|(i, t)| LoopyChatMessage { from_user: i % 2 == 0, text: t.as_ptr() }).collect();
@@ -1129,28 +1167,13 @@ mod tests {
                 st
             };
             let long = CString::new("word ".repeat(40)).unwrap();
-            let report = || {
-                let mut buf = [0 as c_char; 256];
-                let len = loopy_glimmer_context_report(h, buf.as_mut_ptr(), buf.len());
-                let text = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
-                assert_eq!(len as usize, text.len());
-                text
-            };
-            let first = chat(&[&long], 200);
-            // The next turn takes back more than the 64 spare positions of a normal ring.
-            assert!(first.generated_tokens > 100, "{}", first.generated_tokens);
-            let next = chat(&[&long, c"one", c"two"], 200);
-            assert!(next.cached_tokens + 20 > first.prompt_tokens, "{} of {}", next.cached_tokens, first.prompt_tokens);
-            assert!(!report().contains("held back"), "{}", report());
-
-            // After a warning the rest of the chat is read again, and the report says so.
-            loopy_glimmer_signal_memory_warning(h);
-            chat(&[&long, c"one", c"two", c"three", c"four"], 200);
-            let again = chat(&[&long, c"one", c"two", c"three", c"four", c"five", c"six"], 8);
-            assert_eq!(again.cached_tokens, 0);
-            assert!(report().contains("held back (memory warning), turns read again: 1"), "{}", report());
-            loopy_glimmer_reset(h);
-            assert!(!report().contains("held back"), "{}", report());
+            let first = chat(&[&long], 8);
+            never_stop(h);
+            assert_eq!(chat(&[c"one"], 100).generated_tokens, 100);
+            // Asking again takes back more than the 64 spare positions of a normal ring.
+            let next = chat(&[c"one"], 8);
+            assert!(first.prompt_tokens > next.prompt_tokens + 100, "{} {}", first.prompt_tokens, next.prompt_tokens);
+            assert!(next.cached_tokens + 30 > next.prompt_tokens, "{} of {}", next.cached_tokens, next.prompt_tokens);
             loopy_glimmer_destroy(h);
         }
         let _ = std::fs::remove_file(&path);

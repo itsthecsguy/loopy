@@ -533,9 +533,6 @@ impl MetalDFlash2State {
     }
 }
 
-/// Memory that must stay free after the SWA rings are made longer.
-const LONG_RING_RESERVE_BYTES: usize = 256 << 20;
-
 /// Rows of the K and V buffers of one layer.
 struct ContextLayer {
     /// Keeps a sliding window, so `rows` may be fewer than the positions.
@@ -558,7 +555,8 @@ fn grown_rows(rows: usize, need: usize, max: usize, window: usize) -> usize {
     next.max(need.min(max)).min(max)
 }
 
-/// Lets tests run out of memory while the context buffers are resized.
+/// Lets tests run out of memory while the context buffers are resized. The allocations and the copy of a
+/// layer are counted right before it is resized, so a layer that fails here is left as it was.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct ResizeFaults {
@@ -590,14 +588,23 @@ impl ResizeFaults {
     }
 }
 
+/// Memory warnings of this process, see `signal_memory_warning`.
+static MEMORY_WARNINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Makes every engine give back its longer rings before its next pass, also in the middle of a prompt or
+/// reply. Any thread may call this at any time. `handle_memory_warning` frees the rest once an engine is idle.
+pub fn signal_memory_warning() {
+    MEMORY_WARNINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Memory that must stay free after the SWA rings are made longer.
+const LONG_RING_RESERVE_BYTES: usize = 256 << 20;
+
 /// Moves the positions `keep` of a ring of `old_cap` rows into new buffers of `new_cap` rows. `bufs`
 /// are the buffers of one layer with their bytes per row; they only change when everything worked.
-/// `live` is the size of all context buffers. Returns the bytes before and after.
-#[allow(clippy::too_many_arguments)]
+/// Returns the bytes before and after.
 fn resize_ring(
     device: &MetalDevice,
-    faults: &mut ResizeFaults,
-    mut live: usize,
     label: &str,
     bufs: Vec<(&mut Arc<MetalBuffer>, usize)>,
     old_cap: usize,
@@ -606,10 +613,7 @@ fn resize_ring(
 ) -> Result<(usize, usize)> {
     let mut fresh = Vec::with_capacity(bufs.len());
     for (_, row) in &bufs {
-        let bytes = (new_cap * row).next_multiple_of(16);
-        live += bytes;
-        faults.step(live)?;
-        fresh.push(device.alloc_private(bytes, Some(label))?);
+        fresh.push(device.alloc_private((new_cap * row).next_multiple_of(16), Some(label))?);
     }
     let mut copies = Vec::new();
     for ((old, row), new) in bufs.iter().zip(&fresh) {
@@ -617,7 +621,6 @@ fn resize_ring(
             copies.push((old.as_ref(), src * row, new.as_ref(), dst * row, n * row));
         }
     }
-    faults.step(live)?;
     device.copy_regions(&copies)?;
     let bytes = (bufs.iter().map(|(b, _)| b.len()).sum(), fresh.iter().map(|b| b.len()).sum());
     for ((old, _), new) in bufs.into_iter().zip(fresh) {
@@ -663,11 +666,11 @@ pub struct MetalGlimmerEngine {
     kv_low: usize,
     /// Set by a memory warning or a failed allocation: no longer rings until a new chat.
     memory_low: bool,
-    /// Set from any thread, see `memory_warning_flag`.
-    memory_warning: Arc<std::sync::atomic::AtomicBool>,
+    /// `MEMORY_WARNINGS` that were handled.
+    warnings_seen: usize,
     /// Length of the prompt of the last `reuse_prefix`. The next one takes back what follows it.
     turn_start: usize,
-    /// Why the rings are not longer, for `context_report`.
+    /// Why the rings are not longer, for `ring_report`.
     ring_limit: Option<String>,
     /// Turns of this chat that had to be read again from the start because of the rings.
     rereads: usize,
@@ -1328,7 +1331,7 @@ impl MetalGlimmerEngine {
             tree_pending_n: 0,
             kv_low: 0,
             memory_low: false,
-            memory_warning: Arc::default(),
+            warnings_seen: MEMORY_WARNINGS.load(std::sync::atomic::Ordering::Relaxed),
             turn_start: 0,
             ring_limit: None,
             rereads: 0,
@@ -1604,13 +1607,7 @@ impl MetalGlimmerEngine {
     /// token embedding, and drafter selector row caches) back to minimal footprint while
     /// preserving active KV history. Longer rings go back to their normal size.
     pub fn handle_memory_warning(&mut self) {
-        self.memory_warning.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.memory_low = true;
-        self.ring_limit = Some("memory warning".into());
-        if let Err(e) = self.shrink_long_rings() {
-            // The larger rings stay valid, so the context is still usable.
-            eprintln!("[loopy] could not shrink the KV rings: {e}");
-        }
+        self.hold_rings_back("memory warning".into());
         self.scratch.head_row_cache.borrow_mut().clear();
         self.scratch.embd_row_cache.borrow_mut().clear();
         if let Some(dfl) = self.drafter.as_ref() {
@@ -1619,16 +1616,16 @@ impl MetalGlimmerEngine {
         }
     }
 
-    /// Setting this from any thread is `handle_memory_warning` before the next pass, also in the middle
-    /// of a prompt or reply.
-    pub fn memory_warning_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.memory_warning.clone()
-    }
-
-    /// Forgets the chat and its memory warning, and gives back the longer rings.
-    pub fn start_new_chat(&mut self) {
-        self.reset_all_slots();
-        self.allow_long_rings();
+    /// Shrinks the longer rings and keeps them short until `allow_long_rings`. Unlike the rest of
+    /// `handle_memory_warning` this may run between two passes of a reply.
+    fn hold_rings_back(&mut self, why: String) {
+        self.warnings_seen = MEMORY_WARNINGS.load(std::sync::atomic::Ordering::Relaxed);
+        self.memory_low = true;
+        self.ring_limit = Some(why);
+        if let Err(e) = self.shrink_long_rings() {
+            // The larger rings stay valid, so the context is still usable.
+            eprintln!("[loopy] could not shrink the KV rings: {e}");
+        }
     }
 
     fn allow_long_rings(&mut self) {
@@ -1640,7 +1637,7 @@ impl MetalGlimmerEngine {
     }
 
     /// How much a long chat can take back without being read again, and why it is not more.
-    pub fn context_report(&self) -> String {
+    pub fn ring_report(&self) -> String {
         let rings = self.context_layers().into_iter().filter(|l| l.is_ring);
         let long = rings.map(|l| l.long).min().unwrap_or(self.opts.ctx_len);
         let mut out = format!("last {} tokens, up to {long}", self.ring_capacity());
@@ -1734,7 +1731,7 @@ impl MetalGlimmerEngine {
             self.rereads += 1;
         }
         if common == 0 {
-            self.reset()?;
+            self.reset_all_slots();
         } else {
             self.truncate(common)?;
         }
@@ -1758,8 +1755,10 @@ impl MetalGlimmerEngine {
         &self.history
     }
 
+    /// Forgets the chat and its memory warning, and gives back the longer rings.
     pub fn reset(&mut self) -> Result<()> {
         self.reset_all_slots();
+        self.allow_long_rings();
         Ok(())
     }
 
@@ -3042,15 +3041,16 @@ impl MetalGlimmerEngine {
         if self.max_batch != 1 {
             return Ok(());
         }
-        if self.memory_warning.load(std::sync::atomic::Ordering::Relaxed) {
-            self.handle_memory_warning();
+        if self.warnings_seen != MEMORY_WARNINGS.load(std::sync::atomic::Ordering::Relaxed) {
+            self.hold_rings_back("memory warning".into());
         } else if self.memory_low {
             // A ring that could not shrink gets another try.
             let _ = self.shrink_long_rings();
         }
         let mut plan = self.resize_plan(end, false);
-        // Longer rings are useless once an entry that the rollback needs is gone.
-        if !self.memory_low && self.rings_hold(self.turn_start) {
+        // Longer rings are useless once an entry that the rollback needs is gone, and an empty context has
+        // nothing to take back: then `end` is the length of one that is about to be read from a file.
+        if !self.memory_low && self.slot_seq_len[0] > 0 && self.rings_hold(self.turn_start) {
             let long = self.resize_plan(end, true);
             if long != plan {
                 let need = self.resize_bytes(&long) + LONG_RING_RESERVE_BYTES;
@@ -3065,8 +3065,7 @@ impl MetalGlimmerEngine {
         }
         let Err(e) = self.resize_layers(&plan) else { return Ok(()) };
         // Give back all that can be spared and try again with what the next pass cannot do without.
-        self.handle_memory_warning();
-        self.ring_limit = Some(format!("out of memory: {e}"));
+        self.hold_rings_back(format!("out of memory: {e}"));
         self.resize_layers(&self.resize_plan(end, false))
     }
 
@@ -3125,6 +3124,12 @@ impl MetalGlimmerEngine {
     }
 
     fn resize_layer(&mut self, i: usize, rows: usize) -> Result<()> {
+        let (mut live, old) = (self.context_bytes(), self.context_layers()[i].rows);
+        for bytes in self.layer_buffer_bytes(i) {
+            live += bytes / old * rows;
+            self.resize_faults.step(live)?;
+        }
+        self.resize_faults.step(live)?;
         match i.checked_sub(self.scratch.kv_cap_layer.len()) {
             None => self.resize_target_ring(i, rows),
             Some(il) => self.resize_drafter_ring(il, rows),
@@ -3161,7 +3166,6 @@ impl MetalGlimmerEngine {
     }
 
     fn resize_target_ring(&mut self, il: usize, cap: usize) -> Result<()> {
-        let live = self.context_bytes();
         let cfg = self.weights.config();
         let (kv_dim, heads, is_swa) = (cfg.kv_dim(), cfg.n_kv_heads, cfg.layer_is_swa[il]);
         let end = self.slot_seq_len[0];
@@ -3172,7 +3176,7 @@ impl MetalGlimmerEngine {
         bufs.extend(sc.kv_ks[il].as_mut().map(|b| (b, heads * 2)));
         bufs.extend(sc.kv_vs[il].as_mut().map(|b| (b, heads * 2)));
         let keep = low.max(end.saturating_sub(cap))..end;
-        let (old, new) = resize_ring(self.weights.device(), &mut self.resize_faults, live, &format!("glm_kv_{il}"), bufs, sc.kv_cap_layer[il], cap, keep)?;
+        let (old, new) = resize_ring(self.weights.device(), &format!("glm_kv_{il}"), bufs, sc.kv_cap_layer[il], cap, keep)?;
         sc.total_bytes = sc.total_bytes + new - old;
         sc.kv_cap_layer[il] = cap;
         sc.kv_slot_stride[il] = (cap * kv_dim) as u32;
@@ -3183,7 +3187,6 @@ impl MetalGlimmerEngine {
     }
 
     fn resize_drafter_ring(&mut self, il: usize, cap: usize) -> Result<()> {
-        let live = self.context_bytes();
         let Some(d) = self.drafter.as_mut() else { return Ok(()) };
         let dcfg = d.weights.config();
         let (kv_dim, heads) = (dcfg.kv_dim(), dcfg.n_kv_heads);
@@ -3193,21 +3196,27 @@ impl MetalGlimmerEngine {
         bufs.extend(d.ctx_vs[il].as_mut().map(|b| (b, heads * 2)));
         let first = d.n_ctx.saturating_sub(cap);
         let keep = d.ctx_low.max(first).min(d.n_ctx)..d.n_ctx;
-        let (old, new) = resize_ring(self.weights.device(), &mut self.resize_faults, live, &format!("dfl_ctx_{il}"), bufs, d.ctx_cap_layer[il], cap, keep)?;
+        let (old, new) = resize_ring(self.weights.device(), &format!("dfl_ctx_{il}"), bufs, d.ctx_cap_layer[il], cap, keep)?;
         d.total_bytes = d.total_bytes + new - old;
         d.ctx_cap_layer[il] = cap;
         d.ctx_low = d.ctx_low.max(first);
         Ok(())
     }
 
+    /// Sizes of the K and V buffers of layer `i` of `context_layers`, and of their scales.
+    fn layer_buffer_bytes(&self, i: usize) -> Vec<usize> {
+        let sc = &self.scratch;
+        let (k, v, ks, vs, il) = match (i.checked_sub(sc.kv_k.len()), &self.drafter) {
+            (Some(il), Some(d)) => (&d.ctx_k, &d.ctx_v, &d.ctx_ks, &d.ctx_vs, il),
+            _ => (&sc.kv_k, &sc.kv_v, &sc.kv_ks, &sc.kv_vs, i),
+        };
+        [Some(&k[il]), Some(&v[il]), ks[il].as_ref(), vs[il].as_ref()].into_iter().flatten().map(|b| b.len()).collect()
+    }
+
     /// Size of the K and V buffers of the target and the drafter.
     #[doc(hidden)]
     pub fn context_bytes(&self) -> usize {
-        let len = |b: &[Arc<MetalBuffer>]| b.iter().map(|b| b.len()).sum::<usize>();
-        let opt = |b: &[Option<Arc<MetalBuffer>>]| b.iter().flatten().map(|b| b.len()).sum::<usize>();
-        let sc = &self.scratch;
-        let target = len(&sc.kv_k) + len(&sc.kv_v) + opt(&sc.kv_ks) + opt(&sc.kv_vs);
-        target + self.drafter.as_ref().map_or(0, |d| len(&d.ctx_k) + len(&d.ctx_v) + opt(&d.ctx_ks) + opt(&d.ctx_vs))
+        (0..self.context_layers().len()).flat_map(|i| self.layer_buffer_bytes(i)).sum()
     }
 
     /// Records that slot 0 entries below `end` are about to be written, whether or not they are kept.

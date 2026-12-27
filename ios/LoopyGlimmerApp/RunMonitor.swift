@@ -119,12 +119,12 @@ final class RunMonitor: ObservableObject {
                    t.deviceGiB, modeDesc, t.packedWeights ? "yes" : "no", t.loadSeconds),
             String(format: "Last reply: %.1f tok/s%@, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
                    t.decodeTokS, specDetail, t.generatedTokens, t.prefillTokS, t.promptTokens, t.cachedTokens),
+            "Chat cache: \(t.ringReport)",
             "Drafter: \(drafterStatus), enabled \(drafterEnabled ? "yes" : "no"), step \(t.memoryStep)",
             "Heat: \(thermal)",
             "Status: \(state)",
         ]
         if let kp = t.kernelProfile, !kp.isEmpty { lines.append("Kernel: \(kp)") }
-        if let context = t.contextReport { lines.append("Context: \(context)") }
         if let fb = t.loadFallback { lines.append("Fallback: \(fb)") }
         if let lastCrash { lines.append("Previous run closed \(lastCrash)") }
         return lines.joined(separator: "\n")

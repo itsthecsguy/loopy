@@ -16,6 +16,7 @@ struct GlimmerTelemetry {
     var decodeTokS: Double = 0
     var promptTokens = 0
     var cachedTokens = 0
+    var ringReport = "unknown"
     var generatedTokens = 0
     var specTokPerStep: Double = 0
     var avgDraftMs: Double = 0
@@ -29,7 +30,6 @@ struct GlimmerTelemetry {
     var selectorCacheMisses = 0
     var hwIoStreaming = false
     var kernelProfile: String?
-    var contextReport: String?
     var memoryStep = 0
     var loadFallback: String?
 }
@@ -168,6 +168,10 @@ final class LoopyGlimmerBridge: ObservableObject {
             },
             center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) {
                 [weak self] _ in self?.syncThermalState()
+            },
+            center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { _ in
+                // A running reply holds the queue, but must not take more memory.
+                loopy_glimmer_signal_memory_warning()
             },
         ]
     }
@@ -320,6 +324,7 @@ final class LoopyGlimmerBridge: ObservableObject {
         queue.async { [self] in
             let texts = turns.map { strdup($0.text) }
             defer { texts.forEach { free($0) } }
+            defer { noteRings() }
             let messages = zip(turns, texts).map { LoopyChatMessage(from_user: $0.fromUser, text: $1) }
             var stats = LoopyGlimmerStats()
             var err = [CChar](repeating: 0, count: 1024)
@@ -335,12 +340,8 @@ final class LoopyGlimmerBridge: ObservableObject {
                 },
                 Unmanaged.passUnretained(box).toOpaque(), &stats, &err, err.count)
 
-            var contextReport = [CChar](repeating: 0, count: 256)
-            loopy_glimmer_context_report(handle, &contextReport, contextReport.count)
-
             DispatchQueue.main.async { [self] in
                 box.flushNow()
-                telemetry.contextReport = String(cString: contextReport)
                 current = nil
                 stopping = false
                 state = .ready
@@ -401,14 +402,18 @@ final class LoopyGlimmerBridge: ObservableObject {
     // MARK: Phone state
 
     private func handleMemoryWarning() {
-        // A running reply holds the queue, but must not take more memory.
-        handleLock.withLock {
-            if let h = handle { loopy_glimmer_signal_memory_warning(h) }
-        }
         queue.async { [weak self] in
             guard let h = self?.handle else { return }
             loopy_glimmer_memory_warning(h)
         }
+    }
+
+    /// Runs on the engine's queue.
+    private func noteRings() {
+        var text = [CChar](repeating: 0, count: 256)
+        loopy_glimmer_ring_report(handle, &text, text.count)
+        let report = String(cString: text)
+        DispatchQueue.main.async { [self] in telemetry.ringReport = report }
     }
 
     private func syncThermalState() {
