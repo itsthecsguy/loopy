@@ -1678,7 +1678,7 @@ impl MetalGlimmerEngine {
     }
 
     /// Times one draft and 8-token verify pass, and a single-token pass, on the current context, which stays as it is.
-    /// The step is a mean, because a setup that does not fit shows up as single very slow passes.
+    /// Steps are given as mean and median, because a setup that does not fit shows up as single very slow passes.
     pub fn measure_step(&mut self) -> Result<StepTime> {
         // The test report is about replies.
         let diag_on = std::mem::replace(&mut self.diag.on, false);
@@ -1694,21 +1694,23 @@ impl MetalGlimmerEngine {
             .history
             .last()
             .ok_or_else(|| EngineError::InvalidArgument("measure_step needs a context".into()))?;
-        let mut start = Instant::now();
+        let mut steps = Vec::with_capacity(STEPS);
         for i in 0..WARM_UP + STEPS {
             if i == WARM_UP {
                 self.verify_ms.clear();
-                start = Instant::now();
             }
+            let start = Instant::now();
             let mut toks = vec![anchor];
             if self.max_draft() > 0 {
                 toks.extend(self.draft(anchor, self.max_draft().min(7), 0.0)?);
             }
             toks.resize(VERIFY_TOKENS, anchor);
             self.forward_tree(&toks, &[0, 0, 1, 2, 3, 4, 5, 6])?;
+            if i >= WARM_UP {
+                steps.push(start.elapsed().as_secs_f64() * 1e3);
+            }
         }
-        let step = start.elapsed().as_secs_f64() * 1e3 / STEPS as f64;
-        let target = self.take_verify_median_ms().unwrap_or(step);
+        let target = self.take_verify_median_ms();
         const SINGLE: usize = 8;
         self.forward_tree(&[anchor], &[0])?;
         let start = Instant::now();
@@ -1717,7 +1719,9 @@ impl MetalGlimmerEngine {
         }
         let plain = start.elapsed().as_secs_f64() * 1e3 / SINGLE as f64;
         self.tree_pending_n = 0;
-        Ok(StepTime { step, target, plain })
+        let mut time = StepTime::new(steps, 0.0, plain);
+        time.target = target.unwrap_or(time.step);
+        Ok(time)
     }
 
     /// Median ms of the 8-token target passes since the last call or the start of the last reply, `None`

@@ -188,7 +188,7 @@ typedef void (*LoopyTrialCallback)(void* user_data);
  * file `state_path` for this device and model. If the GPU runs out of memory it stays with the safe setup.
  * If both are so slow that the drafter may cost more than it brings, it also times all layers without the
  * drafter, and leaves the drafter out if that is faster (see `loopy_glimmer_has_drafter`).
- * Pass `may_measure` = false to put the measurement off, for example while the phone is hot.
+ * Pass `may_measure` = false to put the measurement off, for example while the phone is hot or in low power mode.
  * `on_trial` (may be NULL) is called on the calling thread when the measurement starts. It loads the model
  * one to three more times. If it is cut short three times, the safe setup stays.
  */

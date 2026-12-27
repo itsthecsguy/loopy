@@ -20,7 +20,7 @@ use crate::glimmer_residency::GPU_MARGIN_BYTES;
 /// 52 layers and the drafter do so by 1.2 GiB on a 12 GB phone (8 GiB limit), which works on a Mac held to
 /// that limit, and by 3.9 GiB on an 8 GB phone (~5.3 GiB), which was not tried.
 const MAX_OVER_LIMIT: usize = 1536 << 20;
-/// The bigger setup must save at least this share of a step to be chosen.
+/// Another setup must save at least this share of the time to be chosen, see `clearly_faster`.
 const MIN_GAIN: f64 = 0.10;
 /// Trials that may start without finishing, for example because the user left the app.
 const MAX_TRIALS: u32 = 3;
@@ -49,11 +49,24 @@ pub struct Setup {
 pub struct StepTime {
     /// Mean of a draft and an 8-token target pass together.
     pub step: f64,
+    /// Median of the same. 0 in files of older versions.
+    #[serde(default)]
+    pub typical: f64,
     /// Median of the target pass alone, comparable to what
     /// `MetalGlimmerEngine::take_verify_median_ms` says about a reply.
     pub target: f64,
     /// Mean of a target pass over a single token, as without the drafter.
     pub plain: f64,
+}
+
+impl StepTime {
+    /// From the ms of the single steps, of which there must be at least one.
+    pub fn new(mut steps: Vec<f64>, target: f64, plain: f64) -> Self {
+        steps.sort_by(f64::total_cmp);
+        let n = steps.len();
+        let typical = (steps[(n - 1) / 2] + steps[n / 2]) / 2.0;
+        Self { step: steps.iter().sum::<f64>() / n as f64, typical, target, plain }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -193,10 +206,16 @@ fn set_running(choice: &mut MemoryChoice, setups: &mut impl Setups, setup: Setup
     setups.save(choice)
 }
 
+/// Whether `new` beats `old`, each given as mean and median. The mean shows a setup that does not fit by its
+/// single very slow passes, but one stall in the other setup must not decide for good, so the median counts too.
+fn clearly_faster(new: [f64; 2], old: [f64; 2]) -> bool {
+    new.iter().zip(old).all(|(new, old)| *new <= old * (1.0 - MIN_GAIN))
+}
+
 /// Whether plain decoding could beat a setup with this time, so that it is worth another load. A single-token
 /// pass can be slower with the drafter in memory than without it, hence the known time of a phone.
 fn plain_may_win(best: StepTime) -> bool {
-    best.step > TOKENS_PER_STEP * best.plain.min(PLAIN_MS)
+    best.step.min(best.typical) > TOKENS_PER_STEP * best.plain.min(PLAIN_MS)
 }
 
 /// Loads the best setup: the drafter with `choice.base` layers in RAM or with `all`, or `all` without it.
@@ -225,7 +244,9 @@ pub fn load_best<S: Setups>(
     if let Some(setup) = known.filter(|&s| set_running(choice, setups, s)) {
         match setups.load(setup) {
             Err(e) if e.is_out_of_memory() => choice.rule_out(all),
-            r => return r,
+            // Says nothing about memory: the safe setup for now, this one again next time.
+            Err(_) => {}
+            ok => return ok,
         }
     }
 
@@ -240,7 +261,15 @@ pub fn load_best<S: Setups>(
         return Ok(small);
     }
     setups.trial_begins();
-    let small_time = setups.measure(&mut small)?;
+    let small_time = match setups.measure(&mut small) {
+        Ok(time) => time,
+        Err(e) if e.is_out_of_memory() => return Err(e),
+        // It did load before, and the caller would give up the drafter. The failed pass spoiled the context.
+        Err(_) => {
+            drop(small);
+            return setups.load(safe);
+        }
+    };
     if !set_running(choice, setups, big) {
         return Ok(small);
     }
@@ -255,7 +284,7 @@ pub fn load_best<S: Setups>(
     match load_and_measure(setups, big) {
         Ok((e, time)) => {
             choice.measured.push((all, time));
-            if time.step <= small_time.step * (1.0 - MIN_GAIN) {
+            if clearly_faster([time.step, time.typical], [small_time.step, small_time.typical]) {
                 (best, best_time, loaded) = (big, time, Some(e));
             }
         }
@@ -272,7 +301,7 @@ pub fn load_best<S: Setups>(
         match load_and_measure(setups, plain) {
             Ok((e, time)) => {
                 choice.plain_ms = Some(time.plain);
-                if time.plain <= best_time.step / TOKENS_PER_STEP * (1.0 - MIN_GAIN) {
+                if clearly_faster([time.plain; 2], [best_time.step, best_time.typical].map(|ms| ms / TOKENS_PER_STEP)) {
                     (best, loaded) = (plain, Some(e));
                 }
             }
@@ -288,7 +317,8 @@ pub fn load_best<S: Setups>(
     set_running(choice, setups, best);
     match loaded {
         Some(e) => Ok(e),
-        None => setups.load(best),
+        // As on every later launch, so that running out of memory now steps down as well.
+        None => load_best(choice, all, enough_memory, false, setups),
     }
 }
 
@@ -310,7 +340,7 @@ mod tests {
     }
 
     fn time(ms: f64) -> StepTime {
-        StepTime { step: ms, target: ms * 0.8, plain: ms * 0.5 }
+        StepTime { step: ms, typical: ms, target: ms * 0.8, plain: ms * 0.5 }
     }
 
     fn with_drafter(layers: usize) -> Option<Setup> {
@@ -324,6 +354,8 @@ mod tests {
     struct Fake<L, M> {
         load: L,
         ms: M,
+        /// An engine whose mean step alone is this many ms longer, as after one long stall.
+        stall: (usize, f64),
         worth: bool,
         can_save: bool,
         loads: Vec<usize>,
@@ -349,7 +381,9 @@ mod tests {
             self.trials_shown += 1;
         }
         fn measure(&mut self, e: &mut usize) -> Result<StepTime> {
-            (self.ms)(*e).map(time)
+            let mut t = time((self.ms)(*e)?);
+            t.step += if *e == self.stall.0 { self.stall.1 } else { 0.0 };
+            Ok(t)
         }
         fn save(&mut self, c: &MemoryChoice) -> bool {
             self.saves.push(c.clone());
@@ -358,7 +392,7 @@ mod tests {
     }
 
     fn fake<L, M>(load: L, ms: M) -> Fake<L, M> {
-        Fake { load, ms, worth: true, can_save: true, loads: vec![], saves: vec![], trials_shown: 0 }
+        Fake { load, ms, stall: (0, 0.0), worth: true, can_save: true, loads: vec![], saves: vec![], trials_shown: 0 }
     }
 
     /// Result and load order with enough memory and a cool phone.
@@ -416,7 +450,7 @@ mod tests {
         // Leaving the app makes every GPU call fail, first in the 44-layer half, then in the 52-layer half.
         for bad in [44, 52, 52] {
             let mut f = fake(Ok, |n| if n == bad { Err(EngineError::Cancelled) } else { Ok(400.0) });
-            assert_eq!(load_best(&mut c, 52, true, true, &mut f).is_ok(), bad == 52);
+            assert_eq!(load_best(&mut c, 52, true, true, &mut f).unwrap(), 44);
             assert_eq!((c.layers, c.failed.len(), f.trials_shown), (None, 0, 1));
         }
         assert_eq!(go(&mut c, Ok, no_measuring), (44, vec![44]));
@@ -580,5 +614,197 @@ mod tests {
         assert!(worth_trying(weights, 8 << 30));
         assert!(!worth_trying(weights, (16 << 30) / 3), "8 GB phone");
         assert!(!worth_trying(weights, 0), "unknown limit");
+    }
+
+    /// Draft and verify steps in ms recorded on an M6 Mac, 8 after 2 for warming up as in `measure_step`.
+    #[test]
+    fn a_stall_in_recorded_steps_does_not_decide() {
+        let faster = |new: [f64; 8], old: [f64; 8]| {
+            let [new, old] = [new, old].map(|s| StepTime::new(s.to_vec(), 0.0, 0.0));
+            clearly_faster([new.step, new.typical], [old.step, old.typical])
+        };
+        // The same setup twice, once with stalls.
+        let stalled = [150.0, 256.0, 150.0, 152.0, 156.0, 152.0, 1128.0, 1106.0];
+        let calm = [152.0, 149.0, 150.0, 147.0, 142.0, 144.0, 163.0, 138.0];
+        assert!(!faster(calm, stalled) && !faster(stalled, calm));
+        // 44 and 52 layers.
+        let small = [161.0, 162.0, 159.0, 160.0, 160.0, 165.0, 265.0, 214.0];
+        let all = [126.0, 126.0, 125.0, 126.0, 126.0, 126.0, 135.0, 125.0];
+        assert!(faster(all, small) && !faster(small, all));
+        assert_eq!(StepTime::new(vec![9.0, 1.0, 3.0, 2.0], 0.0, 0.0).typical, 2.5);
+        assert_eq!(StepTime::new(vec![9.0, 1.0, 2.0], 0.0, 0.0).typical, 2.0);
+    }
+
+    #[test]
+    fn a_stall_in_the_trial_does_not_decide() {
+        // As long as 44 layers in a typical step.
+        let mut f = Fake { stall: (44, 75.0), ..fake(Ok, |_| Ok(170.0)) };
+        let mut c = fresh();
+        assert_eq!(load_best(&mut c, 52, true, true, &mut f).unwrap(), 44);
+        assert_eq!((f.loads, c.layers), (vec![44, 52, 44], Some(44)));
+        // A drafter step of 900 ms (268 per token) with a stall against 280 ms per plain token.
+        let ms = |n| Ok(match n { PLAIN => 560.0, 52 => 900.0, _ => 1700.0 });
+        let mut f = Fake { stall: (52, 400.0), ..fake(Ok, ms) };
+        let mut c = fresh();
+        assert_eq!(load_best(&mut c, 52, true, true, &mut f).unwrap(), 52);
+        assert_eq!((f.loads, c.no_drafter), (vec![44, 52], false));
+        // Stalls of the setup itself still count against it.
+        let mut f = Fake { stall: (52, 75.0), ..fake(Ok, |n| Ok(if n == 52 { 140.0 } else { 170.0 })) };
+        assert_eq!(load_best(&mut fresh(), 52, true, true, &mut f).unwrap(), 44);
+    }
+
+    #[test]
+    fn files_of_older_versions_keep_their_answer() {
+        let old = r#"{"key":"k","base":44,"layers":52,"no_drafter":false,"plain_ms":null,"failed":[],
+            "running":{"layers":52,"drafter":true},"trials":1,"slow_replies":2,"measured":
+            [[44,{"step":173.9,"target":145.9,"plain":122.0}],[52,{"step":125.6,"target":111.8,"plain":78.3}]]}"#;
+        on_disk("old", &fresh(), |path| {
+            std::fs::write(path, old).unwrap();
+            let mut c = MemoryChoice::load(path, "k", 44);
+            assert_eq!((c.layers, c.slow_replies, c.measured[1].1.typical), (Some(52), 2, 0.0));
+            assert_eq!(go(&mut c, Ok, no_measuring), (52, vec![52]));
+            assert!(MemoryChoice::note_reply(path, 52, 190.0, false), "third slow reply");
+        });
+    }
+
+    #[test]
+    fn a_fault_other_than_memory_keeps_the_drafter() {
+        // A GPU fault while the 44-layer setup is timed: it had loaded, so use it, without an answer yet.
+        let mut c = fresh();
+        assert_eq!(go(&mut c, Ok, |_| Err(EngineError::Cancelled)), (44, vec![44, 44]));
+        assert_eq!((c.layers, c.trials, c.running), (None, 1, with_drafter(44)));
+        // The remembered setup fails to load once: the safe one for now, the other one again next time.
+        for (no_drafter, id) in [(false, 52), (true, PLAIN)] {
+            let mut c = MemoryChoice { layers: Some(52), no_drafter, ..fresh() };
+            let load = |n| if n == id { Err(EngineError::Cancelled) } else { Ok(n) };
+            assert_eq!(go(&mut c, load, no_measuring), (44, vec![id, 44]));
+            assert_eq!((c.layers, c.no_drafter, c.failed.len()), (Some(52), no_drafter, 0));
+            assert_eq!(go(&mut c, Ok, no_measuring), (id, vec![id]));
+        }
+        // Out of memory while timing 44 layers: these do not fit either.
+        let mut f = fake(Ok, |_| Err(oom()));
+        assert!(load_best(&mut fresh(), 52, true, true, &mut f).is_err_and(|e| e.is_out_of_memory()));
+    }
+
+    /// One engine in memory. Counts itself.
+    struct Alive(Setup, std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() - 1);
+        }
+    }
+
+    /// An engine whose loads and measurements fail as told: 0 works, 1 runs out of memory, 2 is another fault.
+    struct Faulty {
+        faults: [u8; 6],
+        ms: [f64; 3],
+        /// The save that fails, and whether all later ones do too.
+        bad_save: (usize, bool),
+        saves: usize,
+        disk: MemoryChoice,
+        alive: std::rc::Rc<std::cell::Cell<usize>>,
+        loads: Vec<Setup>,
+    }
+
+    impl Faulty {
+        fn index(s: Setup) -> usize {
+            if !s.drafter { 2 } else { usize::from(s.layers == 52) }
+        }
+        fn fault(&self, i: usize) -> Result<()> {
+            match self.faults[i] {
+                0 => Ok(()),
+                1 => Err(oom()),
+                _ => Err(EngineError::Cancelled),
+            }
+        }
+    }
+
+    impl Setups for Faulty {
+        type Engine = Alive;
+        fn load(&mut self, s: Setup) -> Result<Alive> {
+            assert_eq!(self.alive.get(), 0, "two engines at a time");
+            let marked = self.disk.running == Some(s);
+            assert!(marked || s.layers == 44, "a crash of {s:?} would not be noticed: {:?}", self.disk);
+            self.loads.push(s);
+            assert!(self.loads.len() <= 5, "{:?}", self.loads);
+            self.fault(Self::index(s))?;
+            self.alive.set(1);
+            Ok(Alive(s, self.alive.clone()))
+        }
+        fn worth_trying(&self, _: &Alive) -> bool {
+            true
+        }
+        fn trial_begins(&mut self) {}
+        fn measure(&mut self, e: &mut Alive) -> Result<StepTime> {
+            let i = Self::index(e.0);
+            self.fault(3 + i)?;
+            Ok(time(self.ms[i]))
+        }
+        fn save(&mut self, c: &MemoryChoice) -> bool {
+            let bad = self.saves == self.bad_save.0 || (self.bad_save.1 && self.saves > self.bad_save.0);
+            self.saves += 1;
+            if !bad {
+                self.disk = c.clone();
+            }
+            !bad
+        }
+    }
+
+    #[test]
+    fn any_combination_of_faults_ends_with_a_marked_engine() {
+        let big = MemoryChoice { layers: Some(52), ..fresh() };
+        let starts = [
+            fresh(),
+            MemoryChoice { no_drafter: true, ..big.clone() },
+            MemoryChoice { layers: Some(44), failed: vec![52], ..fresh() },
+            MemoryChoice { trials: MAX_TRIALS, ..fresh() },
+            big,
+        ];
+        // 52 layers win, 44 win, no drafter wins, no drafter is tried and loses.
+        let times = [[400.0, 300.0, 200.0], [300.0, 300.0, 200.0], [1700.0, 1400.0, 560.0], [1700.0, 1400.0, 800.0]];
+        let mut runs = 0;
+        for (start, ms) in starts.iter().flat_map(|s| times.map(|t| (s, t))) {
+            for code in 0..3u32.pow(6) {
+                let faults = std::array::from_fn(|i| (code / 3u32.pow(i as u32) % 3) as u8);
+                for bad_save in [(99, false), (0, false), (1, false), (2, false), (3, false), (4, false), (5, false), (0, true), (2, true)] {
+                    for (enough, may) in [(true, true), (true, false), (false, true)] {
+                        let mut f = Faulty {
+                            faults, ms, bad_save, saves: 0, disk: start.clone(), alive: Default::default(), loads: vec![],
+                        };
+                        let mut c = start.clone();
+                        let r = load_best(&mut c, 52, enough, may, &mut f);
+                        runs += 1;
+                        // Fails only if the safe setup does.
+                        assert!(r.is_ok() || faults[0] != 0 || faults[3] == 1, "{faults:?} {bad_save:?} {:?}", f.loads);
+                        let Ok(e) = r else { continue };
+                        assert_eq!(faults[Faulty::index(e.0)], 0);
+                        // What ran out of memory is ruled out, and only that.
+                        let tried = f.loads.contains(&Setup { layers: 52, drafter: true });
+                        let ran_out = tried && (faults[1] == 1 || (start.layers.is_none() && faults[1] == 0 && faults[4] == 1));
+                        let plain_ran_out = start.no_drafter && faults[2] == 1 && !f.loads.is_empty() && !f.loads[0].drafter;
+                        assert_eq!(c.failed.contains(&52), ran_out || plain_ran_out || start.failed.contains(&52));
+                        if c.failed.contains(&52) {
+                            assert!(e.0.layers == 44 || !e.0.drafter && c.no_drafter, "{faults:?} {c:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(runs, 5 * 4 * 729 * 9 * 3);
+    }
+
+    #[test]
+    fn the_winner_may_run_out_of_memory_when_loaded_again() {
+        // 52 layers won, then all layers without the drafter were tried and lost.
+        let mut c = fresh();
+        let seen = std::cell::Cell::new(0);
+        let load = |n| {
+            seen.set(seen.get() + usize::from(n == 52));
+            if n == 52 && seen.get() == 2 { Err(oom()) } else { Ok(n) }
+        };
+        let ms = |n| Ok(match n { PLAIN => 800.0, 52 => 1400.0, _ => 1700.0 });
+        assert_eq!(go(&mut c, load, ms), (44, vec![44, 52, PLAIN, 52, 44]));
+        assert_eq!((&c.failed, c.layers), (&vec![52], Some(44)));
     }
 }
