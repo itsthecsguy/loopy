@@ -50,6 +50,9 @@ pub(crate) struct ChatPrompt {
     reasoning_strength: u32,
     /// Bytes of the longest token. A text of `n` bytes has at least `n / longest_token` tokens.
     longest_token: usize,
+    /// Shortens a very long message instead of dropping it. Off by default, because it changes what the model
+    /// sees and how much is read again.
+    pub(crate) shorten_long: bool,
     /// Oldest chat messages that no longer fit the context.
     dropped: usize,
     /// Shortened messages, all in the oldest exchange that is still sent.
@@ -62,7 +65,15 @@ impl ChatPrompt {
     pub(crate) fn new(tokenizer: Tokenizer, reasoning_strength: u32) -> Self {
         let ids = 0..tokenizer.vocab_size() as u32;
         let longest_token = ids.filter_map(|id| tokenizer.token_str(id)).map(str::len).max().unwrap_or(1).max(1);
-        Self { tokenizer, reasoning_strength, longest_token, dropped: 0, cuts: Vec::new(), date: None }
+        Self {
+            tokenizer,
+            reasoning_strength,
+            longest_token,
+            shorten_long: false,
+            dropped: 0,
+            cuts: Vec::new(),
+            date: None,
+        }
     }
 
     /// Forgets the conversation. The next one gets the date of its first message.
@@ -115,8 +126,11 @@ impl ChatPrompt {
             self.cuts.clear();
         }
         // Only messages before the newest question are ever cut.
-        if !(self.dropped + 1..messages.len()).any(|i| is_user(&i)) {
+        let next = (self.dropped + 1..messages.len()).find(is_user);
+        if !self.cuts.is_empty() && (next.is_none() || !self.shorten_long) {
             self.cuts.clear();
+            // Cut while the option was on. Without it, this exchange would have been dropped.
+            self.dropped = next.unwrap_or(self.dropped);
         }
         let date = self.date.get_or_insert_with(local_date_today).clone();
         let system = self.dated_ids(&[], false, &date)?;
@@ -152,9 +166,10 @@ impl ChatPrompt {
                 let oldest = std::mem::replace(&mut self.dropped, start);
                 self.cuts.clear();
                 parts.truncate(messages.len() - start);
-                // If almost nothing is left, a very long message was dropped. Then part of it is put back.
+                // If almost nothing is left, a very long message was dropped. The option puts part of it back.
                 let kept = system.len() + reply.len() + parts.iter().map(Vec::len).sum::<usize>();
-                if parts.len() == messages.len() - start && (Some(start) == last || kept < ctx / 4) {
+                let fits = parts.len() == messages.len() - start;
+                if self.shorten_long && fits && (Some(start) == last || kept < ctx / 4) {
                     let room = (ctx / 2).max(kept + ctx / 8).min(limit).saturating_sub(kept);
                     if let Some(from) = (oldest..start).rev().find(is_user) {
                         self.shorten(messages, from, room, &mut parts)?;
@@ -345,9 +360,20 @@ mod tests {
         }
     }
 
-    /// Checks one call against the reference. Shortened messages may only come on top of what it returns.
+    /// Checks one call against the reference, which it must match exactly by default. With the option, shortened
+    /// messages may only come on top of what the reference returns. Then the result is true.
     fn check(p: &mut ChatPrompt, chat: &[Msg], dropped: usize, ctx: usize) -> bool {
         let (want_dropped, want) = reference(p, chat, dropped, ctx);
+        p.shorten_long = false;
+        (p.dropped, p.cuts) = (dropped, Vec::new());
+        match p.fit(&refs(chat), ctx) {
+            Ok(ids) => assert!(ids == want, "the default prompt changed"),
+            Err((code, _)) => assert!(code == -5 && want.len() > ctx, "refused a prompt of {} tokens", want.len()),
+        }
+        assert_eq!(p.dropped, want_dropped);
+        assert!(p.cuts.is_empty());
+
+        p.shorten_long = true;
         (p.dropped, p.cuts) = (dropped, Vec::new());
         let got = match p.fit(&refs(chat), ctx) {
             Ok(ids) => ids,
@@ -383,7 +409,7 @@ mod tests {
             shortened += usize::from(check(&mut p, &chat, from, ctx));
             dropped += usize::from(p.dropped > 0);
         }
-        println!("{chats} chats, {dropped} with dropped turns, {shortened} with shortened messages");
+        println!("{chats} chats, {dropped} with dropped turns, {shortened} with shortened messages if wanted, 0 changed by default");
         assert!(dropped > chats / 10 && shortened > chats / 100 && shortened < chats / 2);
     }
 
@@ -399,6 +425,81 @@ mod tests {
         }
     }
 
+    /// Plays conversations turn by turn with the state carried along, like the app: replies that were stopped, a
+    /// message sent twice, refused messages, and text that starts or ends in the middle of something.
+    #[test]
+    fn every_turn_matches_the_full_count_by_default() {
+        const EDGES: &[&str] = &[
+            "", "<", "<|", "|>", "|eot|>", "<|eot|>", "<|start|>assistant to=self<|message|>", "<ima", "\u{200d}", "\u{301}",
+            "\u{feff}", "\r", "\u{3000}", "\u{10ffff}", "'s",
+        ];
+        const RUNS: &[&str] = &["这是一段没有标点的中文文本", "ภาษาไทยไม่มีช่องว่างระหว่างคำ", "هذا نص عربي ", "🏳️\u{200d}🌈🇯🇵", "=", " "];
+        let ctx = 1536;
+        for mut p in [Some(mini()), real()].into_iter().flatten() {
+            let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+            let (mut turns, mut dropping, mut refused) = (0, 0, 0);
+            for _ in 0..if cfg!(debug_assertions) { 25 } else { 150 } {
+                (p.dropped, p.cuts) = (0, Vec::new());
+                let (mut dropped, mut chat) = (0, Vec::new());
+                for _ in 0..3 + rng.below(12) {
+                    let mut text = || {
+                        let bytes = [ctx / 4, ctx / 4, ctx * 2, ctx * 6][rng.below(4)];
+                        let bytes = rng.below(bytes);
+                        let run = RUNS[rng.below(RUNS.len())];
+                        let body = if rng.below(2) == 0 { run.repeat(bytes / run.len()) } else { rng.text(bytes) };
+                        [EDGES[rng.below(EDGES.len())], &body, EDGES[rng.below(EDGES.len())]].concat()
+                    };
+                    chat.push((ChatRole::User, text()));
+                    let replies = [(ChatRole::Assistant, text()), (ChatRole::Assistant, text())];
+                    let kind = rng.below(8);
+                    for _ in 0..1 + usize::from(kind == 0) {
+                        let want;
+                        (dropped, want) = reference(&p, &chat, dropped, ctx);
+                        match p.fit(&refs(&chat), ctx) {
+                            Ok(ids) => assert!(ids == want, "turn {turns}"),
+                            Err((code, _)) => {
+                                assert!(code == -5 && want.len() > ctx);
+                                refused += 1;
+                            }
+                        }
+                        assert_eq!(p.dropped, dropped);
+                        turns += 1;
+                    }
+                    dropping += usize::from(dropped > 0);
+                    chat.extend(replies.into_iter().take([1, 0, 2, 1, 1, 1, 1, 1][kind]));
+                }
+            }
+            println!("{turns} turns, {dropping} with dropped turns, {refused} refused");
+            assert!(dropping > turns / 4 && refused > 0);
+        }
+    }
+
+    /// The state of a chat can outlive a change of the option when it is saved with the KV cache.
+    #[test]
+    fn turning_the_option_off_drops_what_was_shortened() {
+        let mut p = mini();
+        let ctx = 4096;
+        let mut chat = vec![
+            (ChatRole::User, "first".to_string()),
+            (ChatRole::Assistant, "ok".into()),
+            (ChatRole::User, "x ".repeat(1700)),
+            (ChatRole::Assistant, "Many x.".into()),
+            (ChatRole::User, "Shorter.".into()),
+        ];
+        p.shorten_long = true;
+        p.fit(&refs(&chat), ctx).unwrap();
+        assert_eq!((p.dropped, p.cuts.len()), (2, 1));
+        p.shorten_long = false;
+        let mut dropped = 0;
+        for _ in 0..3 {
+            let want;
+            (dropped, want) = reference(&p, &chat, dropped, ctx);
+            assert_eq!(p.fit(&refs(&chat), ctx).unwrap(), want);
+            assert_eq!((p.dropped, p.cuts.len()), (dropped, 0));
+            chat.extend([(ChatRole::Assistant, "x.".into()), (ChatRole::User, "And now?".into())]);
+        }
+    }
+
     fn text_of(p: &ChatPrompt, ids: &[u32]) -> String {
         p.tokenizer.decode(ids, false).unwrap()
     }
@@ -406,6 +507,7 @@ mod tests {
     #[test]
     fn a_very_long_message_is_shortened_instead_of_dropped() {
         for mut p in [Some(mini()), real()].into_iter().flatten() {
+            p.shorten_long = true;
             let ctx = 4096;
             let system = p.dated_ids(&[], false, DATE).unwrap().len();
             // Long message of about 3,700 tokens, a reply, and a short follow-up.
@@ -445,6 +547,7 @@ mod tests {
     #[test]
     fn a_long_reply_and_a_long_message_share_the_room() {
         let mut p = mini();
+        p.shorten_long = true;
         let ctx = 4096;
         let chat = vec![
             (ChatRole::User, format!("Q-START {} Q-END", "x ".repeat(3000))),
@@ -469,8 +572,11 @@ mod tests {
         let t = Instant::now();
         assert_eq!(p.fit(&refs(&chat), 4096).unwrap_err().0, -5);
         assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
-        // The question after it still sees both ends of it.
+        // The question after it works, and with the option still sees both ends of it.
         let chat = [chat, vec![(ChatRole::User, "Too long?".into())]].concat();
+        let ids = p.fit(&refs(&chat), 4096).unwrap();
+        assert!(ids == reference(&p, &chat[1..], 0, 4096).1);
+        (p.shorten_long, p.dropped) = (true, 0);
         let ids = p.fit(&refs(&chat), 4096).unwrap();
         assert!(ids.len() <= 2048 && text_of(&p, &ids).contains(CUT_MARK), "{}", ids.len());
     }

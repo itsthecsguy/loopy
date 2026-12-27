@@ -31,6 +31,7 @@ pub struct LoopyGlimmerConfig {
     pub pack_dir: *const c_char,
     pub reasoning_strength: u32,
     pub raw_prompt: u8,
+    pub shorten_long_messages: u8,
 }
 
 #[repr(C)]
@@ -382,6 +383,7 @@ pub extern "C" fn loopy_glimmer_default_config() -> LoopyGlimmerConfig {
         pack_dir: std::ptr::null(),
         reasoning_strength: 0,
         raw_prompt: 0,
+        shorten_long_messages: 0,
     }
 }
 
@@ -737,9 +739,11 @@ pub unsafe extern "C" fn loopy_glimmer_create(
     } else {
         glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
     };
+    let mut prompt = ChatPrompt::new(tokenizer, reasoning_strength);
+    prompt.shorten_long = c.shorten_long_messages != 0;
     Box::into_raw(Box::new(LoopyGlimmerHandle {
         engine,
-        prompt: ChatPrompt::new(tokenizer, reasoning_strength),
+        prompt,
         stop_ids,
         raw_prompt: c.raw_prompt != 0,
         written: 0,

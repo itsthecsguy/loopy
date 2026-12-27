@@ -71,7 +71,7 @@ First-time setup needs about 18.5 GB free transiently while converting, dropping
   `LoopyGlimmerConfig`). The thinking is folded away above each answer. A reply is capped at 2048 tokens,
   thinking included.
 - Reuses the context of earlier turns, and the system prompt after **New chat**. When a chat outgrows the 4K
-  context, its oldest turns are left out. If one message is so long that hardly anything would remain, the middle
+  context, its oldest turns are left out. With `shorten_long_messages` (off by default) and one very long message, the middle
   of that message is left out instead.
 - Memory ladder: tries all 52 layers + DFlash-2, then 52 layers target-only (with SAM lookup), then 44, 36,
   and 28 resident layers. DFlash-2 can also be toggled from the **⋯** menu.
