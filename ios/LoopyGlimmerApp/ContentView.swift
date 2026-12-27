@@ -36,11 +36,8 @@ struct ContentView: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("New chat", systemImage: "square.and.pencil") {
                             chat.clear()
-                            if needsDrafterAttach, bridge.state == .ready, scene == .active {
-                                load()
-                            } else {
-                                bridge.newChat()
-                            }
+                            bridge.newChat()
+                            if needsDrafterAttach, bridge.state == .ready, scene == .active { load() }
                         }
                         .disabled(chat.messages.isEmpty || bridge.state == .replying)
                     }
@@ -73,10 +70,11 @@ struct ContentView: View {
         }
         .onChange(of: scene) { _, phase in
             // iOS does not let apps use the GPU in the background.
-            bridge.inBackground = phase == .background
             if phase == .background {
-                bridge.stop(reason: "Paused in background.")
+                bridge.enterBackground()
                 chat.save()
+            } else {
+                bridge.inBackground = false
             }
             track()
             if phase == .active, store.phase == .ready {
@@ -87,11 +85,18 @@ struct ContentView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            chat.loadIfNeeded()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
             monitor.enter(nil)
         }
         .confirmationDialog("Delete the model files?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) { bridge.unload { store.deleteFiles() } }
+            Button("Delete", role: .destructive) {
+                bridge.unload(discardContext: true) {
+                    store.deleteFiles()
+                }
+            }
         } message: {
             Text("This frees about 10 GB. You will have to download the model again.")
         }

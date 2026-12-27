@@ -124,6 +124,7 @@ final class RunMonitor: ObservableObject {
             "Status: \(state)",
         ]
         if let kp = t.kernelProfile, !kp.isEmpty { lines.append("Kernel: \(kp)") }
+        if !t.context.isEmpty { lines.append("Context file: \(t.context)") }
         if let fb = t.loadFallback { lines.append("Fallback: \(fb)") }
         if let lastCrash { lines.append("Previous run closed \(lastCrash)") }
         return lines.joined(separator: "\n")
