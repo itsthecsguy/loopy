@@ -84,6 +84,8 @@ pub type LoopyTokenCallback = Option<unsafe extern "C" fn(*const c_char, bool, *
 pub struct LoopyGlimmerHandle {
     engine: MetalGlimmerEngine,
     prompt: ChatPrompt,
+    /// First token of the batches prepared from the last visible answer, until the next Send.
+    answer_prefill: Option<usize>,
     stop_ids: Vec<u32>,
     raw_prompt: bool,
     /// Lock-free cancellation flag checked at command-buffer chunk boundaries (~20 ms on iOS).
@@ -105,6 +107,7 @@ impl LoopyGlimmerHandle {
     }
 
     fn warm_up(&mut self, ids: &[u32]) -> Result<(), loopy_engine::EngineError> {
+        self.answer_prefill = None;
         let engine = &mut self.engine;
         let run = engine.reset().and_then(|()| {
             let tok = engine.prefill(ids)?;
@@ -128,6 +131,7 @@ impl LoopyGlimmerHandle {
     /// Empties the context except for the system prompt, which starts the next conversation too. After a
     /// long chat it is only kept if the sliding-window layers still hold all of it.
     fn new_chat(&mut self) {
+        self.answer_prefill = None;
         self.prompt.new_chat();
         if let Ok(mut ids) = self.start_ids() {
             // `reuse_prefix` always leaves the last token to be read.
@@ -187,10 +191,19 @@ impl LoopyGlimmerHandle {
 
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         self.engine.set_active(true);
-        let cached = self.engine.reuse_prefix(ids)?;
+        let chunk = self.engine.options().max_tok;
+        let mut cached = self.engine.reuse_prefix(ids)?;
+        if let Some(start) = self.answer_prefill.take() {
+            // A paste can cause fit to shorten the prepared answer in the middle of a batch.
+            // Keep only whole batches after the original match, so Send uses the same kernels.
+            let partial = cached.saturating_sub(start) % chunk;
+            if partial != 0 {
+                cached -= partial;
+                self.engine.truncate(cached)?;
+            }
+        }
         self.engine.diag_prompt(ids.len(), cached);
         let mut rest = &ids[cached..];
-        let chunk = self.engine.options().max_tok;
         let t0 = std::time::Instant::now();
         let mut cancelled = !emit(Some((String::new(), false)))
             || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
@@ -768,6 +781,7 @@ impl GlimmerFiles {
         Ok(LoopyGlimmerHandle {
             engine,
             prompt: ChatPrompt::new(tokenizer, reasoning_strength),
+            answer_prefill: None,
             stop_ids,
             raw_prompt: self.cfg.raw_prompt != 0,
             cancel,
@@ -1114,17 +1128,25 @@ pub unsafe extern "C" fn loopy_glimmer_read_ahead(
     let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
     let engine = &mut (*handle).engine;
     let capacity = engine.idle_prefill_capacity();
-    if capacity == 0 || stopped() {
+    if capacity == 0 || stopped() || (*handle).answer_prefill.is_some() {
         return 0;
     }
     let Some(chat) = chat_messages(std::slice::from_raw_parts(messages, n_messages)) else { return 0 };
     if chat.iter().map(|(_, s)| s.len()).sum::<usize>() > 64 * 1024 {
         return 0;
     }
-    let Some(ids) = (*handle).prompt.rollover_prefix(chat, engine.options().ctx_len) else { return 0 };
+    let Some(plan) = (*handle).prompt.read_ahead_prefix(chat, engine.options().ctx_len) else { return 0 };
+    let ids = plan.ids;
     let chunk = engine.options().max_tok;
-    let end = ids.len().min(capacity);
     let cached = engine.reusable_prefix_len(&ids);
+    let mut end = ids.len().min(capacity);
+    if let Some(start) = plan.answer_start {
+        // Skip a stale conversation and bound wasted work if typing is abandoned.
+        if cached < start {
+            return 0;
+        }
+        end = end.min(cached + 512);
+    }
     // Check cancellation after comparing the tokens and rings, just before discarding any KV.
     // A broken ring or less than one batch of new work can wait for Send.
     if cached == 0 || end.saturating_sub(cached) < chunk || stopped() {
@@ -1148,7 +1170,11 @@ pub unsafe extern "C" fn loopy_glimmer_read_ahead(
             }
         }
     }
-    engine.seq_len() - cached
+    let read = engine.seq_len() - cached;
+    if read > 0 && plan.answer_start.is_some() {
+        (*handle).answer_prefill = Some(cached);
+    }
+    read
 }
 
 /// Runs the one-off probes for the test report. Returns 1 when all ran, 0 when `loopy_glimmer_cancel`
@@ -1818,8 +1844,69 @@ mod tests {
         assert_eq!(prepare(), 0);
         let system = tokens().len();
         assert_eq!(ask(&["another conversation"]).1.cached_tokens as usize, system);
+        check_answer_prefill(h, ask);
         unsafe { loopy_glimmer_memory_warning(h) };
         assert_eq!(prepare(), 0);
+    }
+
+    fn check_answer_prefill(h: *mut LoopyGlimmerHandle, ask: impl Fn(&[&str]) -> (String, LoopyGlimmerStats)) {
+        let reset = || unsafe { loopy_glimmer_reset(h) };
+        let tokens = || unsafe { (*h).engine.token_history().to_vec() };
+        let prepare = |q: &str, a: &str| unsafe {
+            let (q, a) = (CString::new(q).unwrap(), CString::new(a).unwrap());
+            let history = [
+                LoopyChatMessage { from_user: true, text: q.as_ptr() },
+                LoopyChatMessage { from_user: false, text: a.as_ptr() },
+            ];
+            loopy_glimmer_read_ahead(h, history.as_ptr(), history.len())
+        };
+
+        let answer = "x".repeat(1900);
+        let paste = "y".repeat(1600);
+        for question in ["again", &paste] {
+            let turns = ["again", &answer, question];
+            reset();
+            ask(&turns[..1]);
+            let (reply, normal) = ask(&turns);
+            let expected = tokens();
+
+            reset();
+            ask(&turns[..1]);
+            let before = tokens();
+            assert_eq!(prepare("again", "short"), 0);
+            assert_eq!(prepare("stale", &answer), 0);
+            assert_eq!(tokens(), before);
+            let bytes = unsafe { (*h).engine.device_bytes().unwrap() };
+            assert_eq!(prepare("again", &answer), 512);
+            assert_eq!(prepare("again", &answer), 0);
+            assert_eq!(unsafe { (*h).engine.device_bytes().unwrap() }, bytes);
+            let prepared = tokens();
+            let (again, actual) = ask(&turns);
+            assert_eq!((again, actual.prompt_tokens), (reply, normal.prompt_tokens));
+            assert_eq!(tokens(), expected);
+            let common = prepared.iter().zip(&expected).take_while(|(a, b)| a == b).count();
+            assert_eq!((actual.cached_tokens - normal.cached_tokens) % 64, 0);
+            if question == "again" {
+                assert_eq!(actual.cached_tokens, normal.cached_tokens + 512);
+            } else {
+                // The pasted question cuts the answer inside a batch.
+                assert!(common > actual.cached_tokens as usize && common - (actual.cached_tokens as usize) < 64);
+            }
+        }
+
+        reset();
+        ask(&["again"]);
+        let before = tokens();
+        unsafe { loopy_glimmer_cancel(h) };
+        assert_eq!(prepare("again", &answer), 0);
+        assert_eq!(tokens(), before);
+        assert_ne!(ask(&["again"]).1.finish_reason, FINISH_CANCELLED);
+        assert_eq!(prepare("again", &answer), 512);
+        reset();
+        assert_eq!(prepare("again", &answer), 0);
+        ask(&["again"]);
+        unsafe { loopy_glimmer_memory_warning(h) };
+        assert_eq!(prepare("again", &answer), 0);
     }
 
     #[test]
