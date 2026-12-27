@@ -275,6 +275,14 @@ fn a_growth_that_fails_at_any_step_keeps_the_context() {
     };
     // One pass that grows the rings from their normal size, and one that grows longer ones.
     for len in [180, 200] {
+        // Build a reference with the normal short rings, no allocation failure, and the same
+        // pass boundaries. A fresh one-shot read can select different kernels for the same tokens.
+        before(&mut b, len);
+        for end in [len + 40, len + 50, len + 60] {
+            reply(&mut b, &ids, end);
+        }
+        let reference = turn(&mut b, &ids[..len + 70]);
+        let rewound = turn(&mut b, &ids[..181]);
         before(&mut a, len);
         let first = a.resize_faults.steps;
         reply(&mut a, &ids, len + 40);
@@ -296,9 +304,13 @@ fn a_growth_that_fails_at_any_step_keeps_the_context() {
                 assert!(a.context_bytes() < short, "{what}: rings stayed longer");
                 let got = turn(&mut a, &ids[..len + 70]);
                 assert_eq!(got.cached, len + 60, "{what}");
+                assert!(got.rows == reference.rows, "{what}: KV changed");
+                assert!(got.logits == reference.logits, "{what}: logits changed");
+                assert!(got.draft == reference.draft, "{what}: draft scores changed");
+                assert_eq!(got.cached, reference.cached, "{what}");
                 if k % 5 == 0 {
-                    assert_fresh(&what, &mut b, &ids[..len + 70], &got);
                     let got = turn(&mut a, &ids[..181]);
+                    assert!(got == rewound, "{what}: rollback changed");
                     assert_fresh(&what, &mut b, &ids[..181], &got);
                 }
             }
