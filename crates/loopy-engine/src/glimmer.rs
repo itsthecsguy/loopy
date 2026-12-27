@@ -174,6 +174,42 @@ fn act_code(act: GlimmerActQuant) -> u32 {
     }
 }
 
+/// The middle value, the upper one of an even number.
+fn median(v: impl IntoIterator<Item = f64>) -> f64 {
+    let mut v: Vec<f64> = v.into_iter().collect();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Warm up both paths, then alternate which goes first. Return the decision and both times in ms.
+/// A failed accelerator command is a fallback even if all the other samples were fast.
+fn time_accelerator(
+    short: bool,
+    mut usual: impl FnMut() -> Result<f64>,
+    mut accelerated: impl FnMut() -> Result<f64>,
+) -> Result<(bool, f64, f64)> {
+    let warm = usual()?;
+    if accelerated().is_err() {
+        return Ok((false, warm, f64::INFINITY));
+    }
+    let mut pairs = Vec::with_capacity(7);
+    for i in 0..if short { 5 } else { 7 } {
+        let (base, candidate) = if i % 2 == 0 {
+            (usual()?, accelerated())
+        } else {
+            let fast = accelerated();
+            (usual()?, fast)
+        };
+        let Ok(ms) = candidate else { return Ok((false, base, f64::INFINITY)) };
+        pairs.push((base, ms));
+        if !short && pairs.len() == 3 && NaxQuant::clearly_faster(&pairs, 3) {
+            break;
+        }
+    }
+    let on = NaxQuant::clearly_faster(&pairs, if short { 1 } else { pairs.len() });
+    Ok((on, median(pairs.iter().map(|p| p.0)), median(pairs.iter().map(|p| p.1))))
+}
+
 fn full_view(buf: &Arc<MetalBuffer>) -> BufferView {
     BufferView { buffer: buf.clone(), offset: 0, len: buf.len() }
 }
@@ -1330,51 +1366,60 @@ impl MetalGlimmerEngine {
 
         let mut usual = self.q4q.clone();
         usual.nax = None;
-        let bench = |q4q: &Qwen4QuantKernels, mode: &str, n_tok: u32, nsg: u32| -> Result<f64> {
-            let run_once = || -> Result<f64> {
-                let t0 = Instant::now();
-                let cmd = CommandBatch::begin(
-                    self.weights.device(),
-                    self.weights.residency(),
-                    Some("glm_autotune"),
-                )?;
-                Self::dispatch_mats(
-                    q4q,
-                    &self.ink2q,
-                    &cmd,
-                    &[
-                        (&lm.ffn_gate, gate_v.clone(), ff),
-                        (&lm.ffn_up, up_v.clone(), ff),
-                    ],
-                    &h_v,
-                    Some(&xh_v),
-                    d,
-                    n_tok,
-                    mode,
-                    nsg,
-                )?;
-                cmd.memory_barrier_buffers();
-                Self::dispatch_mats(
-                    q4q,
-                    &self.ink2q,
-                    &cmd,
-                    &[(&lm.ffn_down, x_v.clone(), d)],
-                    &gate_v,
-                    Some(&xh_v),
-                    ff,
-                    n_tok,
-                    mode,
-                    nsg,
-                )?;
-                cmd.commit_and_wait()?;
-                Ok(t0.elapsed().as_secs_f64() * 1e3)
-            };
-            let _ = run_once()?; // warm up pipeline & caches
-            let mut ts = [run_once()?, run_once()?, run_once()?];
-            ts.sort_by(f64::total_cmp);
-            Ok(ts[1])
+        let run_once = |q4q: &Qwen4QuantKernels, mode: &str, n_tok: u32, nsg: u32| -> Result<f64> {
+            let t0 = Instant::now();
+            let cmd = CommandBatch::begin(
+                self.weights.device(),
+                self.weights.residency(),
+                Some("glm_autotune"),
+            )?;
+            Self::dispatch_mats(
+                q4q,
+                &self.ink2q,
+                &cmd,
+                &[
+                    (&lm.ffn_gate, gate_v.clone(), ff),
+                    (&lm.ffn_up, up_v.clone(), ff),
+                ],
+                &h_v,
+                Some(&xh_v),
+                d,
+                n_tok,
+                mode,
+                nsg,
+            )?;
+            cmd.memory_barrier_buffers();
+            Self::dispatch_mats(
+                q4q,
+                &self.ink2q,
+                &cmd,
+                &[(&lm.ffn_down, x_v.clone(), d)],
+                &gate_v,
+                Some(&xh_v),
+                ff,
+                n_tok,
+                mode,
+                nsg,
+            )?;
+            cmd.commit_and_wait()?;
+            Ok(t0.elapsed().as_secs_f64() * 1e3)
         };
-        let bench_mode = |mode: &str, n_tok: u32, nsg: u32| bench(&usual, mode, n_tok, nsg);
+        let bench_mode = |mode: &str, n_tok: u32, nsg: u32| -> Result<f64> {
+            let _ = run_once(&usual, mode, n_tok, nsg)?; // warm up pipeline & caches
+            let mut ts = [0.0; 3];
+            for t in &mut ts {
+                *t = run_once(&usual, mode, n_tok, nsg)?;
+            }
+            Ok(median(ts))
+        };
+        let long_window = |na: &Qwen4QuantKernels, n_tok: u32| -> Result<(bool, String)> {
+            let (fast, base, ms) = time_accelerator(
+                false,
+                || run_once(&usual, "auto", n_tok, 4),
+                || run_once(na, "auto", n_tok, 4),
+            )?;
+            Ok((fast, format!("{base:.1} na {ms:.1}")))
+        };
 
         let t1_ms = bench_mode("auto", 1, self.mma_nsg)?;
         let m4_4 = bench_mode("auto", 8, 4)?;
@@ -1426,20 +1471,20 @@ impl MetalGlimmerEngine {
         if std::env::var("LOOPY_GLIMMER_METAL_NSG").is_err() {
             self.mma_nsg = win_nsg;
         }
-        // Neural accelerators at T=8, for the types where they can win. They have to be clearly
-        // faster than the winner above, so that noise does not switch between runs.
-        let na8_str = match self.nax.as_ref().filter(|n| self.q4q.nax.is_some() && n.n_types().1 > 0) {
+        // Use the winning ordinary kernel for weights that cannot use the accelerators.
+        let na8 = match self.nax.as_ref().filter(|n| self.q4q.nax.is_some() && n.n_types().1 > 0) {
             Some(nax) => {
                 let mut q = self.q4q.clone();
                 q.nax = Some(Arc::new(nax.with_short_windows()));
-                let na8_ms = bench(&q, "auto", 8, 4)?;
-                let on = na8_ms < 0.95 * [m4_4, m2_4, m4_2, m2_2, mmh8_ms, gemv8_ms].into_iter().fold(f64::MAX, f64::min);
-                if on {
-                    self.q4q = q;
-                }
-                format!(" | T8 na {na8_ms:.1}{}", if on { " used" } else { "" })
+                let (on, _, ms) = time_accelerator(
+                    true,
+                    || run_once(&usual, &self.mat_mode, 8, self.mma_nsg),
+                    || run_once(&q, &self.mat_mode, 8, self.mma_nsg),
+                )?;
+                self.q4q.nax = if on { q.nax } else { self.nax.clone() };
+                Some((on, ms))
             }
-            None => String::new(),
+            None => None,
         };
         // Also measure one warm T=8 drafter pass with the winning kernel + pack status.
         let dfl_str = if let Some(dfl) = self.drafter.as_ref() {
@@ -1469,17 +1514,43 @@ impl MetalGlimmerEngine {
             Some(ms) => format!(", io1 {ms:.1} ms"),
             None => String::new(),
         };
-        // Longer windows on the usual kernels (m4, mmh) and on the neural accelerators (na).
-        let mut long_str = na8_str + &format!(" | T16 m4 {:.1}", bench_mode("auto", 16, 4)?);
-        let nax = self.q4q.nax.as_ref().map(|n| n.n_types());
-        if nax.is_some_and(|(_, reg)| reg > 0) {
-            long_str += &format!(" na {:.1}", bench(&self.q4q, "auto", 16, 4)?);
+        // Longer windows on the usual kernels (m4, mmh) and on the neural accelerators (na). A kernel
+        // that is right but slow on this GPU goes the way of one that failed its check.
+        let mut long_str = String::new();
+        if self.opts.max_tok >= 16 {
+            long_str += " | T16 m4 ";
+            match self.q4q.nax.clone().filter(|n| n.n_types().1 > 0) {
+                Some(nax) => {
+                    let (fast, times) = long_window(&self.q4q, 16)?;
+                    long_str += &times;
+                    if !fast {
+                        long_str += " slow";
+                        self.nax = Some(Arc::new(nax.without_reg()));
+                        self.q4q.nax = self.nax.clone();
+                    }
+                }
+                None => long_str += &format!("{:.1}", bench_mode("auto", 16, 4)?),
+            }
         }
         if self.opts.max_tok >= 64 {
-            long_str += &format!(", T64 mmh {:.1}", bench_mode("auto", 64, 4)?);
-            if nax.is_some() {
-                long_str += &format!(" na {:.1}", bench(&self.q4q, "auto", 64, 4)?);
+            long_str += ", T64 mmh ";
+            if self.q4q.nax.is_some() {
+                let (fast, times) = long_window(&self.q4q, 64)?;
+                long_str += &times;
+                if !fast {
+                    self.nax_off = "slow or failing in the speed check".into();
+                    self.nax = None;
+                    self.q4q.nax = None;
+                }
+            } else {
+                long_str += &format!("{:.1}", bench_mode("auto", 64, 4)?);
             }
+        }
+        let nax = self.q4q.nax.as_ref().map(|n| n.n_types());
+        if let Some((on, ms)) = na8 {
+            // A slower T16 or T64 path can also remove the short-window kernel.
+            let used = on && nax.is_some_and(|(_, reg)| reg > 0);
+            long_str.insert_str(0, &format!(" | T8 na {ms:.1}{}", if used { " used" } else { "" }));
         }
         long_str += &match nax {
             Some((tile, reg)) => format!(", na types {tile}/{reg}"),
@@ -5297,6 +5368,26 @@ impl MetalGlimmerEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accelerator_timing_distinguishes_slow_passes_from_failed_commands() {
+        for (short, slow, rounds, use_fast) in [(true, false, 5, true), (false, false, 3, true), (false, true, 7, false)] {
+            for fail in 0..=rounds + 1 {
+                let mut calls = 0;
+                let (on, _, ms) = time_accelerator(short, || Ok(1.0), || {
+                    calls += 1;
+                    if calls == fail {
+                        return Err(EngineError::InvalidConfig("injected failure".into()));
+                    }
+                    Ok(if slow { 1.2 } else { 0.5 })
+                }).unwrap();
+                assert_eq!(calls, if fail == 0 { rounds + 1 } else { fail });
+                assert_eq!(on, fail == 0 && use_fast);
+                assert_eq!(ms.is_infinite(), fail != 0);
+            }
+        }
+        assert!(time_accelerator(false, || Err(EngineError::Cancelled), || Ok(0.1)).is_err());
+    }
 
     fn fill(row: u32, dst: &mut [u8]) -> Result<()> {
         dst.fill(row as u8);

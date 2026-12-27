@@ -31,6 +31,8 @@ const REG_TOK: u32 = 16;
 const TILE_MIN_ROWS: u32 = 1024;
 /// Largest relative RMS error of the startup check. Rounding to f16 gives 2e-4.
 const MAX_CHECK_ERR: f64 = 2e-3;
+/// The accelerators have to save 5% of a pass, or the usual kernels stay.
+const MAX_TIME_RATIO: f64 = 0.95;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -198,6 +200,25 @@ impl NaxQuant {
     /// `mma_multi` there is about 10% on an M6, so the caller should measure it first.
     pub fn with_short_windows(&self) -> Self {
         Self { short_windows: true, ..self.clone() }
+    }
+
+    /// Without the 26.2 kernel, as if it had failed its check. Windows of 17 tokens and more stay on
+    /// the 26.0 kernel, shorter ones on the usual kernels.
+    pub fn without_reg(&self) -> Self {
+        Self { reg: vec![], use_reg: false, short_windows: false, ..self.clone() }
+    }
+
+    /// Whether the accelerators are clearly faster. `pairs` holds the times of a pass on the usual
+    /// kernels and on the accelerators, one taken right after the other, so that a clock change or
+    /// other GPU work hits both. At most `max_slower` pairs may favor the usual kernels.
+    pub fn clearly_faster(pairs: &[(f64, f64)], max_slower: usize) -> bool {
+        if pairs.iter().any(|&(base, fast)| !base.is_finite() || !fast.is_finite() || base <= 0.0 || fast <= 0.0) {
+            return false;
+        }
+        let mut ratios: Vec<f64> = pairs.iter().map(|(usual, nax)| nax / usual).collect();
+        ratios.sort_by(f64::total_cmp);
+        let wins = ratios.iter().filter(|r| **r < 1.0).count();
+        ratios.get(ratios.len() / 2).is_some_and(|r| *r < MAX_TIME_RATIO) && ratios.len() - wins <= max_slower
     }
 
     /// Whether [`NaxQuant::stage`] can copy these activations.
@@ -465,6 +486,85 @@ mod tests {
             assert!(!k.takes(&m(QuantType::IQ2XXS, 4096), t));
             assert_eq!(short.takes(&m(QuantType::IQ2XXS, 4096), t), has_reg && t > 2);
             assert!(!short.takes(&m(QuantType::IQ3S, 4096), t) && !short.takes(&m(QuantType::IQ2XXS, 256), t));
+        }
+    }
+
+    #[test]
+    fn slow_register_kernel_leaves_the_tile_kernel() {
+        let Some((dev, k)) = nax(false) else { return };
+        let b = dev.alloc_private(16, None).unwrap().full_view();
+        let m = |rows| Q4Mat { w: b.clone(), ty: QuantType::IQ2XXS, rows, cols: 512, out: b.clone(), out_stride: rows, ilv: true };
+        let k = k.with_short_windows().without_reg();
+        assert_eq!(k.n_types(), (TYPES.len(), 0));
+        assert!((1..=16).all(|t| !k.takes(&m(4096), t)));
+        assert!([17, 32, 64, 80].iter().all(|&t| k.takes(&m(4096), t)));
+        assert!(k.ready().is_ok());
+    }
+
+    /// Times of an M6 in ms, usual kernels and accelerators. The matrices have the sizes of the real
+    /// model.
+    #[test]
+    fn speed_check_ignores_noise() {
+        let faster = NaxQuant::clearly_faster;
+        // Windows of 16 tokens. In the second row other GPU work hit one pass.
+        assert!(faster(&[(3.07, 1.55), (3.06, 1.53), (3.10, 1.63)], 3));
+        assert!(faster(&[(3.07, 1.55), (3.06, 10.25), (3.10, 1.63)], 3));
+        assert!(!faster(&[(3.07, 1.55), (3.06, 10.25), (3.10, 6.63)], 3));
+        // 8 tokens: a clear gain, a gain with one bad pair, and two of five pairs slower.
+        assert!(faster(&[(1.69, 1.40), (1.70, 1.41), (1.68, 1.39), (1.69, 1.42), (1.71, 1.40)], 1));
+        assert!(faster(&[(1.69, 1.40), (1.70, 2.90), (1.68, 1.39), (1.69, 1.42), (1.71, 1.40)], 1));
+        assert!(!faster(&[(1.69, 1.40), (1.70, 2.90), (1.68, 1.69), (1.69, 1.42), (1.71, 1.40)], 1));
+        // The GPU doubles its clock halfway. Each pair still shows that nothing is gained.
+        assert!(!faster(&[(3.60, 3.55), (3.58, 3.60), (3.57, 1.80), (1.80, 1.79), (1.79, 1.80)], 1));
+        // Too small a gain, equal, failed passes, a clock that stood still, nothing measured.
+        assert!(!faster(&[(1.80, 1.73); 5], 1));
+        assert!(!faster(&[(1.80, 1.80); 5], 5));
+        assert!(!faster(&[(1.80, f64::INFINITY); 5], 5));
+        assert!(!faster(&[(0.0, 0.0); 3], 3));
+        assert!(!faster(&[], 0));
+    }
+
+    /// Every window length gives bit for bit the numbers of the longest one of its pipeline, also
+    /// with garbage behind the last token and in an engine loaded again.
+    #[test]
+    fn short_remainders_repeat_exactly() {
+        const COLS: usize = 512;
+        const ROWS: usize = 1100;
+        let Some((dev, first)) = nax(false) else { return };
+        let Some((_, second)) = nax(false) else { return };
+        assert_eq!((&first.tile, &first.reg), (&second.tile, &second.reg));
+        // NaN, 0 and the largest halves, as the staged activations of an earlier pass could be.
+        let garbage: Vec<u16> = (0..NaxQuant::x_halves(COLS as u32, 64)).map(|i| [0x7E00, 0, 0x7BFF, 0xFC00][i % 4]).collect();
+        let x: Vec<f32> = (0..64 * COLS).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+        let xb = dev.alloc_shared_init(&x, None).unwrap().full_view();
+        for (ty, ilv) in TYPES {
+            let wb = dev.alloc_shared_init(&random_blocks(ty, ilv, ROWS, COLS).unwrap().0, None).unwrap().full_view();
+            let run = |k: &NaxQuant, kernel: Kernel, nt: u32| {
+                let y = dev.alloc_shared_init(&vec![-7.0f32; 64 * ROWS], None).unwrap();
+                let m = Q4Mat { w: wb.clone(), ty, rows: ROWS as u32, cols: COLS as u32, out: y.full_view(), out_stride: ROWS as u32, ilv };
+                let xh = dev.alloc_shared_init(&garbage, None).unwrap().full_view();
+                let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+                k.stage(&cmd, &xb, &xh, COLS as u32, nt).unwrap();
+                cmd.memory_barrier_buffers();
+                k.encode(&cmd, kernel, &m, &xh, COLS as u32, 0, nt).unwrap();
+                cmd.commit_and_wait().unwrap();
+                y.read_vec::<f32>(64 * ROWS)
+            };
+            let mut sets = vec![(Kernel::Tile, 32, vec![1, 2, 5, 16, 17, 31]), (Kernel::Tile, 64, vec![33, 40, 49, 63])];
+            if first.reg.contains(&(ty, ilv)) {
+                sets.push((Kernel::Reg, 32, (1..=32).collect()));
+            }
+            for (kernel, longest, windows) in sets {
+                let want = run(&first, kernel, longest);
+                assert!(want[..longest as usize * ROWS].iter().all(|v| v.is_finite()));
+                assert!(run(&second, kernel, longest) == want, "{ty:?} {kernel:?} differs after loading again");
+                for nt in windows {
+                    let got = run(&second, kernel, nt);
+                    let n = nt as usize * ROWS;
+                    assert!(got[..n] == want[..n], "{ty:?} ilv {ilv} {kernel:?} T{nt}");
+                    assert!(got[n..].iter().all(|v| *v == -7.0), "{ty:?} ilv {ilv} {kernel:?} T{nt} wrote behind the window");
+                }
+            }
         }
     }
 
