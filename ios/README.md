@@ -1,6 +1,17 @@
 # Loopy iOS: Muse Glimmer 1.5 30B (experimental)
 
-## Build 16 on TestFlight
+## Build 17
+
+This update keeps the existing model choices and installed files. Chat history is saved off the main
+thread. If the app closes while answering, reopen it to see the last saved portion and tap Continue.
+On a follow-up after relaunch, the engine can restore a matching local context. If the file is unavailable
+or incompatible, the engine reads the prompt again. New chat clears the current conversation and its context.
+
+For a restore check, send a few messages, let the last answer finish, wait a few seconds, then relaunch and
+ask a follow-up. Open **••• → Copy test report** after the answer. Look for the context file status, tokens
+reused, and the chat cache and memory choice lines. The first reply after upgrading creates a new cache.
+
+## Choosing a model in Builds 16 and 17
 
 Open **••• → Use WSP IQ3 → Download model** to try [the merged WSP v4 IQ3 checkpoint](https://huggingface.co/jstarks/Muse-Glimmer-1.5-30B-Weight-Space-Programming/blob/59a53ebf63cf89ebc9b6332a69c8a6a05d0cfebe/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S_RCO-WSP-v4-Baked.gguf).
 This experimental model uses the uncensored AtomicChat base. It changes answers and may reduce

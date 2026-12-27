@@ -72,7 +72,7 @@ struct ContentView: View {
             // iOS does not let apps use the GPU in the background.
             if phase == .background {
                 bridge.enterBackground()
-                chat.save()
+                chat.saveBeforeLeaving()
             } else {
                 bridge.inBackground = false
             }
@@ -89,6 +89,7 @@ struct ContentView: View {
             chat.loadIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            chat.saveNow()
             monitor.enter(nil)
         }
         .confirmationDialog("Delete \(store.target.title)?", isPresented: $confirmDelete, titleVisibility: .visible) {

@@ -28,7 +28,7 @@ struct ChatView: View {
                         live: message.id == chat.live.message?.id ? chat.live : .none,
                         canContinue: bridge.state == .ready
                             && message.id == chat.messages.last?.id
-                            && message.note == "Paused in background.",
+                            && message.cutOff,
                         onContinue: {
                             chat.send("Continue from where you left off.", with: bridge)
                             scrollToBottom()
