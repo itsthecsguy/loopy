@@ -29,6 +29,7 @@ struct GlimmerTelemetry {
     var selectorCacheMisses = 0
     var hwIoStreaming = false
     var kernelProfile: String?
+    var contextReport: String?
     var memoryStep = 0
     var loadFallback: String?
 }
@@ -334,8 +335,12 @@ final class LoopyGlimmerBridge: ObservableObject {
                 },
                 Unmanaged.passUnretained(box).toOpaque(), &stats, &err, err.count)
 
+            var contextReport = [CChar](repeating: 0, count: 256)
+            loopy_glimmer_context_report(handle, &contextReport, contextReport.count)
+
             DispatchQueue.main.async { [self] in
                 box.flushNow()
+                telemetry.contextReport = String(cString: contextReport)
                 current = nil
                 stopping = false
                 state = .ready
@@ -396,6 +401,10 @@ final class LoopyGlimmerBridge: ObservableObject {
     // MARK: Phone state
 
     private func handleMemoryWarning() {
+        // A running reply holds the queue, but must not take more memory.
+        handleLock.withLock {
+            if let h = handle { loopy_glimmer_signal_memory_warning(h) }
+        }
         queue.async { [weak self] in
             guard let h = self?.handle else { return }
             loopy_glimmer_memory_warning(h)
