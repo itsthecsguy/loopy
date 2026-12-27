@@ -32,6 +32,12 @@ typedef struct LoopyGlimmerConfig {
     uint32_t reasoning_strength;
     /** 1 = send the prompt as raw text instead of Muse Glimmer's chat format. */
     uint8_t raw_prompt;
+    /**
+     * 0 (default) = a very long message is dropped like any other when the chat outgrows the context, even if
+     * hardly anything remains. 1 = the middle of it is left out instead. The model then still sees part of it, but
+     * up to half the context is read again.
+     */
+    uint8_t shorten_long_messages;
 } LoopyGlimmerConfig;
 
 typedef struct LoopyGlimmerStats {
@@ -208,8 +214,10 @@ int32_t loopy_glimmer_generate(
 
 /**
  * Answers the last message of a conversation, oldest message first. The part of the context shared with the
- * previous call is reused. When the conversation outgrows the context, its oldest turns are left out; call
- * `loopy_glimmer_reset` before starting a different one. Otherwise like `loopy_glimmer_generate`.
+ * previous call is reused. When the conversation outgrows the context, its oldest turns are left out. With
+ * `shorten_long_messages`, the middle of a very long message may be left out instead.
+ * The date in the system prompt is the local date of the first call; it stays until `loopy_glimmer_reset`,
+ * which must be called before starting a different conversation. Otherwise like `loopy_glimmer_generate`.
  */
 int32_t loopy_glimmer_chat(
     LoopyGlimmerHandle* handle,
@@ -229,7 +237,10 @@ int32_t loopy_glimmer_chat(
  */
 int32_t loopy_glimmer_warm_up(LoopyGlimmerHandle* handle, char* err_buf, size_t err_buf_len);
 
-/** Clears KV cache and conversation history. */
+/**
+ * Starts a new conversation: forgets the messages and their KV cache. The system prompt stays in the KV cache
+ * if it is still complete there, so that the first reply does not have to read it again.
+ */
 void loopy_glimmer_reset(LoopyGlimmerHandle* handle);
 
 /**

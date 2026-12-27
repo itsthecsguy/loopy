@@ -438,6 +438,7 @@ dependencies = [
 name = "loopy-ffi"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "loopy-core",
  "loopy-engine",
  "loopy-gguf",

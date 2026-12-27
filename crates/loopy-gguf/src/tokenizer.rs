@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::error::{GgufError, Result};
 use crate::gguf::GgufFile;
@@ -577,6 +578,75 @@ impl Tokenizer {
         }
     }
 
+    /// Applies the merge with the lowest rank, the leftmost one on ties, until none is left.
+    fn merge_word(&self, syms: &mut Vec<Symbol>) {
+        while syms.len() > 1 {
+            let mut best_idx = usize::MAX;
+            let mut best_rank = u32::MAX;
+            let mut best_merged = 0u32;
+
+            for idx in 0..(syms.len() - 1) {
+                if let (Symbol::Tok(a), Symbol::Tok(b)) = (syms[idx], syms[idx + 1]) {
+                    let key = ((a as u64) << 32) | (b as u64);
+                    if let Some(&(rank, merged)) = self.merge_ranks.get(&key) {
+                        if rank < best_rank {
+                            best_rank = rank;
+                            best_idx = idx;
+                            best_merged = merged;
+                        }
+                    }
+                }
+            }
+
+            if best_idx == usize::MAX {
+                break;
+            }
+            syms[best_idx] = Symbol::Tok(best_merged);
+            syms.remove(best_idx + 1);
+        }
+    }
+
+    /// The same as `merge_word`. That one scans the whole word for every merge, which takes seconds for a run
+    /// of 20,000 spaces, equals signs or Chinese characters.
+    fn merge_long_word(&self, syms: &mut Vec<Symbol>) {
+        let n = syms.len();
+        // Neighbors of each symbol that is still there. A symbol merged into its left neighbor is `None`.
+        let mut word: Vec<Option<Symbol>> = syms.iter().copied().map(Some).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut next: Vec<usize> = (1..=n).collect();
+        // `(rank, left index, left id, right id, merged id)`, lowest rank first, then leftmost.
+        let mut heap = BinaryHeap::new();
+        let push = |heap: &mut BinaryHeap<_>, word: &[Option<Symbol>], i: usize, j: usize| {
+            if let (Some(Some(Symbol::Tok(a))), Some(Some(Symbol::Tok(b)))) = (word.get(i), word.get(j)) {
+                let key = ((*a as u64) << 32) | (*b as u64);
+                if let Some(&(rank, merged)) = self.merge_ranks.get(&key) {
+                    heap.push(Reverse((rank, i, *a, *b, merged)));
+                }
+            }
+        };
+        for i in 1..n {
+            push(&mut heap, &word, i - 1, i);
+        }
+        while let Some(Reverse((_, i, a, b, merged))) = heap.pop() {
+            let is = |at: usize, id: u32| matches!(word.get(at), Some(Some(Symbol::Tok(t))) if *t == id);
+            let j = next[i];
+            // An earlier merge may have replaced one of the two.
+            if !is(i, a) || !is(j, b) {
+                continue;
+            }
+            word[i] = Some(Symbol::Tok(merged));
+            word[j] = None;
+            next[i] = next[j];
+            if next[i] < n {
+                prev[next[i]] = i;
+            }
+            push(&mut heap, &word, prev[i], i);
+            push(&mut heap, &word, i, next[i]);
+        }
+        syms.clear();
+        syms.extend(word.into_iter().flatten());
+    }
+
     fn encode_gpt2_bpe(&self, seg: &str, out: &mut Vec<u32>) {
         let mut syms: Vec<Symbol> = Vec::with_capacity(32);
         let mut word = String::with_capacity(64);
@@ -601,29 +671,10 @@ impl Tokenizer {
                 }
             }
 
-            while syms.len() > 1 {
-                let mut best_idx = usize::MAX;
-                let mut best_rank = u32::MAX;
-                let mut best_merged = 0u32;
-
-                for idx in 0..(syms.len() - 1) {
-                    if let (Symbol::Tok(a), Symbol::Tok(b)) = (syms[idx], syms[idx + 1]) {
-                        let key = ((a as u64) << 32) | (b as u64);
-                        if let Some(&(rank, merged)) = self.merge_ranks.get(&key) {
-                            if rank < best_rank {
-                                best_rank = rank;
-                                best_idx = idx;
-                                best_merged = merged;
-                            }
-                        }
-                    }
-                }
-
-                if best_idx == usize::MAX {
-                    break;
-                }
-                syms[best_idx] = Symbol::Tok(best_merged);
-                syms.remove(best_idx + 1);
+            if syms.len() > LONG_WORD {
+                self.merge_long_word(&mut syms);
+            } else {
+                self.merge_word(&mut syms);
             }
 
             for sym in &syms {
@@ -651,29 +702,10 @@ impl Tokenizer {
                 }
             }
 
-            while syms.len() > 1 {
-                let mut best_idx = usize::MAX;
-                let mut best_rank = u32::MAX;
-                let mut best_merged = 0u32;
-
-                for idx in 0..(syms.len() - 1) {
-                    if let (Symbol::Tok(a), Symbol::Tok(b)) = (syms[idx], syms[idx + 1]) {
-                        let key = ((a as u64) << 32) | (b as u64);
-                        if let Some(&(rank, merged)) = self.merge_ranks.get(&key) {
-                            if rank < best_rank {
-                                best_rank = rank;
-                                best_idx = idx;
-                                best_merged = merged;
-                            }
-                        }
-                    }
-                }
-
-                if best_idx == usize::MAX {
-                    break;
-                }
-                syms[best_idx] = Symbol::Tok(best_merged);
-                syms.remove(best_idx + 1);
+            if syms.len() > LONG_WORD {
+                self.merge_long_word(&mut syms);
+            } else {
+                self.merge_word(&mut syms);
             }
 
             for sym in &syms {
@@ -902,7 +934,10 @@ impl<'a> TokenStreamDecoder<'a> {
     }
 }
 
-#[derive(Copy, Clone)]
+/// Words with more symbols than this are merged with a heap. Below it, scanning is faster.
+const LONG_WORD: usize = 64;
+
+#[derive(Copy, Clone, Debug, PartialEq)]
 enum Symbol {
     Tok(u32),
     FallbackChar(char),
@@ -1836,6 +1871,57 @@ mod special_split_tests {
             }
             assert_same_as_reference(&tok, &text);
         }
+    }
+
+    /// Both ways to merge a word give the same symbols, for random merge tables and for real ones.
+    #[test]
+    fn long_words_merge_like_short_ones() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for round in 0..3000 {
+            let mut tok = gpt2_tokenizer(&[]);
+            let ids = 2 + rng.below(6);
+            for rank in 0..rng.below(40) {
+                let pair = (rng.below(ids + rank) as u64) << 32 | rng.below(ids + rank) as u64;
+                // Several pairs may share a rank or a result.
+                tok.merge_ranks.entry(pair).or_insert((rng.below(30) as u32, rng.below(ids + rank + 1) as u32));
+            }
+            let word: Vec<Symbol> = (0..rng.below(if round % 10 == 0 { 400 } else { 40 }))
+                .map(|_| if rng.below(30) == 0 { Symbol::FallbackChar('x') } else { Symbol::Tok(rng.below(ids) as u32) })
+                .collect();
+            let (mut a, mut b) = (word.clone(), word);
+            tok.merge_word(&mut a);
+            tok.merge_long_word(&mut b);
+            assert_eq!(a, b);
+        }
+        let parts = ["a", " ", "=", "日本語", "が", "\n", "ab", "the", "-", "é", "0", "ACGT", "👩‍👧"];
+        for path in cached_ggufs() {
+            let Some(tok) = GgufFile::open(&path).ok().and_then(|g| Tokenizer::from_gguf(&g).ok()) else {
+                continue;
+            };
+            for _ in 0..300 {
+                let kinds = 1 + rng.below(3);
+                let picks: Vec<&str> = (0..kinds).map(|_| parts[rng.below(parts.len())]).collect();
+                let text: String = (0..rng.below(300)).map(|_| picks[rng.below(kinds)]).collect();
+                let word = gpt2_bytes_to_unicode(text.as_bytes());
+                let word: Vec<Symbol> =
+                    word.chars().map(|c| tok.char_to_id.get(&c).map_or(Symbol::FallbackChar(c), |&id| Symbol::Tok(id))).collect();
+                let (mut a, mut b) = (word.clone(), word);
+                tok.merge_word(&mut a);
+                tok.merge_long_word(&mut b);
+                assert_eq!(a, b, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_one_character_takes_no_time() {
+        let mut tok = gpt2_tokenizer(&[]);
+        tok.merge_ranks.insert(0x61_0000_0061, (0, 0x62));
+        let start = std::time::Instant::now();
+        let ids = tok.encode(&"a".repeat(200_001), false).unwrap();
+        assert!(ids[..100_000].iter().all(|&id| id == 0x62) && ids[100_000..] == [0x61]);
+        // A scan per merge would take minutes.
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     /// GGUF files in the local model cache. Empty on a machine without downloaded models.
