@@ -126,7 +126,8 @@ impl Default for GlimmerMetalOptions {
             tree_nodes: 15,
             head_disk_refine: cfg!(target_os = "ios"),
             kv_q8: cfg!(target_os = "ios"),
-            kv_q8_hybrid: true,
+            // On iOS, quantize all 52 layers' KV cache to INT8 (`-25.8 MiB` @4K, -0.0015 PPL vs hybrid).
+            kv_q8_hybrid: !cfg!(target_os = "ios"),
             ring_rollback: 0,
             shared_kv: false,
             max_resident_bytes: None,
@@ -168,7 +169,8 @@ impl GlimmerMetalOptions {
             .as_deref()
         {
             Some("all" | "full") => (true, false),
-            Some("1" | "true" | "on" | "hybrid") => (true, true),
+            Some("hybrid") => (true, true),
+            Some("1" | "true" | "on") => (true, d.kv_q8_hybrid),
             Some("0" | "false" | "off") => (false, false),
             _ => (d.kv_q8, d.kv_q8_hybrid),
         };

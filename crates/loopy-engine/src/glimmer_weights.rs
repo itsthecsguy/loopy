@@ -668,10 +668,12 @@ pub struct DFlash2LayerStreamer {
     slot_last_free: Cell<[u64; 2]>,
     io_queue: Option<Arc<MetalIoQueue>>,
     io_file: Option<MetalIoFileHandle>,
+    fc_io_file: Option<MetalIoFileHandle>,
     io_done_ev: Option<MetalSharedEvent>,
     slot_free_ev: Option<MetalSharedEvent>,
     ev_counter: Cell<u64>,
     use_pack_file: bool,
+    fc_use_pack_file: bool,
     pub staging_bytes: usize,
 }
 
@@ -682,6 +684,7 @@ impl DFlash2LayerStreamer {
             && self.io_file.is_some()
             && self.io_done_ev.is_some()
             && self.slot_free_ev.is_some()
+            && (self.fc.is_none() || self.fc_use_pack_file == self.use_pack_file || self.fc_io_file.is_some())
     }
 
     #[inline]
@@ -778,7 +781,8 @@ impl DFlash2LayerStreamer {
         match item {
             DflStreamItem::Fc => {
                 if let Some(ref m) = self.fc {
-                    batch.load_buffer(dst, m.staging_offset, m.byte_size, file, m.file_offset);
+                    let f = self.fc_io_file.as_ref().unwrap_or(file);
+                    batch.load_buffer(dst, m.staging_offset, m.byte_size, f, m.file_offset);
                 }
             }
             DflStreamItem::Layer(idx) => {
@@ -845,12 +849,16 @@ impl DFlash2LayerStreamer {
         // Safety: caller ensures GPU is idle on `staging[s]`.
         let dst_all = unsafe { std::slice::from_raw_parts_mut(dst_buf.contents_ptr(), dst_buf.len()) };
 
-        let backing_file = if self.use_pack_file {
+        let use_pack = match item {
+            DflStreamItem::Fc => self.fc_use_pack_file,
+            DflStreamItem::Layer(_) => self.use_pack_file,
+        };
+        let backing_file = if use_pack {
             pack.and_then(|p| p.backing_file())
         } else {
             gguf.backing_file()
         };
-        let fallback_slice = if self.use_pack_file {
+        let fallback_slice = if use_pack {
             pack.map(|p| p.data_slice()).unwrap_or(&[])
         } else {
             gguf.gguf_data_slice()
@@ -1644,10 +1652,9 @@ impl<'a> ChunkLookup<'a> {
                 reason: format!("expected [{cols}, {rows}], got {:?}", info.dims),
             });
         }
-        let ty = QuantType::try_from(info.ggml_type).map_err(|e| EngineError::TensorError {
-            name: name.to_string(),
-            reason: format!("unsupported Metal quant {:?}: {e}", info.ggml_type),
-        })?;
+        // CPU-only tables (embeddings, selector_prev/next, disk-backed output rows) are decoded
+        // via `dequantize_row`/`dot_row_f32` using `ggml_type`, never dispatched on Metal kernels.
+        let ty = QuantType::try_from(info.ggml_type).unwrap_or(QuantType::Q8_0);
         let dummy = self.device.alloc_shared_zeroed(16, Some("glm_cpu_only_dummy"))?;
         self.extra.push(dummy.clone());
         Ok(GlimmerMat {
@@ -1872,6 +1879,33 @@ pub struct GlimmerWeightLoadOptions {
     pub residency: ResidencyMode,
 }
 
+/// Chooses the maximum number of resident target layers that fits in `budget`, sizing the
+/// 2-slot streaming staging reserve from the actual streamed tail `per_layer[n_res..]`
+/// rather than the global all-layer maximum (reclaims ~61 MiB on heterogeneous Ora-2.5bpw).
+fn choose_resident_layers_for_budget(
+    per_layer: &[usize],
+    fixed_head_bytes: usize,
+    budget: usize,
+) -> usize {
+    let n_layers = per_layer.len();
+    let total_all: usize = fixed_head_bytes + per_layer.iter().sum::<usize>();
+    if total_all <= budget {
+        return n_layers;
+    }
+    let mut prefix_sum = vec![0usize; n_layers + 1];
+    for il in 0..n_layers {
+        prefix_sum[il + 1] = prefix_sum[il] + per_layer[il];
+    }
+    for n_res in (0..n_layers).rev() {
+        let tail_max = per_layer[n_res..].iter().copied().max().unwrap_or(0);
+        let staging_reserve = align_up(tail_max, 16384) * 2;
+        if fixed_head_bytes + prefix_sum[n_res] + staging_reserve <= budget {
+            return n_res;
+        }
+    }
+    0
+}
+
 impl GlimmerWeights {
     pub fn load_from_gguf(device: MetalDevice, path: impl AsRef<Path>) -> Result<Self> {
         let gguf = Arc::new(GgufFile::open(path)?);
@@ -1903,7 +1937,6 @@ impl GlimmerWeights {
         let per_layer: Vec<usize> = (0..config.n_layers)
             .map(|il| layer_mat_bytes(&gguf, pack.as_deref(), il))
             .collect();
-        let max_layer_bytes = per_layer.iter().copied().max().unwrap_or(0);
         let fixed_head_bytes = if disk_head_eligible {
             // H1B2 1-bit coarse head (~161 MiB for 202k vocab x 6656) + norms
             (config.vocab_size.next_multiple_of(128) * (config.hidden_size / 8))
@@ -1944,23 +1977,7 @@ impl GlimmerWeights {
         let n_resident_layers = if let Some(n_res) = explicit_res {
             n_res.min(config.n_layers)
         } else if let Some(budget) = budget_opt {
-            if total_all <= budget {
-                config.n_layers
-            } else {
-                // Reserve 2x max_layer_bytes for the double-buffered staging ring.
-                let staging_reserve = align_up(max_layer_bytes, 16384) * 2;
-                let mut used = fixed_head_bytes + staging_reserve;
-                let mut n_res = 0usize;
-                for &lb in &per_layer {
-                    if used + lb <= budget {
-                        used += lb;
-                        n_res += 1;
-                    } else {
-                        break;
-                    }
-                }
-                n_res
-            }
+            choose_resident_layers_for_budget(&per_layer, fixed_head_bytes, budget)
         } else {
             config.n_layers
         };
@@ -2345,11 +2362,18 @@ impl DFlash2Weights {
             matches!(name, "selector_predecessor.weight" | "selector_successor.weight")
         };
         if let Some(pack) = resolve_glimmer_pack(gguf) {
-            pack.entries()
+            let mut sum: usize = pack
+                .entries()
                 .iter()
                 .filter(|e| !skip(e.name.as_str()))
                 .map(|e| e.layout.total_bytes())
-                .sum()
+                .sum();
+            if pack.entry("fc.weight").is_none() {
+                if let Some(fc) = gguf.tensor("fc.weight") {
+                    sum += fc.byte_size;
+                }
+            }
+            sum
         } else {
             gguf.tensors()
                 .iter()
@@ -2452,10 +2476,68 @@ impl DFlash2Weights {
             }
         }
         let pack = resolve_glimmer_pack(&gguf);
-        let (chunks, mut gpu_bytes) = if let Some(ref p) = pack {
+        let fc_in_pack = pack.as_ref().is_some_and(|p| p.entry("fc.weight").is_some());
+        let (mut chunks, mut gpu_bytes) = if let Some(ref p) = pack {
             map_pack_chunks(&device, p, &skip, "glimmer_dflash2_pack", MAX_CHUNK)?
         } else {
             map_gguf_chunks(&device, &gguf, &skip, "glimmer_dflash2", MAX_CHUNK)?
+        };
+        // If `fc.weight` was omitted from `.lpack` (e.g. requantized Q3_K in `.slim.gguf`) and is
+        // resident, map it zero-copy directly from `gguf` so both files stay deduplicated.
+        let resident_fc_from_gguf: Option<GlimmerMat> = if pack.is_some() && !fc_in_pack && !stream_fc {
+            let info = gguf.require_tensor("fc.weight")?;
+            let fc_in = config.fc_in();
+            let d_out = config.hidden_size;
+            if info.dims[0] as usize != fc_in || info.n_elements() != fc_in * d_out {
+                return Err(EngineError::TensorError {
+                    name: "fc.weight".into(),
+                    reason: format!("expected [{fc_in}, {d_out}], got {:?}", info.dims),
+                });
+            }
+            let ty = QuantType::try_from(info.ggml_type).map_err(|e| EngineError::TensorError {
+                name: "fc.weight".into(),
+                reason: format!("unsupported Metal quant {:?}: {e}", info.ggml_type),
+            })?;
+            let file_raw = gguf.raw_bytes();
+            let page = device.page_size().max(16384);
+            let s = info.byte_offset as usize;
+            let e = s + info.byte_size;
+            let abs_s = gguf.data_offset() + s;
+            let abs_e = gguf.data_offset() + e;
+            // Align against the page-aligned mmap start (`raw_bytes`), not `gguf_data_slice()`
+            // (whose `data_offset` is only 32B-aligned), so `fc.weight` stays zero-copy clean mmap on iOS.
+            let (buf, rel_off) = if (file_raw.as_ptr() as usize).is_multiple_of(page) {
+                let start = align_down(abs_s, page);
+                let end = align_up(abs_e, page).min(align_up(file_raw.len(), page));
+                let owner: Arc<dyn Any + Send + Sync> = gguf.clone();
+                let b = unsafe {
+                    device.wrap_bytes_nocopy_raw(
+                        file_raw.as_ptr().add(start),
+                        end - start,
+                        Some(owner),
+                        Some("glimmer_dflash2_fc"),
+                    )?
+                };
+                (b, abs_s - start)
+            } else {
+                let b = device.alloc_shared_init(&file_raw[abs_s..abs_e], Some("glimmer_dflash2_fc"))?;
+                (b, 0)
+            };
+            gpu_bytes += info.byte_size;
+            let view = BufferView { buffer: buf.clone(), offset: rel_off, len: info.byte_size };
+            chunks.push(Chunk { start: usize::MAX, end: usize::MAX, buffer: buf });
+            Some(GlimmerMat {
+                view,
+                ty,
+                ggml_type: info.ggml_type,
+                rows: d_out as u32,
+                cols: fc_in as u32,
+                byte_offset: s,
+                byte_size: info.byte_size,
+                ilv: false,
+            })
+        } else {
+            None
         };
 
         let d = config.hidden_size;
@@ -2563,32 +2645,42 @@ impl DFlash2Weights {
             gpu_bytes += staging_bytes;
 
             let use_pack_file = pack.is_some();
+            let fc_use_pack_file = fc_in_pack;
             let io_path = if use_pack_file {
                 pack.as_deref().and_then(|p| p.path())
             } else {
                 gguf.path()
             };
             let force_cpu_io = std::env::var("LOOPY_GLIMMER_STREAM_CPU").as_deref() == Ok("1");
-            let (io_queue, io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
+            let (io_queue, io_file, fc_io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
                 if let Some(p) = io_path {
+                    let fc_fh = if fc_spec.is_some() && fc_use_pack_file != use_pack_file {
+                        gguf.path().and_then(|gp| MetalIoFileHandle::open(&device, gp).ok())
+                    } else {
+                        None
+                    };
                     match (
                         shared_io_queue(&device),
                         MetalIoFileHandle::open(&device, p),
                         MetalSharedEvent::new(&device, Some("dfl_io_done")),
                         MetalSharedEvent::new(&device, Some("dfl_slot_free")),
                     ) {
-                        (Some(q), Ok(f), Ok(ev1), Ok(ev2)) => (Some(q), Some(f), Some(ev1), Some(ev2)),
-                        _ => (None, None, None, None),
+                        (Some(q), Ok(f), Ok(ev1), Ok(ev2)) => {
+                            (Some(q), Some(f), fc_fh, Some(ev1), Some(ev2))
+                        }
+                        _ => (None, None, None, None, None),
                     }
                 } else {
-                    (None, None, None, None)
+                    (None, None, None, None, None)
                 }
             } else {
-                (None, None, None, None)
+                (None, None, None, None, None)
             };
 
             let fc_mat = if let Some(ref spec) = fc_spec {
                 spec.to_mat(&staging[0])
+            } else if let Some(m) = resident_fc_from_gguf {
+                m
             } else {
                 l.mat("fc.weight", config.fc_in(), d)?
             };
@@ -2602,13 +2694,17 @@ impl DFlash2Weights {
                 slot_last_free: Cell::new([0, 0]),
                 io_queue,
                 io_file,
+                fc_io_file,
                 io_done_ev,
                 slot_free_ev,
                 ev_counter: Cell::new(0),
                 use_pack_file,
+                fc_use_pack_file,
                 staging_bytes,
             };
             (fc_mat, Some(st))
+        } else if let Some(m) = resident_fc_from_gguf {
+            (m, None)
         } else {
             (l.mat("fc.weight", config.fc_in(), d)?, None)
         };
@@ -2704,5 +2800,38 @@ impl DFlash2Weights {
             [&l.wq, &l.wk, &l.wv, &l.wo, &l.gate, &l.up, &l.down, &l.attn_conv_proj, &l.ffn_conv_proj]
         });
         distinct([&self.fc, &self.selector_hidden].into_iter().chain(layers).map(|m| (m.ty, m.ilv)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_staging_reserve_uses_actual_streamed_tail_max() {
+        // Approximate Ora-2.5bpw heterogeneous layer profile:
+        // middle layers ~185 MiB, late tail (46..52) ~133 MiB.
+        let mut per_layer = Vec::with_capacity(52);
+        for il in 0..52 {
+            let mib = match il {
+                0..=19 => 113,
+                20..=25 => 173,
+                26..=38 => 185,
+                39..=45 => 155,
+                _ => 133,
+            };
+            per_layer.push(mib << 20);
+        }
+        let fixed = 180 << 20;
+        let prefix_46: usize = per_layer[..46].iter().sum();
+        let tail_max_46 = 133 << 20;
+        let global_max = 185 << 20;
+        // Budget fits 46 resident layers + 2*133 MiB tail staging,
+        // but would NOT fit 46 resident layers + 2*185 MiB global-max staging!
+        let budget = fixed + prefix_46 + 2 * tail_max_46 + (8 << 20);
+        assert!(fixed + prefix_46 + 2 * global_max > budget);
+
+        let chosen = choose_resident_layers_for_budget(&per_layer, fixed, budget);
+        assert_eq!(chosen, 46);
     }
 }

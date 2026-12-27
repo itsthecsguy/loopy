@@ -7,6 +7,8 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod drafter_slim;
+
 use loopy_core::GlimmerConfig;
 use loopy_engine::glimmer::KernelChoice;
 use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, Setup, Setups, StepTime, MIN_AVAILABLE_BYTES};
@@ -16,7 +18,7 @@ use loopy_engine::{
     GlimmerRunStats, MetalGlimmerEngine,
 };
 use loopy_gguf::{
-    glimmer_reasoning_strength, ChatMessage, ChatRole, GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer,
+    glimmer_reasoning_strength, ChatMessage, ChatRole, GgmlType, GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer,
     GLIMMER_DEFAULT_REASONING_STRENGTH,
 };
 use loopy_metal::{sysmem::MemSnapshot, MetalDevice};
@@ -519,17 +521,33 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
         let pack_out = dir_path.join(format!("{fp_hex}.lpack"));
 
         // Keep only tensors excluded from `.lpack` in `.slim.gguf` (zero duplication!).
-        // All norms and `selector_hidden.weight` are already stored in the lean `.lpack`.
+        // For DFlash-2 drafters, requantize Q4_K `fc.weight` -> Q3_K (-28.05 MiB GPU RAM & disk)
+        // in `.slim.gguf` (excluding it from `.lpack`) and requantize Q8_0 selector tables -> Q5_0
+        // (-37.00 MiB disk, cos=0.9985), opt-out via LOOPY_GLIMMER_DFL_FC_Q3K=0 / _SEL_Q5=0.
+        let fc_q3k = is_drafter
+            && !matches!(
+                std::env::var("LOOPY_GLIMMER_DFL_FC_Q3K").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "FALSE" | "off")
+            )
+            && gguf
+                .tensor("fc.weight")
+                .is_some_and(|t| t.ggml_type == GgmlType::Q4_K && t.dims[0].is_multiple_of(256));
+        let sel_q5 = is_drafter
+            && !matches!(
+                std::env::var("LOOPY_GLIMMER_DFL_SEL_Q5").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "FALSE" | "off")
+            );
+
         let keep: &[&str] = if is_drafter {
-            &["selector_predecessor.weight", "selector_successor.weight"]
+            if fc_q3k {
+                &["fc.weight", "selector_predecessor.weight", "selector_successor.weight"]
+            } else {
+                &["selector_predecessor.weight", "selector_successor.weight"]
+            }
         } else {
             &["token_embd.weight", "output.weight"]
         };
-        let exclude: std::collections::HashSet<&str> = if is_drafter {
-            ["selector_predecessor.weight", "selector_successor.weight"].into_iter().collect()
-        } else {
-            ["token_embd.weight", "output.weight"].into_iter().collect()
-        };
+        let exclude: std::collections::HashSet<&str> = keep.iter().copied().collect();
 
         let pack_ready = LoopyPack::open(&pack_out).is_ok_and(|p| p.source_fingerprint() == fp);
         let user_data = user_data as usize;
@@ -557,10 +575,23 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
         }
         if !slim_p.exists() || gguf.get_str("loopy.pack.fingerprint").is_none() {
             if is_drafter {
-                // Drafter only reads `tokenizer.ggml.mask_token_id` (not the 12.5 MiB vocab/merges).
-                // Keep exact Q8_0 selector tables so DFlash-2 draft acceptance is unaffected.
-                gguf.write_slim_with_options(slim_p, keep, &fp_hex, DRAFTER_STRIP_KV, &[])
-                    .map_err(|e| format!("failed to write slim drafter GGUF: {e}"))?;
+                let mut requant: Vec<(&str, GgmlType)> = Vec::new();
+                if fc_q3k {
+                    requant.push(("fc.weight", GgmlType::Q3_K));
+                }
+                if sel_q5 {
+                    requant.push(("selector_predecessor.weight", GgmlType::Q5_0));
+                    requant.push(("selector_successor.weight", GgmlType::Q5_0));
+                }
+                drafter_slim::write_slim_requantized(
+                    &gguf,
+                    slim_p,
+                    keep,
+                    &fp_hex,
+                    DRAFTER_STRIP_KV,
+                    &requant,
+                )
+                .map_err(|e| format!("failed to write slim drafter GGUF: {e}"))?;
             } else {
                 gguf.write_slim(slim_p, keep, &fp_hex)
                     .map_err(|e| format!("failed to write slim GGUF: {e}"))?;
@@ -666,8 +697,27 @@ pub unsafe extern "C" fn loopy_glimmer_migrate_slim(
                 }
             }
             let keep = ["selector_predecessor.weight", "selector_successor.weight"];
-            gguf.write_slim_with_options(spath, &keep, &fp_hex, DRAFTER_STRIP_KV, &[])
-                .map_err(|e| format!("failed to slim drafter GGUF: {e}"))?;
+            let sel_q5 = !matches!(
+                std::env::var("LOOPY_GLIMMER_DFL_SEL_Q5").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "FALSE" | "off")
+            );
+            let requant: &[(&str, GgmlType)] = if sel_q5 {
+                &[
+                    ("selector_predecessor.weight", GgmlType::Q5_0),
+                    ("selector_successor.weight", GgmlType::Q5_0),
+                ]
+            } else {
+                &[]
+            };
+            drafter_slim::write_slim_requantized(
+                &gguf,
+                std::path::Path::new(spath),
+                &keep,
+                &fp_hex,
+                DRAFTER_STRIP_KV,
+                requant,
+            )
+            .map_err(|e| format!("failed to slim drafter GGUF: {e}"))?;
         }
         if let Some(cb) = on_progress {
             let _ = cb(100, 100, user_data as *mut c_void);
@@ -2486,6 +2536,150 @@ mod tests {
                 CStr::from_ptr(err.as_ptr()).to_string_lossy()
             );
             loopy_glimmer_destroy(h);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slim_drafter_requantizes_fc_q3k_and_selectors_q5_0_with_exact_parity() {
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_slim_rq_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let full_target = dir.join("target.gguf");
+        let slim_target = dir.join("target.slim.gguf");
+        let full_draft = dir.join("draft.gguf");
+        let slim_draft = dir.join("draft.slim.gguf");
+
+        let dspec = MiniDFlash2Spec {
+            selector_rank: 32,
+            ..MiniDFlash2Spec::default()
+        };
+        std::fs::write(&full_target, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        std::fs::write(&full_draft, build_mini_dflash2_gguf(&dspec)).unwrap();
+
+        let ft_c = CString::new(full_target.to_str().unwrap()).unwrap();
+        let st_c = CString::new(slim_target.to_str().unwrap()).unwrap();
+        let fd_c = CString::new(full_draft.to_str().unwrap()).unwrap();
+        let sd_c = CString::new(slim_draft.to_str().unwrap()).unwrap();
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let mut err = [0 as c_char; 512];
+
+        extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
+            unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
+            true
+        }
+
+        unsafe {
+            let mut cfg = loopy_glimmer_default_config();
+            cfg.ctx_len = 128;
+            cfg.raw_prompt = 1;
+            cfg.max_tok = 64;
+            cfg.pack_dir = dir_c.as_ptr();
+            let prompt = CString::new("Hello requant!").unwrap();
+
+            // Reference output from full un-requantized GGUFs.
+            let h_full = loopy_glimmer_create(ft_c.as_ptr(), fd_c.as_ptr(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h_full.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            let mut ref_out = String::new();
+            let mut st_ref = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_full,
+                    prompt.as_ptr(),
+                    10,
+                    Some(collect),
+                    (&mut ref_out as *mut String).cast::<c_void>(),
+                    &mut st_ref,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            loopy_glimmer_destroy(h_full);
+
+            // Prepare slim target & drafter (requantizes fc -> Q3_K and selectors -> Q5_0).
+            assert_eq!(
+                loopy_glimmer_prepare_slim(
+                    ft_c.as_ptr(),
+                    dir_c.as_ptr(),
+                    st_c.as_ptr(),
+                    false,
+                    None,
+                    std::ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(
+                loopy_glimmer_prepare_slim(
+                    fd_c.as_ptr(),
+                    dir_c.as_ptr(),
+                    sd_c.as_ptr(),
+                    true,
+                    None,
+                    std::ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            std::fs::remove_file(&full_target).unwrap();
+            std::fs::remove_file(&full_draft).unwrap();
+
+            // Verify requantized tensor types in drafter `.slim.gguf` and absence of `fc.weight` in `.lpack`.
+            let sg = GgufFile::open(&slim_draft).unwrap();
+            assert_eq!(sg.tensor("fc.weight").unwrap().ggml_type, GgmlType::Q3_K);
+            assert_eq!(sg.tensor("selector_predecessor.weight").unwrap().ggml_type, GgmlType::Q5_0);
+            assert_eq!(sg.tensor("selector_successor.weight").unwrap().ggml_type, GgmlType::Q5_0);
+            let fp_hex = LoopyPack::fingerprint_hex(&LoopyPack::effective_fingerprint(&sg));
+            let dpack = LoopyPack::open(dir.join(format!("{fp_hex}.lpack"))).unwrap();
+            assert!(dpack.entry("fc.weight").is_none(), "fc.weight must not be duplicated in .lpack");
+
+            // 1. Load & run with resident drafter (`fc.weight` mapped zero-copy from `.slim.gguf`).
+            let h_res = loopy_glimmer_create(st_c.as_ptr(), sd_c.as_ptr(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h_res.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            let mut out_res = String::new();
+            let mut st_res = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_res,
+                    prompt.as_ptr(),
+                    10,
+                    Some(collect),
+                    (&mut out_res as *mut String).cast::<c_void>(),
+                    &mut st_res,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out_res, ref_out, "requantized slim drafter (resident) diverged from target!");
+            loopy_glimmer_destroy(h_res);
+
+            // 2. Load & run with streamed drafter (`fc.weight` streamed via MTLIO from `.slim.gguf`
+            //    while `blk.*` stream from `.lpack`!).
+            std::env::set_var("LOOPY_GLIMMER_STREAM_DRAFTER", "1");
+            let h_str = loopy_glimmer_create(st_c.as_ptr(), sd_c.as_ptr(), &cfg, err.as_mut_ptr(), err.len());
+            std::env::remove_var("LOOPY_GLIMMER_STREAM_DRAFTER");
+            assert!(!h_str.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            let mut out_str = String::new();
+            let mut st_str = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_str,
+                    prompt.as_ptr(),
+                    10,
+                    Some(collect),
+                    (&mut out_str as *mut String).cast::<c_void>(),
+                    &mut st_str,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out_str, ref_out, "requantized slim drafter (streamed) diverged from target!");
+            loopy_glimmer_destroy(h_str);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
