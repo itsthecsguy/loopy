@@ -22,8 +22,7 @@ const HD: u32 = 128;
 const BLOCK: u32 = 64;
 /// Simdgroups per key/value head that keep the GPU busy. Short windows split their keys to get there.
 const UNITS: u32 = 64;
-/// Largest relative RMS error of the startup check. The two INT8 kernels round differently, which
-/// gives 6e-4.
+/// Largest relative RMS error allowed for any one query head at startup.
 const MAX_CHECK_ERR: f64 = 5e-3;
 
 /// Keys and values of a layer: INT8 with a half scale per row, or halves.
@@ -70,6 +69,14 @@ impl NaxAttn {
         let Some(end) = p.pos0.checked_add(p.n_tok) else {
             return false;
         };
+        // The first query needs the oldest key. The entire chunk is already in
+        // the ring, except in tree mode where new nodes have their own storage.
+        let first = if p.is_swa != 0 && p.sliding_window > 0 {
+            (p.pos0 + 1).saturating_sub(p.sliding_window)
+        } else {
+            0
+        };
+        let ring_end = if p.mode == 2 { p.pos0 } else { end };
         p.n_kv_heads.checked_mul(GQA) == Some(p.n_heads)
             && p.kv_dim == p.n_kv_heads * HD
             && [p.q_stride, p.gate_stride, p.out_stride]
@@ -79,7 +86,8 @@ impl NaxAttn {
             && p.kv_slot_stride > 0
             && (p.kv_slot_stride / p.kv_dim).is_multiple_of(BLOCK)
             && p.kv_slot_stride.is_multiple_of(p.kv_dim)
-            && (p.is_swa != 0 || (if p.mode == 2 { p.pos0 } else { end }) <= p.kv_slot_stride / p.kv_dim)
+            && ring_end - first <= p.kv_slot_stride / p.kv_dim
+            && ring_end.checked_add(BLOCK - 1).is_some()
     }
 
     /// Key ranges of a pass. `part_bytes` is the room for their partial results.
@@ -218,15 +226,17 @@ impl NaxAttn {
             n_splits: 0,
             scale: (HD as f32).sqrt().recip(),
         };
-        let split = self.compare(q8, p, &[])?;
-        // A short tree writes the gated output directly rather than through glm_attn_merge.
-        let tree = GlmAttnParams { mode: 2, pos0: 23, ..p };
-        Ok(split.max(self.compare(q8, tree, &[0, 0, 0, 1, 2])?))
+        let (_, split) = self.compare(q8, p, &[])?;
+        // Exercise the full-context path as well as the wrapped window above.
+        // The short tree writes the gated output directly, without a merge.
+        let tree = GlmAttnParams { mode: 2, pos0: 23, is_swa: 0, ..p };
+        let (_, direct) = self.compare(q8, tree, &[0, 0, 0, 1, 2])?;
+        Ok(split.max(direct))
     }
 
-    /// Relative RMS error against the kernel this one replaces, on random inputs. `parents[i] < i`
-    /// describes the tree of a pass with `mode == 2`.
-    fn compare(&self, q8: bool, mut p: GlmAttnParams, parents: &[usize]) -> Result<f64, MetalError> {
+    /// Overall and worst per-head relative RMS errors against the usual kernel.
+    /// `parents[i] < i` describes the tree of a pass with `mode == 2`.
+    fn compare(&self, q8: bool, mut p: GlmAttnParams, parents: &[usize]) -> Result<(f64, f64), MetalError> {
         let dev = self.cache.device();
         let mut next = xorshift(p.pos0 as u64);
         let mut random = |n: usize, scale: f32| -> Vec<f32> {
@@ -301,7 +311,14 @@ impl NaxAttn {
             cmd.commit_and_wait()?;
             got.push(y.read_vec::<f32>((p.n_tok * p.out_stride) as usize));
         }
-        Ok(rel_err(&got[0], &got[1].iter().map(|&x| x as f64).collect::<Vec<_>>()))
+        // Averaging over all tokens and heads can hide a broken tail lane.
+        let want: Vec<_> = got[1].iter().map(|&x| x as f64).collect();
+        let worst = got[0]
+            .chunks(HD as usize)
+            .zip(want.chunks(HD as usize))
+            .map(|(g, w)| rel_err(g, w))
+            .fold(0.0, f64::max);
+        Ok((rel_err(&got[0], &want), worst))
     }
 }
 
@@ -358,6 +375,9 @@ mod tests {
         // Tokens, position, rows of the cache, sliding window.
         for (t, pos, rows, swa) in [
             (1, 0, 512, true),
+            (1, 63, 64, false),
+            (1, 64, 128, false),
+            (63, 1, 64, false),
             (1, 700, 1024, true),
             (3, 63, 512, true),
             (8, 2045, 2112, true),
@@ -370,12 +390,33 @@ mod tests {
             (64, 4032, 4096, false),
         ] {
             for q8 in [true, false] {
-                let e = k.compare(q8, params(t, pos, rows, swa), &[]).unwrap();
-                assert!(e < 1.5e-3, "T{t} pos {pos} of {rows} rows, window {swa}, INT8 {q8}: {e:.1e}");
+                let (e, worst) = k.compare(q8, params(t, pos, rows, swa), &[]).unwrap();
+                assert!(
+                    e < 1.5e-3 && worst <= MAX_CHECK_ERR,
+                    "T{t} pos {pos} of {rows} rows, window {swa}, INT8 {q8}: {e:.1e}, worst head {worst:.1e}"
+                );
+            }
+        }
+        // Odd group counts leave inactive simdgroups in the last threadgroup.
+        for groups in [1, 3] {
+            let width = groups * GQA * HD;
+            let p = GlmAttnParams {
+                n_heads: groups * GQA,
+                n_kv_heads: groups,
+                q_stride: width,
+                gate_stride: width,
+                out_stride: width,
+                kv_dim: groups * HD,
+                kv_slot_stride: 128 * groups * HD,
+                ..params(3, 61, 128, false)
+            };
+            for q8 in [true, false] {
+                let (e, worst) = k.compare(q8, p, &[]).unwrap();
+                assert!(e < 1.5e-3 && worst <= MAX_CHECK_ERR, "{groups} groups, INT8 {q8}: {e:.1e}, worst head {worst:.1e}");
             }
         }
         // Second user of a batch engine.
-        let e = k
+        let (e, worst) = k
             .compare(
                 true,
                 GlmAttnParams {
@@ -386,7 +427,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert!(e < 1.5e-3, "slot 1: {e:.1e}");
+        assert!(e < 1.5e-3 && worst <= MAX_CHECK_ERR, "slot 1: {e:.1e}, worst head {worst:.1e}");
     }
 
     #[test]
@@ -407,10 +448,10 @@ mod tests {
                         mode: 2,
                         ..params(parents.len() as u32, pos, rows, swa)
                     };
-                    let e = k.compare(q8, p, parents).unwrap();
+                    let (e, worst) = k.compare(q8, p, parents).unwrap();
                     assert!(
-                        e < 1.5e-3,
-                        "tree of {} at {pos} of {rows} rows, window {swa}, INT8 {q8}: {e:.1e}",
+                        e < 1.5e-3 && worst <= MAX_CHECK_ERR,
+                        "tree of {} at {pos} of {rows} rows, window {swa}, INT8 {q8}: {e:.1e}, worst head {worst:.1e}",
                         parents.len()
                     );
                 }
@@ -423,6 +464,7 @@ mod tests {
         let p = params(8, 100, 512, true);
         assert!(NaxAttn::takes(&p));
         assert!(!NaxAttn::takes(&GlmAttnParams { mode: 1, ..p }));
+        assert!(!NaxAttn::takes(&GlmAttnParams { n_tok: 0, ..p }));
         assert!(!NaxAttn::takes(&GlmAttnParams { n_tok: 65, ..p }));
         assert!(!NaxAttn::takes(&GlmAttnParams { n_heads: 16, ..p }));
         assert!(!NaxAttn::takes(&GlmAttnParams { hd: 64, ..p }));
@@ -434,6 +476,20 @@ mod tests {
             n_kv_heads: u32::MAX,
             ..p
         }));
+    }
+
+    #[test]
+    fn the_ring_must_hold_all_live_keys() {
+        // A chunk of two overwrites the first query's oldest key in a 64-row ring.
+        let p = GlmAttnParams { sliding_window: 64, ..params(1, 200, 64, true) };
+        assert!(NaxAttn::takes(&p));
+        assert!(!NaxAttn::takes(&GlmAttnParams { n_tok: 2, ..p }));
+        assert!(!NaxAttn::takes(&GlmAttnParams { sliding_window: 0, ..p }));
+        assert!(!NaxAttn::takes(&GlmAttnParams { pos0: u32::MAX - 1, ..p }));
+        // The root token and its children are in a separate node buffer.
+        let tree = GlmAttnParams { mode: 2, n_tok: 8, sliding_window: 65, ..p };
+        assert!(NaxAttn::takes(&tree));
+        assert!(!NaxAttn::takes(&GlmAttnParams { sliding_window: 66, ..tree }));
     }
 
     #[test]

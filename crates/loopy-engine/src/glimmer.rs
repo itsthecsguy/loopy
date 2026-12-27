@@ -1290,18 +1290,23 @@ impl MetalGlimmerEngine {
     /// Whether supported attention passes can currently use the neural accelerators.
     pub fn nax_attn_status(&self) -> std::result::Result<(), &str> {
         self.nax_attn.as_ref().map_err(String::as_str)?;
-        if self.nax_attn_on { Ok(()) } else { Err("switched off") }
+        if self.nax_attn_enabled() { Ok(()) } else { Err("switched off") }
     }
 
-    /// Switches the neural accelerators off, or on again if the engine has them.
+    fn nax_attn_enabled(&self) -> bool {
+        self.nax_attn_on && self.q4q.nax.is_some()
+    }
+
+    /// Switches the neural accelerators off or back on, preserving the attention setting.
     pub fn set_nax(&mut self, on: bool) {
         self.q4q.nax = self.nax.clone().filter(|_| on);
-        self.set_nax_attn(on);
     }
 
-    /// Same as [`MetalGlimmerEngine::set_nax`] for attention only.
+    /// Switches checked attention kernels off or back on while accelerators are enabled.
     pub fn set_nax_attn(&mut self, on: bool) {
-        self.nax_attn_on = on && self.q4q.nax.is_some() && self.nax_attn.is_ok();
+        if !on || self.q4q.nax.is_some() {
+            self.nax_attn_on = on && self.nax_attn.is_ok();
+        }
     }
 
     pub fn kernel_profile(&self) -> &str {
@@ -2173,7 +2178,7 @@ impl MetalGlimmerEngine {
             n_splits,
             scale: attn_scale,
         };
-        let nax_attn = self.nax_attn.as_ref().ok().filter(|_| self.nax_attn_on && NaxAttn::takes(&attn_params));
+        let nax_attn = self.nax_attn.as_ref().ok().filter(|_| self.nax_attn_enabled() && NaxAttn::takes(&attn_params));
         if self.scratch.kv_q8_layer[il] {
             let kv_ks_v = full_view(self.scratch.kv_ks[il].as_ref().unwrap());
             let kv_vs_v = full_view(self.scratch.kv_vs[il].as_ref().unwrap());

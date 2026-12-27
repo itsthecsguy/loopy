@@ -322,6 +322,10 @@ fn nax_attention_matches_the_usual_kernels() {
         let mut usual = load(GlimmerNax::Auto, false, kv_q8);
         assert!(usual.nax_attn_status().is_err());
         let want = run(&mut usual);
+        usual.set_nax_attn(true);
+        usual.set_nax(false);
+        usual.set_nax(true);
+        assert!(usual.nax_attn_status().is_err());
         let mut e = load(GlimmerNax::Auto, true, kv_q8);
         let got = run(&mut e);
         assert_eq!(e.device_bytes().unwrap(), usual.device_bytes().unwrap());
@@ -345,12 +349,17 @@ fn nax_attention_matches_the_usual_kernels() {
                 assert_eq!(got, want);
             }
         }
+        let enabled = e.nax_attn_status().is_ok();
         e.set_nax(false);
         e.set_nax_attn(true);
         assert!(e.nax_attn_status().is_err());
         e.set_nax(true);
+        assert_eq!(e.nax_attn_status().is_ok(), enabled);
         e.set_nax_attn(false);
-        assert_eq!(run(&mut e), want, "switched off");
+        e.set_nax(false);
+        e.set_nax(true);
+        assert!(e.nax_attn_status().is_err());
+        assert_eq!(run(&mut e), want, "attention stayed off across a global toggle");
         e.set_nax_attn(true);
         let profile = e.autotune_small_batch_kernel().unwrap();
         assert!(profile.len() < 256, "{profile}");

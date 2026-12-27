@@ -600,6 +600,13 @@ mod tests {
         for (source, expected) in [
             (SRC_GLIMMER_NAX.replace("glm_nax_attn_f16", "old_attn_f16"), "glm_nax_attn_f16"),
             (SRC_GLIMMER_NAX.replace("q[i] * scale", "q[i] * -scale"), "attention is off by"),
+            // A library can pass a sliding-window check yet skip all global layers.
+            (SRC_GLIMMER_NAX.replace("if (kvh >=", "if (p.is_swa == 0u || kvh >="), "attention is off by"),
+            // A 3% error on the last token's last head passes the whole-output RMS check.
+            (
+                SRC_GLIMMER_NAX.replace("v * inv /", "v * ((t + 1u == p.n_tok && h + 1u == p.n_heads) ? 0.97f : 1.0f) * inv /"),
+                "attention is off by",
+            ),
         ] {
             let cache = Arc::new(PipelineCache::new(device.clone()));
             let Ok(mut nax) = NaxQuant::new(cache.clone(), false) else { return };
