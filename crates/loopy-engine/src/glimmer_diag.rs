@@ -540,14 +540,33 @@ impl MetalGlimmerEngine {
         let cfg = self.weights.config();
         let (d, ff) = (cfg.hidden_size as u32, cfg.ff_dim as u32);
         let xh_v = full_view(&self.scratch.xh);
-        let (gate_v, up_v) = (&self.scratch.ff_gate, &self.scratch.ff_up);
-        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_autotune"))?;
-        let ups = [(&lm.ffn_gate, gate_v.clone(), ff), (&lm.ffn_up, up_v.clone(), ff)];
         let h_v = full_view(&self.scratch.h);
-        Self::dispatch_mats(q4q, &self.ink2q, &cmd, &ups, &h_v, Some(&xh_v), d, n_tok, mode, nsg)?;
-        cmd.memory_barrier_buffers();
-        let down = [(&lm.ffn_down, full_view(&self.scratch.x), d)];
-        Self::dispatch_mats(q4q, &self.ink2q, &cmd, &down, gate_v, Some(&xh_v), ff, n_tok, mode, nsg)?;
+        let out_v = full_view(&self.scratch.x);
+        let attn_part_v = full_view(&self.scratch.attn_part);
+        let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_autotune"))?;
+        Self::encode_ffn(
+            &self.ops,
+            q4q,
+            &self.ink2q,
+            &cmd,
+            &lm.ffn_gate,
+            &lm.ffn_up,
+            &lm.ffn_down,
+            &h_v,
+            &xh_v,
+            false,
+            &self.scratch.ff_gate,
+            &self.scratch.ff_up,
+            &self.scratch.ff_mid,
+            &attn_part_v,
+            &out_v,
+            d,
+            ff,
+            n_tok,
+            0,
+            mode,
+            nsg,
+        )?;
         Ok(cmd.commit_and_wait()?.0)
     }
 }

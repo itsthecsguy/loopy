@@ -2567,6 +2567,11 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
+    #[inline]
+    fn nax_mode_allowed(mat_mode: &str) -> bool {
+        !matches!(mat_mode, "gemv" | "gemm_pf" | "mma_f16" | "mmh64")
+    }
+
     /// Unified matrix projection dispatcher over raw zero-copy GGUF blocks.
     ///
     /// Automatically groups compatible `Qwen4Quant` matrices (up to 4 matrices, <=2 distinct
@@ -2592,6 +2597,25 @@ impl MetalGlimmerEngine {
         mat_mode: &str,
         mma_nsg: u32,
     ) -> Result<()> {
+        Self::dispatch_mats_ex(q4q, ink2q, cmd, mats, x, xh, x_stride, n_tok, mat_mode, mma_nsg, false)
+    }
+
+    /// Same as [`Self::dispatch_mats`], with `xh_staged = true` when a preceding fused norm/SwiGLU
+    /// kernel already wrote the NAX-permuted f16 `xh` buffer and issued a buffer barrier.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_mats_ex(
+        q4q: &Qwen4QuantKernels,
+        ink2q: &Inkling2QuantKernels,
+        cmd: &CommandBatch<'_>,
+        mats: &[(&GlimmerMat, BufferView, u32)],
+        x: &BufferView,
+        xh: Option<&BufferView>,
+        x_stride: u32,
+        n_tok: u32,
+        mat_mode: &str,
+        mma_nsg: u32,
+        xh_staged: bool,
+    ) -> Result<()> {
         let mut q4_list: Vec<Q4Mat> = Vec::with_capacity(mats.len());
         let mut ink_list: Vec<(&GlimmerMat, BufferView, u32)> = Vec::new();
         for &(m, ref out, stride) in mats {
@@ -2606,9 +2630,7 @@ impl MetalGlimmerEngine {
         // passed their check — including any non-Q4K types (`Q3_K`, `Q8_0`, etc.) that `NaxQuant`
         // supports directly.
         if let (Some(nax), Some(xhv)) = (&q4q.nax, xh) {
-            if !matches!(mat_mode, "gemv" | "gemm_pf" | "mma_f16" | "mmh64")
-                && NaxQuant::can_stage(x, xhv, x_stride, n_tok)
-            {
+            if Self::nax_mode_allowed(mat_mode) && NaxQuant::can_stage(x, xhv, x_stride, n_tok) {
                 let (mut on_nax, rest): (Vec<_>, Vec<_>) = q4_list.into_iter().partition(|m| nax.takes(m, n_tok));
                 q4_list = rest;
                 let mut rest_ink = Vec::with_capacity(ink_list.len());
@@ -2622,8 +2644,10 @@ impl MetalGlimmerEngine {
                 }
                 ink_list = rest_ink;
                 if !on_nax.is_empty() {
-                    nax.stage(cmd, x, xhv, x_stride, n_tok)?;
-                    cmd.memory_barrier_buffers();
+                    if !xh_staged {
+                        nax.stage(cmd, x, xhv, x_stride, n_tok)?;
+                        cmd.memory_barrier_buffers();
+                    }
                     nax.mats(cmd, &on_nax, xhv, x_stride, n_tok)?;
                     // Only synchronize before the fallback path if `to_half` may overwrite `xhv`
                     // (i.e. `mmh` paths at `n_tok >= 17` or `mmh_small`); `mma_multi_tiled` and
@@ -2928,6 +2952,169 @@ impl MetalGlimmerEngine {
         res
     }
 
+    /// Encodes SwiGLU FFN (`down(silu(gate(x)) * up(x)) -> out`), automatically selecting the
+    /// fastest fused NAX path when eligible:
+    /// 1. `NaxQuant::gate_up_swiglu(..., out_is_nax_xh: true)` -> `NaxQuant::mats(down)` (eliminates
+    ///    `ff_gate`/`ff_up`/`ff_mid`, `swiglu`, `q4q_nax_x`, and 2 GPU barriers/layer).
+    /// 2. `NaxQuant::gate_up_swiglu(..., out_is_nax_xh: false)` -> `dispatch_mats(down)` (when
+    ///    `down` falls back to non-NAX or `ff_xh_out` cannot hold NAX-staged output).
+    /// 3. `dispatch_mats_ex(gate, up)` -> `GlimmerOps::swiglu_nax` -> `NaxQuant::mats(down)` (e.g.
+    ///    prefill `n_tok > 32`, eliminating `ff_mid` + `q4q_nax_x` + 1 barrier/layer).
+    /// 4. Exact standard fallback (`dispatch_mats_ex` + `swiglu` + `dispatch_mats`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_ffn(
+        ops: &GlimmerOps,
+        q4q: &Qwen4QuantKernels,
+        ink2q: &Inkling2QuantKernels,
+        cmd: &CommandBatch<'_>,
+        w_gate: &GlimmerMat,
+        w_up: &GlimmerMat,
+        w_down: &GlimmerMat,
+        x_in: &BufferView,
+        xh_v: &BufferView,
+        x_xh_staged: bool,
+        ff_gate_v: &BufferView,
+        ff_up_v: &BufferView,
+        ff_mid_v: &BufferView,
+        ff_xh_out: &BufferView,
+        out: &BufferView,
+        d: u32,
+        ff: u32,
+        n_tok: u32,
+        act_q: u32,
+        mat_mode: &str,
+        mma_nsg: u32,
+    ) -> Result<()> {
+        let nax_ok = q4q.nax.as_ref().filter(|_| Self::nax_mode_allowed(mat_mode));
+        let gate_qm = w_gate.to_q4_mat(ff_gate_v.clone(), ff);
+        let up_qm = w_up.to_q4_mat(ff_up_v.clone(), ff);
+        let down_qm = w_down.to_q4_mat(out.clone(), d);
+        let down_on_nax = nax_ok.is_some_and(|nax| nax.takes(&down_qm, n_tok));
+
+        if act_q == 0
+            && nax_ok.is_some_and(|nax| {
+                nax.can_gate_up_swiglu(&gate_qm, &up_qm, n_tok)
+                    && NaxQuant::can_stage(x_in, xh_v, d, n_tok)
+            })
+        {
+            let nax = nax_ok.unwrap();
+            if !x_xh_staged {
+                nax.stage(cmd, x_in, xh_v, d, n_tok)?;
+                cmd.memory_barrier_buffers();
+            }
+            let xh_disjoint = !Arc::ptr_eq(&ff_xh_out.buffer, &xh_v.buffer)
+                || ff_xh_out.offset + ff_xh_out.len <= xh_v.offset
+                || xh_v.offset + xh_v.len <= ff_xh_out.offset;
+            let direct_nax_out = down_on_nax
+                && xh_disjoint
+                && ff.is_multiple_of(64)
+                && ff_xh_out.offset.is_multiple_of(16)
+                && ff_xh_out.len >= 2 * NaxQuant::x_halves(ff, n_tok);
+            if direct_nax_out {
+                nax.gate_up_swiglu(cmd, &gate_qm, &up_qm, xh_v, d, ff_xh_out, ff, true, n_tok)?;
+                cmd.memory_barrier_buffers();
+                nax.mats(cmd, &[down_qm], ff_xh_out, ff, n_tok)?;
+                cmd.memory_barrier_buffers();
+                return Ok(());
+            }
+            nax.gate_up_swiglu(cmd, &gate_qm, &up_qm, xh_v, d, ff_mid_v, ff, false, n_tok)?;
+            cmd.memory_barrier_buffers();
+            Self::dispatch_mats(
+                q4q,
+                ink2q,
+                cmd,
+                &[(w_down, out.clone(), d)],
+                ff_mid_v,
+                Some(xh_v),
+                ff,
+                n_tok,
+                mat_mode,
+                mma_nsg,
+            )?;
+            cmd.memory_barrier_buffers();
+            return Ok(());
+        }
+
+        Self::dispatch_mats_ex(
+            q4q,
+            ink2q,
+            cmd,
+            &[
+                (w_gate, ff_gate_v.clone(), ff),
+                (w_up, ff_up_v.clone(), ff),
+            ],
+            x_in,
+            Some(xh_v),
+            d,
+            n_tok,
+            mat_mode,
+            mma_nsg,
+            x_xh_staged,
+        )?;
+        cmd.memory_barrier_buffers();
+
+        let swiglu_to_nax = act_q == 0
+            && down_on_nax
+            && ff.is_multiple_of(64)
+            && NaxQuant::can_stage(ff_gate_v, xh_v, ff, n_tok)
+            && !Arc::ptr_eq(&ff_gate_v.buffer, &xh_v.buffer)
+            && !Arc::ptr_eq(&ff_up_v.buffer, &xh_v.buffer);
+        if swiglu_to_nax {
+            let nax = nax_ok.unwrap();
+            ops.swiglu_nax(
+                cmd,
+                ff_gate_v,
+                ff_up_v,
+                xh_v,
+                GlmSwigluParams {
+                    n_tok,
+                    ff,
+                    gate_stride: ff,
+                    up_stride: ff,
+                    out_stride: ff,
+                    act_quant: 0,
+                    ..Default::default()
+                },
+            )?;
+            cmd.memory_barrier_buffers();
+            nax.mats(cmd, &[down_qm], xh_v, ff, n_tok)?;
+            cmd.memory_barrier_buffers();
+            return Ok(());
+        }
+
+        ops.swiglu(
+            cmd,
+            ff_gate_v,
+            ff_up_v,
+            ff_mid_v,
+            GlmSwigluParams {
+                n_tok,
+                ff,
+                gate_stride: ff,
+                up_stride: ff,
+                out_stride: ff,
+                act_quant: act_q,
+                ..Default::default()
+            },
+        )?;
+        cmd.memory_barrier_buffers();
+
+        Self::dispatch_mats(
+            q4q,
+            ink2q,
+            cmd,
+            &[(w_down, out.clone(), d)],
+            ff_mid_v,
+            Some(xh_v),
+            ff,
+            n_tok,
+            mat_mode,
+            mma_nsg,
+        )?;
+        cmd.memory_barrier_buffers();
+        Ok(())
+    }
+
     /// Encodes a single transformer layer `il` (either resident or staged in `layer`) into `cmd`.
     #[allow(clippy::too_many_arguments)]
     fn encode_target_layer(
@@ -2993,6 +3180,10 @@ impl MetalGlimmerEngine {
 
         // 1. Attention pre-norm (+ optional Int8/Int16 fake-quant).
         // For il > 0 this was already fused into the previous layer's post_ffw_norm + residual!
+        // Note: keep scalar-sum `glm_rms_norm` / `glm_post_norm_res_pre_norm` on the 52-layer
+        // target residual stream to match T=1 plain decode bit-for-bit (avoiding float4 reduction
+        // FP16 midpoint flips across 104 target norms; `q4q_nax_x` on L2-hot `d=6656` is ~0.1 ms
+        // total while fused `gate_up_swiglu` + `swiglu_nax` deliver the full -6..8 ms/step win).
         if il == 0 {
             self.ops.rms_norm(
                 cmd,
@@ -3202,55 +3393,32 @@ impl MetalGlimmerEngine {
         )?;
         cmd.memory_barrier_buffers();
 
-        // 6. Fused Gate & Up projection
-        Self::dispatch_mats(
+        // 6-7. FFN: fused Gate+Up+SwiGLU (or SwiGLU+NAX stage) + Down projection.
+        // `attn_part_v` is dead during FFN and strictly disjoint from `xh_v`, so fused
+        // `gate_up_swiglu(..., out_is_nax_xh: true)` can write directly into `attn_part_v`.
+        Self::encode_ffn(
+            &self.ops,
             &self.q4q,
             &self.ink2q,
             cmd,
-            &[
-                (&layer.ffn_gate, ff_gate_v.clone(), ff),
-                (&layer.ffn_up, ff_up_v.clone(), ff),
-            ],
+            &layer.ffn_gate,
+            &layer.ffn_up,
+            &layer.ffn_down,
             &h_v,
-            Some(&xh_v),
-            d,
-            n_u32,
-            &self.mat_mode,
-            self.mma_nsg,
-        )?;
-        cmd.memory_barrier_buffers();
-
-        // 7. SwiGLU (+ optional fake-quant) + Down projection + fused post-FFN norm & residual add
-        self.ops.swiglu(
-            cmd,
+            &xh_v,
+            false,
             &ff_gate_v,
             &ff_up_v,
             &ff_mid_v,
-            GlmSwigluParams {
-                n_tok: n_u32,
-                ff,
-                gate_stride: ff,
-                up_stride: ff,
-                out_stride: ff,
-                act_quant: act_q,
-                ..Default::default()
-            },
-        )?;
-        cmd.memory_barrier_buffers();
-
-        Self::dispatch_mats(
-            &self.q4q,
-            &self.ink2q,
-            cmd,
-            &[(&layer.ffn_down, y_o_v.clone(), d)],
-            &ff_mid_v,
-            Some(&xh_v),
+            &attn_part_v,
+            &y_o_v,
+            d,
             ff,
             n_u32,
+            act_q,
             &self.mat_mode,
             self.mma_nsg,
         )?;
-        cmd.memory_barrier_buffers();
 
         if let Some(next_norm) = next_attn_norm {
             self.ops.post_norm_res_pre_norm(
@@ -3636,21 +3804,29 @@ impl MetalGlimmerEngine {
             } else {
                 x_v.clone()
             };
-            self.ops.rms_norm(
-                &cmd,
-                &x_head,
-                &self.weights.output_norm,
-                &h_v,
-                GlmRmsParams {
-                    n_tok: hn as u32,
-                    d,
-                    x_stride: d,
-                    out_stride: d,
-                    act_quant: act_q,
-                    eps: cfg.rms_norm_eps,
-                    ..Default::default()
-                },
-            )?;
+            let full_logits_path = force_full_logits || self.weights.output_1b.is_none();
+            let stage_head_nax = full_logits_path
+                && act_q == 0
+                && d.is_multiple_of(64)
+                && self.q4q.nax.as_ref().is_some_and(|nax| {
+                    Self::nax_mode_allowed(&self.mat_mode)
+                        && NaxQuant::can_stage(&h_v, &xh_v, d, hn as u32)
+                        && nax.takes(&self.weights.output.to_q4_mat(h_v.clone(), vocab), hn as u32)
+                });
+            let head_rms_p = GlmRmsParams {
+                n_tok: hn as u32,
+                d,
+                x_stride: d,
+                out_stride: d,
+                act_quant: act_q,
+                eps: cfg.rms_norm_eps,
+                ..Default::default()
+            };
+            if stage_head_nax {
+                self.ops.rms_norm_nax(&cmd, &x_head, &self.weights.output_norm, &h_v, &xh_v, head_rms_p)?;
+            } else {
+                self.ops.rms_norm(&cmd, &x_head, &self.weights.output_norm, &h_v, head_rms_p)?;
+            }
             cmd.memory_barrier_buffers();
 
             let mut pending_disk_head = false;
@@ -3695,7 +3871,7 @@ impl MetalGlimmerEngine {
                 }
             } else {
                 let logits_v = full_view(&self.scratch.logits);
-                Self::dispatch_mats(
+                Self::dispatch_mats_ex(
                     &self.q4q,
                     &self.ink2q,
                     &cmd,
@@ -3706,6 +3882,7 @@ impl MetalGlimmerEngine {
                     hn as u32,
                     &self.mat_mode,
                     self.mma_nsg,
+                    stage_head_nax,
                 )?;
                 cmd.memory_barrier_buffers();
 
@@ -4956,27 +5133,11 @@ impl MetalGlimmerEngine {
                 }
             }
 
-            self.ops.rms_norm(
-                cmd,
-                &h_v,
-                &dfl.weights.enc_norm,
-                &fused_v,
-                GlmRmsParams {
-                    n_tok: cnt_u32,
-                    d,
-                    x_stride: d,
-                    out_stride: d,
-                    act_quant: act_q,
-                    eps: dcfg.rms_norm_eps,
-                    ..Default::default()
-                },
-            )?;
-            cmd.memory_barrier_buffers();
-
             // Stage `fused_v` ONCE across all 5 drafter KV layers when NAX handles them,
-            // avoiding 4 redundant `q4q_nax_x` staging dispatches + barriers per step!
+            // fusing directly into `enc_norm` (`rms_norm_nax`) when eligible to eliminate
+            // all 5 `q4q_nax_x` staging dispatches + barriers per step!
             let all_kv_nax = self.q4q.nax.as_ref().is_some_and(|nax| {
-                !matches!(self.mat_mode.as_str(), "gemv" | "gemm_pf" | "mma_f16" | "mmh64")
+                Self::nax_mode_allowed(&self.mat_mode)
                     && NaxQuant::can_stage(&fused_v, &dfl_xh_v, d, cnt_u32)
                     && (0..dcfg.n_layers).all(|il| {
                         let (wk, wv, _) = dfl.weights.layer_kv(il);
@@ -4984,9 +5145,25 @@ impl MetalGlimmerEngine {
                             && nax.takes(&wv.to_q4_mat(v_v.clone(), kv_dim), cnt_u32)
                     })
             });
-            if all_kv_nax {
-                self.q4q.nax.as_ref().unwrap().stage(cmd, &fused_v, &dfl_xh_v, d, cnt_u32)?;
+            let enc_rms_p = GlmRmsParams {
+                n_tok: cnt_u32,
+                d,
+                x_stride: d,
+                out_stride: d,
+                act_quant: act_q,
+                eps: dcfg.rms_norm_eps,
+                ..Default::default()
+            };
+            if all_kv_nax && act_q == 0 && d.is_multiple_of(64) {
+                self.ops.rms_norm_nax(cmd, &h_v, &dfl.weights.enc_norm, &fused_v, &dfl_xh_v, enc_rms_p)?;
                 cmd.memory_barrier_buffers();
+            } else {
+                self.ops.rms_norm(cmd, &h_v, &dfl.weights.enc_norm, &fused_v, enc_rms_p)?;
+                cmd.memory_barrier_buffers();
+                if all_kv_nax {
+                    self.q4q.nax.as_ref().unwrap().stage(cmd, &fused_v, &dfl_xh_v, d, cnt_u32)?;
+                    cmd.memory_barrier_buffers();
+                }
             }
 
             for il in 0..dcfg.n_layers {
@@ -5188,25 +5365,33 @@ impl MetalGlimmerEngine {
         let xh_v = dfl.xh.clone();
         let is_swa = u32::from(dcfg.sliding_window > 0 && dcfg.layer_is_swa[il]);
 
-        // 1. Attn RMSNorm + dyn conv proj + conv side 0
-        self.ops.rms_norm(
-            cmd,
-            &x_v,
-            &dl.attn_norm,
-            &h_v,
-            GlmRmsParams {
-                n_tok: nb_u32,
-                d,
-                x_stride: d,
-                out_stride: d,
-                act_quant: 0,
-                eps: dcfg.rms_norm_eps,
-                ..Default::default()
-            },
-        )?;
+        let can_fuse_d_nax = d.is_multiple_of(64)
+            && self.q4q.nax.is_some()
+            && Self::nax_mode_allowed(&self.mat_mode)
+            && NaxQuant::can_stage(&h_v, &xh_v, d, nb_u32);
+
+        // 1. Attn RMSNorm (+ fused NAX `xh` staging) + dyn conv proj + conv side 0
+        let stage_attn_conv = can_fuse_d_nax
+            && self.q4q.nax.as_ref().is_some_and(|nax| {
+                nax.takes(&dl.attn_conv_proj.to_q4_mat(dyn_v.clone(), conv_proj_dim), nb_u32)
+            });
+        let attn_rms_p = GlmRmsParams {
+            n_tok: nb_u32,
+            d,
+            x_stride: d,
+            out_stride: d,
+            act_quant: 0,
+            eps: dcfg.rms_norm_eps,
+            ..Default::default()
+        };
+        if stage_attn_conv {
+            self.ops.rms_norm_nax(cmd, &x_v, &dl.attn_norm, &h_v, &xh_v, attn_rms_p)?;
+        } else {
+            self.ops.rms_norm(cmd, &x_v, &dl.attn_norm, &h_v, attn_rms_p)?;
+        }
         cmd.memory_barrier_buffers();
 
-        Self::dispatch_mats(
+        Self::dispatch_mats_ex(
             &self.q4q,
             &self.ink2q,
             cmd,
@@ -5217,6 +5402,7 @@ impl MetalGlimmerEngine {
             nb_u32,
             &self.mat_mode,
             self.mma_nsg,
+            stage_attn_conv,
         )?;
         cmd.memory_barrier_buffers();
 
@@ -5413,25 +5599,28 @@ impl MetalGlimmerEngine {
         )?;
         cmd.memory_barrier_buffers();
 
-        // 5. FFN RMSNorm + dyn conv proj + conv side 0
-        self.ops.rms_norm(
-            cmd,
-            &conv_in_v,
-            &dl.ffn_norm,
-            &h_v,
-            GlmRmsParams {
-                n_tok: nb_u32,
-                d,
-                x_stride: d,
-                out_stride: d,
-                act_quant: 0,
-                eps: dcfg.rms_norm_eps,
-                ..Default::default()
-            },
-        )?;
+        // 5. FFN RMSNorm (+ fused NAX `xh` staging) + dyn conv proj + conv side 0
+        let stage_ffn_conv = can_fuse_d_nax
+            && self.q4q.nax.as_ref().is_some_and(|nax| {
+                nax.takes(&dl.ffn_conv_proj.to_q4_mat(dyn_v.clone(), conv_proj_dim), nb_u32)
+            });
+        let ffn_rms_p = GlmRmsParams {
+            n_tok: nb_u32,
+            d,
+            x_stride: d,
+            out_stride: d,
+            act_quant: 0,
+            eps: dcfg.rms_norm_eps,
+            ..Default::default()
+        };
+        if stage_ffn_conv {
+            self.ops.rms_norm_nax(cmd, &conv_in_v, &dl.ffn_norm, &h_v, &xh_v, ffn_rms_p)?;
+        } else {
+            self.ops.rms_norm(cmd, &conv_in_v, &dl.ffn_norm, &h_v, ffn_rms_p)?;
+        }
         cmd.memory_barrier_buffers();
 
-        Self::dispatch_mats(
+        Self::dispatch_mats_ex(
             &self.q4q,
             &self.ink2q,
             cmd,
@@ -5442,6 +5631,7 @@ impl MetalGlimmerEngine {
             nb_u32,
             &self.mat_mode,
             self.mma_nsg,
+            stage_ffn_conv,
         )?;
         cmd.memory_barrier_buffers();
 
@@ -5480,54 +5670,44 @@ impl MetalGlimmerEngine {
         }
         cmd.memory_barrier_buffers();
 
-        // 6. Gate + Up + SwiGLU + Down -> h_v
-        Self::dispatch_mats(
+        // 6. Gate + Up + SwiGLU + Down -> h_v (fused NAX `gate_up_swiglu` / `swiglu_nax` when eligible).
+        // When `ff_gate` and `ff_up` are contiguous (aliased in `scratch.taps`), their combined
+        // span (`2 * nb * ff * 4` bytes = `2 * 64 * ff` at `nb=16`) is disjoint from `dfl.xh` and
+        // holds the direct NAX-permuted f16 output of `gate_up_swiglu` with zero extra allocation!
+        let dfl_ff_xh_out = if Arc::ptr_eq(&ff_gate_v.buffer, &ff_up_v.buffer)
+            && ff_gate_v.offset + ff_gate_v.len == ff_up_v.offset
+        {
+            BufferView {
+                buffer: ff_gate_v.buffer.clone(),
+                offset: ff_gate_v.offset,
+                len: ff_gate_v.len + ff_up_v.len,
+            }
+        } else {
+            ff_gate_v.clone()
+        };
+        Self::encode_ffn(
+            &self.ops,
             &self.q4q,
             &self.ink2q,
             cmd,
-            &[
-                (&dl.gate, ff_gate_v.clone(), ff),
-                (&dl.up, ff_up_v.clone(), ff),
-            ],
+            &dl.gate,
+            &dl.up,
+            &dl.down,
             &y_o_v,
-            Some(&xh_v),
-            d,
-            nb_u32,
-            &self.mat_mode,
-            self.mma_nsg,
-        )?;
-        cmd.memory_barrier_buffers();
-
-        self.ops.swiglu(
-            cmd,
+            &xh_v,
+            false,
             &ff_gate_v,
             &ff_up_v,
             &ff_mid_v,
-            GlmSwigluParams {
-                n_tok: nb_u32,
-                ff,
-                gate_stride: ff,
-                up_stride: ff,
-                out_stride: ff,
-                act_quant: act_q,
-                ..Default::default()
-            },
-        )?;
-        cmd.memory_barrier_buffers();
-
-        Self::dispatch_mats(
-            &self.q4q,
-            &self.ink2q,
-            cmd,
-            &[(&dl.down, h_v.clone(), d)],
-            &ff_mid_v,
-            Some(&xh_v),
+            &dfl_ff_xh_out,
+            &h_v,
+            d,
             ff,
             nb_u32,
+            act_q,
             &self.mat_mode,
             self.mma_nsg,
         )?;
-        cmd.memory_barrier_buffers();
 
         // 7. FFN conv side 1 + residual `conv_in_v` -> writes back into `x_v`!
         dfl.dfl_ops.conv_side(
@@ -5757,25 +5937,33 @@ impl MetalGlimmerEngine {
             offset: dfl.x.offset + start_slot * (d as usize) * 4,
             len: n_slots * (d as usize) * 4,
         };
-        self.ops.rms_norm(
-            &cmd,
-            &x_slots,
-            &dfl.weights.output_norm,
-            &hidden_v,
-            GlmRmsParams {
-                n_tok: n_slots as u32,
-                d,
-                x_stride: d,
-                out_stride: d,
-                act_quant: 0,
-                eps: dcfg.rms_norm_eps,
-                ..Default::default()
-            },
-        )?;
+        let stage_sel_nax = d.is_multiple_of(64)
+            && self.q4q.nax.as_ref().is_some_and(|nax| {
+                Self::nax_mode_allowed(&self.mat_mode)
+                    && NaxQuant::can_stage(&hidden_v, &xh_v, d, n_slots as u32)
+                    && nax.takes(
+                        &dfl.weights.selector_hidden.to_q4_mat(full_view(&dfl.sel_gate), rank as u32),
+                        n_slots as u32,
+                    )
+            });
+        let out_rms_p = GlmRmsParams {
+            n_tok: n_slots as u32,
+            d,
+            x_stride: d,
+            out_stride: d,
+            act_quant: 0,
+            eps: dcfg.rms_norm_eps,
+            ..Default::default()
+        };
+        if stage_sel_nax {
+            self.ops.rms_norm_nax(&cmd, &x_slots, &dfl.weights.output_norm, &hidden_v, &xh_v, out_rms_p)?;
+        } else {
+            self.ops.rms_norm(&cmd, &x_slots, &dfl.weights.output_norm, &hidden_v, out_rms_p)?;
+        }
         cmd.memory_barrier_buffers();
 
         // Selector hidden projection: gate[n_slots][rank]
-        Self::dispatch_mats(
+        Self::dispatch_mats_ex(
             &self.q4q,
             &self.ink2q,
             &cmd,
@@ -5786,6 +5974,7 @@ impl MetalGlimmerEngine {
             n_slots as u32,
             &self.mat_mode,
             self.mma_nsg,
+            stage_sel_nax,
         )?;
         // `head_coarse_1b` (disk-backed path) does not touch `xh_v`, so it can overlap directly
         // with `selector_hidden`; only insert a barrier when the head below reuses `xh_v`.

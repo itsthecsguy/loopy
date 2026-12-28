@@ -808,3 +808,69 @@ fn kernel_profile_reports_long_windows() {
     // The app reads the line into 256 bytes.
     assert!(on.len() < 256, "{} bytes: {on}", on.len());
 }
+
+/// Exercises fused NAX kernels (`gate_up_swiglu(..., out_is_nax_xh: true)` at T=16 & T=32,
+/// `swiglu_nax` at T=48, `rms_norm_nax`, `post_norm_res_pre_norm_nax`) on both target and
+/// 16-token DFlash-2 drafter against `GlimmerNax::Off`.
+#[test]
+fn fused_nax_target_and_drafter_match_non_nax_reference() {
+    let tg = target_gguf();
+    let dg = Arc::new(
+        GgufFile::from_bytes(build_mini_dflash2_gguf(&MiniDFlash2Spec {
+            block_size: 16,
+            ..MiniDFlash2Spec::default()
+        }))
+        .unwrap(),
+    );
+    let vocab = MiniGlimmerSpec::default().vocab_size;
+    let prompt = test_tokens(48, vocab, 123);
+    let dev = Device::system_default().unwrap();
+
+    let mut off = MetalGlimmerEngine::load_with_drafter(
+        dev.clone(),
+        tg.clone(),
+        dg.clone(),
+        GlimmerMetalOptions { nax: GlimmerNax::Off, ..opts(GlimmerActQuant::None, 64) },
+    )
+    .unwrap();
+    let mut on = MetalGlimmerEngine::load_with_drafter(
+        dev,
+        tg,
+        dg,
+        GlimmerMetalOptions { nax: GlimmerNax::Auto, ..opts(GlimmerActQuant::None, 64) },
+    )
+    .unwrap();
+
+    // Target windows hitting T=16 (`gate_up_swiglu`), T=32 (`gate_up_swiglu` M=32), and T=48 (`swiglu_nax`).
+    for &n in &[16usize, 32, 48] {
+        off.reset().unwrap();
+        on.reset().unwrap();
+        off.score_window(&prompt[..n]).unwrap();
+        on.score_window(&prompt[..n]).unwrap();
+        let l_off = off.last_logits(n - 1).unwrap();
+        let l_on = on.last_logits(n - 1).unwrap();
+        let max_diff = l_off
+            .iter()
+            .zip(&l_on)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 0.03, "T={n} fused NAX max logit diff {max_diff}");
+    }
+
+    // Drafter at nb=16 (exercises drafter `enc_norm` `rms_norm_nax`, `attn/ffn_norm` `rms_norm_nax`,
+    // `gate_up_swiglu(..., out_is_nax_xh: true)`, and final `output_norm` `rms_norm_nax`).
+    off.reset().unwrap();
+    on.reset().unwrap();
+    let a_off = off.prefill(&prompt[..20]).unwrap();
+    let a_on = on.prefill(&prompt[..20]).unwrap();
+    assert_eq!(a_off, a_on);
+    let (c_off, u_off, s_off, k_off) = off.draft_lattice(a_off, 16).unwrap();
+    let (c_on, u_on, s_on, k_on) = on.draft_lattice(a_on, 16).unwrap();
+    assert_eq!(k_off, k_on);
+    for s in 0..15 {
+        assert_eq!(c_on[s * k_on], c_off[s * k_off], "drafter slot {s} top-1 mismatch");
+        let ud = (u_on[s * k_on] - u_off[s * k_off]).abs();
+        let sd = (s_on[s * k_on * k_on] - s_off[s * k_off * k_off]).abs();
+        assert!(ud < 0.04 && sd < 0.04, "drafter slot {s}: u_diff={ud}, s_diff={sd}");
+    }
+}

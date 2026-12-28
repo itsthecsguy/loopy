@@ -18,8 +18,8 @@ use loopy_engine::{
     GlimmerRunStats, MetalGlimmerEngine,
 };
 use loopy_gguf::{
-    glimmer_reasoning_strength, ChatMessage, ChatRole, GgmlType, GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer,
-    GLIMMER_DEFAULT_REASONING_STRENGTH,
+    glimmer_reasoning_strength, ChatMessage, ChatRole, DFlash2CompactPreset, GgmlType, GgufFile,
+    LoopyPack, TokenStreamDecoder, Tokenizer, GLIMMER_DEFAULT_REASONING_STRENGTH,
 };
 use loopy_metal::{sysmem::MemSnapshot, MetalDevice};
 
@@ -555,6 +555,12 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
                 on_progress.is_none_or(|cb| cb(done, scaled_total, user_data as *mut c_void))
             })
             .map_err(|e| format!("failed to pack model: {e}"))?;
+        } else if LoopyPack::inspect_ilv4_pair_upgrade_savings(&pack_out).is_ok_and(|s| s > 0) {
+            LoopyPack::upgrade_ilv4_to_pair(&pack_out, &|done, total| {
+                let scaled_total = total.max(1) * 100 / 85;
+                on_progress.is_none_or(|cb| cb(done, scaled_total, user_data as *mut c_void))
+            })
+            .map_err(|e| format!("failed to upgrade pack: {e}"))?;
         }
         if let Some(cb) = on_progress {
             if !cb(85, 100, user_data as *mut c_void) {
@@ -656,30 +662,68 @@ fn drafter_slim_needs_upgrade(gguf: &GgufFile) -> bool {
         || legacy_q8_selectors
 }
 
-/// Returns `true` when an existing slim GGUF + `.lpack` pair (e.g. from Build 4) needs in-place
-/// migration (currently only stripping unused tokenizer KV / duplicated tensors from Build 4
-/// drafter `.slim.gguf`).
+/// Optional opt-in compact DFlash-2 requantization preset (`LOOPY_GLIMMER_DFL_COMPACT`).
+/// Automatic migration stays strictly lossless on `.lpack` (`Q4qIlv4 -> Q4qIlv4Pair`, `-204 MiB`)
+/// plus `fc=Q3_K` and `sel=Q5_0` on drafter `.slim.gguf`.
+fn dflash2_compact_preset_from_env() -> Option<DFlash2CompactPreset> {
+    match std::env::var("LOOPY_GLIMMER_DFL_COMPACT")
+        .ok()
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "on" | "compact" | "iq1s_ffn" | "compact_iq1s_ffn") => {
+            Some(DFlash2CompactPreset::CompactIq1sFfn)
+        }
+        Some("balanced" | "iq2_xxs" | "balanced_iq2xxs") => {
+            Some(DFlash2CompactPreset::BalancedIq2xxs)
+        }
+        Some("ultra" | "ultra_iq1s" | "iq1s") => Some(DFlash2CompactPreset::UltraIq1s),
+        _ => None,
+    }
+}
+
+fn pack_path_for(gguf: &GgufFile, pack_dir: &str) -> PathBuf {
+    let fp = LoopyPack::effective_fingerprint(gguf);
+    let fp_hex = LoopyPack::fingerprint_hex(&fp);
+    std::path::Path::new(pack_dir).join(format!("{fp_hex}.lpack"))
+}
+
+/// Returns `true` when an existing slim GGUF + `.lpack` pair needs in-place migration:
+/// - Target or drafter `.lpack` still uses legacy `Q4qIlv4` padding (lossless upgrade to
+///   `Q4qIlv4Pair`, reclaiming ~186 MiB target + ~18 MiB drafter = ~204 MiB GPU RAM & disk).
+/// - Legacy drafter `.slim.gguf` still carries tokenizer KV / duplicated tensors / Q8_0 selectors.
+/// - Opt-in `LOOPY_GLIMMER_DFL_COMPACT` preset is requested for the drafter `.lpack`.
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_needs_migration(
     slim_path: *const c_char,
     pack_dir: *const c_char,
     is_drafter: bool,
 ) -> bool {
-    let (Some(spath), Some(_dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
+    let (Some(spath), Some(dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
         return false;
     };
-    if !is_drafter {
-        return false;
-    }
     let Ok(gguf) = GgufFile::open(spath) else {
         return false;
     };
-    drafter_slim_needs_upgrade(&gguf)
+    let pack_path = pack_path_for(&gguf, dir);
+    let pack_needs_ilv4_pair =
+        LoopyPack::inspect_ilv4_pair_upgrade_savings(&pack_path).is_ok_and(|saved| saved > 0);
+    if !is_drafter {
+        return pack_needs_ilv4_pair;
+    }
+    let pack_needs_compact = dflash2_compact_preset_from_env().is_some_and(|preset| {
+        LoopyPack::inspect_dflash2_compact_savings(&pack_path, preset).is_ok_and(|saved| saved > 0)
+    });
+    drafter_slim_needs_upgrade(&gguf) || pack_needs_ilv4_pair || pack_needs_compact
 }
 
-/// Migrates an existing Build 4 drafter `.slim.gguf` in-place (strips unused 12.5 MiB tokenizer
-/// arrays and duplicated `selector_hidden.weight`/norms while preserving exact Q8_0 selector
-/// tables). No-op for target models or already-migrated files.
+/// Migrates an existing slim GGUF + `.lpack` pair in-place atomically:
+/// - Upgrades legacy `Q4qIlv4` `.lpack` files (both target and drafter) to zero-padding
+///   `Q4qIlv4Pair` (100% bit-exact lossless, `fsync` + atomic rename, cancel-safe).
+/// - Optionally applies `LOOPY_GLIMMER_DFL_COMPACT` requantization on drafter `.lpack`.
+/// - Slims legacy drafter `.slim.gguf` (strips tokenizer KV / duplicated tensors, requantizes
+///   Q8_0 selectors -> Q5_0).
 #[no_mangle]
 pub unsafe extern "C" fn loopy_glimmer_migrate_slim(
     slim_path: *const c_char,
@@ -690,7 +734,7 @@ pub unsafe extern "C" fn loopy_glimmer_migrate_slim(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
-    let (Some(spath), Some(_dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
+    let (Some(spath), Some(dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
         write_err(err_buf, err_buf_len, "slim_path or pack_dir is null or invalid UTF-8");
         return -1;
     };
@@ -698,11 +742,44 @@ pub unsafe extern "C" fn loopy_glimmer_migrate_slim(
         let gguf = GgufFile::open(spath).map_err(|e| format!("failed to open slim GGUF: {e}"))?;
         let fp = LoopyPack::effective_fingerprint(&gguf);
         let fp_hex = LoopyPack::fingerprint_hex(&fp);
+        let pack_path = std::path::Path::new(dir).join(format!("{fp_hex}.lpack"));
         let user_data = user_data as usize;
 
-        if is_drafter && drafter_slim_needs_upgrade(&gguf) {
+        let slim_upgrade = is_drafter && drafter_slim_needs_upgrade(&gguf);
+        let compact_preset = is_drafter
+            .then(dflash2_compact_preset_from_env)
+            .flatten()
+            .filter(|&preset| {
+                LoopyPack::inspect_dflash2_compact_savings(&pack_path, preset)
+                    .is_ok_and(|saved| saved > 0)
+            });
+        let ilv4_upgrade = compact_preset.is_none()
+            && LoopyPack::inspect_ilv4_pair_upgrade_savings(&pack_path)
+                .is_ok_and(|saved| saved > 0);
+        let did_pack = compact_preset.is_some() || ilv4_upgrade;
+
+        // Map pack upgrade to 0..80% when slim GGUF also needs upgrading, else 0..100%.
+        let pack_progress = |done: u64, total: u64| -> bool {
+            let scaled_total = if slim_upgrade {
+                total.max(1) * 100 / 80
+            } else {
+                total.max(1)
+            };
+            on_progress.is_none_or(|cb| cb(done, scaled_total, user_data as *mut c_void))
+        };
+
+        if let Some(preset) = compact_preset {
+            LoopyPack::upgrade_dflash2_compact(&pack_path, preset, &pack_progress)
+                .map_err(|e| format!("failed to upgrade drafter pack: {e}"))?;
+        } else if ilv4_upgrade {
+            LoopyPack::upgrade_ilv4_to_pair(&pack_path, &pack_progress)
+                .map_err(|e| format!("failed to upgrade pack: {e}"))?;
+        }
+
+        if slim_upgrade {
             if let Some(cb) = on_progress {
-                if !cb(20, 100, user_data as *mut c_void) {
+                let pct = if did_pack { 85 } else { 20 };
+                if !cb(pct, 100, user_data as *mut c_void) {
                     return Err("cancelled".into());
                 }
             }
@@ -2693,6 +2770,298 @@ mod tests {
             );
             assert_eq!(out_str, ref_out, "requantized slim drafter (streamed) diverged from target!");
             loopy_glimmer_destroy(h_str);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_q4q_ilv4_packs_atomically_for_target_and_drafter() {
+        use loopy_gguf::{
+            q4q_ilv4_words, PackedLayout, LOOPY_PACK_MAGIC, LOOPY_PACK_PAGE_ALIGN,
+            LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
+        };
+        let _only_one = PACK_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_ilv4_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Rewrite a `Q4qIlv4Pair` `.lpack` into a genuine legacy `Q4qIlv4` `.lpack` (inverse
+        // packing of every `Q4qIlv4Pair` entry while preserving `Raw` entries & fingerprint).
+        fn rewrite_pair_pack_as_legacy_ilv4(pack_path: &std::path::Path) -> usize {
+            let pack = LoopyPack::open(pack_path).unwrap();
+            let fp = pack.source_fingerprint();
+            let fp_hex = LoopyPack::fingerprint_hex(&fp);
+            let src_raw = std::fs::read(pack_path).unwrap();
+            let src_file_len = u64::from_le_bytes(src_raw[56..64].try_into().unwrap()) as usize;
+            let align_up = |v: usize, a: usize| (v + a - 1) & !(a - 1);
+
+            let mut data = Vec::<u8>::new();
+            let mut entries_json = Vec::<String>::new();
+            let mut n_converted = 0usize;
+
+            for e in pack.entries() {
+                match &e.layout {
+                    &PackedLayout::Q4qIlv4Pair {
+                        ggml_type,
+                        n_rows,
+                        n_cols,
+                        offset,
+                        byte_size,
+                    } => {
+                        let words = q4q_ilv4_words(ggml_type).unwrap();
+                        let payload_words = words - 1;
+                        let n_blocks = n_cols / 256;
+                        let n_groups = n_rows / 4;
+                        let src_bytes = &pack.data_slice()[offset..offset + byte_size];
+                        let new_off = align_up(data.len(), LOOPY_PACK_TENSOR_ALIGN);
+                        data.resize(new_off, 0);
+                        let legacy_size = n_groups * n_blocks * words * 16;
+                        let mut legacy = vec![0u8; legacy_size];
+                        let pair_stride = 16 + 2 * payload_words * 16;
+                        let blk_stride = words * 16;
+                        for g in 0..n_groups {
+                            for p in 0..(n_blocks / 2) {
+                                let pair_in = &src_bytes[(g * (n_blocks / 2) + p) * pair_stride..];
+                                let b0 = g * n_blocks + 2 * p;
+                                let b1 = b0 + 1;
+                                for r in 0..4 {
+                                    let d0 = u16::from_le_bytes([pair_in[4 * r], pair_in[4 * r + 1]]);
+                                    let d1 = u16::from_le_bytes([pair_in[4 * r + 2], pair_in[4 * r + 3]]);
+                                    legacy[b0 * blk_stride + 4 * r..b0 * blk_stride + 4 * r + 4]
+                                        .copy_from_slice(&(d0 as u32).to_le_bytes());
+                                    legacy[b1 * blk_stride + 4 * r..b1 * blk_stride + 4 * r + 4]
+                                        .copy_from_slice(&(d1 as u32).to_le_bytes());
+                                }
+                                let p_bytes = payload_words * 16;
+                                legacy[b0 * blk_stride + 16..b0 * blk_stride + 16 + p_bytes]
+                                    .copy_from_slice(&pair_in[16..16 + p_bytes]);
+                                legacy[b1 * blk_stride + 16..b1 * blk_stride + 16 + p_bytes]
+                                    .copy_from_slice(&pair_in[16 + p_bytes..16 + 2 * p_bytes]);
+                            }
+                        }
+                        data.extend_from_slice(&legacy);
+                        entries_json.push(format!(
+                            "{{\"name\":\"{}\",\"layout\":{{\"Q4qIlv4\":{{\"ggml_type\":\"{:?}\",\"n_rows\":{},\"n_cols\":{},\"words\":{},\"offset\":{},\"byte_size\":{}}}}}}}",
+                            e.name, ggml_type, n_rows, n_cols, words, new_off, legacy_size
+                        ));
+                        n_converted += 1;
+                    }
+                    &PackedLayout::Raw {
+                        ggml_type,
+                        dims,
+                        ndims,
+                        offset,
+                        byte_size,
+                    } => {
+                        let new_off = align_up(data.len(), LOOPY_PACK_TENSOR_ALIGN);
+                        data.resize(new_off, 0);
+                        data.extend_from_slice(&pack.data_slice()[offset..offset + byte_size]);
+                        entries_json.push(format!(
+                            "{{\"name\":\"{}\",\"layout\":{{\"Raw\":{{\"ggml_type\":\"{:?}\",\"dims\":[{},{},{},{}],\"ndims\":{},\"offset\":{},\"byte_size\":{}}}}}}}",
+                            e.name, ggml_type, dims[0], dims[1], dims[2], dims[3], ndims, new_off, byte_size
+                        ));
+                    }
+                    other => panic!("unexpected layout in mini pack: {other:?}"),
+                }
+            }
+            let data_len = align_up(data.len(), LOOPY_PACK_PAGE_ALIGN);
+            data.resize(data_len, 0);
+            let manifest = format!(
+                "{{\"version\":{},\"source_file_len\":{},\"source_fingerprint\":\"{}\",\"entries\":[{}]}}",
+                LOOPY_PACK_VERSION,
+                src_file_len,
+                fp_hex,
+                entries_json.join(",")
+            );
+            let manifest_bytes = manifest.as_bytes();
+            let data_offset = align_up(64 + manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+            let mut out = vec![0u8; data_offset + data_len];
+            out[0..4].copy_from_slice(&LOOPY_PACK_MAGIC);
+            out[4..8].copy_from_slice(&LOOPY_PACK_VERSION.to_le_bytes());
+            out[8..12].copy_from_slice(&(LOOPY_PACK_PAGE_ALIGN as u32).to_le_bytes());
+            out[12..16].copy_from_slice(&(entries_json.len() as u32).to_le_bytes());
+            out[16..32].copy_from_slice(&fp);
+            out[32..40].copy_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
+            out[40..48].copy_from_slice(&(data_offset as u64).to_le_bytes());
+            out[48..56].copy_from_slice(&(data_len as u64).to_le_bytes());
+            out[56..64].copy_from_slice(&(src_file_len as u64).to_le_bytes());
+            out[64..64 + manifest_bytes.len()].copy_from_slice(manifest_bytes);
+            out[data_offset..].copy_from_slice(&data);
+            drop(pack);
+            std::fs::write(pack_path, &out).unwrap();
+            n_converted
+        }
+
+        let full_target = dir.join("target.gguf");
+        let slim_target = dir.join("target.slim.gguf");
+        let full_draft = dir.join("draft.gguf");
+        let slim_draft = dir.join("draft.slim.gguf");
+
+        let tspec = MiniGlimmerSpec {
+            hidden_size: 512,
+            ff_dim: 512,
+            ..MiniGlimmerSpec::default()
+        };
+        let dspec = MiniDFlash2Spec {
+            hidden_size: 512,
+            ff_dim: 512,
+            selector_rank: 32,
+            ..MiniDFlash2Spec::default()
+        };
+        std::fs::write(&full_target, build_mini_glimmer_gguf(&tspec)).unwrap();
+        std::fs::write(&full_draft, build_mini_dflash2_gguf(&dspec)).unwrap();
+
+        let ft_c = CString::new(full_target.to_str().unwrap()).unwrap();
+        let st_c = CString::new(slim_target.to_str().unwrap()).unwrap();
+        let fd_c = CString::new(full_draft.to_str().unwrap()).unwrap();
+        let sd_c = CString::new(slim_draft.to_str().unwrap()).unwrap();
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let mut err = [0 as c_char; 512];
+
+        unsafe {
+            assert_eq!(
+                loopy_glimmer_prepare_slim(
+                    ft_c.as_ptr(), dir_c.as_ptr(), st_c.as_ptr(), false,
+                    None, std::ptr::null_mut(), err.as_mut_ptr(), err.len(),
+                ),
+                0
+            );
+            assert_eq!(
+                loopy_glimmer_prepare_slim(
+                    fd_c.as_ptr(), dir_c.as_ptr(), sd_c.as_ptr(), true,
+                    None, std::ptr::null_mut(), err.as_mut_ptr(), err.len(),
+                ),
+                0
+            );
+        }
+
+        // Rebuild target & drafter packs with `IQ2_XXS` FFN tensors, then rewrite them into
+        // legacy `Q4qIlv4` layout (simulating pre-pair on-device `.lpack` installs).
+        let tg_full = GgufFile::open(&full_target).unwrap();
+        let tfp_hex = LoopyPack::fingerprint_hex(&LoopyPack::effective_fingerprint(&tg_full));
+        let tpack_path = dir.join(format!("{tfp_hex}.lpack"));
+        let mut t_req = std::collections::HashMap::new();
+        t_req.insert("blk.0.ffn_gate.weight", GgmlType::IQ2_XXS);
+        t_req.insert("blk.0.ffn_up.weight", GgmlType::IQ2_XXS);
+        let t_excl: std::collections::HashSet<&str> =
+            ["token_embd.weight", "output.weight"].into_iter().collect();
+        LoopyPack::build_to_path_low_memory_with_requant(&tg_full, &tpack_path, &t_excl, &t_req, &|_, _| true).unwrap();
+        assert_eq!(rewrite_pair_pack_as_legacy_ilv4(&tpack_path), 2);
+
+        let dg_full = GgufFile::open(&full_draft).unwrap();
+        let dfp_hex = LoopyPack::fingerprint_hex(&LoopyPack::effective_fingerprint(&dg_full));
+        let dpack_path = dir.join(format!("{dfp_hex}.lpack"));
+        let mut d_req = std::collections::HashMap::new();
+        d_req.insert("blk.0.ffn_gate.weight", GgmlType::IQ2_XXS);
+        d_req.insert("blk.0.ffn_up.weight", GgmlType::IQ2_XXS);
+        let d_excl: std::collections::HashSet<&str> =
+            ["fc.weight", "selector_predecessor.weight", "selector_successor.weight"].into_iter().collect();
+        LoopyPack::build_to_path_low_memory_with_requant(&dg_full, &dpack_path, &d_excl, &d_req, &|_, _| true).unwrap();
+        assert_eq!(rewrite_pair_pack_as_legacy_ilv4(&dpack_path), 2);
+
+        std::fs::remove_file(&full_target).unwrap();
+        std::fs::remove_file(&full_draft).unwrap();
+
+        let t_saved_expected = LoopyPack::inspect_ilv4_pair_upgrade_savings(&tpack_path).unwrap();
+        let d_saved_expected = LoopyPack::inspect_ilv4_pair_upgrade_savings(&dpack_path).unwrap();
+        assert!(t_saved_expected > 0 && d_saved_expected > 0);
+        let t_bytes_before = std::fs::read(&tpack_path).unwrap();
+        let dir_count_before = std::fs::read_dir(&dir).unwrap().count();
+
+        extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
+            unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
+            true
+        }
+        extern "C" fn cancel_progress(_done: u64, _total: u64, _ud: *mut c_void) -> bool {
+            false
+        }
+        extern "C" fn track_progress(done: u64, total: u64, ud: *mut c_void) -> bool {
+            let cnt = unsafe { &*(ud as *const std::sync::atomic::AtomicUsize) };
+            if done <= total {
+                cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        }
+
+        unsafe {
+            // 1. Both legacy packs are detected by `loopy_glimmer_needs_migration`.
+            assert!(loopy_glimmer_needs_migration(st_c.as_ptr(), dir_c.as_ptr(), false));
+            assert!(loopy_glimmer_needs_migration(sd_c.as_ptr(), dir_c.as_ptr(), true));
+
+            // 2. Reference generation before migration.
+            let mut cfg = loopy_glimmer_default_config();
+            cfg.ctx_len = 128;
+            cfg.raw_prompt = 1;
+            cfg.max_tok = 64;
+            cfg.pack_dir = dir_c.as_ptr();
+            let prompt = CString::new("Hello ilv4 pair!").unwrap();
+            let h_before = loopy_glimmer_create(st_c.as_ptr(), sd_c.as_ptr(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h_before.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            let mut out_before = String::new();
+            let mut st_before = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_before, prompt.as_ptr(), 10, Some(collect),
+                    (&mut out_before as *mut String).cast::<c_void>(), &mut st_before,
+                    err.as_mut_ptr(), err.len(),
+                ),
+                0
+            );
+            loopy_glimmer_destroy(h_before);
+
+            // 3. Cancellation leaves the original target pack untouched with zero temp files.
+            let rc_cancel = loopy_glimmer_migrate_slim(
+                st_c.as_ptr(), dir_c.as_ptr(), false,
+                Some(cancel_progress), std::ptr::null_mut(), err.as_mut_ptr(), err.len(),
+            );
+            assert_ne!(rc_cancel, 0);
+            assert_eq!(std::fs::read(&tpack_path).unwrap(), t_bytes_before);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), dir_count_before);
+            assert!(loopy_glimmer_needs_migration(st_c.as_ptr(), dir_c.as_ptr(), false));
+
+            // 4. Atomic migration upgrades both target and drafter packs cleanly.
+            let progress_calls = std::sync::atomic::AtomicUsize::new(0);
+            let rc_t = loopy_glimmer_migrate_slim(
+                st_c.as_ptr(), dir_c.as_ptr(), false,
+                Some(track_progress), (&progress_calls as *const std::sync::atomic::AtomicUsize) as *mut c_void,
+                err.as_mut_ptr(), err.len(),
+            );
+            assert_eq!(rc_t, 0, "target migrate: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            assert!(progress_calls.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+            assert!(!loopy_glimmer_needs_migration(st_c.as_ptr(), dir_c.as_ptr(), false));
+            assert_eq!(LoopyPack::inspect_ilv4_pair_upgrade_savings(&tpack_path).unwrap(), 0);
+
+            let rc_d = loopy_glimmer_migrate_slim(
+                sd_c.as_ptr(), dir_c.as_ptr(), true,
+                Some(track_progress), (&progress_calls as *const std::sync::atomic::AtomicUsize) as *mut c_void,
+                err.as_mut_ptr(), err.len(),
+            );
+            assert_eq!(rc_d, 0, "drafter migrate: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            assert!(!loopy_glimmer_needs_migration(sd_c.as_ptr(), dir_c.as_ptr(), true));
+            assert_eq!(LoopyPack::inspect_ilv4_pair_upgrade_savings(&dpack_path).unwrap(), 0);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), dir_count_before);
+
+            // Verify upgraded layouts are `Q4qIlv4Pair`.
+            let tp = LoopyPack::open(&tpack_path).unwrap();
+            assert!(matches!(tp.entry("blk.0.ffn_gate.weight").unwrap().layout, PackedLayout::Q4qIlv4Pair { .. }));
+            let dp = LoopyPack::open(&dpack_path).unwrap();
+            assert!(matches!(dp.entry("blk.0.ffn_gate.weight").unwrap().layout, PackedLayout::Q4qIlv4Pair { .. }));
+
+            // 5. Post-migration inference produces bit-exact output!
+            let h_after = loopy_glimmer_create(st_c.as_ptr(), sd_c.as_ptr(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h_after.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            let mut out_after = String::new();
+            let mut st_after = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_after, prompt.as_ptr(), 10, Some(collect),
+                    (&mut out_after as *mut String).cast::<c_void>(), &mut st_after,
+                    err.as_mut_ptr(), err.len(),
+                ),
+                0
+            );
+            assert_eq!(out_after, out_before, "Q4qIlv4 -> Q4qIlv4Pair migration changed output!");
+            loopy_glimmer_destroy(h_after);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
