@@ -167,9 +167,19 @@ fn view_pages(v: &BufferView, samples: usize) -> PageCount {
 }
 
 fn layer_pages(l: &GlimmerLayerWeights) -> PageCount {
-    [&l.wq, &l.wk, &l.wv, &l.w_gate, &l.wo, &l.ffn_gate, &l.ffn_up, &l.ffn_down]
-        .iter()
-        .fold((0, 0), |n, m| add(n, view_pages(&m.view, PAGE_SAMPLES)))
+    [
+        Some(&l.wq),
+        Some(&l.wk),
+        Some(&l.wv),
+        l.w_gate.as_ref(),
+        Some(&l.wo),
+        Some(&l.ffn_gate),
+        Some(&l.ffn_up),
+        Some(&l.ffn_down),
+    ]
+    .into_iter()
+    .flatten()
+    .fold((0, 0), |n, m| add(n, view_pages(&m.view, PAGE_SAMPLES)))
 }
 
 fn pass_line(name: &str, p: &PassSample) -> String {

@@ -253,7 +253,11 @@ impl CpuDFlash2Drafter {
             ));
         }
         let target_embd = Mat::load(&target, "token_embd.weight", d, vocab)?;
-        let target_output = Mat::load(&target, "output.weight", d, vocab)?;
+        let target_output = if target.tensor("output.weight").is_some() {
+            Mat::load(&target, "output.weight", d, vocab)?
+        } else {
+            target_embd.clone()
+        };
 
         let conv_base = |name: String| -> Result<Vec<f32>> {
             let info = gguf.require_tensor(&name)?;

@@ -128,7 +128,7 @@ fn build_glimmer_report(path: String, gguf: &GgufFile, ctx_len: usize) -> anyhow
         path,
         model_name: cfg.model_name.clone(),
         architecture: cfg.arch.clone(),
-        gemma_variant: "MuseGlimmer".to_string(),
+        gemma_variant: if cfg.is_qwen3() { "Qwen3" } else { "MuseGlimmer" }.to_string(),
         file_size_bytes: gguf.file_len() as u64,
         n_layers: cfg.n_layers,
         swa_layers,

@@ -75,7 +75,10 @@ pub(crate) mod backend {
     use loopy_engine::{CudaGlimmerEngine as GlimmerEngine, GlimmerCudaOptions as GlimmerOptions};
     #[cfg(target_os = "macos")]
     use loopy_engine::{Device, GlimmerMetalOptions as GlimmerOptions, MetalGlimmerEngine as GlimmerEngine};
-    use loopy_gguf::{format_glimmer_chat_with, ChatFormatOptions, ChatMessage, GgufFile, Tokenizer};
+    use loopy_gguf::{
+        format_glimmer_chat_with, format_qwen4_chat_with_options, ChatFormatOptions, ChatMessage,
+        GgufFile, Tokenizer,
+    };
     use serde::Serialize;
 
     use super::{reasoning_strength_from_env, resolve_drafter, resolve_glimmer_spec, utc_date_today};
@@ -225,7 +228,17 @@ pub(crate) mod backend {
         })
     }
 
-    fn format_chat(messages: &[ChatMessage]) -> String {
+    fn format_chat(cfg: &GlimmerConfig, messages: &[ChatMessage]) -> String {
+        if cfg.is_qwen3() {
+            return format_qwen4_chat_with_options(
+                messages,
+                ChatFormatOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: true,
+                    include_bos_token: false,
+                },
+            );
+        }
         format_glimmer_chat_with(
             messages,
             ChatFormatOptions::default(),
@@ -365,7 +378,9 @@ pub(crate) mod backend {
                     continue;
                 }
                 messages.push(ChatMessage::user(trimmed.to_string()));
-                let prompt = rt.tokenizer.encode(&format_chat(&messages), rt.tokenizer.add_bos_token())?;
+                let prompt = rt
+                    .tokenizer
+                    .encode(&format_chat(rt.engine.config(), &messages), rt.tokenizer.add_bos_token())?;
                 let (_, stats, text) = run_turn(&mut rt, &prompt)?;
                 messages.push(ChatMessage::assistant(text));
                 print_stats(&stats, draft_len);
@@ -378,7 +393,7 @@ pub(crate) mod backend {
             let mut msgs = Vec::new();
             msgs.extend(args.system.clone().filter(|s| !s.is_empty()).map(ChatMessage::system));
             msgs.push(ChatMessage::user(raw_prompt));
-            format_chat(&msgs)
+            format_chat(rt.engine.config(), &msgs)
         } else {
             raw_prompt
         };

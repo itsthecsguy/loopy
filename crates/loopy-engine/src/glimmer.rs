@@ -12,9 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use loopy_core::{
-    DFlash2Config, GlimmerActQuant, GlimmerConfig, GLIMMER_POST_NORM_EPS,
-};
+use loopy_core::{DFlash2Config, GlimmerActQuant, GlimmerConfig};
 use loopy_gguf::{dequantize_row, GgufFile};
 use loopy_metal::glimmer_dflash2::{
     DflBlockAttnParams, DflConvParams, DflQkRopeParams, DflTopkParams, GlimmerDFlash2Ops,
@@ -338,7 +336,8 @@ fn estimate_engine_scratch_kv_bytes(
         .map_or(0, |dc| dc.target_layers.len());
 
     // Target working scratch buffers (matches allocations in `load_inner`).
-    let target_scratch = mt * (3 * d + 3 * q_dim + 2 * kv_dim + 2 * ff + n_taps * d) * 4
+    let q_bufs = if cfg.has_attn_gate { 3 } else { 2 };
+    let target_scratch = mt * (3 * d + q_bufs * q_dim + 2 * kv_dim + 2 * ff + n_taps * d) * 4
         + mt * d.max(q_dim).max(ff) * 2
         + (2 << 20);
 
@@ -380,6 +379,26 @@ fn estimate_engine_scratch_kv_bytes(
         });
 
     target_scratch + kv_bytes + dfl_kv
+}
+
+/// For small models (`256 MiB .. 4 GiB`, e.g. `Qwen3-1.7B`/`Qwen3-4B` or small untied models),
+/// disables disk-backed head refinement when the full resident working set (target + drafter +
+/// KV/scratch + 512 MiB headroom) comfortably fits inside `ws_limit`. Keeps tiny `< 256 MiB`
+/// synthetic test models honoring explicit `head_disk_refine: true`.
+fn should_auto_disable_head_disk_refine(
+    full_model_bytes: usize,
+    scratch_kv_bytes: usize,
+    ws_limit: usize,
+) -> bool {
+    const MIN_REAL_MODEL_BYTES: usize = 256 << 20;
+    const SMALL_MODEL_CAP_BYTES: usize = 4 << 30;
+    const HEADROOM_BYTES: usize = 512 << 20;
+    (MIN_REAL_MODEL_BYTES..SMALL_MODEL_CAP_BYTES).contains(&full_model_bytes)
+        && ws_limit > 0
+        && full_model_bytes
+            .saturating_add(scratch_kv_bytes)
+            .saturating_add(HEADROOM_BYTES)
+            <= ws_limit
 }
 
 fn sub_view(buf: &Arc<MetalBuffer>, byte_offset: usize, byte_len: usize) -> BufferView {
@@ -999,6 +1018,28 @@ impl MetalGlimmerEngine {
             })
         }));
 
+        // For small models (`< 4 GiB`, e.g. Qwen3-1.7B/4B or small untied models), auto-disable
+        // `head_disk_refine` when the full resident working set has plenty of GPU headroom and
+        // `LOOPY_GLIMMER_HEAD_DISK_REFINE` was not explicitly set.
+        if opts.head_disk_refine
+            && opts.resident_layers_override.is_none()
+            && std::env::var("LOOPY_GLIMMER_HEAD_DISK_REFINE").is_err()
+        {
+            let full_target = GlimmerWeights::estimate_all_resident_gpu_bytes(&gguf, false);
+            let full_dfl = drafter_gguf
+                .as_deref()
+                .map_or(0, DFlash2Weights::estimate_gpu_bytes);
+            let scratch_kv_est =
+                estimate_engine_scratch_kv_bytes(&gguf, drafter_gguf.as_deref(), &opts);
+            if should_auto_disable_head_disk_refine(
+                full_target.saturating_add(full_dfl),
+                scratch_kv_est,
+                gpu_limit(&device),
+            ) {
+                opts.head_disk_refine = false;
+            }
+        }
+
         // Decide whether DFlash-2 should stream its heavy layer bodies + `fc` (~490-614 MiB saved)
         // so all 52 target layers stay permanently resident inside the GPU working set.
         let mut dfl_load_opts = DFlash2WeightLoadOptions::default();
@@ -1186,7 +1227,11 @@ impl MetalGlimmerEngine {
         let q = alloc_priv(mt * q_dim, 4, "glm_q")?;
         let k = alloc_priv(mt * kv_dim, 4, "glm_k")?;
         let v = alloc_priv(mt * kv_dim, 4, "glm_v")?;
-        let gate = alloc_priv(mt * q_dim, 4, "glm_gate")?;
+        let gate = if cfg.has_attn_gate {
+            alloc_priv(mt * q_dim, 4, "glm_gate")?
+        } else {
+            alloc_priv(4, 4, "glm_gate_unused")?
+        };
         let attn_out = alloc_priv(mt * q_dim, 4, "glm_attn_out")?;
         // Attention partials index by `p.n_splits` (not `MAX_SPLITS`), and `choose_splits_gqa`
         // shrinks `n_splits` as `n_tok` grows. Size the shared pool to the exact worst-case of
@@ -2828,6 +2873,7 @@ impl MetalGlimmerEngine {
         embd: &GlimmerMat,
         embd_cache: &RefCell<DiskHeadRowCache>,
         tokens: &[u32],
+        apply_embd_norm: bool,
         eps: f32,
         dst: &Arc<MetalBuffer>,
     ) -> Result<()> {
@@ -2864,10 +2910,14 @@ impl MetalGlimmerEngine {
                     .and_then(|row_bytes| dequantize_row(embd.ggml_type, row_bytes, &mut raw).map_err(EngineError::from));
                 match res {
                     Ok(()) => {
-                        let ss: f32 = raw.iter().map(|&v| v * v).sum();
-                        let inv = 1.0f32 / (ss / d as f32 + eps).sqrt();
-                        for (o, &v) in out_slice.iter_mut().zip(&raw) {
-                            *o = v * inv;
+                        if apply_embd_norm {
+                            let ss: f32 = raw.iter().map(|&v| v * v).sum();
+                            let inv = 1.0f32 / (ss / d as f32 + eps).sqrt();
+                            for (o, &v) in out_slice.iter_mut().zip(&raw) {
+                                *o = v * inv;
+                            }
+                        } else {
+                            out_slice.copy_from_slice(&raw);
                         }
                     }
                     Err(e) => {
@@ -2889,10 +2939,14 @@ impl MetalGlimmerEngine {
                 let out_slice = unsafe {
                     std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(t * d), d)
                 };
-                let ss: f32 = raw.iter().map(|&v| v * v).sum();
-                let inv = 1.0f32 / (ss / d as f32 + eps).sqrt();
-                for (o, &v) in out_slice.iter_mut().zip(&raw) {
-                    *o = v * inv;
+                if apply_embd_norm {
+                    let ss: f32 = raw.iter().map(|&v| v * v).sum();
+                    let inv = 1.0f32 / (ss / d as f32 + eps).sqrt();
+                    for (o, &v) in out_slice.iter_mut().zip(&raw) {
+                        *o = v * inv;
+                    }
+                } else {
+                    out_slice.copy_from_slice(&raw);
                 }
             }
         }
@@ -3203,31 +3257,57 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
         }
 
-        // 2. Q, K, V, Gate projections
-        Self::dispatch_mats(
-            &self.q4q,
-            &self.ink2q,
-            cmd,
-            &[
-                (&layer.wq, q_v.clone(), q_dim),
-                (&layer.wk, k_v.clone(), kv_dim),
-                (&layer.wv, v_v.clone(), kv_dim),
-                (&layer.w_gate, gate_v.clone(), q_dim),
-            ],
-            &h_v,
-            Some(&xh_v),
-            d,
-            n_u32,
-            &self.mat_mode,
-            self.mma_nsg,
-        )?;
+        // 2. Q, K, V (+ optional Gate) projections
+        if let Some(ref w_gate) = layer.w_gate {
+            Self::dispatch_mats(
+                &self.q4q,
+                &self.ink2q,
+                cmd,
+                &[
+                    (&layer.wq, q_v.clone(), q_dim),
+                    (&layer.wk, k_v.clone(), kv_dim),
+                    (&layer.wv, v_v.clone(), kv_dim),
+                    (w_gate, gate_v.clone(), q_dim),
+                ],
+                &h_v,
+                Some(&xh_v),
+                d,
+                n_u32,
+                &self.mat_mode,
+                self.mma_nsg,
+            )?;
+        } else {
+            Self::dispatch_mats(
+                &self.q4q,
+                &self.ink2q,
+                cmd,
+                &[
+                    (&layer.wq, q_v.clone(), q_dim),
+                    (&layer.wk, k_v.clone(), kv_dim),
+                    (&layer.wv, v_v.clone(), kv_dim),
+                ],
+                &h_v,
+                Some(&xh_v),
+                d,
+                n_u32,
+                &self.mat_mode,
+                self.mma_nsg,
+            )?;
+        }
         cmd.memory_barrier_buffers();
 
-        // 3. Per-head Q/K norm + interleaved RoPE (SWA only) + KV cache write
+        // 3. Per-head Q/K norm + RoPE (interleaved SWA for glimmer, NeoX all-layer for qwen3) + KV cache write
         let kv_k_v = full_view(&self.scratch.kv_k[il]);
         let kv_v_v = full_view(&self.scratch.kv_v[il]);
         let node_k_v = full_view(&self.scratch.node_k[il]);
         let node_v_v = full_view(&self.scratch.node_v[il]);
+        let rope_mode = if cfg.rope_neox {
+            if cfg.layer_has_rope(il) { 2 } else { 3 }
+        } else if cfg.rope_on_global {
+            1
+        } else {
+            0
+        };
         let qk_params = GlmQkRopeKvParams {
             n_tok: n_u32,
             n_heads: cfg.n_heads as u32,
@@ -3244,15 +3324,16 @@ impl MetalGlimmerEngine {
             mode,
             is_swa,
             eps: cfg.rms_norm_eps,
-            ..Default::default()
+            _pad0: rope_mode,
         };
+        let attn_gate_v = if cfg.has_attn_gate { &gate_v } else { &attn_out_v };
         let attn_params = GlmAttnParams {
             n_tok: n_u32,
             n_heads: cfg.n_heads as u32,
             n_kv_heads: cfg.n_kv_heads as u32,
             hd: cfg.head_dim as u32,
             q_stride: q_dim,
-            gate_stride: q_dim,
+            gate_stride: if cfg.has_attn_gate { q_dim } else { 0 },
             out_stride: q_dim,
             kv_dim,
             kv_slot_stride: self.scratch.kv_slot_stride[il],
@@ -3290,7 +3371,7 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
-            // 4. Causal GQA attention (INT8 KV) + fused sigmoid(gate) epilogue
+            // 4. Causal GQA attention (INT8 KV) + optional sigmoid(gate) epilogue
             self.ops.attn_gated_q8(
                 cmd,
                 &q_v,
@@ -3304,7 +3385,7 @@ impl MetalGlimmerEngine {
                 &node_vs_v,
                 &meta_v,
                 &attn_part_v,
-                &gate_v,
+                attn_gate_v,
                 &attn_out_v,
                 attn_params,
             )?;
@@ -3326,7 +3407,7 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
-            // 4. Causal GQA attention + fused sigmoid(gate) epilogue
+            // 4. Causal GQA attention + optional sigmoid(gate) epilogue
             self.ops.attn_gated(
                 cmd,
                 &q_v,
@@ -3336,7 +3417,7 @@ impl MetalGlimmerEngine {
                 &node_v_v,
                 &meta_v,
                 &attn_part_v,
-                &gate_v,
+                attn_gate_v,
                 &attn_out_v,
                 attn_params,
             )?;
@@ -3358,7 +3439,7 @@ impl MetalGlimmerEngine {
         }
         cmd.memory_barrier_buffers();
 
-        // 5. Output projection + fused post-attention norm, residual add, and FFN pre-norm!
+        // 5. Output projection + fused optional post-attention norm, residual add, and FFN pre-norm!
         Self::dispatch_mats(
             &self.q4q,
             &self.ink2q,
@@ -3373,11 +3454,15 @@ impl MetalGlimmerEngine {
         )?;
         cmd.memory_barrier_buffers();
 
+        let (post_attn_w, post_attn_eps) = match layer.post_attn_norm.as_ref() {
+            Some(w) => (w, cfg.post_norm_eps),
+            None => (&layer.ffn_norm, -1.0f32),
+        };
         self.ops.post_norm_res_pre_norm(
             cmd,
             &x_v,
             &y_o_v,
-            &layer.post_attn_norm,
+            post_attn_w,
             &layer.ffn_norm,
             &h_v,
             GlmPostNormResParams {
@@ -3385,7 +3470,7 @@ impl MetalGlimmerEngine {
                 d,
                 x_stride: d,
                 y_stride: d,
-                eps: GLIMMER_POST_NORM_EPS,
+                eps: post_attn_eps,
                 pre_eps: cfg.rms_norm_eps,
                 out_stride: d,
                 act_quant: act_q,
@@ -3420,12 +3505,16 @@ impl MetalGlimmerEngine {
             self.mma_nsg,
         )?;
 
+        let (post_ffw_w, post_ffw_eps) = match layer.post_ffw_norm.as_ref() {
+            Some(w) => (w, cfg.post_norm_eps),
+            None => (&layer.ffn_norm, -1.0f32),
+        };
         if let Some(next_norm) = next_attn_norm {
             self.ops.post_norm_res_pre_norm(
                 cmd,
                 &x_v,
                 &y_o_v,
-                &layer.post_ffw_norm,
+                post_ffw_w,
                 next_norm,
                 &h_v,
                 GlmPostNormResParams {
@@ -3433,7 +3522,7 @@ impl MetalGlimmerEngine {
                     d,
                     x_stride: d,
                     y_stride: d,
-                    eps: GLIMMER_POST_NORM_EPS,
+                    eps: post_ffw_eps,
                     pre_eps: cfg.rms_norm_eps,
                     out_stride: d,
                     act_quant: act_q,
@@ -3444,13 +3533,13 @@ impl MetalGlimmerEngine {
                 cmd,
                 &x_v,
                 &y_o_v,
-                &layer.post_ffw_norm,
+                post_ffw_w,
                 GlmPostNormResParams {
                     n_tok: n_u32,
                     d,
                     x_stride: d,
                     y_stride: d,
-                    eps: GLIMMER_POST_NORM_EPS,
+                    eps: post_ffw_eps,
                     ..Default::default()
                 },
             )?;
@@ -3521,6 +3610,7 @@ impl MetalGlimmerEngine {
             &self.weights.token_embd,
             &self.scratch.embd_row_cache,
             tokens,
+            cfg.has_embd_norm,
             cfg.rms_norm_eps,
             &self.scratch.x,
         )?;
@@ -7955,5 +8045,20 @@ mod tests {
             }
             assert!(keep.clone().all(|p| to[p % new] == p), "{old} -> {new}, {keep:?}");
         }
+    }
+
+    #[test]
+    fn auto_disable_head_disk_refine_for_small_models_with_headroom() {
+        let gib = 1usize << 30;
+        let mib = 1usize << 20;
+        // Qwen3-1.7B (~1.0 GiB) and Qwen3-4B (~1.7 GiB) on 8 GiB working set: auto-disable disk refine!
+        assert!(should_auto_disable_head_disk_refine(gib, 150 * mib, 8 * gib));
+        assert!(should_auto_disable_head_disk_refine(1750 * mib, 220 * mib, 8 * gib));
+        // Tight working set (2 GiB): keep disk refine enabled.
+        assert!(!should_auto_disable_head_disk_refine(1750 * mib, 220 * mib, 2 * gib));
+        // Large 30B model (>= 4 GiB): keep disk refine enabled even on large working sets.
+        assert!(!should_auto_disable_head_disk_refine(9 * gib, 300 * mib, 16 * gib));
+        // Tiny synthetic test models (< 256 MiB): preserve explicit `head_disk_refine: true`.
+        assert!(!should_auto_disable_head_disk_refine(16 * mib, 4 * mib, 8 * gib));
     }
 }

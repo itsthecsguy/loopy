@@ -150,14 +150,34 @@ pub struct GlimmerConfig {
     pub final_logit_softcap: f32,
     /// Multiplies the LM head output before the soft cap (`logit_scale`).
     pub logit_scale: f32,
+    /// Apply weightless RMSNorm to token embeddings (`true` for `muse-glimmer`, `false` for `qwen3`).
+    #[serde(default = "default_true")]
+    pub has_embd_norm: bool,
+    /// Per-layer attention output gate `attn * sigmoid(attn_gate(h))` (`true` for `muse-glimmer`, `false` for `qwen3`).
+    #[serde(default = "default_true")]
+    pub has_attn_gate: bool,
+    /// Post-attention and post-FFN RMSNorms before residual add (`true` for `muse-glimmer`, `false` for `qwen3`).
+    #[serde(default = "default_true")]
+    pub has_post_norms: bool,
+    /// Split-half NeoX RoPE (`true` for `qwen3`) vs interleaved RoPE (`false` for `muse-glimmer`).
+    #[serde(default)]
+    pub rope_neox: bool,
+    /// Apply RoPE on global layers as well as SWA layers (`true` for `qwen3`, `false` for `muse-glimmer` NoPE globals).
+    #[serde(default)]
+    pub rope_on_global: bool,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<u32>,
     pub eot_token_id: Option<u32>,
     pub add_bos: bool,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 impl GlimmerConfig {
     pub const ARCH: &'static str = "muse-glimmer";
+    pub const QWEN3_ARCH: &'static str = "qwen3";
 
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
         let arch = gguf
@@ -166,9 +186,11 @@ impl GlimmerConfig {
                 CoreError::InvalidConfig("missing 'general.architecture' metadata".into())
             })?
             .to_string();
-        if arch != Self::ARCH {
-            return Err(CoreError::UnsupportedArchitecture(arch));
-        }
+        let is_qwen3 = match arch.as_str() {
+            Self::ARCH => false,
+            Self::QWEN3_ARCH => true,
+            _ => return Err(CoreError::UnsupportedArchitecture(arch)),
+        };
         let p = arch.as_str();
 
         let n_layers = req_usize(gguf, p, "block_count")?;
@@ -183,11 +205,15 @@ impl GlimmerConfig {
         if let Some(v) = opt_usize(gguf, p, "attention.value_length") {
             if v != head_dim {
                 return Err(CoreError::InvalidConfig(format!(
-                    "muse-glimmer needs key_length == value_length, got {head_dim} and {v}"
+                    "{p} needs key_length == value_length, got {head_dim} and {v}"
                 )));
             }
         }
-        let context_length = req_usize(gguf, p, "context_length")?;
+        let context_length = if is_qwen3 {
+            opt_usize(gguf, p, "context_length").unwrap_or(40_960)
+        } else {
+            req_usize(gguf, p, "context_length")?
+        };
         let vocab_size = match opt_usize(gguf, p, "vocab_size") {
             Some(v) => v,
             None => {
@@ -195,21 +221,39 @@ impl GlimmerConfig {
                 info.dims[1] as usize
             }
         };
-        let rms_norm_eps = req_f32(gguf, p, "attention.layer_norm_rms_epsilon")?;
-        let sliding_window = req_usize(gguf, p, "attention.sliding_window")?;
+        let rms_norm_eps = if is_qwen3 {
+            opt_f32(gguf, p, "attention.layer_norm_rms_epsilon").unwrap_or(1e-6)
+        } else {
+            req_f32(gguf, p, "attention.layer_norm_rms_epsilon")?
+        };
+        let sliding_window = if is_qwen3 {
+            opt_usize(gguf, p, "attention.sliding_window").unwrap_or(0)
+        } else {
+            req_usize(gguf, p, "attention.sliding_window")?
+        };
         let pattern_key = format!("{p}.attention.sliding_window_pattern");
         let layer_is_swa = match gguf.get_metadata(&pattern_key) {
             Some(v) => bool_vec(v).ok_or_else(|| {
                 CoreError::InvalidConfig(format!("invalid bool array '{pattern_key}'"))
             })?,
-            // llama.cpp's default for this architecture: every fourth layer is global.
+            None if is_qwen3 => vec![false; n_layers],
+            // llama.cpp's default for muse-glimmer: every fourth layer is global.
             None => (0..n_layers).map(|il| il % 4 != 3).collect(),
         };
-        let rope_base = opt_f32(gguf, p, "rope.freq_base").unwrap_or(10_000.0);
-        let rope_theta = opt_f32(gguf, p, "rope.freq_base_swa").unwrap_or(rope_base);
+        let default_rope_base = if is_qwen3 { 1_000_000.0 } else { 10_000.0 };
+        let rope_base = opt_f32(gguf, p, "rope.freq_base").unwrap_or(default_rope_base);
+        let rope_theta = if is_qwen3 {
+            rope_base
+        } else {
+            opt_f32(gguf, p, "rope.freq_base_swa").unwrap_or(rope_base)
+        };
         let rope_dim = opt_usize(gguf, p, "rope.dimension_count").unwrap_or(head_dim);
         let final_logit_softcap = opt_f32(gguf, p, "final_logit_softcapping").unwrap_or(0.0);
-        let logit_scale = req_f32(gguf, p, "logit_scale")?;
+        let logit_scale = if is_qwen3 {
+            opt_f32(gguf, p, "logit_scale").unwrap_or(1.0)
+        } else {
+            req_f32(gguf, p, "logit_scale")?
+        };
 
         let cfg = Self {
             arch,
@@ -230,6 +274,11 @@ impl GlimmerConfig {
             rope_dim,
             final_logit_softcap,
             logit_scale,
+            has_embd_norm: !is_qwen3,
+            has_attn_gate: !is_qwen3,
+            has_post_norms: !is_qwen3,
+            rope_neox: is_qwen3,
+            rope_on_global: is_qwen3,
             bos_token_id: gguf.get_u32("tokenizer.ggml.bos_token_id"),
             eos_token_id: gguf.get_u32("tokenizer.ggml.eos_token_id"),
             eot_token_id: gguf.get_u32("tokenizer.ggml.eot_token_id"),
@@ -237,6 +286,25 @@ impl GlimmerConfig {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn is_qwen3(&self) -> bool {
+        self.arch == Self::QWEN3_ARCH
+    }
+
+    /// Whether layer `il` rotates Q and K with RoPE.
+    pub fn layer_has_rope(&self, il: usize) -> bool {
+        self.rope_on_global || self.layer_is_swa[il]
+    }
+
+    /// Sliding window length, or `None` when every layer is global (e.g. `qwen3`).
+    pub fn swa_window(&self) -> Option<usize> {
+        (self.sliding_window > 0 && self.n_swa_layers() > 0).then_some(self.sliding_window)
+    }
+
+    /// Final logit soft-cap value, or `None` when disabled (`0.0`).
+    pub fn final_logit_softcap_opt(&self) -> Option<f32> {
+        (self.final_logit_softcap > 0.0).then_some(self.final_logit_softcap)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -260,7 +328,7 @@ impl GlimmerConfig {
                 self.n_layers
             ));
         }
-        if self.sliding_window == 0 {
+        if self.n_swa_layers() > 0 && self.sliding_window == 0 {
             return bad("muse-glimmer: zero sliding window".into());
         }
         if self.rope_dim == 0 || self.rope_dim > self.head_dim || !self.rope_dim.is_multiple_of(2) {
@@ -313,11 +381,12 @@ impl GlimmerConfig {
         let mut total_params = 0u64;
         let mut active_params = 0u64;
         let mut active_bytes = 0u64;
+        let tied_output = gguf.tensor("output.weight").is_none();
         for t in gguf.tensors() {
             let n = t.n_elements() as u64;
             let bytes = gguf.tensor_data(t).len() as u64;
             total_params += n;
-            if t.name == "token_embd.weight" {
+            if t.name == "token_embd.weight" && !tied_output {
                 let rows = self.vocab_size.max(1) as u64;
                 active_params += n / rows;
                 active_bytes += bytes / rows;

@@ -7,7 +7,11 @@
 //! - Combined iOS mode + DFlash-2 speculative decoding + memory warning + thermal state hooks
 
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Tests in this file mutate process-wide `LOOPY_*` environment variables (`LOOPY_PACK_DIR`,
+/// `LOOPY_GLIMMER_HEAD_2STAGE`, `LOOPY_GLIMMER_KV_INIT`, `LOOPY_NO_PACK`, etc.).
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 use loopy_engine::{GlimmerMetalOptions, MetalGlimmerEngine};
 use loopy_gguf::synthetic::{
@@ -27,6 +31,7 @@ fn write_temp_gguf(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
 
 #[test]
 fn glimmer_ios_disk_head_mtlio_streaming_and_kv_q8_parity() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = MetalDevice::system_default().expect("Metal device");
 
     let spec = MiniGlimmerSpec {
@@ -189,6 +194,7 @@ fn glimmer_ios_disk_head_mtlio_streaming_and_kv_q8_parity() {
 
 #[test]
 fn glimmer_streamed_drafter_and_lazy_disk_head_exact_parity() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = MetalDevice::system_default().expect("Metal device");
 
     let spec = MiniGlimmerSpec {
@@ -293,6 +299,7 @@ fn glimmer_streamed_drafter_and_lazy_disk_head_exact_parity() {
 
 #[test]
 fn glimmer_q4q_ilv4_pair_lpack_roundtrip_and_backward_compat() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = MetalDevice::system_default().expect("Metal device");
 
     // Build a synthetic 4-layer Glimmer GGUF with cols=512 (even n_blocks) whose layer weights
@@ -459,6 +466,7 @@ fn glimmer_q4q_ilv4_pair_lpack_roundtrip_and_backward_compat() {
 
 #[test]
 fn glimmer_partial_resident_drafter_fork_and_lse_exact_parity() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = MetalDevice::system_default().expect("Metal device");
 
     let spec = MiniGlimmerSpec {

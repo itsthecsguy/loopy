@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use loopy_gguf::{
-    format_glimmer_chat_with, format_glimmer_message, ChatFormatOptions, ChatMessage, ChatRole, Tokenizer,
+    format_glimmer_chat_with, format_glimmer_message, format_qwen4_chat_with_options,
+    ChatFormatOptions, ChatMessage, ChatRole, Tokenizer,
 };
 use sha2::{Digest, Sha256};
 
@@ -50,6 +51,7 @@ impl Cut {
 pub(crate) struct ChatPrompt {
     pub(crate) tokenizer: Arc<Tokenizer>,
     reasoning_strength: u32,
+    is_qwen3: bool,
     /// Bytes of the longest token. A text of `n` bytes has at least `n / longest_token` tokens.
     longest_token: usize,
     /// Shortens a very long message instead of dropping it. Off by default, because it changes what the model
@@ -64,13 +66,23 @@ pub(crate) struct ChatPrompt {
 }
 
 impl ChatPrompt {
+    #[cfg(test)]
     pub(crate) fn new(tokenizer: impl Into<Arc<Tokenizer>>, reasoning_strength: u32) -> Self {
+        Self::new_for_arch(tokenizer, reasoning_strength, false)
+    }
+
+    pub(crate) fn new_for_arch(
+        tokenizer: impl Into<Arc<Tokenizer>>,
+        reasoning_strength: u32,
+        is_qwen3: bool,
+    ) -> Self {
         let tokenizer = tokenizer.into();
         let ids = 0..tokenizer.vocab_size() as u32;
         let longest_token = ids.filter_map(|id| tokenizer.token_str(id)).map(str::len).max().unwrap_or(1).max(1);
         Self {
             tokenizer,
             reasoning_strength,
+            is_qwen3,
             longest_token,
             shorten_long: false,
             dropped: 0,
@@ -155,6 +167,19 @@ impl ChatPrompt {
     }
 
     fn dated_ids(&self, messages: &[ChatMessage], reply: bool, date: &str) -> Result<Vec<u32>> {
+        if self.is_qwen3 {
+            let mut full = Vec::with_capacity(messages.len() + 1);
+            full.push(ChatMessage::system(format!(
+                "You are a helpful assistant. Today's date is {date}."
+            )));
+            full.extend_from_slice(messages);
+            let opts = ChatFormatOptions {
+                add_generation_prompt: reply,
+                enable_thinking: self.reasoning_strength > 0,
+                include_bos_token: false,
+            };
+            return self.encode(&format_qwen4_chat_with_options(&full, opts));
+        }
         let opts = ChatFormatOptions { add_generation_prompt: reply, ..Default::default() };
         self.encode(&format_glimmer_chat_with(messages, opts, self.reasoning_strength, Some(date)))
     }
@@ -162,7 +187,11 @@ impl ChatPrompt {
     /// Tokens of one message as it stands in the prompt, `None` if there are more than `max`.
     fn message_ids(&self, (role, text): (ChatRole, &str), cut: Option<&Cut>, max: usize) -> Result<Option<Vec<u32>>> {
         let text = cut.and_then(|c| c.apply(text)).map_or(Cow::Borrowed(text), Cow::Owned);
-        let text = format_glimmer_message(role, &text);
+        let text = if self.is_qwen3 {
+            format!("<|im_start|>{}\n{text}<|im_end|>\n", role.qwen4_turn_name())
+        } else {
+            format_glimmer_message(role, &text)
+        };
         // Tells without tokenizing that a huge message is too long.
         if text.len() / self.longest_token > max {
             return Ok(None);

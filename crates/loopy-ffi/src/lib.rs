@@ -272,7 +272,8 @@ impl LoopyGlimmerHandle {
         let mut stats = GlimmerRunStats::default();
         let mut finish = FINISH_CANCELLED;
         if !cancelled {
-            let mut reply = ReplyStream::new(&self.prompt.tokenizer, self.raw_prompt);
+            let is_qwen3 = self.engine.config().is_qwen3();
+            let mut reply = ReplyStream::new_for_arch(&self.prompt.tokenizer, self.raw_prompt, is_qwen3);
             match self.engine.generate_until(rest, limit, &self.stop_ids, draft_len, |tok| {
                 let go_on = emit(reply.push(tok))
                     && !self.cancel.load(std::sync::atomic::Ordering::Relaxed);
@@ -367,6 +368,9 @@ struct ReplyStream<'a> {
     start: Option<u32>,
     message: Option<u32>,
     ends: [Option<u32>; 2],
+    think_start: Option<u32>,
+    think_end: Option<u32>,
+    is_qwen3: bool,
     decoder: TokenStreamDecoder<'a>,
     /// Text of the header being read, `None` inside a body.
     header: Option<String>,
@@ -377,12 +381,39 @@ struct ReplyStream<'a> {
 
 impl<'a> ReplyStream<'a> {
     /// `raw` skips the header handling and delivers all text as the answer.
+    #[cfg(test)]
     fn new(tokenizer: &'a Tokenizer, raw: bool) -> Self {
+        Self::new_for_arch(tokenizer, raw, false)
+    }
+
+    fn new_for_arch(tokenizer: &'a Tokenizer, raw: bool, is_qwen3: bool) -> Self {
         let id = |t: &str| if raw { None } else { tokenizer.token_to_id(t) };
+        if is_qwen3 {
+            let think_start = id("<think>");
+            let think_end = id("</think>");
+            // Qwen3 ChatML prompts open with `<think>`, so tokens start as reasoning until `</think>`
+            // (when `</think>` exists in the tokenizer and `!raw`).
+            let initial_reasoning = !raw && think_end.is_some();
+            return Self {
+                start: None,
+                message: None,
+                ends: [None, None],
+                think_start,
+                think_end,
+                is_qwen3: true,
+                decoder: tokenizer.stream_decoder(true),
+                header: None,
+                body: Some(initial_reasoning),
+                seen_message: true,
+            };
+        }
         Self {
             start: id("<|start|>"),
             message: id("<|message|>"),
             ends: [id("<|eom|>"), id("<|eot|>")],
+            think_start: None,
+            think_end: None,
+            is_qwen3: false,
             decoder: tokenizer.stream_decoder(true),
             header: (!raw).then(String::new),
             body: raw.then_some(false),
@@ -406,6 +437,20 @@ impl<'a> ReplyStream<'a> {
 
     fn push(&mut self, tok: u32) -> Option<(String, bool)> {
         let is = |id: Option<u32>| id == Some(tok);
+        if self.is_qwen3 {
+            if is(self.think_start) {
+                let tail = self.flush();
+                self.body = Some(true);
+                return tail;
+            }
+            if is(self.think_end) {
+                let tail = self.flush();
+                self.body = Some(false);
+                return tail;
+            }
+            let text = self.decoder.push(tok);
+            return self.deliver(text);
+        }
         if is(self.message) {
             let tail = self.flush();
             let header = self.header.take().unwrap_or_default();
@@ -964,7 +1009,7 @@ impl GlimmerFiles {
         } else {
             glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
         };
-        let mut prompt = ChatPrompt::new(tokenizer, reasoning_strength);
+        let mut prompt = ChatPrompt::new_for_arch(tokenizer, reasoning_strength, engine.config().is_qwen3());
         prompt.shorten_long = self.cfg.shorten_long_messages != 0;
         Ok(LoopyGlimmerHandle {
             engine,
@@ -1504,8 +1549,35 @@ pub unsafe extern "C" fn loopy_glimmer_set_thermal_state(
 mod tests {
     use super::*;
 
-    /// `LoopyGlimmerConfig::pack_dir` ends up in an environment variable, which all tests share.
-    static PACK_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// `LoopyGlimmerConfig::pack_dir` mutates the process-wide `LOOPY_PACK_DIR` env var, which
+    /// every `loopy_glimmer_create` call reads when resolving `.lpack` / `.head1b` sidecars.
+    /// Tests with `pack_dir == null` take a shared read lock (running concurrently with each other);
+    /// tests that set `pack_dir` take an exclusive write lock and restore `LOOPY_PACK_DIR` on drop.
+    static PACK_DIR: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    struct PackDirExclusiveGuard {
+        _guard: std::sync::RwLockWriteGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for PackDirExclusiveGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var("LOOPY_PACK_DIR", v),
+                None => std::env::remove_var("LOOPY_PACK_DIR"),
+            }
+        }
+    }
+
+    fn lock_pack_dir_exclusive() -> PackDirExclusiveGuard {
+        let guard = PACK_DIR.write().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("LOOPY_PACK_DIR");
+        PackDirExclusiveGuard { _guard: guard, prev }
+    }
+
+    fn lock_pack_dir_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+        PACK_DIR.read().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn reply(raw: &str, raw_mode: bool) -> (String, String) {
         let gguf = GgufFile::from_bytes(build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
@@ -1531,6 +1603,7 @@ mod tests {
 
     #[test]
     fn the_ring_report_says_why_a_chat_is_read_again() {
+        let _pack_rd = lock_pack_dir_shared();
         let path = std::env::temp_dir().join(format!("loopy_ffi_rings_{}.gguf", std::process::id()));
         let spec = MiniGlimmerSpec { sliding_window: 64, ..Default::default() };
         std::fs::write(&path, build_mini_glimmer_gguf(&spec)).unwrap();
@@ -1591,6 +1664,7 @@ mod tests {
 
     #[test]
     fn ffi_c_abi_roundtrip_with_ios_mode() {
+        let _pack_rd = lock_pack_dir_shared();
         let model_path =
             std::env::temp_dir().join(format!("loopy_ffi_target_{}.gguf", std::process::id()));
         let draft_path =
@@ -1682,6 +1756,7 @@ mod tests {
 
     #[test]
     fn diagnostics_add_up_and_probes_keep_the_conversation() {
+        let _pack_rd = lock_pack_dir_shared();
         std::env::set_var("LOOPY_GLIMMER_DIAG", "1");
         let tmp = |tag: &str| std::env::temp_dir().join(format!("loopy_ffi_diag_{tag}_{}.gguf", std::process::id()));
         let (model, draft) = (tmp("target"), tmp("draft"));
@@ -1760,6 +1835,7 @@ mod tests {
 
     #[test]
     fn measured_create_remembers_and_steps_down() {
+        let _pack_rd = lock_pack_dir_shared();
         let dir = std::env::temp_dir().join(format!("loopy_ffi_measured_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = |name: &str| dir.join(name);
@@ -1869,6 +1945,7 @@ mod tests {
 
     #[test]
     fn only_verified_replies_can_trigger_a_persisted_fallback() {
+        let _pack_rd = lock_pack_dir_shared();
         let dir = std::env::temp_dir().join(format!("loopy_ffi_fallback_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("t.gguf"), build_mini_glimmer_gguf(&Default::default())).unwrap();
@@ -1936,6 +2013,7 @@ mod tests {
 
     #[test]
     fn a_chat_longer_than_the_window_keeps_its_context() {
+        let _pack_rd = lock_pack_dir_shared();
         let dir = std::env::temp_dir().join(format!("loopy_ffi_long_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let c_path = |name: &str| CString::new(dir.join(name).to_str().unwrap()).unwrap();
@@ -1979,6 +2057,7 @@ mod tests {
 
     #[test]
     fn chat_reuses_the_context_and_drops_the_oldest_turns() {
+        let _pack_rd = lock_pack_dir_shared();
         let path = std::env::temp_dir().join(format!("loopy_ffi_chat_{}.gguf", std::process::id()));
         std::fs::write(&path, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
         let path_c = CString::new(path.to_str().unwrap()).unwrap();
@@ -2094,6 +2173,7 @@ mod tests {
 
     #[test]
     fn a_new_chat_keeps_the_system_prompt_and_a_chat_keeps_its_date() {
+        let _pack_rd = lock_pack_dir_shared();
         extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
             unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
             true
@@ -2194,6 +2274,7 @@ mod tests {
         }
 
         fn launch_configured(dir: &std::path::Path, models: &[CString; 2], drafter: bool, version: &CStr, shorten: bool) -> Self {
+            let _pack_rd = lock_pack_dir_shared();
             let mut cfg = loopy_glimmer_default_config();
             cfg.ctx_len = 2048;
             cfg.resident_layers_override = 8;
@@ -2409,7 +2490,7 @@ mod tests {
     }
 
     fn check_slim_roundtrip(q8_head: bool) {
-        let _only_one = PACK_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let _only_one = lock_pack_dir_exclusive();
         let dir = std::env::temp_dir().join(format!("loopy_ffi_slim_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2531,7 +2612,7 @@ mod tests {
 
     #[test]
     fn migrate_build4_legacy_slim_and_lpack_in_place() {
-        let _only_one = PACK_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let _only_one = lock_pack_dir_exclusive();
         let dir = std::env::temp_dir().join(format!("loopy_ffi_migrate_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2632,6 +2713,7 @@ mod tests {
 
     #[test]
     fn slim_drafter_requantizes_fc_q3k_and_selectors_q5_0_with_exact_parity() {
+        let _only_one = lock_pack_dir_exclusive();
         let dir = std::env::temp_dir().join(format!("loopy_ffi_slim_rq_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2780,7 +2862,7 @@ mod tests {
             q4q_ilv4_words, PackedLayout, LOOPY_PACK_MAGIC, LOOPY_PACK_PAGE_ALIGN,
             LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
         };
-        let _only_one = PACK_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let _only_one = lock_pack_dir_exclusive();
         let dir = std::env::temp_dir().join(format!("loopy_ffi_ilv4_mig_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2966,7 +3048,22 @@ mod tests {
         let d_saved_expected = LoopyPack::inspect_ilv4_pair_upgrade_savings(&dpack_path).unwrap();
         assert!(t_saved_expected > 0 && d_saved_expected > 0);
         let t_bytes_before = std::fs::read(&tpack_path).unwrap();
-        let dir_count_before = std::fs::read_dir(&dir).unwrap().count();
+        let own_dir_files = |d: &std::path::Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    // Ignore any foreign `.head1b` sidecar fingerprints not belonging to this test.
+                    !name.ends_with(".head1b")
+                        || name.starts_with(&tfp_hex)
+                        || name.starts_with(&dfp_hex)
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let dir_files_before = own_dir_files(&dir);
 
         extern "C" fn collect(piece: *const c_char, _: bool, ud: *mut c_void) -> bool {
             unsafe { (*(ud as *mut String)).push_str(&CStr::from_ptr(piece).to_string_lossy()) };
@@ -3016,7 +3113,7 @@ mod tests {
             );
             assert_ne!(rc_cancel, 0);
             assert_eq!(std::fs::read(&tpack_path).unwrap(), t_bytes_before);
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), dir_count_before);
+            assert_eq!(own_dir_files(&dir), dir_files_before);
             assert!(loopy_glimmer_needs_migration(st_c.as_ptr(), dir_c.as_ptr(), false));
 
             // 4. Atomic migration upgrades both target and drafter packs cleanly.
@@ -3039,7 +3136,7 @@ mod tests {
             assert_eq!(rc_d, 0, "drafter migrate: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
             assert!(!loopy_glimmer_needs_migration(sd_c.as_ptr(), dir_c.as_ptr(), true));
             assert_eq!(LoopyPack::inspect_ilv4_pair_upgrade_savings(&dpack_path).unwrap(), 0);
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), dir_count_before);
+            assert_eq!(own_dir_files(&dir), dir_files_before);
 
             // Verify upgraded layouts are `Q4qIlv4Pair`.
             let tp = LoopyPack::open(&tpack_path).unwrap();
@@ -3064,5 +3161,37 @@ mod tests {
             loopy_glimmer_destroy(h_after);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen3_reply_stream_splits_think_blocks() {
+        let mut tokens: Vec<String> = (0..128).map(|i| format!("{}", char::from(i as u8))).collect();
+        let mut token_types = vec![1i32; tokens.len()];
+        tokens.push("<think>".into());
+        token_types.push(3);
+        tokens.push("</think>".into());
+        token_types.push(3);
+        let mut b = loopy_gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "qwen3")
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_array("tokenizer.ggml.tokens", loopy_gguf::GgufArray::String(tokens))
+            .kv_array("tokenizer.ggml.token_type", loopy_gguf::GgufArray::I32(token_types));
+        b.add_f32_tensor("output_norm.weight", &[4], &[1.0; 4]);
+        let g = GgufFile::from_bytes(b.build()).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+
+        let mut stream = ReplyStream::new_for_arch(&tok, false, true);
+        let (mut reasoning, mut answer) = (String::new(), String::new());
+        let mut put = |p: Option<(String, bool)>| {
+            if let Some((t, r)) = p {
+                if r { reasoning.push_str(&t) } else { answer.push_str(&t) }
+            }
+        };
+        for id in tok.encode("step1</think>final", false).unwrap() {
+            put(stream.push(id));
+        }
+        put(stream.finish());
+        assert_eq!(reasoning, "step1");
+        assert_eq!(answer, "final");
     }
 }
