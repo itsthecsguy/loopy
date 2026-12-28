@@ -6374,6 +6374,9 @@ impl MetalGlimmerEngine {
         if max_tokens == 0 {
             return Ok((Vec::new(), stats));
         }
+        if draft_len > 0 {
+            self.ensure_t32_calibrated();
+        }
 
         let t0 = Instant::now();
         let mut anchor = self.prefill(prompt)?;
@@ -6521,7 +6524,6 @@ impl MetalGlimmerEngine {
         // Wave 5.6+ Speculative DFlash-2 + depth-32 adaptive trees + 2-block chaining + Depth1Fork
         // + SAM copy-lookup (skip & post-block linear extension) + exact `lse_top_m` + dynamic
         // T=16/T=32 latency curve calibration (100% exact greedy parity!).
-        self.ensure_t32_calibrated();
         let mut sam = SamLookup::new();
         sam.update(&self.history);
         let lookup_max = self.opts.lookup.min(self.opts.max_tok.saturating_sub(1));
@@ -6553,7 +6555,7 @@ impl MetalGlimmerEngine {
             (Some(t16), Some(t32)) if t16 > 0.05 && t32 > 0.05 => Some((t32 / t16) as f32),
             _ => None,
         };
-        let fast_m32 = nax_reg && t32_ratio.is_some_and(|r| r <= 1.25);
+        let fast_m32 = nax_reg && t32_ratio.is_some_and(|r| r <= 1.15);
         let default_draft_ms = if let Some(dms) = self.dfl_probe_ms {
             (dms as f32 * 1.35).clamp(6.0, 300.0)
         } else if streamed || dfl_streamed {
@@ -6567,12 +6569,12 @@ impl MetalGlimmerEngine {
         let tree_min_default = if nax_reg && max_d >= 15 && self.opts.tree_nodes >= 15 { 15. } else { 7. };
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", tree_min_default) as usize).clamp(7, GLM_MAX_TREE - 1);
         let tree_max_default = if fast_m32 && self.opts.max_tok >= 32 {
-            // Single-weight-read M=32 NAX active: T=32 costs nearly the same as T=16 on both
-            // Mac and iPhone 17 Pro, unlocking wider trees + 2-block chaining + Depth1Fork!
+            // Single-weight-read M=32 NAX active with <=15% overhead over T=16: unlocks wider
+            // trees + 2-block chaining + Depth1Fork on both Mac and iPhone 17 Pro!
             31.
         } else if cfg!(target_os = "ios") {
             if nax_reg { 15. } else { 7. }
-        } else if nax_reg && !streamed && !dfl_streamed {
+        } else if nax_reg && !streamed {
             15.
         } else {
             31.
@@ -6594,12 +6596,12 @@ impl MetalGlimmerEngine {
             // Streamed-layer non-NAX profile: NVMe DMA is fixed across T=8..16.
             TreeLatencyCurve { ms_t8: 440.0, ms: [520.0, 680.0, 820.0, 1100.0, 1400.0, 1950.0, 2500.0] }
         } else if nax_reg {
-            // Scale target latency directly from live measured `t16_ffn_ms` / `t32_ffn_ms`
-            // (FFN probe * n_layers ~= full target pass ms on both Mac and iPhone 17 Pro).
-            let scale = self.weights.config().n_layers as f32;
+            // Scale target latency directly from live measured `t16_ffn_ms` / `t32_ffn_ms`.
+            // FFN is ~65% of a full target layer (attn + QKVG + Wo + head_1b add ~50% on top).
+            let scale = self.weights.config().n_layers as f32 * 1.50;
             let t16 = self
                 .t16_ffn_ms
-                .map_or(100.0f32, |m| (m as f32 * scale).clamp(30.0, 500.0));
+                .map_or(108.0f32, |m| (m as f32 * scale).clamp(50.0, 500.0));
             let r = t32_ratio.unwrap_or(1.58).clamp(1.02, 2.2);
             let t32 = t16 * r;
             TreeLatencyCurve {
@@ -6713,10 +6715,10 @@ impl MetalGlimmerEngine {
                 let (matched, next_anchor) = if lazy_disk_head {
                     self.forward_slot_coarse(0, &pass)?;
                     let mut m = 0usize;
-                    let mut wave = [0usize; 16];
+                    let mut wave = [0usize; 8];
                     let next_a = loop {
-                        if m.is_multiple_of(16) {
-                            let w_end = (m + 16).min(pass.len());
+                        if m.is_multiple_of(8) {
+                            let w_end = (m + 8).min(pass.len());
                             for (wi, idx) in (m..w_end).enumerate() {
                                 wave[wi] = idx;
                             }
@@ -7087,23 +7089,6 @@ impl MetalGlimmerEngine {
                 let mut lk_acc = 0usize;
                 let next_anchor = if lazy_disk_head {
                     self.forward_tree_coarse(&pass_toks, &pass_parents)?;
-                    // Batch-prefetch the first 4 greedy-spine tree nodes in ONE `load_parallel`
-                    // call so the lazy walk hits RAM with zero serial `pread` round-trips.
-                    let mut pref_nodes = [0usize; 4];
-                    let mut n_pref = 1usize;
-                    let mut p_cur = 0usize;
-                    while n_pref < pref_nodes.len() {
-                        if let Some(ch) = (p_cur + 1..pass_toks.len())
-                            .find(|&i| pass_parents[i] as usize == p_cur)
-                        {
-                            pref_nodes[n_pref] = ch;
-                            n_pref += 1;
-                            p_cur = ch;
-                        } else {
-                            break;
-                        }
-                    }
-                    self.prefetch_target_nodes_from_disk(&pref_nodes[..n_pref])?;
                     let mut cur = 0usize;
                     let mut final_pred = None;
                     while accepted_drafts.len() < room {
@@ -7249,10 +7234,10 @@ impl MetalGlimmerEngine {
                 let (matched, next_anchor) = if lazy_disk_head {
                     self.forward_slot_coarse(0, &pass)?;
                     let mut m = 0usize;
-                    let mut wave = [0usize; 16];
+                    let mut wave = [0usize; 8];
                     let next_a = loop {
-                        if m.is_multiple_of(16) {
-                            let w_end = (m + 16).min(pass.len());
+                        if ext_len > 0 && m.is_multiple_of(8) {
+                            let w_end = (m + 8).min(pass.len());
                             for (wi, idx) in (m..w_end).enumerate() {
                                 wave[wi] = idx;
                             }
