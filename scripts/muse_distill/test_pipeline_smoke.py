@@ -92,6 +92,26 @@ def test_01_generate_cot() -> None:
     t3, a3, e3 = m.extract_thinking_and_answer(glimmer_raw)
     assert e3 is None and "<|message|>" not in t3 and "<|eot|>" not in a3 and "8003" in a3
 
+    # Live loopy serve stripped-special-token Glimmer format (no <|message|> / <|eom|> / <|start|>)
+    glimmer_stripped_live = (
+        "to=selfWhat is 17 * 23? End with \\boxed{answer}.\n\n"
+        "Compute: 17*23 = 391. Double check: 17*20=340, 17*3=51, sum=391.Probably just that."
+        "assistant to=user17 * 23 = 391\n\n\\boxed{391}"
+    )
+    t4, a4, e4 = m.extract_thinking_and_answer(glimmer_stripped_live)
+    assert e4 is None and t4.startswith("What is 17 * 23?") and "assistant to=user" not in t4
+    assert a4 == "17 * 23 = 391\n\n\\boxed{391}"
+
+    # Multi-segment stripped Glimmer format with no punctuation before `assistant to=...`
+    glimmer_multi_stripped = (
+        "to=selfStep 1 compute 6633+4100=10733assistant to=commentaryVerifying inclusion-exclusion"
+        "assistant to=selfStep 2 subtract 2*1365=2730 giving 8003assistant to=userFinal answer: \\boxed{8003}"
+    )
+    t5, a5, e5 = m.extract_thinking_and_answer(glimmer_multi_stripped)
+    assert e5 is None and "Step 1" in t5 and "Step 2" in t5 and a5 == "Final answer: \\boxed{8003}"
+    res_stripped = m.filter_cot_sample(seeds[0], glimmer_multi_stripped)
+    assert res_stripped.accepted, f"stripped live Glimmer sample rejected: {res_stripped.reason}"
+
     # 4. Rejection filtering tests
     math_item = seeds[0]
     assert math_item.expected_answer == "8003"

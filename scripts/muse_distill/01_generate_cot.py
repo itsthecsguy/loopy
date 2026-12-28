@@ -597,6 +597,12 @@ _GLIMMER_SEG_RE = re.compile(
     r"(?:<\|start\|>\s*assistant\s*)?to=(self|commentary|user)\s*<\|message\|>(.*?)(?=(?:<\|eom\|>|<\|eot\|>|<\|start\|>\s*assistant|$))",
     re.DOTALL,
 )
+# When `loopy serve` strips special tokens (<|start|>, <|message|>, <|eom|>, <|eot|>),
+# Glimmer output arrives as `to=self<THINK>assistant to=user<ANSWER>` (often with NO space
+# or punctuation between the end of <THINK> and `assistant to=user`).
+_GLIMMER_STRIPPED_HDR_RE = re.compile(
+    r"(?:^(?:assistant\s+)?|assistant\s+)to=(self|commentary|user)"
+)
 _GLIMMER_SPECIAL_RE = re.compile(r"<\|(?:start|end|eom|eot|message|begin_of_text|end_of_text)\|>")
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>(.*)", re.DOTALL)
 
@@ -610,6 +616,8 @@ def extract_thinking_and_answer(
       1. OpenAI `reasoning_content` + `content`
       2. Standard `<think>...</think>` inside `content`
       3. Muse Glimmer native `to=self<|message|>...<|eom|>...to=user<|message|>...`
+      4. Muse Glimmer stripped-special-token output from `loopy serve`:
+         `to=self<THINK>assistant to=user<ANSWER>` (with optional commentary/self segments)
     """
     rc = (reasoning_content or "").strip()
     content = (raw_content or "").strip()
@@ -620,7 +628,7 @@ def extract_thinking_and_answer(
             return "", "", "leaked_think_tag_in_content"
         return rc, content, None
 
-    # Format 3: Muse Glimmer native multi-recipient format
+    # Format 3: Muse Glimmer native multi-recipient format (with <|message|> tags)
     if "to=self<|message|>" in content or "to=user<|message|>" in content:
         think_parts: List[str] = []
         user_parts: List[str] = []
@@ -636,6 +644,32 @@ def extract_thinking_and_answer(
             elif recipient == "commentary":
                 # Keep commentary inside reasoning unless no explicit user block exists
                 think_parts.append(body)
+        thinking = "\n\n".join(think_parts).strip()
+        answer = "\n\n".join(user_parts).strip()
+        if not thinking:
+            return "", "", "missing_glimmer_self_reasoning"
+        if not answer:
+            return "", "", "missing_glimmer_user_answer"
+        return thinking, answer, None
+
+    # Format 4: Muse Glimmer stripped-special-token format from live `loopy serve`
+    stripped_matches = list(_GLIMMER_STRIPPED_HDR_RE.finditer(content))
+    if stripped_matches and (
+        stripped_matches[0].start() == 0
+        or any(m.group(1) == "user" for m in stripped_matches)
+    ):
+        think_parts = []
+        user_parts = []
+        for idx, match in enumerate(stripped_matches):
+            recipient = match.group(1)
+            end = stripped_matches[idx + 1].start() if idx + 1 < len(stripped_matches) else len(content)
+            body = _GLIMMER_SPECIAL_RE.sub("", content[match.end() : end]).strip()
+            if not body:
+                continue
+            if recipient in ("self", "commentary"):
+                think_parts.append(body)
+            elif recipient == "user":
+                user_parts.append(body)
         thinking = "\n\n".join(think_parts).strip()
         answer = "\n\n".join(user_parts).strip()
         if not thinking:
@@ -760,8 +794,18 @@ def filter_cot_sample(
     if parse_err is not None:
         return FilterResult(accepted=False, reason=parse_err)
 
-    # Reject leaked special tokens in either segment
-    for bad in ("<|message|>", "<|eom|>", "<|eot|>", "<|start|>", "to=self", "<think>", "</think>"):
+    # Reject leaked special tokens / recipient markers in final answer
+    for bad in (
+        "<|message|>",
+        "<|eom|>",
+        "<|eot|>",
+        "<|start|>",
+        "to=self",
+        "assistant to=user",
+        "assistant to=commentary",
+        "<think>",
+        "</think>",
+    ):
         if bad in answer:
             return FilterResult(accepted=False, reason=f"leaked_marker_in_answer({bad})")
 
