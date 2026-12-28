@@ -321,12 +321,14 @@ kernel void dfl_block_attn_flash(
         return;
     }
 
-    // 12 KB TG memory: 8 KB K/V tile (32x128 half) + 4 KB S/P scratch (4x8x32 float).
-    threadgroup half kv_tile[32u * 128u];
+    // 12.5 KB TG memory: padded 32x136 half K/V tile (breaks 8-way TG bank conflicts) + 4 KB S/P scratch.
+    const uint KV_LD = 136u;
+    threadgroup half kv_tile[32u * KV_LD];
     threadgroup float s_buf[4u * 8u * 32u];
     threadgroup float alpha_buf[4u * 8u];
 
-    // Load Q (8 tokens x 128 dims) pre-scaled by p.scale into simdgroup_half8x8 Q[16].
+    // Load Q (8 tokens x 128 dims) pre-scaled by p.scale * log2(e) into simdgroup_half8x8 Q[16].
+    const float q_scale = p.scale * 1.4426950408889634f;
     simdgroup_half8x8 Q[16];
     {
         threadgroup half* qdst = kv_tile + sgid * 1024u;
@@ -334,7 +336,7 @@ kernel void dfl_block_attn_flash(
             for (uint lt = 0u; lt < 8u; ++lt) {
                 if (lt < nt) {
                     device const float* qsrc = q + ulong(t0 + lt) * (p.n_heads * 128u) + ulong(h) * 128u;
-                    float4 v = *(device const float4*)(qsrc + lane * 4u) * p.scale;
+                    float4 v = *(device const float4*)(qsrc + lane * 4u) * q_scale;
                     *(threadgroup half4*)(qdst + lt * 128u + lane * 4u) = half4(v);
                 } else {
                     *(threadgroup half4*)(qdst + lt * 128u + lane * 4u) = half4(0.0h);
@@ -367,7 +369,7 @@ kernel void dfl_block_attn_flash(
     threadgroup float* sg_alpha = alpha_buf + sgid * 8u;
 
     for (uint k0 = k_beg; k0 < k_end; k0 += 32u) {
-        // 1. Cooperatively load 32 x 128 half K tile.
+        // 1. Cooperatively load 32 x 128 half K tile into padded kv_tile.
         _Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
             uint idx = tid + r * 128u;
             uint kr = idx >> 5;
@@ -384,18 +386,18 @@ kernel void dfl_block_attn_flash(
                     kv = half4(*(device const float4*)(blk_k + ulong(b) * p.kv_dim + ulong(kvh) * 128u + kc));
                 }
             }
-            *(threadgroup half4*)(kv_tile + kr * 128u + kc) = kv;
+            *(threadgroup half4*)(kv_tile + kr * KV_LD + kc) = kv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. S[8x32] = Q[8x128] @ K^T[128x32] + online softmax + O rescale.
+        // 2. S[8x32] = Q[8x128] @ K^T[128x32] + online exp2 softmax + conditional O rescale.
         if (active) {
             simdgroup_float8x8 S[4];
             _Pragma("clang loop unroll(full)") for (uint kj = 0u; kj < 4u; ++kj) S[kj] = simdgroup_float8x8(0.0f);
             _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
                 _Pragma("clang loop unroll(full)") for (uint kj = 0u; kj < 4u; ++kj) {
                     simdgroup_half8x8 Kt;
-                    simdgroup_load(Kt, kv_tile + kj * 8u * 128u + di * 8u, 128u, ulong2(0u, 0u), true);
+                    simdgroup_load(Kt, kv_tile + kj * 8u * KV_LD + di * 8u, KV_LD, ulong2(0u, 0u), true);
                     simdgroup_multiply_accumulate(S[kj], Q[di], Kt, S[kj]);
                 }
             }
@@ -431,8 +433,8 @@ kernel void dfl_block_attn_flash(
                     } else {
                         float m_old = m_row[lt];
                         float m_new = max(m_old, rmax);
-                        float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-                        float w = valid_k ? exp(sc - m_new) : 0.0f;
+                        float alpha = (m_old == -INFINITY) ? 0.0f : exp2(m_old - m_new);
+                        float w = valid_k ? exp2(sc - m_new) : 0.0f;
                         float rsum = simd_sum(w);
                         l_row[lt] = l_row[lt] * alpha + rsum;
                         m_row[lt] = m_new;
@@ -450,16 +452,18 @@ kernel void dfl_block_attn_flash(
                 sg_p[lt * 32u + lane] = w_reg[lt];
             }
             float a = sg_alpha[fm];
-            _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
-                O[di].thread_elements()[0] *= a;
-                O[di].thread_elements()[1] *= a;
+            if (!simd_all(a == 1.0f)) {
+                _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
+                    O[di].thread_elements()[0] *= a;
+                    O[di].thread_elements()[1] *= a;
+                }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Cooperatively load 32 x 128 half V tile.
+        // 3. Cooperatively load 32 x 128 half V tile into padded kv_tile.
         _Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
             uint idx = tid + r * 128u;
             uint kr = idx >> 5;
@@ -476,7 +480,7 @@ kernel void dfl_block_attn_flash(
                     vv = half4(*(device const float4*)(blk_v + ulong(b) * p.kv_dim + ulong(kvh) * 128u + kc));
                 }
             }
-            *(threadgroup half4*)(kv_tile + kr * 128u + kc) = vv;
+            *(threadgroup half4*)(kv_tile + kr * KV_LD + kc) = vv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -487,7 +491,7 @@ kernel void dfl_block_attn_flash(
                 simdgroup_load(P0, sg_p + kj * 8u, 32u);
                 _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
                     simdgroup_half8x8 Vm;
-                    simdgroup_load(Vm, kv_tile + kj * 8u * 128u + di * 8u, 128u);
+                    simdgroup_load(Vm, kv_tile + kj * 8u * KV_LD + di * 8u, KV_LD);
                     simdgroup_multiply_accumulate(O[di], P0, Vm, O[di]);
                 }
             }
@@ -521,7 +525,7 @@ kernel void dfl_block_attn_flash(
                 device float* pout = partials + ((ulong(t0 + lt) * p.n_heads + h) * p.n_splits + sp) * part_stride;
                 pout[col] = sg_s[lt * 32u + lane];
                 if (ch == 0u && lane == 0u) {
-                    pout[128u] = m_row[lt];
+                    pout[128u] = m_row[lt] * 0.6931471805599453f;
                     pout[129u] = l_row[lt];
                 }
             }
@@ -1019,10 +1023,12 @@ kernel void dfl_block_attn_flash_q8(
         return;
     }
 
-    threadgroup half kv_tile[32u * 128u];
+    const uint KV_LD = 136u;
+    threadgroup half kv_tile[32u * KV_LD];
     threadgroup float s_buf[4u * 8u * 32u];
     threadgroup float alpha_buf[4u * 8u];
 
+    const float q_scale = p.scale * 1.4426950408889634f;
     simdgroup_half8x8 Q[16];
     {
         threadgroup half* qdst = kv_tile + sgid * 1024u;
@@ -1030,7 +1036,7 @@ kernel void dfl_block_attn_flash_q8(
             for (uint lt = 0u; lt < 8u; ++lt) {
                 if (lt < nt) {
                     device const float* qsrc = q + ulong(t0 + lt) * (p.n_heads * 128u) + ulong(h) * 128u;
-                    float4 v = *(device const float4*)(qsrc + lane * 4u) * p.scale;
+                    float4 v = *(device const float4*)(qsrc + lane * 4u) * q_scale;
                     *(threadgroup half4*)(qdst + lt * 128u + lane * 4u) = half4(v);
                 } else {
                     *(threadgroup half4*)(qdst + lt * 128u + lane * 4u) = half4(0.0h);
@@ -1063,7 +1069,7 @@ kernel void dfl_block_attn_flash_q8(
     threadgroup float* sg_alpha = alpha_buf + sgid * 8u;
 
     for (uint k0 = k_beg; k0 < k_end; k0 += 32u) {
-        // 1. Dequantize 32 x 128 INT8 ctx_k (or FP32 blk_k) into half kv_tile.
+        // 1. Dequantize 32 x 128 INT8 ctx_k (or FP32 blk_k) into padded half kv_tile.
         _Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
             uint idx = tid + r * 128u;
             uint kr = idx >> 5;
@@ -1082,18 +1088,18 @@ kernel void dfl_block_attn_flash_q8(
                     kv = half4(*(device const float4*)(blk_k + ulong(b) * p.kv_dim + ulong(kvh) * 128u + kc));
                 }
             }
-            *(threadgroup half4*)(kv_tile + kr * 128u + kc) = kv;
+            *(threadgroup half4*)(kv_tile + kr * KV_LD + kc) = kv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. S[8x32] = Q[8x128] @ K^T[128x32] + online softmax + O rescale.
+        // 2. S[8x32] = Q[8x128] @ K^T[128x32] + online exp2 softmax + conditional O rescale.
         if (active) {
             simdgroup_float8x8 S[4];
             _Pragma("clang loop unroll(full)") for (uint kj = 0u; kj < 4u; ++kj) S[kj] = simdgroup_float8x8(0.0f);
             _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
                 _Pragma("clang loop unroll(full)") for (uint kj = 0u; kj < 4u; ++kj) {
                     simdgroup_half8x8 Kt;
-                    simdgroup_load(Kt, kv_tile + kj * 8u * 128u + di * 8u, 128u, ulong2(0u, 0u), true);
+                    simdgroup_load(Kt, kv_tile + kj * 8u * KV_LD + di * 8u, KV_LD, ulong2(0u, 0u), true);
                     simdgroup_multiply_accumulate(S[kj], Q[di], Kt, S[kj]);
                 }
             }
@@ -1129,8 +1135,8 @@ kernel void dfl_block_attn_flash_q8(
                     } else {
                         float m_old = m_row[lt];
                         float m_new = max(m_old, rmax);
-                        float alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
-                        float w = valid_k ? exp(sc - m_new) : 0.0f;
+                        float alpha = (m_old == -INFINITY) ? 0.0f : exp2(m_old - m_new);
+                        float w = valid_k ? exp2(sc - m_new) : 0.0f;
                         float rsum = simd_sum(w);
                         l_row[lt] = l_row[lt] * alpha + rsum;
                         m_row[lt] = m_new;
@@ -1148,16 +1154,18 @@ kernel void dfl_block_attn_flash_q8(
                 sg_p[lt * 32u + lane] = w_reg[lt];
             }
             float a = sg_alpha[fm];
-            _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
-                O[di].thread_elements()[0] *= a;
-                O[di].thread_elements()[1] *= a;
+            if (!simd_all(a == 1.0f)) {
+                _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
+                    O[di].thread_elements()[0] *= a;
+                    O[di].thread_elements()[1] *= a;
+                }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Dequantize 32 x 128 INT8 ctx_v (or FP32 blk_v) into half kv_tile.
+        // 3. Dequantize 32 x 128 INT8 ctx_v (or FP32 blk_v) into padded half kv_tile.
         _Pragma("clang loop unroll(full)") for (uint r = 0u; r < 8u; ++r) {
             uint idx = tid + r * 128u;
             uint kr = idx >> 5;
@@ -1176,7 +1184,7 @@ kernel void dfl_block_attn_flash_q8(
                     vv = half4(*(device const float4*)(blk_v + ulong(b) * p.kv_dim + ulong(kvh) * 128u + kc));
                 }
             }
-            *(threadgroup half4*)(kv_tile + kr * 128u + kc) = vv;
+            *(threadgroup half4*)(kv_tile + kr * KV_LD + kc) = vv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1187,7 +1195,7 @@ kernel void dfl_block_attn_flash_q8(
                 simdgroup_load(P0, sg_p + kj * 8u, 32u);
                 _Pragma("clang loop unroll(full)") for (uint di = 0u; di < 16u; ++di) {
                     simdgroup_half8x8 Vm;
-                    simdgroup_load(Vm, kv_tile + kj * 8u * 128u + di * 8u, 128u);
+                    simdgroup_load(Vm, kv_tile + kj * 8u * KV_LD + di * 8u, KV_LD);
                     simdgroup_multiply_accumulate(O[di], P0, Vm, O[di]);
                 }
             }
@@ -1221,7 +1229,7 @@ kernel void dfl_block_attn_flash_q8(
                 device float* pout = partials + ((ulong(t0 + lt) * p.n_heads + h) * p.n_splits + sp) * part_stride;
                 pout[col] = sg_s[lt * 32u + lane];
                 if (ch == 0u && lane == 0u) {
-                    pout[128u] = m_row[lt];
+                    pout[128u] = m_row[lt] * 0.6931471805599453f;
                     pout[129u] = l_row[lt];
                 }
             }

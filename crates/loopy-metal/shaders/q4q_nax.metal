@@ -83,8 +83,8 @@ inline void q4q_nax_decode(device const uchar* blk, uint sub, Q4qHGrid grid, thr
     }
 }
 
-#define NAX_SWITCH_QT(MACRO)                            \
-    switch (FC_QUANT_TYPE) {                            \
+#define NAX_SWITCH_QT_OF(CONST_QT, MACRO)               \
+    switch (CONST_QT) {                                 \
         case Q4T_Q4_0:   { MACRO(Q4T_Q4_0); } break;    \
         case Q4T_Q8_0:   { MACRO(Q4T_Q8_0); } break;    \
         case Q4T_Q3K:    { MACRO(Q4T_Q3K); } break;     \
@@ -100,6 +100,8 @@ inline void q4q_nax_decode(device const uchar* blk, uint sub, Q4qHGrid grid, thr
         case Q4T_IQ4XS:  { MACRO(Q4T_IQ4XS); } break;   \
         default: break;                                 \
     }
+
+#define NAX_SWITCH_QT(MACRO) NAX_SWITCH_QT_OF(FC_QUANT_TYPE, MACRO)
 
 // q4q_hq_scale(block) / d.
 template <uint QT>
@@ -230,46 +232,56 @@ kernel void q4q_nax_tile(
 
 #else  // LOOPY_NAX_REG
 
+struct Q4qNaxGateUpParams {
+    uint rows;
+    uint cols;
+    uint gate_row_bytes;
+    uint up_row_bytes;
+    uint n_tok;
+    uint x_stride;
+    uint out_stride;
+    uint _pad0;
+};
+
 // Lane l holds, in every 16 x 16 tile (kt, nt) of the right operand (K x N, transposed), slots
 // 4 g .. 4 g + 3 of rows y and y + 8, with g = (l & 1) + 2 ((l >> 3) & 1) and
 // y = ((l >> 1) & 3) + 4 (l >> 4), rows first in element order. In the destination it holds, for
 // m = y and y + 8, rows 4 g .. 4 g + 3.
-// Grid (ceil(rows / (16 * simdgroups)), ceil(n_tok / 16)).
+// Grid (ceil(rows / (16 * simdgroups)), ceil(n_tok / (M_TILE * MT))).
 #define NAX_R 16u
 
-template <uint QT, uint M_TILE>
-inline void q4q_nax_reg_body(
-    device const uchar* w, device half* xh, device float* o, constant Q4qNaxParams& p, Q4qHGrid grid,
-    uint row0, uint tok0, uint lane)
+template <uint QT, uint M_TILE, uint MT>
+inline void q4q_nax_reg_accum(
+    device const uchar* w, device half* xh, uint rows, uint cols, uint row_bytes, uint x_stride,
+    Q4qHGrid grid, uint row0, uint tok0, uint lane, thread float4* C)
 {
     constexpr auto desc = matmul2d_descriptor(
         M_TILE, NAX_R, NAX_KC, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroup> op;
     typedef extents<int, NAX_KC, M_TILE> EA;
     typedef tensor<device half, EA, tensor_inline> TA;
-    const array<int, 2> sa = {1, int(p.x_stride)};
+    const array<int, 2> sa = {1, int(x_stride)};
     auto B = op.template get_right_input_cooperative_tensor<half, half, float>();
     typedef remove_addrspace_t<decltype(B)> TB;
     auto D = op.template get_destination_cooperative_tensor<TA, TB, float>();
 
     const bool DEFER = q4q_hq_defer<QT>();
-    const bool UNROLL_Q = (QT != Q4T_IQ2XXS);
-    const uint NM = (M_TILE == 8u) ? 1u : 2u;
+    const bool UNROLL_Q = (M_TILE <= 16u && MT == 1u) && (QT != Q4T_IQ2XXS);
+    const uint NM = M_TILE >> 3;
     const uint bb = q4q_bbs<QT>();
     const uint g = (lane & 1u) + 2u * ((lane >> 3) & 1u), y = ((lane >> 1) & 3u) + 4u * (lane >> 4);
 
     device const uchar* rp[2];
-    Q4Q_UNROLL for (uint r = 0u; r < 2u; ++r) rp[r] = q4q_rowp(w, min(row0 + y + 8u * r, p.rows - 1u), p.row_bytes);
-    device const uchar* rs0 = (FC_ILV || FC_ILV_PAIR) ? q4q_rowp(w, min(row0 + 4u * g, p.rows - 1u), p.row_bytes) : w;
+    Q4Q_UNROLL for (uint r = 0u; r < 2u; ++r) rp[r] = q4q_rowp(w, min(row0 + y + 8u * r, rows - 1u), row_bytes);
+    device const uchar* rs0 = (FC_ILV || FC_ILV_PAIR) ? q4q_rowp(w, min(row0 + 4u * g, rows - 1u), row_bytes) : w;
 
-    float4 C[NM];
-    Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) C[m] = float4(0.0f);
+    Q4Q_UNROLL for (uint idx = 0u; idx < MT * NM; ++idx) C[idx] = float4(0.0f);
 
-    for (uint b = 0u; b < (p.cols >> 8); ++b) {
+    for (uint b = 0u; b < (cols >> 8); ++b) {
         device const uchar* blk[2] = { q4q_blk_ptr<QT>(rp[0], b), q4q_blk_ptr<QT>(rp[1], b) };
-        float4 T[NM];
+        float4 T[MT * NM];
         if (DEFER) {
-            Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) T[m] = float4(0.0f);
+            Q4Q_UNROLL for (uint idx = 0u; idx < MT * NM; ++idx) T[idx] = float4(0.0f);
         }
         if (UNROLL_Q) {
             Q4Q_UNROLL for (uint q = 0u; q < 4u; ++q) {
@@ -280,15 +292,17 @@ inline void q4q_nax_reg_body(
                         Q4Q_UNROLL for (uint j = 0u; j < 4u; ++j) B[(2u * kt + r) * 4u + j] = v[kt][j];
                     }
                 }
-                TA A(xh + tok0 * p.x_stride + b * 256u + q * NAX_KC, EA(), sa);
-                op.run(A, B, D);
-                if (DEFER) {
-                    Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
-                        T[m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
-                    }
-                } else {
-                    Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
-                        C[m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+                Q4Q_UNROLL for (uint t = 0u; t < MT; ++t) {
+                    TA A(xh + (tok0 + t * M_TILE) * x_stride + b * 256u + q * NAX_KC, EA(), sa);
+                    op.run(A, B, D);
+                    if (DEFER) {
+                        Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
+                            T[t * NM + m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+                        }
+                    } else {
+                        Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
+                            C[t * NM + m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+                        }
                     }
                 }
             }
@@ -301,15 +315,17 @@ inline void q4q_nax_reg_body(
                         Q4Q_UNROLL for (uint j = 0u; j < 4u; ++j) B[(2u * kt + r) * 4u + j] = v[kt][j];
                     }
                 }
-                TA A(xh + tok0 * p.x_stride + b * 256u + q * NAX_KC, EA(), sa);
-                op.run(A, B, D);
-                if (DEFER) {
-                    Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
-                        T[m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
-                    }
-                } else {
-                    Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
-                        C[m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+                Q4Q_UNROLL for (uint t = 0u; t < MT; ++t) {
+                    TA A(xh + (tok0 + t * M_TILE) * x_stride + b * 256u + q * NAX_KC, EA(), sa);
+                    op.run(A, B, D);
+                    if (DEFER) {
+                        Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
+                            T[t * NM + m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+                        }
+                    } else {
+                        Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
+                            C[t * NM + m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+                        }
                     }
                 }
             }
@@ -324,21 +340,35 @@ inline void q4q_nax_reg_body(
                 sc = float4(as_type<half4>(ushort4(u & 0xFFFFu))) * q4q_hq_mul<QT>();
             } else {
                 Q4Q_UNROLL for (uint r = 0u; r < 4u; ++r) {
-                    device const uchar* rsr = q4q_rowp(w, min(row0 + 4u * g + r, p.rows - 1u), p.row_bytes);
+                    device const uchar* rsr = q4q_rowp(w, min(row0 + 4u * g + r, rows - 1u), row_bytes);
                     sc[r] = q4q_hq_scale<QT>(rsr + b * bb);
                 }
             }
-            Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
-                C[m] = fma(T[m], sc, C[m]);
+            Q4Q_UNROLL for (uint idx = 0u; idx < MT * NM; ++idx) {
+                C[idx] = fma(T[idx], sc, C[idx]);
             }
         }
     }
+}
+
+template <uint QT, uint M_TILE, uint MT>
+inline void q4q_nax_reg_body(
+    device const uchar* w, device half* xh, device float* o,
+    uint rows, uint cols, uint row_bytes, uint n_tok, uint x_stride, uint out_stride,
+    Q4qHGrid grid, uint row0, uint tok0, uint lane)
+{
+    const uint NM = M_TILE >> 3;
+    const uint g = (lane & 1u) + 2u * ((lane >> 3) & 1u), y = ((lane >> 1) & 3u) + 4u * (lane >> 4);
+    float4 C[MT * NM];
+    q4q_nax_reg_accum<QT, M_TILE, MT>(w, xh, rows, cols, row_bytes, x_stride, grid, row0, tok0, lane, C);
     uint row = row0 + 4u * g;
-    Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
-        uint tok = tok0 + y + 8u * m;
-        if (tok >= p.n_tok) continue;
-        Q4Q_UNROLL for (uint r = 0u; r < 4u; ++r) {
-            if (row + r < p.rows) o[tok * p.out_stride + row + r] = C[m][r];
+    Q4Q_UNROLL for (uint t = 0u; t < MT; ++t) {
+        Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
+            uint tok = tok0 + t * M_TILE + y + 8u * m;
+            if (tok >= n_tok) continue;
+            Q4Q_UNROLL for (uint r = 0u; r < 4u; ++r) {
+                if (row + r < rows) o[tok * out_stride + row + r] = C[t * NM + m][r];
+            }
         }
     }
 }
@@ -357,13 +387,101 @@ kernel void q4q_nax_reg(
     uint2 ntg [[threads_per_threadgroup]])
 {
     Q4qHGrid g = q4q_load_hgrid(FC_QUANT_TYPE, grid, tid, ntg.x);
-    uint m_tile = (FC_N_TOK == 8u) ? 8u : 16u;
-    uint row0 = (tgp.x * nsg + sgid) * NAX_R, tok0 = tgp.y * m_tile;
+    uint m_span = (FC_N_TOK == 8u) ? 8u : ((FC_N_TOK == 32u) ? 32u : 16u);
+    uint row0 = (tgp.x * nsg + sgid) * NAX_R, tok0 = tgp.y * m_span;
 #define NAX_CALL(Q) \
-    if (FC_N_TOK == 8u) q4q_nax_reg_body<Q, 8u>(w, xh, o, p, g, row0, tok0, lane); \
-    else q4q_nax_reg_body<Q, 16u>(w, xh, o, p, g, row0, tok0, lane);
+    if (FC_N_TOK == 8u) q4q_nax_reg_body<Q, 8u, 1u>(w, xh, o, p.rows, p.cols, p.row_bytes, p.n_tok, p.x_stride, p.out_stride, g, row0, tok0, lane); \
+    else if (FC_N_TOK == 32u) q4q_nax_reg_body<Q, 32u, 1u>(w, xh, o, p.rows, p.cols, p.row_bytes, p.n_tok, p.x_stride, p.out_stride, g, row0, tok0, lane); \
+    else q4q_nax_reg_body<Q, 16u, 1u>(w, xh, o, p.rows, p.cols, p.row_bytes, p.n_tok, p.x_stride, p.out_stride, g, row0, tok0, lane);
     NAX_SWITCH_QT(NAX_CALL)
 #undef NAX_CALL
+}
+
+// Fused Gate + Up + SwiGLU (+ optional direct NAX-permuted f16 xh output when FC_USE_SOFTCAP).
+template <uint M_TILE, uint MT>
+inline void q4q_nax_reg_gate_up_swiglu_body(
+    device const uchar* w_gate,
+    device const uchar* w_up,
+    device half* xh,
+    device uchar* out_raw,
+    constant Q4qNaxGateUpParams& p,
+    Q4qHGrid g_gate,
+    Q4qHGrid g_up,
+    uint row0,
+    uint tok0,
+    uint lane)
+{
+    const uint NM = M_TILE >> 3;
+    const uint g = (lane & 1u) + 2u * ((lane >> 3) & 1u), y = ((lane >> 1) & 3u) + 4u * (lane >> 4);
+    float4 cg[MT * NM];
+    float4 cu[MT * NM];
+#define NAX_GU_GATE(Q) q4q_nax_reg_accum<Q, M_TILE, MT>(w_gate, xh, p.rows, p.cols, p.gate_row_bytes, p.x_stride, g_gate, row0, tok0, lane, cg);
+    NAX_SWITCH_QT(NAX_GU_GATE)
+#undef NAX_GU_GATE
+#define NAX_GU_UP(Q) q4q_nax_reg_accum<Q, M_TILE, MT>(w_up, xh, p.rows, p.cols, p.up_row_bytes, p.x_stride, g_up, row0, tok0, lane, cu);
+    NAX_SWITCH_QT_OF(FC_QUANT_TYPE_2, NAX_GU_UP)
+#undef NAX_GU_UP
+
+    uint row = row0 + 4u * g;
+    if (FC_USE_SOFTCAP) {
+        // Direct NAX-staged permuted f16 output (`xh` layout of q4q_nax_x). Requires rows % 4 == 0.
+        if (row < p.rows) {
+            device half* out_xh = (device half*)out_raw;
+            uint iv = row >> 2;
+            uint a = iv & 15u;
+            uint perm_col = ((iv & ~15u) + ((a & 3u) << 2) + (a >> 2)) << 2;
+            Q4Q_UNROLL for (uint t = 0u; t < MT; ++t) {
+                Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
+                    uint tok = tok0 + t * M_TILE + y + 8u * m;
+                    if (tok >= p.n_tok) continue;
+                    float4 gv = cg[t * NM + m];
+                    float4 ov = (gv / (1.0f + exp(-gv))) * cu[t * NM + m];
+                    *(device half4*)(out_xh + tok * p.out_stride + perm_col) = half4(clamp(ov, -65504.0f, 65504.0f));
+                }
+            }
+        }
+    } else {
+        device float* out_f32 = (device float*)out_raw;
+        Q4Q_UNROLL for (uint t = 0u; t < MT; ++t) {
+            Q4Q_UNROLL for (uint m = 0u; m < NM; ++m) {
+                uint tok = tok0 + t * M_TILE + y + 8u * m;
+                if (tok >= p.n_tok) continue;
+                float4 gv = cg[t * NM + m];
+                float4 ov = (gv / (1.0f + exp(-gv))) * cu[t * NM + m];
+                Q4Q_UNROLL for (uint r = 0u; r < 4u; ++r) {
+                    if (row + r < p.rows) out_f32[tok * p.out_stride + row + r] = ov[r];
+                }
+            }
+        }
+    }
+}
+
+kernel void q4q_nax_reg_gate_up_swiglu(
+    device const uchar* w_gate [[buffer(0)]],
+    device const uchar* w_up [[buffer(1)]],
+    device half* xh [[buffer(2)]],
+    device uchar* out_raw [[buffer(3)]],
+    constant Q4qNaxGateUpParams& p [[buffer(4)]],
+    threadgroup uint* grid0 [[threadgroup(0)]],
+    threadgroup uint* grid1 [[threadgroup(1)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint nsg [[simdgroups_per_threadgroup]],
+    uint2 ntg [[threads_per_threadgroup]])
+{
+    Q4qHGrid g0 = q4q_load_hgrid(FC_QUANT_TYPE, grid0, tid, ntg.x);
+    Q4qHGrid g1 = (FC_QUANT_TYPE_2 == FC_QUANT_TYPE) ? g0 : q4q_load_hgrid(FC_QUANT_TYPE_2, grid1, tid, ntg.x);
+    uint m_span = (FC_N_TOK == 8u) ? 8u : ((FC_N_TOK == 32u) ? 32u : 16u);
+    uint row0 = (tgp.x * nsg + sgid) * NAX_R, tok0 = tgp.y * m_span;
+    if (FC_N_TOK == 8u) {
+        q4q_nax_reg_gate_up_swiglu_body<8u, 1u>(w_gate, w_up, xh, out_raw, p, g0, g1, row0, tok0, lane);
+    } else if (FC_N_TOK == 32u) {
+        q4q_nax_reg_gate_up_swiglu_body<32u, 1u>(w_gate, w_up, xh, out_raw, p, g0, g1, row0, tok0, lane);
+    } else {
+        q4q_nax_reg_gate_up_swiglu_body<16u, 1u>(w_gate, w_up, xh, out_raw, p, g0, g1, row0, tok0, lane);
+    }
 }
 
 #endif  // LOOPY_NAX_REG

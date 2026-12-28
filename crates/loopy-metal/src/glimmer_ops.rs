@@ -168,12 +168,19 @@ impl GlimmerOps {
         mode: u32,
     ) -> u32 {
         if hd == 128 && n_kv_heads > 0 && n_heads == n_kv_heads * 16 {
-            let t_tiles = if mode == 1 { n_tok } else { n_tok.div_ceil(2) };
+            let use_4t = mode != 1 && n_tok >= 16;
+            let t_tiles = if mode == 1 {
+                n_tok
+            } else if use_4t {
+                n_tok.div_ceil(4)
+            } else {
+                n_tok.div_ceil(2)
+            };
             let base_tgs = (n_kv_heads * t_tiles).max(1);
             if base_tgs >= 32 || max_keys <= 64 {
                 return 1;
             }
-            let by_keys = max_keys.div_ceil(64);
+            let by_keys = max_keys.div_ceil(if use_4t { 128 } else { 64 });
             let by_cores = 48u32.div_ceil(base_tgs);
             return by_keys.min(by_cores).clamp(1, GLM_METAL_MAX_SPLITS);
         }
@@ -257,6 +264,77 @@ impl GlimmerOps {
         Ok(())
     }
 
+    /// Fused RMSNorm + NAX-permuted f16 activation staging (`q4q_nax_x` layout).
+    /// Requires `p.act_quant == 0` and `d`, `x_stride`, `out_stride` divisible by 64.
+    pub fn rms_norm_nax(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        w: &BufferView,
+        out: &BufferView,
+        xh: &BufferView,
+        p: GlmRmsParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_rms_norm_nax"))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, x);
+        cmd.set_view(1, w);
+        cmd.set_view(2, out);
+        cmd.set_view(3, xh);
+        cmd.set_bytes(4, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Fused post-norm + residual add + next pre-norm + NAX-permuted f16 staging (`q4q_nax_x` layout).
+    /// Eliminates a separate `q4q_nax_x` dispatch and GPU barrier before NAX projections.
+    /// Requires `p.act_quant == 0` and `d`, `x_stride`, `y_stride`, `out_stride` divisible by 64.
+    pub fn post_norm_res_pre_norm_nax(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        y: &BufferView,
+        post_w: &BufferView,
+        pre_w: &BufferView,
+        out: &BufferView,
+        xh: &BufferView,
+        p: GlmPostNormResParams,
+    ) -> Result<(), MetalError> {
+        let pso = self
+            .cache
+            .get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_post_norm_res_pre_norm_nax"))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, x);
+        cmd.set_view(1, y);
+        cmd.set_view(2, post_w);
+        cmd.set_view(3, pre_w);
+        cmd.set_view(4, out);
+        cmd.set_view(5, xh);
+        cmd.set_bytes(6, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Fused SwiGLU + NAX-permuted f16 staging (`xh` directly, eliminating `ff_mid` + `q4q_nax_x` + barrier).
+    /// Requires `p.act_quant == 0` and `ff`, `gate_stride`, `up_stride`, `out_stride` divisible by 64.
+    pub fn swiglu_nax(
+        &self,
+        cmd: &CommandBatch<'_>,
+        gate: &BufferView,
+        up: &BufferView,
+        xh: &BufferView,
+        p: GlmSwigluParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_swiglu_nax"))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, gate);
+        cmd.set_view(1, up);
+        cmd.set_view(2, xh);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
     pub fn swiglu(
         &self,
         cmd: &CommandBatch<'_>,
@@ -331,7 +409,9 @@ impl GlimmerOps {
                 *FLASH_ON.get_or_init(|| std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0"))
             };
         if use_flash {
-            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_gqa16_flash"))?;
+            let use_4t = p.mode != 1 && p.n_tok >= 16;
+            let fn_name = if use_4t { "glm_attn_gqa16_flash_4t" } else { "glm_attn_gqa16_flash" };
+            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, fn_name))?;
             cmd.set_pipeline(&pso_f);
             cmd.set_view(0, q);
             cmd.set_view(1, kv_k);
@@ -343,8 +423,15 @@ impl GlimmerOps {
             cmd.set_view(7, gate);
             cmd.set_view(8, out);
             cmd.set_bytes(9, &p);
-            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(2) };
-            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
+            let ty = if p.mode == 1 {
+                p.n_tok
+            } else if use_4t {
+                p.n_tok.div_ceil(4)
+            } else {
+                p.n_tok.div_ceil(2)
+            };
+            let tpg = if use_4t { 256 } else { 128 };
+            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [tpg, 1, 1]);
             if p.n_splits == 1 {
                 return Ok(());
             }
@@ -520,7 +607,9 @@ impl GlimmerOps {
                 *FLASH_ON.get_or_init(|| std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0"))
             };
         if use_flash {
-            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_gqa16_flash_q8"))?;
+            let use_4t = p.mode != 1 && p.n_tok >= 16;
+            let fn_name = if use_4t { "glm_attn_gqa16_flash_q8_4t" } else { "glm_attn_gqa16_flash_q8" };
+            let pso_f = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, fn_name))?;
             cmd.set_pipeline(&pso_f);
             cmd.set_view(0, q);
             cmd.set_view(1, kv_k);
@@ -536,8 +625,15 @@ impl GlimmerOps {
             cmd.set_view(11, gate);
             cmd.set_view(12, out);
             cmd.set_bytes(13, &p);
-            let ty = if p.mode == 1 { p.n_tok } else { p.n_tok.div_ceil(2) };
-            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [128, 1, 1]);
+            let ty = if p.mode == 1 {
+                p.n_tok
+            } else if use_4t {
+                p.n_tok.div_ceil(4)
+            } else {
+                p.n_tok.div_ceil(2)
+            };
+            let tpg = if use_4t { 256 } else { 128 };
+            cmd.dispatch_threadgroups([p.n_kv_heads, ty, p.n_splits], [tpg, 1, 1]);
             if p.n_splits == 1 {
                 return Ok(());
             }

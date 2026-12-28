@@ -748,3 +748,147 @@ fn profile_nax_vs_usual() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn profile_nax_turbo() {
+    use loopy_metal::q4q_nax::NaxQuant;
+    use loopy_metal::qwen4_quant::{ilv_pair_bytes, pack_q4q_ilv4_pair_groups};
+
+    let dev = MetalDevice::system_default().expect("Metal device");
+    let cache = Arc::new(PipelineCache::new(dev.clone()));
+    let gops = GlimmerOps::new(cache.clone());
+    let mut rng = Rng::new(0x1357_9BDF);
+
+    let types = [
+        (QuantType::IQ1S, true),
+        (QuantType::IQ2XXS, true),
+        (QuantType::IQ2XS, true),
+        (QuantType::IQ2S, true),
+        (QuantType::IQ3XXS, true),
+        (QuantType::IQ3S, true),
+        (QuantType::Q3K, false),
+        (QuantType::Q4K, false),
+    ];
+    let nax = NaxQuant::detect(cache, &types, false).expect("NAX").with_short_windows();
+
+    let max_dim = 19968usize;
+    let x_data: Vec<f32> = (0..64 * max_dim).map(|i| ((i % 97) as f32 - 48.0) * 0.01).collect();
+    let x_buf = dev.alloc_shared_init(&x_data, None).unwrap();
+    let xh_buf = dev.alloc_private(NaxQuant::x_halves(max_dim as u32, 64) * 2, None).unwrap();
+    let xh2_buf = dev.alloc_private(NaxQuant::x_halves(max_dim as u32, 64) * 2, None).unwrap();
+    let out0 = dev.alloc_private(64 * max_dim * 4, None).unwrap();
+    let out1 = dev.alloc_private(64 * max_dim * 4, None).unwrap();
+    let out2 = dev.alloc_private(64 * max_dim * 4, None).unwrap();
+    let out3 = dev.alloc_private(64 * max_dim * 4, None).unwrap();
+
+    let mk_mat = |rng: &mut Rng, ty: QuantType, ilv: bool, rows: usize, cols: usize, out: &Arc<loopy_metal::MetalBuffer>| -> (Arc<loopy_metal::MetalBuffer>, Q4Mat, usize) {
+        let gty = quant_to_ggml(ty);
+        let be = ty.block_elems();
+        let bb = gty.type_size();
+        let row_blks = cols / be;
+        let mut raw = vec![0u8; rows * row_blks * bb];
+        rng.fill(&mut raw);
+        for r in 0..rows {
+            for b in 0..row_blks {
+                let off = (r * row_blks + b) * bb;
+                match ty {
+                    QuantType::Q3K => { raw[off + 108] = 0x1f; raw[off + 109] = 0x21; }
+                    QuantType::Q4K => { raw[off] = 0x1f; raw[off + 1] = 0x21; raw[off + 2] = 0x1f; raw[off + 3] = 0x21; }
+                    _ => { raw[off] = 0x1f; raw[off + 1] = 0x21; }
+                }
+            }
+        }
+        let (buf, nb, use_ilv) = if ilv {
+            let pb = ilv_pair_bytes(ty, rows as u32, cols as u32).unwrap();
+            let mut pair = vec![0u8; pb];
+            pack_q4q_ilv4_pair_groups(&raw, bb, cols / 256, rows / 4, &mut pair);
+            (dev.alloc_shared_init(&pair, None).unwrap(), pb, true)
+        } else {
+            let nb = raw.len();
+            (dev.alloc_shared_init(&raw, None).unwrap(), nb, false)
+        };
+        let mat = Q4Mat {
+            w: buf.full_view().slice(0, nb),
+            ty,
+            rows: rows as u32,
+            cols: cols as u32,
+            out: out.full_view(),
+            out_stride: rows as u32,
+            ilv: use_ilv,
+        };
+        (buf, mat, nb)
+    };
+
+    for &(label, rows, cols) in &[
+        ("FFN Gate/Up [19968 x 6656]", 19968usize, 6656usize),
+        ("FFN Down    [ 6656 x 19968]", 6656usize, 19968usize),
+    ] {
+        println!("\n=== NAX Turbo: {label} (ms / GB/s, no stage) ===");
+        println!("{:<10} {:>5} | {:>12} | {:>12} | {:>12} | {:>12}", "Quant", "MB", "T8", "T16", "T32", "T64");
+        let c32 = cols as u32;
+        let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+        nax.stage(&cmd, &x_buf.full_view(), &xh_buf.full_view(), c32, 64).unwrap();
+        cmd.commit_and_wait().unwrap();
+        for &(ty, ilv) in &types {
+            let (_wb, mat, nb) = mk_mat(&mut rng, ty, ilv, rows, cols, &out0);
+            let mb = nb as f64 / 1e6;
+            let t8 = batched_gpu_ms(&dev, 6, |c| nax.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 8).unwrap());
+            let t16 = batched_gpu_ms(&dev, 6, |c| nax.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 16).unwrap());
+            let t32 = batched_gpu_ms(&dev, 6, |c| nax.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 32).unwrap());
+            let t64 = batched_gpu_ms(&dev, 3, |c| nax.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 64).unwrap());
+            println!(
+                "{:<10} {:>5.1} | {:>5.3}/{:>5.1} | {:>5.3}/{:>5.1} | {:>5.3}/{:>5.1} | {:>5.3}/{:>5.1}",
+                format!("{ty:?}"), mb, t8, mb / t8, t16, mb / t16, t32, mb / t32, t64, mb / t64
+            );
+        }
+    }
+
+    // Fused Gate+Up+SwiGLU+stage vs separate Gate + Up + SwiGLU + stage
+    println!("\n=== Fused Gate+Up+SwiGLU+xh vs Separate [19968 x 6656 x2] ===");
+    let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+    nax.stage(&cmd, &x_buf.full_view(), &xh_buf.full_view(), 6656, 32).unwrap();
+    cmd.commit_and_wait().unwrap();
+    for &(ty, ilv) in &[(QuantType::IQ2XS, true), (QuantType::IQ2S, true), (QuantType::IQ3S, true)] {
+        let (_wg, mg, nbg) = mk_mat(&mut rng, ty, ilv, 19968, 6656, &out0);
+        let (_wu, mu, nbu) = mk_mat(&mut rng, ty, ilv, 19968, 6656, &out1);
+        let mb = (nbg + nbu) as f64 / 1e6;
+        for &nt in &[16u32, 32u32] {
+            let sep = batched_gpu_ms(&dev, 4, |c| {
+                nax.mats(c, std::slice::from_ref(&mg), &xh_buf.full_view(), 6656, nt).unwrap();
+                nax.mats(c, std::slice::from_ref(&mu), &xh_buf.full_view(), 6656, nt).unwrap();
+                c.memory_barrier_buffers();
+                gops.swiglu(c, &out0.full_view(), &out1.full_view(), &out2.full_view(),
+                    GlmSwigluParams { n_tok: nt, ff: 19968, gate_stride: 19968, up_stride: 19968, out_stride: 19968, act_quant: 0, ..Default::default() }).unwrap();
+                c.memory_barrier_buffers();
+                nax.stage(c, &out2.full_view(), &xh2_buf.full_view(), 19968, nt).unwrap();
+            });
+            let fused = batched_gpu_ms(&dev, 4, |c| {
+                nax.gate_up_swiglu(c, &mg, &mu, &xh_buf.full_view(), 6656, &xh2_buf.full_view(), 19968, true, nt).unwrap();
+            });
+            println!(
+                "{:<8} T={nt:2} ({mb:.1}MB): sep={sep:.3}ms ({:.1} GB/s)  fused_xh={fused:.3}ms ({:.1} GB/s)  gain={:.2}x (52L save {:.1}ms)",
+                format!("{ty:?}"), mb / sep, mb / fused, sep / fused, (sep - fused) * 52.0
+            );
+        }
+    }
+
+    // 1-bit Coarse LM Head [202048 x 6656] at T=8, T=16, T=32 (single-read M4R)
+    println!("\n=== 1-bit Coarse LM Head [202048 x 6656] ===");
+    let q4q = Qwen4QuantKernels::new(Arc::new(PipelineCache::new(dev.clone())));
+    let vocab = 202048u32;
+    let vocab_pad = vocab.next_multiple_of(128);
+    let w_bits = dev.alloc_private((6656 / 64) * vocab_pad as usize * 8, None).unwrap();
+    let rnorm = dev.alloc_private(vocab as usize * 4, None).unwrap();
+    let x_h = dev.alloc_private(32 * 6656 * 4, None).unwrap();
+    let cand_ids = dev.alloc_private(32 * 1024 * 4, None).unwrap();
+    let cand_vals = dev.alloc_private(32 * 1024 * 4, None).unwrap();
+    let mb_h1b = (6656 / 64) as f64 * vocab_pad as f64 * 8.0 / 1e6;
+    for &nt in &[1u32, 8u32, 16u32, 32u32] {
+        let ms = batched_gpu_ms(&dev, 4, |c| {
+            q4q.head_coarse_1b(c, vocab, 6656, &w_bits.full_view(), &rnorm.full_view(), &x_h.full_view(), &cand_ids.full_view(), &cand_vals.full_view(), nt, 6656, 128, 8).unwrap();
+        });
+        println!("head_coarse_1b T={nt:2} ({mb_h1b:.1}MB): {ms:.3}ms ({:.1} GB/s)", mb_h1b / ms);
+    }
+    let _ = out3;
+}

@@ -724,3 +724,283 @@ fn q4q_ilv4_pair_matches_raw_and_ilv4_bit_exact_all_types() {
         }
     }
 }
+
+#[test]
+fn gqa16_flash_4t_and_dflash2_flash_match_cpu_reference() {
+    use loopy_metal::glimmer_dflash2::{DflBlockAttnParams, GlimmerDFlash2Ops};
+
+    let dev = MetalDevice::system_default().expect("Metal device");
+    let cache = Arc::new(PipelineCache::new(dev.clone()));
+    let ops = GlimmerOps::new(cache.clone());
+    let dops = GlimmerDFlash2Ops::new(cache);
+    let mut rng = Rng::new(0xF1A5_4032);
+
+    // 1. GQA-16 FlashAttention 4-token/TG kernel (n_tok=32, pos0=288 -> total 320 keys, n_splits > 1)
+    let n_heads = 32usize;
+    let n_kv_heads = 2usize;
+    let hd = 128usize;
+    let q_dim = n_heads * hd;
+    let kv_dim = n_kv_heads * hd;
+    let pos0 = 288usize;
+    let n_tok = 32usize;
+    let ctx_len = pos0 + n_tok;
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let q_host = rng.vec(n_tok * q_dim, 0.5);
+    let gate_host = rng.vec(n_tok * q_dim, 0.8);
+    let k_f32 = rng.vec(ctx_len * kv_dim, 0.5);
+    let v_f32 = rng.vec(ctx_len * kv_dim, 0.5);
+    let k_h: Vec<f16> = k_f32.iter().map(|&v| f16::from_f32(v)).collect();
+    let v_h: Vec<f16> = v_f32.iter().map(|&v| f16::from_f32(v)).collect();
+
+    // Per-head INT8 quantization of K and V
+    let quant_q8 = |src: &[f32]| -> (Vec<i8>, Vec<f16>) {
+        let mut q = vec![0i8; src.len()];
+        let mut s = vec![f16::ZERO; ctx_len * n_kv_heads];
+        for pos in 0..ctx_len {
+            for kvh in 0..n_kv_heads {
+                let off = pos * kv_dim + kvh * hd;
+                let amax = src[off..off + hd].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                let sc = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                let inv = 1.0 / sc;
+                s[pos * n_kv_heads + kvh] = f16::from_f32(sc);
+                for d in 0..hd {
+                    q[off + d] = (src[off + d] * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+        (q, s)
+    };
+    let (k_q8, ks_q8) = quant_q8(&k_f32);
+    let (v_q8, vs_q8) = quant_q8(&v_f32);
+
+    // Exact CPU f64 reference for causal gated attention on tokens pos0..pos0+n_tok
+    let mut cpu_gqa = vec![0.0f32; n_tok * q_dim];
+    for t in 0..n_tok {
+        let n_keys = pos0 + t + 1;
+        for h in 0..n_heads {
+            let kvh = h / (n_heads / n_kv_heads);
+            let qv = &q_host[t * q_dim + h * hd..t * q_dim + (h + 1) * hd];
+            let gv = &gate_host[t * q_dim + h * hd..t * q_dim + (h + 1) * hd];
+            let mut scores = vec![0.0f64; n_keys];
+            let mut mx = f64::NEG_INFINITY;
+            for k in 0..n_keys {
+                let kv = &k_h[k * kv_dim + kvh * hd..k * kv_dim + (kvh + 1) * hd];
+                let mut dot = 0.0f64;
+                for d in 0..hd {
+                    dot += (qv[d] as f64) * (kv[d].to_f32() as f64);
+                }
+                let s = dot * (scale as f64);
+                scores[k] = s;
+                if s > mx {
+                    mx = s;
+                }
+            }
+            let mut sum = 0.0f64;
+            for s in &mut scores {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            let inv = 1.0 / sum;
+            for d in 0..hd {
+                let mut acc = 0.0f64;
+                for k in 0..n_keys {
+                    let vv = v_h[k * kv_dim + kvh * hd + d].to_f32() as f64;
+                    acc += scores[k] * inv * vv;
+                }
+                let g = gv[d] as f64;
+                let sig = 1.0 / (1.0 + (-g).exp());
+                cpu_gqa[t * q_dim + h * hd + d] = (acc * sig) as f32;
+            }
+        }
+    }
+
+    let q_b = dev.alloc_shared_init(&q_host, None).unwrap();
+    let gate_b = dev.alloc_shared_init(&gate_host, None).unwrap();
+    let kv_k_b = dev.alloc_shared_init(&k_h, None).unwrap();
+    let kv_v_b = dev.alloc_shared_init(&v_h, None).unwrap();
+    let kv_kq8_b = dev.alloc_shared_init(&k_q8, None).unwrap();
+    let kv_vq8_b = dev.alloc_shared_init(&v_q8, None).unwrap();
+    let kv_ks_b = dev.alloc_shared_init(&ks_q8, None).unwrap();
+    let kv_vs_b = dev.alloc_shared_init(&vs_q8, None).unwrap();
+    let dummy_b = dev.alloc_shared_zeroed(4096, None).unwrap();
+    let part_b = dev
+        .alloc_private(GlimmerOps::attn_partial_floats(n_tok, n_heads, hd) * 4, None)
+        .unwrap();
+    let out_f16 = dev.alloc_shared_zeroed(n_tok * q_dim * 4, None).unwrap();
+    let out_q8 = dev.alloc_shared_zeroed(n_tok * q_dim * 4, None).unwrap();
+
+    let ap = GlmAttnParams {
+        n_tok: n_tok as u32,
+        n_heads: n_heads as u32,
+        n_kv_heads: n_kv_heads as u32,
+        hd: hd as u32,
+        q_stride: q_dim as u32,
+        gate_stride: q_dim as u32,
+        out_stride: q_dim as u32,
+        kv_dim: kv_dim as u32,
+        kv_slot_stride: (ctx_len * kv_dim) as u32,
+        pos0: pos0 as u32,
+        slot0: 0,
+        sliding_window: 2048,
+        is_swa: 0,
+        mode: 0,
+        n_splits: 1,
+        scale,
+    };
+    let cmd = CommandBatch::begin(&dev, None, Some("gqa16_4t")).unwrap();
+    ops.attn_gated(
+        &cmd, &q_b.full_view(), &kv_k_b.full_view(), &kv_v_b.full_view(),
+        &dummy_b.full_view(), &dummy_b.full_view(), &dummy_b.full_view(),
+        &part_b.full_view(), &gate_b.full_view(), &out_f16.full_view(), ap,
+    ).unwrap();
+    cmd.memory_barrier_buffers();
+    ops.attn_gated_q8(
+        &cmd, &q_b.full_view(), &kv_kq8_b.full_view(), &kv_vq8_b.full_view(),
+        &kv_ks_b.full_view(), &kv_vs_b.full_view(),
+        &dummy_b.full_view(), &dummy_b.full_view(), &dummy_b.full_view(), &dummy_b.full_view(),
+        &dummy_b.full_view(), &part_b.full_view(), &gate_b.full_view(), &out_q8.full_view(), ap,
+    ).unwrap();
+    cmd.commit_and_wait().unwrap();
+
+    let yf = out_f16.read_vec::<f32>(n_tok * q_dim);
+    let yq = out_q8.read_vec::<f32>(n_tok * q_dim);
+    let max_f16 = yf.iter().zip(&cpu_gqa).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_q8 = yq.iter().zip(&cpu_gqa).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_f16 < 2e-3, "GQA-16 flash_4t FP16 max_err={max_f16} too large");
+    assert!(max_q8 < 1.5e-2, "GQA-16 flash_4t Q8 max_err={max_q8} too large");
+
+    // 2. DFlash-2 FlashAttention at n_block=24 (gqa=4, n_ctx=288 -> n_splits > 1, tests n_block > 16)
+    let d_heads = 32usize;
+    let d_kv_heads = 8usize;
+    let d_q_dim = d_heads * hd;
+    let d_kv_dim = d_kv_heads * hd;
+    let d_ctx = 288usize;
+    let d_blk = 24usize;
+
+    let dq = rng.vec(d_blk * d_q_dim, 0.5);
+    let dck_f = rng.vec(d_ctx * d_kv_dim, 0.5);
+    let dcv_f = rng.vec(d_ctx * d_kv_dim, 0.5);
+    let dck_h: Vec<f16> = dck_f.iter().map(|&v| f16::from_f32(v)).collect();
+    let dcv_h: Vec<f16> = dcv_f.iter().map(|&v| f16::from_f32(v)).collect();
+    let dbk = rng.vec(d_blk * d_kv_dim, 0.5);
+    let dbv = rng.vec(d_blk * d_kv_dim, 0.5);
+
+    let quant_dfl_q8 = |src: &[f32]| -> (Vec<i8>, Vec<f16>) {
+        let mut q = vec![0i8; src.len()];
+        let mut s = vec![f16::ZERO; d_ctx * d_kv_heads];
+        for pos in 0..d_ctx {
+            for kvh in 0..d_kv_heads {
+                let off = pos * d_kv_dim + kvh * hd;
+                let amax = src[off..off + hd].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                let sc = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                let inv = 1.0 / sc;
+                s[pos * d_kv_heads + kvh] = f16::from_f32(sc);
+                for d in 0..hd {
+                    q[off + d] = (src[off + d] * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+        (q, s)
+    };
+    let (dck_q8, dcks_q8) = quant_dfl_q8(&dck_f);
+    let (dcv_q8, dcvs_q8) = quant_dfl_q8(&dcv_f);
+
+    let mut cpu_dfl = vec![0.0f32; d_blk * d_q_dim];
+    let total_k = d_ctx + d_blk;
+    for t in 0..d_blk {
+        for h in 0..d_heads {
+            let kvh = h / (d_heads / d_kv_heads);
+            let qv = &dq[t * d_q_dim + h * hd..t * d_q_dim + (h + 1) * hd];
+            let mut scores = vec![0.0f64; total_k];
+            let mut mx = f64::NEG_INFINITY;
+            for k in 0..total_k {
+                let mut dot = 0.0f64;
+                if k < d_ctx {
+                    let kv = &dck_h[k * d_kv_dim + kvh * hd..k * d_kv_dim + (kvh + 1) * hd];
+                    for d in 0..hd {
+                        dot += (qv[d] as f64) * (kv[d].to_f32() as f64);
+                    }
+                } else {
+                    let b = k - d_ctx;
+                    let kv = &dbk[b * d_kv_dim + kvh * hd..b * d_kv_dim + (kvh + 1) * hd];
+                    for d in 0..hd {
+                        dot += (qv[d] as f64) * (kv[d] as f64);
+                    }
+                }
+                let s = dot * (scale as f64);
+                scores[k] = s;
+                if s > mx {
+                    mx = s;
+                }
+            }
+            let mut sum = 0.0f64;
+            for s in &mut scores {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            let inv = 1.0 / sum;
+            for d in 0..hd {
+                let mut acc = 0.0f64;
+                for k in 0..total_k {
+                    let vv = if k < d_ctx {
+                        dcv_h[k * d_kv_dim + kvh * hd + d].to_f32() as f64
+                    } else {
+                        dbv[(k - d_ctx) * d_kv_dim + kvh * hd + d] as f64
+                    };
+                    acc += scores[k] * inv * vv;
+                }
+                cpu_dfl[t * d_q_dim + h * hd + d] = acc as f32;
+            }
+        }
+    }
+
+    let dq_b = dev.alloc_shared_init(&dq, None).unwrap();
+    let dck_b = dev.alloc_shared_init(&dck_h, None).unwrap();
+    let dcv_b = dev.alloc_shared_init(&dcv_h, None).unwrap();
+    let dckq_b = dev.alloc_shared_init(&dck_q8, None).unwrap();
+    let dcvq_b = dev.alloc_shared_init(&dcv_q8, None).unwrap();
+    let dcks_b = dev.alloc_shared_init(&dcks_q8, None).unwrap();
+    let dcvs_b = dev.alloc_shared_init(&dcvs_q8, None).unwrap();
+    let dbk_b = dev.alloc_shared_init(&dbk, None).unwrap();
+    let dbv_b = dev.alloc_shared_init(&dbv, None).unwrap();
+    let dpart_b = dev
+        .alloc_private(GlimmerOps::attn_partial_floats(d_blk, d_heads, hd) * 4, None)
+        .unwrap();
+    let dout_f16 = dev.alloc_shared_zeroed(d_blk * d_q_dim * 4, None).unwrap();
+    let dout_q8 = dev.alloc_shared_zeroed(d_blk * d_q_dim * 4, None).unwrap();
+
+    let dp = DflBlockAttnParams {
+        n_block: d_blk as u32,
+        n_ctx: d_ctx as u32,
+        n_heads: d_heads as u32,
+        n_kv_heads: d_kv_heads as u32,
+        hd: hd as u32,
+        kv_dim: d_kv_dim as u32,
+        n_splits: 1,
+        scale,
+        sliding_window: 0,
+        is_swa: 0,
+        ctx_cap: d_ctx as u32,
+        _pad1: 0,
+    };
+    let cmd = CommandBatch::begin(&dev, None, Some("dfl_flash_24")).unwrap();
+    dops.block_attn(
+        &cmd, &dq_b.full_view(), &dck_b.full_view(), &dcv_b.full_view(),
+        &dbk_b.full_view(), &dbv_b.full_view(), &dpart_b.full_view(), &dout_f16.full_view(), dp,
+    ).unwrap();
+    cmd.memory_barrier_buffers();
+    dops.block_attn_q8(
+        &cmd, &dq_b.full_view(), &dckq_b.full_view(), &dcvq_b.full_view(),
+        &dcks_b.full_view(), &dcvs_b.full_view(),
+        &dbk_b.full_view(), &dbv_b.full_view(), &dpart_b.full_view(), &dout_q8.full_view(), dp,
+    ).unwrap();
+    cmd.commit_and_wait().unwrap();
+
+    let dyf = dout_f16.read_vec::<f32>(d_blk * d_q_dim);
+    let dyq = dout_q8.read_vec::<f32>(d_blk * d_q_dim);
+    let dmax_f16 = dyf.iter().zip(&cpu_dfl).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let dmax_q8 = dyq.iter().zip(&cpu_dfl).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(dmax_f16 < 2e-3, "DFlash-2 flash n_block=24 FP16 max_err={dmax_f16} too large");
+    assert!(dmax_q8 < 1.5e-2, "DFlash-2 flash n_block=24 Q8 max_err={dmax_q8} too large");
+}

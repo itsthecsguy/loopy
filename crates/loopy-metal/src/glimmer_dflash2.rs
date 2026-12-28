@@ -160,8 +160,7 @@ impl GlimmerDFlash2Ops {
             0
         };
         let use_flash = p.hd == 128
-            && matches!(gqa, 2 | 4)
-            && p.n_block <= 16
+            && ((gqa == 4 && p.n_block <= 32) || (gqa == 2 && p.n_block <= 16))
             && {
                 static FLASH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *FLASH_ON.get_or_init(|| std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0"))
@@ -325,8 +324,7 @@ impl GlimmerDFlash2Ops {
             0
         };
         let use_flash = p.hd == 128
-            && matches!(gqa, 2 | 4)
-            && p.n_block <= 16
+            && ((gqa == 4 && p.n_block <= 32) || (gqa == 2 && p.n_block <= 16))
             && {
                 static FLASH_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *FLASH_ON.get_or_init(|| std::env::var("LOOPY_GLIMMER_FLASH_ATTN").as_deref() != Ok("0"))

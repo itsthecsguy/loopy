@@ -26,8 +26,8 @@ use crate::qwen4_quant::{hgrid_bytes, is_ilv_pair, mat_row_bytes, Q4Mat};
 
 /// Tokens a tile dispatch covers per row of threadgroups at most.
 const TILE_TOK: u32 = 64;
-/// Tokens of one register-decode threadgroup.
-const REG_TOK: u32 = 16;
+/// Maximum tokens one register-decode threadgroup covers in a single weight read (`M=32`).
+const REG_TOK: u32 = 32;
 /// Below this many rows the tile kernel loses to `mmh_multi` for up to 32 tokens, and to the
 /// register kernel for every window.
 const TILE_MIN_ROWS: u32 = 1024;
@@ -46,6 +46,19 @@ struct Q4qNaxParams {
     n_tok: u32,
     x_stride: u32,
     out_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Q4qNaxGateUpParams {
+    rows: u32,
+    cols: u32,
+    gate_row_bytes: u32,
+    up_row_bytes: u32,
+    n_tok: u32,
+    x_stride: u32,
+    out_stride: u32,
+    _pad0: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,37 +293,158 @@ impl NaxQuant {
     /// `out[t] = W x[t]` for `n_tok` tokens of every matrix of `mats`, with the activations of
     /// [`NaxQuant::stage`]. Inputs are rounded to f16 and sums are f32, like `mmh_multi`.
     pub fn mats(&self, cmd: &CommandBatch<'_>, mats: &[Q4Mat], xh: &BufferView, x_stride: u32, n_tok: u32) -> Result<(), MetalError> {
+        // Validate all matrices and split work into Tile segments and Reg segments.
+        let mut reg_batch: Vec<(&Q4Mat, u32, u32)> = Vec::new();
         for m in mats {
             let key = (m.ty, m.ilv, is_ilv_pair(m));
             let reg = self.reg.contains(&key);
             if !(reg || self.tile.contains(&key)) || !m.cols.is_multiple_of(256) || m.cols > x_stride {
                 return Err(MetalError::InvalidParams(format!("nax: {:?} {} x {}, stride {x_stride}", m.ty, m.rows, m.cols)));
             }
-            // Whole tiles, then up to 32 tokens on the register kernel. Few rows cannot pay for
-            // the tile kernel's barriers.
+            // Whole 64-token tiles, then up to 32 tokens on the single-weight-read register kernel.
+            // Few rows cannot pay for the tile kernel's barriers.
             let rest = n_tok % TILE_TOK;
             let on_reg = match (reg, m.rows < TILE_MIN_ROWS) {
                 (false, _) => 0,
                 (true, true) => n_tok,
-                (true, false) if rest <= 2 * REG_TOK => rest,
+                (true, false) if rest <= REG_TOK => rest,
                 (true, false) => 0,
             };
             let on_tile = n_tok - on_reg;
             let full = on_tile / TILE_TOK * TILE_TOK;
-            for (kernel, tok0, n) in [(Kernel::Tile, 0, full), (Kernel::Tile, full, on_tile - full), (Kernel::Reg, on_tile, on_reg)] {
+            for (tok0, n) in [(0, full), (full, on_tile - full)] {
                 if n > 0 {
-                    self.encode(cmd, kernel, m, xh, x_stride, tok0, n)?;
+                    self.encode(cmd, Kernel::Tile, m, xh, x_stride, tok0, n)?;
                 }
             }
+            if on_reg > 0 {
+                reg_batch.push((m, on_tile, on_reg));
+            }
+        }
+
+        for (m, tok0, n0) in reg_batch {
+            self.encode(cmd, Kernel::Reg, m, xh, x_stride, tok0, n0)?;
         }
         Ok(())
     }
 
+    /// Whether [`NaxQuant::gate_up_swiglu`] can run `gate` and `up` in one fused register dispatch.
+    pub fn can_gate_up_swiglu(&self, gate: &Q4Mat, up: &Q4Mat, n_tok: u32) -> bool {
+        if n_tok == 0
+            || gate.rows != up.rows
+            || gate.cols != up.cols
+            || gate.cols == 0
+            || !gate.cols.is_multiple_of(256)
+            || gate.ilv != up.ilv
+            || is_ilv_pair(gate) != is_ilv_pair(up)
+        {
+            return false;
+        }
+        let kg = (gate.ty, gate.ilv, is_ilv_pair(gate));
+        let ku = (up.ty, up.ilv, is_ilv_pair(up));
+        if !(self.reg.contains(&kg) && self.reg.contains(&ku)) {
+            return false;
+        }
+        match n_tok {
+            0..=2 => false,
+            3..=8 => self.short_windows && gate.rows >= TILE_MIN_ROWS,
+            9..=32 => true,
+            _ => false,
+        }
+    }
+
+    /// Fused `out = silu(gate @ xh) * (up @ xh)` in a single `q4q_nax_reg` dispatch.
+    ///
+    /// When `out_is_nax_xh` is `true`, writes directly in [`NaxQuant::stage`]'s permuted f16 `xh`
+    /// layout (`out_stride` in halves, requiring `gate.rows` and `out_stride` to be multiples of 64
+    /// and `out.len >= 2 * Self::x_halves(out_stride, n_tok)`), eliminating intermediate `ff_gate`,
+    /// `ff_up`, `ff_mid`, `swiglu`, `q4q_nax_x`, and two GPU barriers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gate_up_swiglu(
+        &self,
+        cmd: &CommandBatch<'_>,
+        gate: &Q4Mat,
+        up: &Q4Mat,
+        xh: &BufferView,
+        x_stride: u32,
+        out: &BufferView,
+        out_stride: u32,
+        out_is_nax_xh: bool,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if !self.can_gate_up_swiglu(gate, up, n_tok) || gate.cols > x_stride {
+            return Err(MetalError::InvalidParams(format!(
+                "nax gate_up_swiglu: {:?}/{:?} {}x{}, stride {x_stride}, n_tok {n_tok}",
+                gate.ty, up.ty, gate.rows, gate.cols
+            )));
+        }
+        if out_is_nax_xh
+            && (!gate.rows.is_multiple_of(64)
+                || !out_stride.is_multiple_of(64)
+                || !out.offset.is_multiple_of(16)
+                || out.len < 2 * Self::x_halves(out_stride, n_tok))
+        {
+            return Err(MetalError::InvalidParams(format!(
+                "nax gate_up_swiglu xh out: rows {} stride {} len {}",
+                gate.rows, out_stride, out.len
+            )));
+        }
+        let reg_m = Self::reg_m_span(n_tok);
+        let pair = is_ilv_pair(gate);
+        let pso = self.cache.get_pipeline(PipelineKey {
+            suite: ShaderSuite::Q4qNaxReg,
+            fn_name: "q4q_nax_reg_gate_up_swiglu",
+            quant_type: gate.ty,
+            quant_type_2: up.ty,
+            ilv: gate.ilv && !pair,
+            ilv_pair: pair,
+            n_tok: reg_m,
+            use_softcap: out_is_nax_xh,
+            ..Default::default()
+        })?;
+        if pso.threadExecutionWidth() != 32 || pso.maxTotalThreadsPerThreadgroup() < 128 {
+            return Err(MetalError::InvalidParams("q4q_nax_reg_gate_up_swiglu needs 4 simdgroups of 32".into()));
+        }
+        let p = Q4qNaxGateUpParams {
+            rows: gate.rows,
+            cols: gate.cols,
+            gate_row_bytes: mat_row_bytes(gate),
+            up_row_bytes: mat_row_bytes(up),
+            n_tok,
+            x_stride,
+            out_stride,
+            _pad0: 0,
+        };
+        let nsg = if gate.rows <= 512 { 2u32 } else { 4u32 };
+        let g0_bytes = hgrid_bytes(gate.ty);
+        let g1_bytes = if up.ty == gate.ty { 16 } else { hgrid_bytes(up.ty) };
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, &gate.w);
+        cmd.set_view(1, &up.w);
+        cmd.set_view(2, xh);
+        cmd.set_view(3, out);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, g0_bytes);
+        cmd.set_threadgroup_memory(1, g1_bytes);
+        cmd.dispatch_threadgroups([gate.rows.div_ceil(16 * nsg), n_tok.div_ceil(reg_m), 1], [32 * nsg, 1, 1]);
+        Ok(())
+    }
+
+    fn reg_m_span(n_tok: u32) -> u32 {
+        if n_tok <= 8 {
+            8
+        } else if n_tok <= 16 {
+            16
+        } else {
+            REG_TOK
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode(&self, cmd: &CommandBatch<'_>, kernel: Kernel, m: &Q4Mat, xh: &BufferView, x_stride: u32, tok0: u32, n_tok: u32) -> Result<(), MetalError> {
-        // Simdgroups that share a tile of weights (Tile), or M-tile height (Reg: 8 for <=8 tok, 16 for >8 tok).
+        // Simdgroups that share a tile of weights (Tile), or M-tile span (Reg: 8 for <=8, 16 for <=16, 32 for >16).
         let share = if n_tok <= 32 { 2 } else { 4 };
-        let reg_m = if n_tok <= 8 { 8u32 } else { REG_TOK };
+        let reg_m = Self::reg_m_span(n_tok);
         let (suite, fn_name) = match kernel {
             Kernel::Tile => (ShaderSuite::Q4qNaxTile, "q4q_nax_tile"),
             Kernel::Reg => (ShaderSuite::Q4qNaxReg, "q4q_nax_reg"),
@@ -375,7 +509,7 @@ impl NaxQuant {
             out_stride: ROWS as u32,
             ilv,
         };
-        let windows: &[u32] = if kernel == Kernel::Tile { &[64, 32] } else { &[32, 8] };
+        let windows: &[u32] = if kernel == Kernel::Tile { &[64, 32] } else { &[32, 16, 8] };
         let mut worst = 0f64;
         for &nt in windows {
             y.zero();
@@ -521,7 +655,7 @@ mod tests {
         let exp = expected_types();
         assert_eq!(all_types(&k, Kernel::Tile), exp);
         if objc2::available!(macos = 26.2, ios = 26.2) {
-            assert_eq!(all_types(&k, Kernel::Reg), exp);
+            assert_eq!(all_types(&k, Kernel::Reg), exp, "reg why: {}", k.why);
         }
     }
 
@@ -642,6 +776,221 @@ mod tests {
         let err = k.ready().unwrap_err();
         assert!(err.contains("IQ2S is off by"), "{err}");
         assert!(NaxQuant::detect(cache, &[(QuantType::Q2K, false)], false).is_err());
+    }
+
+    #[test]
+    fn head_coarse_1b_t32_matches_cpu_reference() {
+        let Some((dev, cache)) = gpu() else { return };
+        let q4q = Old::new(cache);
+        let vocab = 1500u32;
+        let vocab_pad = vocab.next_multiple_of(128);
+        let cols = 512u32;
+        let n_tg = 4u32;
+        let k_tg = 8u32;
+        let m_cand = (n_tg * k_tg) as usize;
+
+        let mut next = xorshift(42);
+        let mut w_bits = vec![0u64; (cols / 64) as usize * vocab_pad as usize];
+        for g in 0..(cols / 64) as usize {
+            for r in 0..vocab as usize {
+                w_bits[g * vocab_pad as usize + r] = next();
+            }
+        }
+        let rnorm: Vec<f32> = (0..vocab).map(|_| 0.5 + (next() % 1000) as f32 / 1000.0).collect();
+        let x: Vec<f32> = (0..32 * cols as usize).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+
+        let wb = dev.alloc_shared_init(&w_bits, None).unwrap().full_view();
+        let rn = dev.alloc_shared_init(&rnorm, None).unwrap().full_view();
+        let xb = dev.alloc_shared_init(&x, None).unwrap().full_view();
+
+        let xb_hi = dev.alloc_shared_init(&x[16 * cols as usize..], None).unwrap().full_view();
+        let ids_hi = dev.alloc_shared_zeroed(16 * m_cand * 4, None).unwrap();
+        let vals_hi = dev.alloc_shared_zeroed(16 * m_cand * 4, None).unwrap();
+        let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+        q4q.head_coarse_1b(&cmd, vocab, cols, &wb, &rn, &xb_hi, &ids_hi.full_view(), &vals_hi.full_view(), 16, cols, n_tg, k_tg).unwrap();
+        cmd.commit_and_wait().unwrap();
+        let ref_hi_ids = ids_hi.read_vec::<u32>(16 * m_cand);
+        let ref_hi_vals = vals_hi.read_vec::<f32>(16 * m_cand);
+
+        let mut ref_t16_ids = Vec::new();
+        let mut ref_t16_vals = Vec::new();
+        for &nt in &[16u32, 17, 25, 32] {
+            let ids = dev.alloc_shared_zeroed(nt as usize * m_cand * 4, None).unwrap();
+            let vals = dev.alloc_shared_zeroed(nt as usize * m_cand * 4, None).unwrap();
+            let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+            q4q.head_coarse_1b(&cmd, vocab, cols, &wb, &rn, &xb, &ids.full_view(), &vals.full_view(), nt, cols, n_tg, k_tg).unwrap();
+            cmd.commit_and_wait().unwrap();
+
+            let got_ids = ids.read_vec::<u32>(nt as usize * m_cand);
+            let got_vals = vals.read_vec::<f32>(nt as usize * m_cand);
+            if nt == 16 {
+                ref_t16_ids = got_ids.clone();
+                ref_t16_vals = got_vals.clone();
+            } else {
+                // Tokens 0..16 of T=17/25/32 must be bit-exact identical to T=16 (m4r<4u>).
+                assert_eq!(&got_ids[..16 * m_cand], &ref_t16_ids[..], "T={nt} tok 0..16 cand_ids differ from T=16");
+                for i in 0..16 * m_cand {
+                    assert_eq!(got_vals[i].to_bits(), ref_t16_vals[i].to_bits(), "T={nt} idx={i} cand_vals differ from T=16");
+                }
+                // Tokens 16..nt must also be bit-exact identical to T=16 run on x[16..32].
+                let hi_cnt = (nt as usize - 16) * m_cand;
+                assert_eq!(&got_ids[16 * m_cand..], &ref_hi_ids[..hi_cnt], "T={nt} tok 16..{nt} cand_ids differ from T=16");
+                for i in 0..hi_cnt {
+                    assert_eq!(got_vals[16 * m_cand + i].to_bits(), ref_hi_vals[i].to_bits(), "T={nt} hi idx={i} cand_vals differ from T=16");
+                }
+            }
+            for t in 0..nt as usize {
+                let xt = &x[t * cols as usize..(t + 1) * cols as usize];
+                let mut best_cpu = (f64::NEG_INFINITY, u32::MAX);
+                for r in 0..vocab as usize {
+                    let mut dot = 0.0f64;
+                    for g in 0..(cols / 64) as usize {
+                        let bits = w_bits[g * vocab_pad as usize + r];
+                        for b in 0..64 {
+                            let s = if ((bits >> b) & 1) != 0 { 1.0 } else { -1.0 };
+                            dot += s * xt[g * 64 + b] as f64;
+                        }
+                    }
+                    let sc = dot * rnorm[r] as f64;
+                    if sc > best_cpu.0 {
+                        best_cpu = (sc, r as u32);
+                    }
+                }
+                let slice_ids = &got_ids[t * m_cand..(t + 1) * m_cand];
+                let slice_vals = &got_vals[t * m_cand..(t + 1) * m_cand];
+                let pos = slice_ids
+                    .iter()
+                    .position(|&id| id == best_cpu.1)
+                    .unwrap_or_else(|| panic!("T={nt} tok={t}: CPU top1 {:?} missing from GPU shortlist", best_cpu));
+                let rel = (slice_vals[pos] as f64 - best_cpu.0).abs() / best_cpu.0.abs().max(1e-6);
+                assert!(rel < 5e-3, "T={nt} tok={t}: score rel err {rel:.2e}");
+            }
+        }
+    }
+
+    #[test]
+    fn fused_norm_and_swiglu_nax_stage_matches_exact() {
+        use crate::glimmer_ops::{GlimmerOps, GlmPostNormResParams, GlmRmsParams, GlmSwigluParams};
+        let Some((dev, k)) = nax(false) else { return };
+        let gops = GlimmerOps::new(k.cache.clone());
+        let d = 256u32;
+        let nt = 16u32;
+        let mut next = xorshift(123);
+        let mk = |n: usize, next: &mut dyn FnMut() -> u64| -> Vec<f32> {
+            (0..n).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect()
+        };
+        let x0 = mk((nt * d) as usize, &mut next);
+        let y0 = mk((nt * d) as usize, &mut next);
+        let pw = mk(d as usize, &mut next);
+        let nw = mk(d as usize, &mut next);
+
+        // 1. rms_norm_nax vs rms_norm + stage
+        let bx = dev.alloc_shared_init(&x0, None).unwrap();
+        let bnw = dev.alloc_shared_init(&nw, None).unwrap();
+        let out_ref = dev.alloc_shared_zeroed((nt * d * 4) as usize, None).unwrap();
+        let out_nax = dev.alloc_shared_zeroed((nt * d * 4) as usize, None).unwrap();
+        let xh_ref = dev.alloc_shared_zeroed(2 * NaxQuant::x_halves(d, nt), None).unwrap();
+        let xh_nax = dev.alloc_shared_zeroed(2 * NaxQuant::x_halves(d, nt), None).unwrap();
+        let rp = GlmRmsParams { n_tok: nt, d, x_stride: d, out_stride: d, act_quant: 0, eps: 1e-6, ..Default::default() };
+        let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+        gops.rms_norm(&cmd, &bx.full_view(), &bnw.full_view(), &out_ref.full_view(), rp).unwrap();
+        cmd.memory_barrier_buffers();
+        k.stage(&cmd, &out_ref.full_view(), &xh_ref.full_view(), d, nt).unwrap();
+        gops.rms_norm_nax(&cmd, &bx.full_view(), &bnw.full_view(), &out_nax.full_view(), &xh_nax.full_view(), rp).unwrap();
+        cmd.commit_and_wait().unwrap();
+        let e = rel_err(&out_nax.read_vec::<f32>((nt * d) as usize), &out_ref.read_vec::<f32>((nt * d) as usize).iter().map(|&v| v as f64).collect::<Vec<_>>());
+        assert!(e < 1e-6, "rms_norm_nax f32 err {e:.2e}");
+        assert_eq!(xh_nax.read_vec::<u16>((nt * d) as usize), xh_ref.read_vec::<u16>((nt * d) as usize), "rms_norm_nax xh mismatch");
+
+        // 2. post_norm_res_pre_norm_nax vs post_norm_res_pre_norm + stage
+        let bx1 = dev.alloc_shared_init(&x0, None).unwrap();
+        let bx2 = dev.alloc_shared_init(&x0, None).unwrap();
+        let by = dev.alloc_shared_init(&y0, None).unwrap();
+        let bpw = dev.alloc_shared_init(&pw, None).unwrap();
+        let pp = GlmPostNormResParams { n_tok: nt, d, x_stride: d, y_stride: d, eps: 1e-6, pre_eps: 1e-6, out_stride: d, act_quant: 0 };
+        let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+        gops.post_norm_res_pre_norm(&cmd, &bx1.full_view(), &by.full_view(), &bpw.full_view(), &bnw.full_view(), &out_ref.full_view(), pp).unwrap();
+        cmd.memory_barrier_buffers();
+        k.stage(&cmd, &out_ref.full_view(), &xh_ref.full_view(), d, nt).unwrap();
+        gops.post_norm_res_pre_norm_nax(&cmd, &bx2.full_view(), &by.full_view(), &bpw.full_view(), &bnw.full_view(), &out_nax.full_view(), &xh_nax.full_view(), pp).unwrap();
+        cmd.commit_and_wait().unwrap();
+        let ex = rel_err(&bx2.read_vec::<f32>((nt * d) as usize), &bx1.read_vec::<f32>((nt * d) as usize).iter().map(|&v| v as f64).collect::<Vec<_>>());
+        assert!(ex < 1e-6, "post_norm_res_pre_norm_nax x err {ex:.2e}");
+        assert_eq!(xh_nax.read_vec::<u16>((nt * d) as usize), xh_ref.read_vec::<u16>((nt * d) as usize), "post_norm_res_pre_norm_nax xh mismatch");
+
+        // 3. swiglu_nax vs swiglu + stage
+        let sp = GlmSwigluParams { n_tok: nt, ff: d, gate_stride: d, up_stride: d, out_stride: d, act_quant: 0, ..Default::default() };
+        let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+        gops.swiglu(&cmd, &bx.full_view(), &by.full_view(), &out_ref.full_view(), sp).unwrap();
+        cmd.memory_barrier_buffers();
+        k.stage(&cmd, &out_ref.full_view(), &xh_ref.full_view(), d, nt).unwrap();
+        gops.swiglu_nax(&cmd, &bx.full_view(), &by.full_view(), &xh_nax.full_view(), sp).unwrap();
+        cmd.commit_and_wait().unwrap();
+        assert_eq!(xh_nax.read_vec::<u16>((nt * d) as usize), xh_ref.read_vec::<u16>((nt * d) as usize), "swiglu_nax xh mismatch");
+    }
+
+    #[test]
+    fn gate_up_swiglu_matches_reference() {
+        let Some((dev, k)) = nax(false) else { return };
+        if k.n_types().1 == 0 {
+            return;
+        }
+        let rows = 128usize;
+        let cols = 512usize;
+        let mut next = xorshift(77);
+        let x: Vec<f32> = (0..32 * cols).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let xb = dev.alloc_shared_init(&x, None).unwrap().full_view();
+        let xh = dev.alloc_private(2 * NaxQuant::x_halves(cols as u32, 32), None).unwrap().full_view();
+
+        for &(ty_g, ty_u, ilv, pair) in &[
+            (QuantType::IQ2XS, QuantType::IQ2XS, true, true),
+            (QuantType::IQ2S, QuantType::IQ3S, true, true),
+            (QuantType::IQ1S, QuantType::IQ2XXS, true, true),
+            (QuantType::Q4K, QuantType::Q3K, false, false),
+        ] {
+            let (pg, wg) = random_blocks(ty_g, ilv, pair, rows, cols).unwrap();
+            let (pu, wu) = random_blocks(ty_u, ilv, pair, rows, cols).unwrap();
+            let wgb = dev.alloc_shared_init(&pg, None).unwrap().full_view();
+            let wub = dev.alloc_shared_init(&pu, None).unwrap().full_view();
+            let dummy = dev.alloc_private(64, None).unwrap().full_view();
+            let mg = Q4Mat { w: wgb, ty: ty_g, rows: rows as u32, cols: cols as u32, out: dummy.clone(), out_stride: rows as u32, ilv };
+            let mu = Q4Mat { w: wub, ty: ty_u, rows: rows as u32, cols: cols as u32, out: dummy, out_stride: rows as u32, ilv };
+
+            for &nt in &[9usize, 16, 17, 32] {
+                let out_f32 = dev.alloc_shared_zeroed(nt * rows * 4, None).unwrap();
+                let out_xh = dev.alloc_shared_zeroed(2 * NaxQuant::x_halves(rows as u32, nt as u32), None).unwrap();
+                let ref_xh = dev.alloc_shared_zeroed(2 * NaxQuant::x_halves(rows as u32, nt as u32), None).unwrap();
+
+                let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+                k.stage(&cmd, &xb, &xh, cols as u32, nt as u32).unwrap();
+                cmd.memory_barrier_buffers();
+                k.gate_up_swiglu(&cmd, &mg, &mu, &xh, cols as u32, &out_f32.full_view(), rows as u32, false, nt as u32).unwrap();
+                k.gate_up_swiglu(&cmd, &mg, &mu, &xh, cols as u32, &out_xh.full_view(), rows as u32, true, nt as u32).unwrap();
+                cmd.memory_barrier_buffers();
+                k.stage(&cmd, &out_f32.full_view(), &ref_xh.full_view(), rows as u32, nt as u32).unwrap();
+                cmd.commit_and_wait().unwrap();
+
+                // Verify f32 output against CPU reference
+                let mut want = Vec::with_capacity(nt * rows);
+                for t in 0..nt {
+                    let xt = &x[t * cols..(t + 1) * cols];
+                    for r in 0..rows {
+                        let gv: f64 = wg[r * cols..(r + 1) * cols].iter().zip(xt).map(|(&a, &b)| a as f64 * b as f64).sum();
+                        let uv: f64 = wu[r * cols..(r + 1) * cols].iter().zip(xt).map(|(&a, &b)| a as f64 * b as f64).sum();
+                        let silu = gv / (1.0 + (-gv).exp());
+                        want.push(silu * uv);
+                    }
+                }
+                let got_f32 = out_f32.read_vec::<f32>(want.len());
+                let e = rel_err(&got_f32, &want);
+                assert!(e < 2e-3, "gate_up_swiglu {ty_g:?}/{ty_u:?} T={nt}: err={e:.2e}");
+
+                // Verify direct NAX-xh output matches staged f32 output bit-for-bit!
+                let got_xh = out_xh.read_vec::<u16>(nt * rows);
+                let exp_xh = ref_xh.read_vec::<u16>(nt * rows);
+                assert_eq!(got_xh, exp_xh, "gate_up_swiglu xh layout mismatch {ty_g:?}/{ty_u:?} T={nt}");
+            }
+        }
     }
 
     #[test]
