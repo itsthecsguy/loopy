@@ -1082,6 +1082,7 @@ impl Qwen4QuantKernels {
                     | QuantType::IQ3XXS
                     | QuantType::IQ3S
                     | QuantType::IQ4XS
+                    | QuantType::Q3K
                     | QuantType::Q6K
                     | QuantType::Q4K
             )
@@ -1145,6 +1146,7 @@ impl Qwen4QuantKernels {
                 | QuantType::IQ3S
                 | QuantType::IQ4XS
                 | QuantType::Q4_0
+                | QuantType::Q3K
                 | QuantType::Q4K
                 | QuantType::BF16
                 | QuantType::F32

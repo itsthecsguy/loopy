@@ -74,15 +74,19 @@ impl NaxQuant {
     pub fn supports(ty: QuantType) -> bool {
         matches!(
             ty,
-            QuantType::IQ1S
+            QuantType::Q4_0
+                | QuantType::Q8_0
+                | QuantType::IQ1S
                 | QuantType::IQ2XXS
                 | QuantType::IQ2XS
                 | QuantType::IQ2S
                 | QuantType::IQ3XXS
                 | QuantType::IQ3S
                 | QuantType::IQ4XS
+                | QuantType::Q3K
                 | QuantType::Q4K
                 | QuantType::Q5K
+                | QuantType::Q6K
         )
     }
 
@@ -202,12 +206,7 @@ impl NaxQuant {
         }
         match n_tok {
             0..=2 => false,
-            3..=8 => {
-                self.short_windows
-                    && m.rows >= TILE_MIN_ROWS
-                    && self.reg.contains(&key)
-                    && matches!(m.ty, QuantType::IQ1S | QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S)
-            }
+            3..=8 => self.short_windows && m.rows >= TILE_MIN_ROWS && self.reg.contains(&key),
             9..=16 => self.reg.contains(&key),
             17..=32 => m.rows >= TILE_MIN_ROWS || self.reg.contains(&key),
             _ => true,
@@ -269,10 +268,12 @@ impl NaxQuant {
             return Err(MetalError::InvalidParams(format!("nax stage: {n_tok} x {x_stride} in {} bytes", xh.len)));
         }
         let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::Q4qNaxTile, "q4q_nax_x"))?;
+        let n_vec = n_tok * x_stride / 4;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, x);
         cmd.set_view(1, xh);
-        cmd.dispatch_threadgroups([(n_tok * x_stride / 4).div_ceil(256), 1, 1], [256, 1, 1]);
+        cmd.set_bytes(2, &n_vec);
+        cmd.dispatch_threadgroups([n_vec.div_ceil(256), 1, 1], [256, 1, 1]);
         Ok(())
     }
 
@@ -307,8 +308,9 @@ impl NaxQuant {
 
     #[allow(clippy::too_many_arguments)]
     fn encode(&self, cmd: &CommandBatch<'_>, kernel: Kernel, m: &Q4Mat, xh: &BufferView, x_stride: u32, tok0: u32, n_tok: u32) -> Result<(), MetalError> {
-        // Simdgroups that share a tile of weights.
+        // Simdgroups that share a tile of weights (Tile), or M-tile height (Reg: 8 for <=8 tok, 16 for >8 tok).
         let share = if n_tok <= 32 { 2 } else { 4 };
+        let reg_m = if n_tok <= 8 { 8u32 } else { REG_TOK };
         let (suite, fn_name) = match kernel {
             Kernel::Tile => (ShaderSuite::Q4qNaxTile, "q4q_nax_tile"),
             Kernel::Reg => (ShaderSuite::Q4qNaxReg, "q4q_nax_reg"),
@@ -320,7 +322,7 @@ impl NaxQuant {
             quant_type: m.ty,
             ilv: m.ilv && !pair,
             ilv_pair: pair,
-            n_tok: if kernel == Kernel::Tile { share } else { 16 },
+            n_tok: if kernel == Kernel::Tile { share } else { reg_m },
             ..Default::default()
         })?;
         if pso.threadExecutionWidth() != 32 || pso.maxTotalThreadsPerThreadgroup() < 128 {
@@ -336,11 +338,14 @@ impl NaxQuant {
         match kernel {
             Kernel::Tile => {
                 let tiles = if share == 4 { 1u32 } else { 2 };
-                cmd.set_threadgroup_memory(1, tiles as usize * (2 * 32 * 64 * 2 + 2 * 32 * 4));
+                // Padded row stride NAX_TILE_LD=72 halfs (144B) breaks 8-way TG bank conflicts.
+                cmd.set_threadgroup_memory(1, tiles as usize * (2 * 32 * 72 * 2 + 2 * 32 * 4));
                 cmd.dispatch_threadgroups([m.rows.div_ceil(32 * tiles), n_tok.div_ceil(16 * share), 1], [32 * share * tiles, 1, 1]);
             }
             Kernel::Reg => {
-                cmd.dispatch_threadgroups([m.rows.div_ceil(16 * 4), n_tok.div_ceil(REG_TOK), 1], [128, 1, 1]);
+                // Use 2 simdgroups/TG for small-row matrices (e.g. 256-row K/V) so 6-core/12-core GPUs stay saturated.
+                let nsg = if m.rows <= 512 { 2u32 } else { 4u32 };
+                cmd.dispatch_threadgroups([m.rows.div_ceil(16 * nsg), n_tok.div_ceil(reg_m), 1], [32 * nsg, 1, 1]);
             }
         }
         Ok(())
@@ -370,7 +375,7 @@ impl NaxQuant {
             out_stride: ROWS as u32,
             ilv,
         };
-        let windows: &[u32] = if kernel == Kernel::Tile { &[64, 32] } else { &[32] };
+        let windows: &[u32] = if kernel == Kernel::Tile { &[64, 32] } else { &[32, 8] };
         let mut worst = 0f64;
         for &nt in windows {
             y.zero();
@@ -402,20 +407,26 @@ fn xorshift(salt: u64) -> impl FnMut() -> u64 {
 /// Random weights as the bytes a kernel reads, and decoded on the CPU.
 fn random_blocks(ty: QuantType, ilv: bool, ilv_pair: bool, rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<f32>), MetalError> {
     let mut next = xorshift(0);
+    let be = ty.block_elems();
     let bb = ty.block_bytes();
-    let mut raw: Vec<u8> = (0..rows * cols / 256 * bb).map(|_| (next() >> 24) as u8).collect();
+    let mut raw: Vec<u8> = (0..rows * (cols / be) * bb).map(|_| (next() >> 24) as u8).collect();
     for b in raw.chunks_exact_mut(bb) {
         // Block scale (and the minimum of the K types): 2^-9 .. 2^-8, always finite.
         let d = 0x1C00u16 | (next() & 0x3FF) as u16;
-        b[..2].copy_from_slice(&d.to_le_bytes());
-        if matches!(ty, QuantType::Q4K | QuantType::Q5K) {
-            b[2..4].copy_from_slice(&(d ^ 0x155).to_le_bytes());
+        match ty {
+            QuantType::Q3K => b[108..110].copy_from_slice(&d.to_le_bytes()),
+            QuantType::Q6K => b[208..210].copy_from_slice(&d.to_le_bytes()),
+            QuantType::Q4K | QuantType::Q5K => {
+                b[..2].copy_from_slice(&d.to_le_bytes());
+                b[2..4].copy_from_slice(&(d ^ 0x155).to_le_bytes());
+            }
+            _ => b[..2].copy_from_slice(&d.to_le_bytes()),
         }
     }
     let bad = |e: loopy_gguf::GgufError| MetalError::InvalidParams(e.to_string());
     let gt = loopy_gguf::GgmlType::from_u32(ty as u32).map_err(bad)?;
     let mut w = vec![0f32; rows * cols];
-    for (src, dst) in raw.chunks_exact(cols / 256 * bb).zip(w.chunks_exact_mut(cols)) {
+    for (src, dst) in raw.chunks_exact((cols / be) * bb).zip(w.chunks_exact_mut(cols)) {
         loopy_gguf::dequantize_row(gt, src, dst).map_err(bad)?;
     }
     let packed = match loopy_gguf::q4q_ilv4_words(gt) {
@@ -448,7 +459,7 @@ mod tests {
     use super::*;
     use crate::qwen4_quant::Qwen4QuantKernels as Old;
 
-    const TYPES: [(QuantType, bool); 15] = [
+    const TYPES: [(QuantType, bool); 19] = [
         (QuantType::IQ1S, true),
         (QuantType::IQ2XXS, true),
         (QuantType::IQ2XS, true),
@@ -462,8 +473,12 @@ mod tests {
         (QuantType::IQ3XXS, false),
         (QuantType::IQ3S, false),
         (QuantType::IQ4XS, false),
+        (QuantType::Q4_0, false),
+        (QuantType::Q8_0, false),
+        (QuantType::Q3K, false),
         (QuantType::Q4K, false),
         (QuantType::Q5K, false),
+        (QuantType::Q6K, false),
     ];
 
     fn expected_types() -> Vec<(QuantType, bool, bool)> {
@@ -531,7 +546,8 @@ mod tests {
         for t in 1..=8 {
             assert!(!k.takes(&m(QuantType::IQ2XXS, 4096), t));
             assert_eq!(short.takes(&m(QuantType::IQ2XXS, 4096), t), has_reg && t > 2);
-            assert!(!short.takes(&m(QuantType::IQ3S, 4096), t) && !short.takes(&m(QuantType::IQ2XXS, 256), t));
+            assert_eq!(short.takes(&m(QuantType::IQ3S, 4096), t), has_reg && t > 2);
+            assert!(!short.takes(&m(QuantType::IQ2XXS, 256), t));
         }
     }
 
@@ -598,7 +614,9 @@ mod tests {
             };
             let mut sets = vec![(Kernel::Tile, 32, vec![1, 2, 5, 16, 17, 31]), (Kernel::Tile, 64, vec![33, 40, 49, 63])];
             if first.reg.contains(&(ty, ilv, ilv_pair)) {
-                sets.push((Kernel::Reg, 32, (1..=32).collect()));
+                // T=1..8 use M=8 register pipeline; T=9..32 use M=16 register pipeline.
+                sets.push((Kernel::Reg, 8, (1..=7).collect()));
+                sets.push((Kernel::Reg, 32, (9..=31).collect()));
             }
             for (kernel, longest, windows) in sets {
                 let want = run(&first, kernel, longest);
@@ -623,7 +641,7 @@ mod tests {
         k.check_weights(&[(QuantType::IQ2S, true)]);
         let err = k.ready().unwrap_err();
         assert!(err.contains("IQ2S is off by"), "{err}");
-        assert!(NaxQuant::detect(cache, &[(QuantType::Q4_0, false)], false).is_err());
+        assert!(NaxQuant::detect(cache, &[(QuantType::Q2K, false)], false).is_err());
     }
 
     #[test]

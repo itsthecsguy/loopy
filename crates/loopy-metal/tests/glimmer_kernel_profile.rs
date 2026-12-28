@@ -42,8 +42,12 @@ fn quant_to_ggml(ty: QuantType) -> GgmlType {
         QuantType::IQ3XXS => GgmlType::IQ3_XXS,
         QuantType::IQ3S => GgmlType::IQ3_S,
         QuantType::IQ4XS => GgmlType::IQ4_XS,
+        QuantType::Q4_0 => GgmlType::Q4_0,
+        QuantType::Q8_0 => GgmlType::Q8_0,
+        QuantType::Q3K => GgmlType::Q3_K,
         QuantType::Q4K => GgmlType::Q4_K,
         QuantType::Q5K => GgmlType::Q5_K,
+        QuantType::Q6K => GgmlType::Q6_K,
         _ => panic!("unsupported {ty:?}"),
     }
 }
@@ -554,5 +558,193 @@ fn profile_ilv4_vs_ilv4_pair() {
             label, ib as f64 / 1e6, pb as f64 / 1e6, save_pct,
             w4_i, w4_p, w8_i, w8_p, t8_i, t8_p, t16_i, t16_p, t64_i, t64_p
         );
+    }
+}
+
+#[test]
+#[ignore]
+fn profile_nax_vs_usual() {
+    use loopy_metal::q4q_nax::NaxQuant;
+    use loopy_metal::qwen4_quant::{ilv_pair_bytes, pack_q4q_ilv4_pair_groups};
+
+    let dev = MetalDevice::system_default().expect("Metal device");
+    let cache = Arc::new(PipelineCache::new(dev.clone()));
+    let q4q = Qwen4QuantKernels::new(cache.clone());
+    let mut rng = Rng::new(0xCAFE_BABE);
+
+    let all_types = [
+        (QuantType::IQ1S, true),
+        (QuantType::IQ2XXS, true),
+        (QuantType::IQ2XS, true),
+        (QuantType::IQ2S, true),
+        (QuantType::IQ3XXS, true),
+        (QuantType::IQ3S, true),
+        (QuantType::IQ4XS, false),
+        (QuantType::Q3K, false),
+        (QuantType::Q4_0, false),
+        (QuantType::Q4K, false),
+        (QuantType::Q5K, false),
+        (QuantType::Q6K, false),
+        (QuantType::Q8_0, false),
+    ];
+    let nax = NaxQuant::detect(cache, &all_types, false)
+        .expect("NAX must be available on Apple10+")
+        .with_short_windows();
+    let nax_tile_only = nax.without_reg();
+    println!("NAX detected: tile/reg = {:?}", nax.n_types());
+
+    let max_dim = 19968usize;
+    let x_data: Vec<f32> = (0..64 * max_dim).map(|i| ((i % 97) as f32 - 48.0) * 0.01).collect();
+    let x_buf = dev.alloc_shared_init(&x_data, None).unwrap();
+    let xh_buf = dev
+        .alloc_private(
+            NaxQuant::x_halves(max_dim as u32, 64)
+                .max(Qwen4QuantKernels::mmh_halves(max_dim as u32, 64))
+                * 2,
+            None,
+        )
+        .unwrap();
+    let out_buf = dev.alloc_private(64 * max_dim * 4, None).unwrap();
+
+    for &(shape_name, rows, cols) in &[
+        ("FFN Gate/Up [19968 x 6656]", 19968usize, 6656usize),
+        ("FFN Down    [ 6656 x 19968]", 6656usize, 19968usize),
+        ("Attn Q/Gate [ 4096 x 6656]", 4096usize, 6656usize),
+    ] {
+        println!("\n=== NAX vs Usual: {shape_name} (ms; Q4qIlv4Pair for IQ1..IQ3S) ===");
+        println!(
+            "{:<11} {:>5} | {:>6} | {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} | {:>7} {:>7} | {:>7} {:>7}",
+            "Quant", "MB", "T1 w4", "T8 m4", "T8 naxR", "T8 naxT", "T16 m4", "T16nxR", "T16nxT", "T32mmh", "T32nax", "T64mmh", "T64nax"
+        );
+        let n_blocks = cols / 256;
+        for &(ty, ilv) in &all_types {
+            let gty = quant_to_ggml(ty);
+            let be = ty.block_elems();
+            let bb = gty.type_size();
+            let row_blks = cols / be;
+            let mut raw = vec![0u8; rows * row_blks * bb];
+            rng.fill(&mut raw);
+            for r in 0..rows {
+                for b in 0..row_blks {
+                    let off = (r * row_blks + b) * bb;
+                    match ty {
+                        QuantType::Q3K => {
+                            raw[off + 108] = 0x1f;
+                            raw[off + 109] = 0x21;
+                        }
+                        QuantType::Q6K => {
+                            raw[off + 208] = 0x1f;
+                            raw[off + 209] = 0x21;
+                        }
+                        QuantType::Q4K | QuantType::Q5K => {
+                            raw[off] = 0x1f;
+                            raw[off + 1] = 0x21;
+                            raw[off + 2] = 0x1f;
+                            raw[off + 3] = 0x21;
+                        }
+                        _ => {
+                            raw[off] = 0x1f;
+                            raw[off + 1] = 0x21;
+                        }
+                    }
+                }
+            }
+            let (w_buf, nbytes, use_ilv) = if ilv {
+                let pb = ilv_pair_bytes(ty, rows as u32, cols as u32).unwrap();
+                let mut pair = vec![0u8; pb];
+                pack_q4q_ilv4_pair_groups(&raw, bb, n_blocks, rows / 4, &mut pair);
+                (dev.alloc_shared_init(&pair, None).unwrap(), pb, true)
+            } else {
+                let nb = raw.len();
+                (dev.alloc_shared_init(&raw, None).unwrap(), nb, false)
+            };
+            let mat = Q4Mat {
+                w: w_buf.full_view().slice(0, nbytes),
+                ty,
+                rows: rows as u32,
+                cols: cols as u32,
+                out: out_buf.full_view(),
+                out_stride: rows as u32,
+                ilv: use_ilv,
+            };
+            let mb = nbytes as f64 / 1e6;
+            let c32 = cols as u32;
+
+            let t1_w4 = if Qwen4QuantKernels::supports(ty) {
+                batched_gpu_ms(&dev, 6, |c| {
+                    q4q.gemv_wide(c, std::slice::from_ref(&mat), &x_buf.full_view(), c32, 4).unwrap();
+                })
+            } else {
+                f64::NAN
+            };
+            let t8_m4 = if Qwen4QuantKernels::supports(ty) {
+                batched_gpu_ms(&dev, 6, |c| {
+                    q4q.mma_multi_tiled(c, std::slice::from_ref(&mat), &x_buf.full_view(), c32, 8, 4, 1, 4, true).unwrap();
+                })
+            } else {
+                f64::NAN
+            };
+            let t8_nax_r = batched_gpu_ms(&dev, 6, |c| {
+                nax.stage(c, &x_buf.full_view(), &xh_buf.full_view(), c32, 8).unwrap();
+                c.memory_barrier_buffers();
+                nax.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 8).unwrap();
+            });
+            let t8_nax_t = batched_gpu_ms(&dev, 6, |c| {
+                nax_tile_only.stage(c, &x_buf.full_view(), &xh_buf.full_view(), c32, 8).unwrap();
+                c.memory_barrier_buffers();
+                nax_tile_only.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 8).unwrap();
+            });
+            let t16_m4 = if Qwen4QuantKernels::supports(ty) {
+                batched_gpu_ms(&dev, 6, |c| {
+                    q4q.mma_multi_tiled(c, std::slice::from_ref(&mat), &x_buf.full_view(), c32, 16, 4, 2, 4, true).unwrap();
+                })
+            } else {
+                f64::NAN
+            };
+            let t16_nax_r = batched_gpu_ms(&dev, 6, |c| {
+                nax.stage(c, &x_buf.full_view(), &xh_buf.full_view(), c32, 16).unwrap();
+                c.memory_barrier_buffers();
+                nax.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 16).unwrap();
+            });
+            let t16_nax_t = batched_gpu_ms(&dev, 6, |c| {
+                nax_tile_only.stage(c, &x_buf.full_view(), &xh_buf.full_view(), c32, 16).unwrap();
+                c.memory_barrier_buffers();
+                nax_tile_only.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 16).unwrap();
+            });
+            let t32_mmh = if Qwen4QuantKernels::mmh_supports(ty) {
+                batched_gpu_ms(&dev, 4, |c| {
+                    q4q.to_half(c, &x_buf.full_view(), &xh_buf.full_view(), c32, 32).unwrap();
+                    c.memory_barrier_buffers();
+                    q4q.mmh_small_multi(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 32, 32).unwrap();
+                })
+            } else {
+                batched_gpu_ms(&dev, 4, |c| {
+                    q4q.mma_multi_tiled(c, std::slice::from_ref(&mat), &x_buf.full_view(), c32, 32, 4, 4, 4, true).unwrap();
+                })
+            };
+            let t32_nax = batched_gpu_ms(&dev, 4, |c| {
+                nax.stage(c, &x_buf.full_view(), &xh_buf.full_view(), c32, 32).unwrap();
+                c.memory_barrier_buffers();
+                nax.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 32).unwrap();
+            });
+            let t64_mmh = if Qwen4QuantKernels::mmh_supports(ty) {
+                batched_gpu_ms(&dev, 2, |c| {
+                    q4q.to_half(c, &x_buf.full_view(), &xh_buf.full_view(), c32, 64).unwrap();
+                    c.memory_barrier_buffers();
+                    q4q.mmh_multi(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 64, 1, 4, 1, None).unwrap();
+                })
+            } else {
+                f64::NAN
+            };
+            let t64_nax = batched_gpu_ms(&dev, 2, |c| {
+                nax.stage(c, &x_buf.full_view(), &xh_buf.full_view(), c32, 64).unwrap();
+                c.memory_barrier_buffers();
+                nax.mats(c, std::slice::from_ref(&mat), &xh_buf.full_view(), c32, 64).unwrap();
+            });
+            println!(
+                "{:<11} {:>5.1} | {:>6.3} | {:>7.3} {:>7.3} {:>7.3} | {:>7.3} {:>7.3} {:>7.3} | {:>7.3} {:>7.3} | {:>7.3} {:>7.3}",
+                format!("{ty:?}"), mb, t1_w4, t8_m4, t8_nax_r, t8_nax_t, t16_m4, t16_nax_r, t16_nax_t, t32_mmh, t32_nax, t64_mmh, t64_nax
+            );
+        }
     }
 }
