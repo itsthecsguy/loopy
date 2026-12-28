@@ -1960,6 +1960,628 @@ pub fn quantize_row_f8_e4m3(src: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// Computes optimal 3-bit signed scale (`q in -4..=3`) for a 16-element sub-block using a 1-step
+/// least-squares refinement matching GGML `make_q3_quants` / `quantize_row_q3_k`.
+#[inline]
+fn subblock_q3_scale(x: &[f32; 16]) -> f32 {
+    let mut amax = 0.0f32;
+    let mut max_val = 0.0f32;
+    for &v in x {
+        let av = v.abs();
+        if av > amax {
+            amax = av;
+            max_val = v;
+        }
+    }
+    if amax == 0.0 {
+        return 0.0;
+    }
+    let mut iscale = -4.0f32 / max_val;
+    let mut sum_lx = 0.0f32;
+    let mut sum_l2 = 0.0f32;
+    for &v in x {
+        let q = (iscale * v).round().clamp(-4.0, 3.0);
+        sum_lx += q * v;
+        sum_l2 += q * q;
+    }
+    if sum_l2 > 0.0 {
+        let s = sum_lx / sum_l2;
+        if s.abs() > 1e-12 {
+            iscale = 1.0 / s;
+        }
+    }
+    1.0 / iscale
+}
+
+#[inline]
+fn pack_q3_k_scales(sc_u8: &[u8; 16], out: &mut [u8]) {
+    for i in 0..8 {
+        out[i] = (sc_u8[i] & 0x0F) | ((sc_u8[i + 8] & 0x0F) << 4);
+    }
+    for i in 0..4 {
+        out[8 + i] = ((sc_u8[i] >> 4) & 3)
+            | (((sc_u8[i + 4] >> 4) & 3) << 2)
+            | (((sc_u8[i + 8] >> 4) & 3) << 4)
+            | (((sc_u8[i + 12] >> 4) & 3) << 6);
+    }
+}
+
+/// Quantizes one FP32 row (`len % 256 == 0`) into GGML `Q3_K` (110 bytes per 256 elements).
+pub fn quantize_row_q3_k(src: &[f32]) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(256) {
+        return Err(GgufError::BufferSizeMismatch(
+            "Q3_K quantize length must be a multiple of 256".into(),
+        ));
+    }
+    let nb = src.len() / 256;
+    let mut out = vec![0u8; nb * 110];
+
+    for b in 0..nb {
+        let xb = &src[b * 256..(b + 1) * 256];
+        let blk = &mut out[b * 110..(b + 1) * 110];
+        let mut sub_scales = [0.0f32; 16];
+        let mut max_scale = 0.0f32;
+        let mut max_abs = 0.0f32;
+        for s in 0..16 {
+            let sub: &[f32; 16] = xb[s * 16..(s + 1) * 16].try_into().unwrap();
+            let sc = subblock_q3_scale(sub);
+            sub_scales[s] = sc;
+            if sc.abs() > max_abs {
+                max_abs = sc.abs();
+                max_scale = sc;
+            }
+        }
+        if max_abs == 0.0 {
+            let zero_sc = [32u8; 16];
+            pack_q3_k_scales(&zero_sc, &mut blk[96..108]);
+            continue;
+        }
+        let d_all = -max_scale / 32.0f32;
+        let inv_d = 1.0f32 / d_all;
+        let mut sc_u8 = [0u8; 16];
+        let mut q_all = [0u8; 256];
+
+        for s in 0..16 {
+            let sc_i = (sub_scales[s] * inv_d).round().clamp(-32.0, 31.0) as i32;
+            sc_u8[s] = (sc_i + 32) as u8;
+            let dl = d_all * (sc_i as f32);
+            if dl.abs() > 1e-12 {
+                let idl = 1.0f32 / dl;
+                for l in 0..16 {
+                    let q = (xb[s * 16 + l] * idl).round().clamp(-4.0, 3.0) as i32;
+                    q_all[s * 16 + l] = (q + 4) as u8;
+                }
+            } else {
+                for l in 0..16 {
+                    q_all[s * 16 + l] = 4;
+                }
+            }
+        }
+
+        let (hmask, rest) = blk.split_at_mut(32);
+        let (qs, tail) = rest.split_at_mut(64);
+        let (scales_raw, d_raw) = tail.split_at_mut(12);
+
+        for half_idx in 0..2 {
+            let q_dst = &mut qs[half_idx * 32..(half_idx + 1) * 32];
+            let q_half = &q_all[half_idx * 128..(half_idx + 1) * 128];
+            for g in 0..4 {
+                let shift = g * 2;
+                let m = 1u8 << (half_idx * 4 + g);
+                let grp = &q_half[g * 32..(g + 1) * 32];
+                for l in 0..32 {
+                    let v = grp[l];
+                    q_dst[l] |= (v & 3) << shift;
+                    if (v & 4) != 0 {
+                        hmask[l] |= m;
+                    }
+                }
+            }
+        }
+
+        pack_q3_k_scales(&sc_u8, scales_raw);
+        let d_bits = f16::from_f32(d_all).to_le_bytes();
+        d_raw[0] = d_bits[0];
+        d_raw[1] = d_bits[1];
+    }
+    Ok(out)
+}
+
+const IQ1S_MAX_CANDS: usize = 12;
+
+struct Iq1sQuantTables {
+    /// Up to `IQ1S_MAX_CANDS` nearest `IQ1S_GRID` indices (`0..2048`) for every base-3 ternary
+    /// 8-tuple `0..6561`, allowing continuous L2 selection among all nearest lattice points.
+    ternary_cands: Box<[[u16; IQ1S_MAX_CANDS]; 6561]>,
+    ternary_cand_len: Box<[u8; 6561]>,
+    /// Unpacked ternary grid entries `{-1.0, 0.0, +1.0}^8`.
+    grid_f32: Box<[[f32; 8]; 2048]>,
+}
+
+fn iq1s_quant_tables() -> &'static Iq1sQuantTables {
+    static TABLES: std::sync::OnceLock<Iq1sQuantTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut grid_i8 = [[0i8; 8]; 2048];
+        let mut grid_f32 = Box::new([[0.0f32; 8]; 2048]);
+        let mut exact_map = [u16::MAX; 6561];
+        for idx in 0..2048 {
+            let w16 = ((IQ1S_GRID_U32[idx >> 1] >> (16 * (idx & 1))) & 0xFFFF) as u16;
+            let mut code = 0usize;
+            let mut p = 1usize;
+            for j in 0..8 {
+                let g = ((w16 >> (2 * j)) & 3) as i8 - 1;
+                grid_i8[idx][j] = g;
+                grid_f32[idx][j] = g as f32;
+                code += ((g + 1) as usize) * p;
+                p *= 3;
+            }
+            exact_map[code] = idx as u16;
+        }
+        let mut ternary_cands = Box::new([[0u16; IQ1S_MAX_CANDS]; 6561]);
+        let mut ternary_cand_len = Box::new([0u8; 6561]);
+        let pow3 = [1usize, 3, 9, 27, 81, 243, 729, 2187];
+
+        for code in 0..6561 {
+            let mut n = 0usize;
+            if exact_map[code] != u16::MAX {
+                ternary_cands[code][n] = exact_map[code];
+                n += 1;
+            }
+            // Collect all L1-distance-1 neighbors in IQ1S_GRID (single coordinate +/- 1).
+            let mut c = code;
+            let mut digits = [0usize; 8];
+            for d in &mut digits {
+                *d = c % 3;
+                c /= 3;
+            }
+            for j in 0..8 {
+                let d = digits[j];
+                if d > 0 {
+                    let nb = exact_map[code - pow3[j]];
+                    if nb != u16::MAX && n < IQ1S_MAX_CANDS {
+                        ternary_cands[code][n] = nb;
+                        n += 1;
+                    }
+                }
+                if d < 2 {
+                    let nb = exact_map[code + pow3[j]];
+                    if nb != u16::MAX && n < IQ1S_MAX_CANDS {
+                        ternary_cands[code][n] = nb;
+                        n += 1;
+                    }
+                }
+            }
+            // If fewer than 4 candidates found at distance <= 1, fill from distance-2 neighbors.
+            if n < 4 {
+                'outer: for j in 0..8 {
+                    for k in (j + 1)..8 {
+                        for dj in [-1isize, 1] {
+                            let nj = digits[j] as isize + dj;
+                            if !(0..=2).contains(&nj) {
+                                continue;
+                            }
+                            for dk in [-1isize, 1] {
+                                let nk = digits[k] as isize + dk;
+                                if !(0..=2).contains(&nk) {
+                                    continue;
+                                }
+                                let nc = (code as isize
+                                    + dj * pow3[j] as isize
+                                    + dk * pow3[k] as isize)
+                                    as usize;
+                                let nb = exact_map[nc];
+                                if nb != u16::MAX {
+                                    ternary_cands[code][n] = nb;
+                                    n += 1;
+                                    if n == IQ1S_MAX_CANDS {
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback: exhaustive nearest in IQ1S_GRID if still empty.
+            if n == 0 {
+                let mut best_idx = 0u16;
+                let mut best_d2 = i32::MAX;
+                for (idx, g) in grid_i8.iter().enumerate() {
+                    let mut d2 = 0i32;
+                    for j in 0..8 {
+                        let diff = (digits[j] as i32 - 1) - (g[j] as i32);
+                        d2 += diff * diff;
+                    }
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_idx = idx as u16;
+                    }
+                }
+                ternary_cands[code][0] = best_idx;
+                n = 1;
+            }
+            ternary_cand_len[code] = n as u8;
+        }
+        Iq1sQuantTables {
+            ternary_cands,
+            ternary_cand_len,
+            grid_f32,
+        }
+    })
+}
+
+#[inline]
+fn iq1s_subblock_fit(
+    sub: &[f32; 32],
+    dl: f32,
+    delta: f32,
+    tables: &Iq1sQuantTables,
+) -> ([u16; 4], f32, f32, f32) {
+    let neg_thr = dl * (-0.5 + delta);
+    let pos_thr = dl * (0.5 + delta);
+    let mut idxs = [0u16; 4];
+    let mut sum_xy = 0.0f32;
+    let mut sum_yy = 0.0f32;
+    let mut mse = 0.0f32;
+    for (l, idx_slot) in idxs.iter_mut().enumerate() {
+        let base = l * 8;
+        let mut code = 0usize;
+        let mut p = 1usize;
+        for j in 0..8 {
+            let v = sub[base + j];
+            let t = if v < neg_thr {
+                0usize
+            } else if v > pos_thr {
+                2usize
+            } else {
+                1usize
+            };
+            code += t * p;
+            p *= 3;
+        }
+        let n_cands = tables.ternary_cand_len[code] as usize;
+        let cands = &tables.ternary_cands[code][..n_cands];
+        let mut best_idx = cands[0];
+        let mut best_err = f32::INFINITY;
+        let mut best_xy = 0.0f32;
+        let mut best_yy = 0.0f32;
+        for &cand in cands {
+            let g = &tables.grid_f32[cand as usize];
+            let mut xy = 0.0f32;
+            let mut yy = 0.0f32;
+            let mut err = 0.0f32;
+            for j in 0..8 {
+                let x = sub[base + j];
+                let y = g[j] + delta;
+                xy += x * y;
+                yy += y * y;
+                let e = x - dl * y;
+                err += e * e;
+            }
+            if err < best_err {
+                best_err = err;
+                best_idx = cand;
+                best_xy = xy;
+                best_yy = yy;
+            }
+        }
+        *idx_slot = best_idx;
+        sum_xy += best_xy;
+        sum_yy += best_yy;
+        mse += best_err;
+    }
+    (idxs, sum_xy, sum_yy, mse)
+}
+
+/// Quantizes one FP32 row (`len % 256 == 0`) into GGML `IQ1_S` (50 bytes per 256 elements,
+/// `1.5625 bpw`). Matches [`dequantize_row_iq1_s`] and the Metal/NAX `IQ1_S` decoders.
+pub fn quantize_row_iq1_s(src: &[f32]) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(256) {
+        return Err(GgufError::BufferSizeMismatch(
+            "IQ1_S quantize length must be a multiple of 256".into(),
+        ));
+    }
+    let tables = iq1s_quant_tables();
+    let nb = src.len() / 256;
+    let mut out = vec![0u8; nb * 50];
+
+    for b in 0..nb {
+        let xb = &src[b * 256..(b + 1) * 256];
+        let blk = &mut out[b * 50..(b + 1) * 50];
+
+        let mut dl_opt = [0.0f32; 8];
+        let mut max_dl = 0.0f32;
+        for ib in 0..8 {
+            let sub: &[f32; 32] = xb[ib * 32..(ib + 1) * 32].try_into().unwrap();
+            let sum_x2: f32 = sub.iter().map(|&v| v * v).sum();
+            if sum_x2 == 0.0 {
+                continue;
+            }
+            let rms = (sum_x2 / 32.0).sqrt();
+            let mut best_dl = rms * 1.15;
+            let mut best_mse = f32::INFINITY;
+            for &delta in &[0.125f32, -0.125f32] {
+                let mut s = rms * 1.15;
+                for _ in 0..2 {
+                    let (_, sxy, syy, _) = iq1s_subblock_fit(sub, s, delta, tables);
+                    if syy > 0.0 && sxy > 0.0 {
+                        s = sxy / syy;
+                    }
+                }
+                let (_, _, _, mse) = iq1s_subblock_fit(sub, s, delta, tables);
+                if mse < best_mse {
+                    best_mse = mse;
+                    best_dl = s;
+                }
+            }
+            dl_opt[ib] = best_dl;
+            if best_dl > max_dl {
+                max_dl = best_dl;
+            }
+        }
+        if max_dl <= 1e-12 {
+            continue;
+        }
+
+        let mut d = max_dl / 15.0;
+        let mut ls_arr = [0u16; 8];
+        let mut idxs_arr = [[0u16; 4]; 8];
+        let mut neg_arr = [false; 8];
+
+        for _ in 0..2 {
+            let mut num = 0.0f32;
+            let mut den = 0.0f32;
+            for ib in 0..8 {
+                let sub: &[f32; 32] = xb[ib * 32..(ib + 1) * 32].try_into().unwrap();
+                let ls = if d > 0.0 {
+                    ((dl_opt[ib] / d - 1.0) * 0.5).round().clamp(0.0, 7.0) as u16
+                } else {
+                    0
+                };
+                ls_arr[ib] = ls;
+                let w = (2 * ls + 1) as f32;
+                let dl = d * w;
+                let (i_pos, sxy_pos, syy_pos, mse_pos) = iq1s_subblock_fit(sub, dl, 0.125, tables);
+                let (i_neg, sxy_neg, syy_neg, mse_neg) = iq1s_subblock_fit(sub, dl, -0.125, tables);
+                if mse_neg < mse_pos {
+                    idxs_arr[ib] = i_neg;
+                    neg_arr[ib] = true;
+                    num += w * sxy_neg;
+                    den += w * w * syy_neg;
+                } else {
+                    idxs_arr[ib] = i_pos;
+                    neg_arr[ib] = false;
+                    num += w * sxy_pos;
+                    den += w * w * syy_pos;
+                }
+            }
+            if den > 0.0 && num > 0.0 {
+                d = num / den;
+            }
+        }
+
+        let d_f16 = f16::from_f32(d);
+        blk[0..2].copy_from_slice(&d_f16.to_le_bytes());
+        for ib in 0..8 {
+            let mut qh = (ls_arr[ib] & 7) << 12;
+            if neg_arr[ib] {
+                qh |= 0x8000;
+            }
+            for l in 0..4 {
+                let idx = idxs_arr[ib][l];
+                blk[2 + 4 * ib + l] = (idx & 0xFF) as u8;
+                qh |= ((idx >> 8) & 7) << (3 * l);
+            }
+            blk[34 + 2 * ib..36 + 2 * ib].copy_from_slice(&qh.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+struct Iq2xxsQuantTables {
+    grid_f32: Box<[[f32; 8]; 256]>,
+    norm2: [f32; 256],
+    inv_norm: [f32; 256],
+}
+
+fn iq2xxs_quant_tables() -> &'static Iq2xxsQuantTables {
+    static TABLES: std::sync::OnceLock<Iq2xxsQuantTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut grid_f32 = Box::new([[0.0f32; 8]; 256]);
+        let mut norm2 = [0.0f32; 256];
+        let mut inv_norm = [0.0f32; 256];
+        for idx in 0..256 {
+            let bytes = IQ2XXS_GRID[idx].to_le_bytes();
+            let mut n2 = 0.0f32;
+            for j in 0..8 {
+                let v = bytes[j] as f32;
+                grid_f32[idx][j] = v;
+                n2 += v * v;
+            }
+            norm2[idx] = n2;
+            inv_norm[idx] = if n2 > 0.0 { 1.0 / n2.sqrt() } else { 0.0 };
+        }
+        Iq2xxsQuantTables {
+            grid_f32,
+            norm2,
+            inv_norm,
+        }
+    })
+}
+
+#[inline]
+fn iq2xxs_group_signs(x: &[f32; 8]) -> (u8, [f32; 8]) {
+    let mut mask = 0u8;
+    let mut min_abs = f32::INFINITY;
+    let mut min_j = 0usize;
+    for (j, &v) in x.iter().enumerate() {
+        if v < 0.0 {
+            mask |= 1u8 << j;
+        }
+        let av = v.abs();
+        if av < min_abs {
+            min_abs = av;
+            min_j = j;
+        }
+    }
+    if (mask.count_ones() & 1) != 0 {
+        mask ^= 1u8 << min_j;
+    }
+    let s_idx = mask & 0x7F;
+    debug_assert_eq!(KSIGNS_IQ2XS[s_idx as usize], mask);
+    let mut a = [0.0f32; 8];
+    for (j, &v) in x.iter().enumerate() {
+        a[j] = if (mask & (1u8 << j)) != 0 { -v } else { v };
+    }
+    (s_idx, a)
+}
+
+#[inline]
+fn iq2xxs_best_grid(
+    a: &[f32; 8],
+    target_db: Option<f32>,
+    tables: &Iq2xxsQuantTables,
+) -> (u8, f32, f32) {
+    let mut best_idx = 0usize;
+    let mut best_dot = 0.0f32;
+    if let Some(db) = target_db {
+        let mut best_obj = f32::INFINITY;
+        for idx in 0..256 {
+            let g = &tables.grid_f32[idx];
+            let dot = a[0] * g[0]
+                + a[1] * g[1]
+                + a[2] * g[2]
+                + a[3] * g[3]
+                + a[4] * g[4]
+                + a[5] * g[5]
+                + a[6] * g[6]
+                + a[7] * g[7];
+            let obj = db * tables.norm2[idx] - 2.0 * dot;
+            if obj < best_obj {
+                best_obj = obj;
+                best_idx = idx;
+                best_dot = dot;
+            }
+        }
+    } else {
+        let mut best_score = f32::NEG_INFINITY;
+        for idx in 0..256 {
+            let g = &tables.grid_f32[idx];
+            let dot = a[0] * g[0]
+                + a[1] * g[1]
+                + a[2] * g[2]
+                + a[3] * g[3]
+                + a[4] * g[4]
+                + a[5] * g[5]
+                + a[6] * g[6]
+                + a[7] * g[7];
+            let score = dot * tables.inv_norm[idx];
+            if score > best_score {
+                best_score = score;
+                best_idx = idx;
+                best_dot = dot;
+            }
+        }
+    }
+    (best_idx as u8, best_dot, tables.norm2[best_idx])
+}
+
+/// Quantizes one FP32 row (`len % 256 == 0`) into GGML `IQ2_XXS` (66 bytes per 256 elements,
+/// `2.0625 bpw`). Matches [`dequantize_row_iq2_xxs`] and the Metal/NAX `IQ2_XXS` decoders.
+pub fn quantize_row_iq2_xxs(src: &[f32]) -> Result<Vec<u8>> {
+    if !src.len().is_multiple_of(256) {
+        return Err(GgufError::BufferSizeMismatch(
+            "IQ2_XXS quantize length must be a multiple of 256".into(),
+        ));
+    }
+    let tables = iq2xxs_quant_tables();
+    let nb = src.len() / 256;
+    let mut out = vec![0u8; nb * 66];
+
+    for b in 0..nb {
+        let xb = &src[b * 256..(b + 1) * 256];
+        let blk = &mut out[b * 66..(b + 1) * 66];
+
+        let mut s_arr = [[0u8; 4]; 8];
+        let mut a_arr = [[[0.0f32; 8]; 4]; 8];
+        let mut g_arr = [[0u8; 4]; 8];
+        let mut db_opt = [0.0f32; 8];
+        let mut max_db = 0.0f32;
+
+        for ib in 0..8 {
+            let mut sum_dot = 0.0f32;
+            let mut sum_n2 = 0.0f32;
+            for l in 0..4 {
+                let grp: &[f32; 8] = xb[ib * 32 + l * 8..ib * 32 + (l + 1) * 8]
+                    .try_into()
+                    .unwrap();
+                let (s_idx, a) = iq2xxs_group_signs(grp);
+                s_arr[ib][l] = s_idx;
+                a_arr[ib][l] = a;
+                let (g_idx, dot, n2) = iq2xxs_best_grid(&a, None, tables);
+                g_arr[ib][l] = g_idx;
+                sum_dot += dot;
+                sum_n2 += n2;
+            }
+            let db = if sum_n2 > 0.0 && sum_dot > 0.0 {
+                sum_dot / sum_n2
+            } else {
+                0.0
+            };
+            db_opt[ib] = db;
+            if db > max_db {
+                max_db = db;
+            }
+        }
+        if max_db <= 1e-12 {
+            continue;
+        }
+
+        let mut d = max_db / (15.5 * 0.25);
+        let mut ls_arr = [0u32; 8];
+        for _ in 0..2 {
+            let mut num = 0.0f32;
+            let mut den = 0.0f32;
+            for ib in 0..8 {
+                let ls = if d > 0.0 {
+                    ((db_opt[ib] / (0.25 * d)) - 0.5).round().clamp(0.0, 15.0) as u32
+                } else {
+                    0
+                };
+                ls_arr[ib] = ls;
+                let w = (0.5 + ls as f32) * 0.25;
+                let db = d * w;
+                let mut sum_dot = 0.0f32;
+                let mut sum_n2 = 0.0f32;
+                for l in 0..4 {
+                    let (g_idx, dot, n2) = iq2xxs_best_grid(&a_arr[ib][l], Some(db), tables);
+                    g_arr[ib][l] = g_idx;
+                    sum_dot += dot;
+                    sum_n2 += n2;
+                }
+                num += w * sum_dot;
+                den += w * w * sum_n2;
+            }
+            if den > 0.0 && num > 0.0 {
+                d = num / den;
+            }
+        }
+
+        blk[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        for ib in 0..8 {
+            let off = 2 + 8 * ib;
+            blk[off..off + 4].copy_from_slice(&g_arr[ib]);
+            let aux1 = (ls_arr[ib] << 28)
+                | (s_arr[ib][0] as u32)
+                | ((s_arr[ib][1] as u32) << 7)
+                | ((s_arr[ib][2] as u32) << 14)
+                | ((s_arr[ib][3] as u32) << 21);
+            blk[off + 4..off + 8].copy_from_slice(&aux1.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
 pub fn quantize_row(ty: GgmlType, src: &[f32]) -> Result<Vec<u8>> {
     match ty {
         GgmlType::F32 => {
@@ -1975,8 +2597,11 @@ pub fn quantize_row(ty: GgmlType, src: &[f32]) -> Result<Vec<u8>> {
         GgmlType::Q4_1 => quantize_row_q4_1(src),
         GgmlType::Q5_0 => quantize_row_q5_0(src),
         GgmlType::Q8_0 => quantize_row_q8_0(src),
+        GgmlType::Q3_K => quantize_row_q3_k(src),
         GgmlType::Q4_K => quantize_row_q4_k(src),
         GgmlType::Q6_K => quantize_row_q6_k(src),
+        GgmlType::IQ1_S => quantize_row_iq1_s(src),
+        GgmlType::IQ2_XXS => quantize_row_iq2_xxs(src),
         GgmlType::IQ4_NL => quantize_row_iq4_nl(src),
         GgmlType::MXFP4 => quantize_row_mxfp4(src),
         GgmlType::NVFP4 => quantize_row_nvfp4(src),

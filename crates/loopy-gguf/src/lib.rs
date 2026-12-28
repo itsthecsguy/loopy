@@ -16,7 +16,8 @@ pub use chat_template::{
 pub use error::{GgufError, Result};
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};
 pub use pack::{
-    f32_slice_is_lossless_bf16, inkling2_moe_body_block_bytes, inkling2_moe_down_iq4nl_layout,
+    convert_q4q_ilv4_to_pair_groups, dflash2_preset_target_type, dflash2_requant_map,
+    dflash2_requant_map_for_entries, f32_slice_is_lossless_bf16, inkling2_moe_body_block_bytes, inkling2_moe_down_iq4nl_layout,
     inkling2_moe_down_nvfp4_layout, inkling2_moe_gate_up_layout, pack_inkling2_bf16_mat,
     pack_inkling2_moe_down_iq4nl_expert, pack_inkling2_moe_down_nvfp4_expert,
     pack_inkling2_moe_gate_up_expert, pack_q4q_ilv4_groups, pack_q4q_ilv4_pair_groups,
@@ -24,8 +25,8 @@ pub use pack::{
     pack_qwen4_moe_down_expert, pack_qwen4_moe_gate_up_expert, qwen4_moe_body_block_bytes,
     qwen4_moe_down_packed_layout_params, qwen4_moe_gu_packed_layout_params,
     q4q_ilv4_words, qwen4_packed_moe_supported, unpack_q4q_ilv4_pair_row, unpack_q4q_ilv4_row,
-    LoopyPack, PackedEntry, PackedLayout, LOOPY_PACK_MAGIC,
-    LOOPY_PACK_PAGE_ALIGN, LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
+    DFlash2CompactPreset, LoopyPack, PackUpgradeReport, PackedEntry, PackedLayout,
+    LOOPY_PACK_MAGIC, LOOPY_PACK_PAGE_ALIGN, LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
 };
 pub use safetensors::{
     DFlash2Config, DFlash2InnerConfig, SafetensorsFile, SafetensorsTensorInfo,
@@ -39,10 +40,11 @@ pub use quant::{
     dequantize_row_q4_k, dequantize_row_q5_0, dequantize_row_q5_k, dequantize_row_q6_k,
     dequantize_row_q8_0, dequantize_tensor_to_f32, dot_row_f32, e8m0_to_fp32_half,
     f8_e4m3_to_fp32, fp32_to_ue4m3, get_scale_min_k4, quantize_row, quantize_row_bf16,
-    quantize_row_f16, quantize_row_f8_e4m3, quantize_row_iq4_nl, quantize_row_mxfp4,
-    quantize_row_nvfp4, quantize_row_q4_0, quantize_row_q4_1, quantize_row_q4_k,
-    q4_k_block_codes, q4_k_g256_block, q4_k_is_g256, quantize_row_q4_k_g256, quantize_row_q5_0,
-    quantize_row_q6_k, quantize_row_q8_0, ue4m3_to_fp32_half, GgmlType, Q4kG256Block,
+    quantize_row_f16, quantize_row_f8_e4m3, quantize_row_iq1_s, quantize_row_iq2_xxs,
+    quantize_row_iq4_nl, quantize_row_mxfp4, quantize_row_nvfp4, quantize_row_q3_k,
+    quantize_row_q4_0, quantize_row_q4_1, quantize_row_q4_k, q4_k_block_codes, q4_k_g256_block,
+    q4_k_is_g256, quantize_row_q4_k_g256, quantize_row_q5_0, quantize_row_q6_k,
+    quantize_row_q8_0, ue4m3_to_fp32_half, GgmlType, Q4kG256Block,
     KVALUES_MXFP4, NVFP4_BLOCK, NVFP4_BLOCK_BYTES, NVFP4_SUB_BLOCK,
 };
 pub use iq_grids::KVALUES_IQ4NL;

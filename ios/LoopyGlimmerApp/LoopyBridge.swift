@@ -190,7 +190,9 @@ final class LoopyGlimmerBridge: ObservableObject {
     private var probing = false
     private var probed = false
     private var saveJob: ContextSaveJob?
-    private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .default)
+    // Run interactive model inference and Metal command encoding at `.userInitiated` so Apple
+    // Silicon schedules CPU disk-head/selector refinement on P-cores rather than E-cores.
+    private let queue = DispatchQueue(label: "com.loopy.glimmer.ios", qos: .userInitiated)
     private var observers: [NSObjectProtocol] = []
 
     /// Starts over with every new build, which may need less memory.

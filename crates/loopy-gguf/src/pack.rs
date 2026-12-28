@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GgufError, Result};
 use crate::gguf::GgufFile;
-use crate::quant::{dequantize_row, dequantize_row_q4_0, dequantize_row_q6_k, GgmlType};
+use crate::quant::{dequantize_row, dequantize_row_q4_0, dequantize_row_q6_k, quantize_row, GgmlType};
 
 pub const LOOPY_PACK_MAGIC: [u8; 4] = *b"LPK1";
 pub const LOOPY_PACK_VERSION: u32 = 1;
@@ -374,6 +374,153 @@ impl PackBacking {
     }
 }
 
+/// Result of upgrading a `.lpack` file from legacy `Q4qIlv4` (and/or requantizing entries)
+/// into zero-padding `Q4qIlv4Pair`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackUpgradeReport {
+    pub upgraded: bool,
+    pub tensors_upgraded: usize,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    pub bytes_saved: u64,
+}
+
+/// Compact requantization presets for DFlash-2 speculative drafter `.lpack` files.
+/// Because target verification is mathematically exact, tighter drafter quantization has zero
+/// effect on target output distribution; only acceptance rate (`tok/step`) changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DFlash2CompactPreset {
+    /// Requantize `fc.weight` (`Q4_K -> IQ2_XXS`) and `attn_{q,k,v,output}` / `conv_proj`
+    /// (`IQ2_S`/`IQ3_S -> IQ2_XXS`), keeping FFN at `IQ2_XXS` (~652 MiB GPU, -90 MiB vs Q3_K slim).
+    BalancedIq2xxs,
+    /// `fc.weight` + attention/conv in `IQ2_XXS`, FFN `{gate,up,down}` in `IQ1_S`
+    /// (~533 MiB GPU, -209 MiB vs Q3_K slim).
+    CompactIq1sFfn,
+    /// `fc.weight` + all 5 layers' attention/conv/FFN in `IQ1_S`
+    /// (~501 MiB GPU, -241 MiB vs Q3_K slim).
+    UltraIq1s,
+}
+
+/// Returns the target `GgmlType` for a DFlash-2 tensor under `preset`, if it should be
+/// requantized during `.lpack` build or upgrade.
+pub fn dflash2_preset_target_type(
+    name: &str,
+    src_type: GgmlType,
+    n_cols: usize,
+    n_rows: usize,
+    preset: DFlash2CompactPreset,
+) -> Option<GgmlType> {
+    if !n_cols.is_multiple_of(512) || !n_rows.is_multiple_of(4) {
+        return None;
+    }
+    let target = if name == "fc.weight" {
+        match preset {
+            DFlash2CompactPreset::BalancedIq2xxs | DFlash2CompactPreset::CompactIq1sFfn => {
+                GgmlType::IQ2_XXS
+            }
+            DFlash2CompactPreset::UltraIq1s => GgmlType::IQ1_S,
+        }
+    } else if let Some((_, suffix)) = parse_blk_layer_suffix(name) {
+        match suffix {
+            "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight" => match preset {
+                DFlash2CompactPreset::BalancedIq2xxs => GgmlType::IQ2_XXS,
+                DFlash2CompactPreset::CompactIq1sFfn | DFlash2CompactPreset::UltraIq1s => {
+                    GgmlType::IQ1_S
+                }
+            },
+            "attn_q.weight"
+            | "attn_k.weight"
+            | "attn_v.weight"
+            | "attn_output.weight"
+            | "attn_conv_proj.weight"
+            | "ffn_conv_proj.weight" => match preset {
+                DFlash2CompactPreset::BalancedIq2xxs | DFlash2CompactPreset::CompactIq1sFfn => {
+                    GgmlType::IQ2_XXS
+                }
+                DFlash2CompactPreset::UltraIq1s => GgmlType::IQ1_S,
+            },
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let Ok(src_row) = src_type.row_byte_size(n_cols as u64) else {
+        return None;
+    };
+    let Ok(dst_row) = target.row_byte_size(n_cols as u64) else {
+        return None;
+    };
+    if src_type == target || dst_row >= src_row {
+        return None;
+    }
+    Some(target)
+}
+
+/// Builds a tensor requantization map for a DFlash-2 GGUF under `preset`.
+pub fn dflash2_requant_map(
+    gguf: &GgufFile,
+    preset: DFlash2CompactPreset,
+) -> HashMap<String, GgmlType> {
+    let mut out = HashMap::new();
+    for t in gguf.tensors() {
+        let is_2d = t.ndims == 2 || ((2..=4).contains(&t.ndims) && t.dims[2] == 1 && t.dims[3] == 1);
+        if !is_2d {
+            continue;
+        }
+        if let Some(target) = dflash2_preset_target_type(
+            &t.name,
+            t.ggml_type,
+            t.dims[0] as usize,
+            t.dims[1] as usize,
+            preset,
+        ) {
+            out.insert(t.name.clone(), target);
+        }
+    }
+    out
+}
+
+/// Builds a tensor requantization map from an existing `.lpack`'s manifest entries under `preset`
+/// (allows upgrading an on-device drafter `.lpack` without the original full GGUF).
+pub fn dflash2_requant_map_for_entries(
+    entries: &[PackedEntry],
+    preset: DFlash2CompactPreset,
+) -> HashMap<String, GgmlType> {
+    let mut out = HashMap::new();
+    for e in entries {
+        let info = match e.layout {
+            PackedLayout::Q4qIlv4 {
+                ggml_type,
+                n_rows,
+                n_cols,
+                ..
+            }
+            | PackedLayout::Q4qIlv4Pair {
+                ggml_type,
+                n_rows,
+                n_cols,
+                ..
+            } => Some((ggml_type, n_cols, n_rows)),
+            PackedLayout::Raw {
+                ggml_type,
+                dims,
+                ndims,
+                ..
+            } if ndims == 2 || ((2..=4).contains(&ndims) && dims[2] == 1 && dims[3] == 1) => {
+                Some((ggml_type, dims[0] as usize, dims[1] as usize))
+            }
+            _ => None,
+        };
+        if let Some((src_ty, n_cols, n_rows)) = info {
+            if let Some(target) = dflash2_preset_target_type(&e.name, src_ty, n_cols, n_rows, preset)
+            {
+                out.insert(e.name.clone(), target);
+            }
+        }
+    }
+    out
+}
+
 /// Zero-copy 16 KiB page-aligned `.loopy-pack` v1 repacked tensor store.
 pub struct LoopyPack {
     backing: PackBacking,
@@ -613,6 +760,21 @@ impl LoopyPack {
         exclude: &HashSet<&str>,
         progress: &(dyn Fn(u64, u64) -> bool + Sync),
     ) -> Result<()> {
+        let empty_req: HashMap<&str, GgmlType> = HashMap::new();
+        Self::build_to_path_low_memory_with_requant(gguf, out_path, exclude, &empty_req, progress)
+    }
+
+    /// Low-memory pack builder that omits tensors in `exclude` and requantizes tensors listed in
+    /// `requant` on-the-fly (into `Q4qIlv4Pair` when eligible, else `Raw`) with bounded per-thread
+    /// memory. Writes atomically via temp file + `fs::rename`.
+    #[cfg(unix)]
+    pub fn build_to_path_low_memory_with_requant(
+        gguf: &GgufFile,
+        out_path: impl AsRef<Path>,
+        exclude: &HashSet<&str>,
+        requant: &HashMap<&str, GgmlType>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<()> {
         use std::os::unix::fs::FileExt;
         use std::sync::atomic::AtomicBool;
         const COPY_CHUNK: usize = 8 << 20;
@@ -621,7 +783,7 @@ impl LoopyPack {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let plan = build_plan_excluding(gguf, exclude)?;
+        let plan = build_plan_with_options(gguf, exclude, requant)?;
         let total = (plan.data_offset + plan.data_len) as u64;
         let (file, tmp_path) = create_temp_file(out_path)?;
 
@@ -686,6 +848,409 @@ impl LoopyPack {
             let _ = fs::remove_file(&tmp_path);
         }
         renamed
+    }
+
+    /// In-memory pack builder with optional tensor exclusions and on-the-fly requantization.
+    pub fn build_to_bytes_with_requant(
+        gguf: &GgufFile,
+        exclude: &HashSet<&str>,
+        requant: &HashMap<&str, GgmlType>,
+    ) -> Result<Vec<u8>> {
+        let plan = build_plan_with_options(gguf, exclude, requant)?;
+        let total = plan.data_offset + plan.data_len;
+        let mut buf = vec![0u8; total];
+        write_header_and_manifest(&mut buf[..plan.data_offset], &plan)?;
+        execute_pack_jobs(gguf, &plan, &mut buf[plan.data_offset..]);
+        Ok(buf)
+    }
+
+    /// Exact byte savings from upgrading every eligible legacy `Q4qIlv4` entry in this pack to
+    /// zero-padding `Q4qIlv4Pair`. Returns `0` if already upgraded.
+    pub fn ilv4_pair_upgrade_savings(&self) -> usize {
+        manifest_ilv4_pair_savings(&self.entries)
+    }
+
+    /// Returns `true` when this pack contains legacy `Q4qIlv4` entries that can be losslessly
+    /// upgraded to zero-padding `Q4qIlv4Pair`.
+    pub fn needs_ilv4_pair_upgrade(&self) -> bool {
+        self.ilv4_pair_upgrade_savings() > 0
+    }
+
+    /// Fast manifest-only check (reads only header + JSON manifest, no mmap) returning the exact
+    /// byte savings from upgrading `path` from legacy `Q4qIlv4` to `Q4qIlv4Pair`.
+    pub fn inspect_ilv4_pair_upgrade_savings(path: impl AsRef<Path>) -> Result<usize> {
+        let mut file = File::open(path.as_ref())?;
+        let (_, _, manifest) = read_pack_header_and_manifest(&mut file)?;
+        Ok(manifest_ilv4_pair_savings(&manifest.entries))
+    }
+
+    /// Fast manifest-only check returning the byte savings from upgrading a DFlash-2 `.lpack`
+    /// under `preset` (combining `Q4qIlv4 -> Q4qIlv4Pair` and preset requantization).
+    pub fn inspect_dflash2_compact_savings(
+        path: impl AsRef<Path>,
+        preset: DFlash2CompactPreset,
+    ) -> Result<usize> {
+        let mut file = File::open(path.as_ref())?;
+        let (_, _, manifest) = read_pack_header_and_manifest(&mut file)?;
+        let req = dflash2_requant_map_for_entries(&manifest.entries, preset);
+        let mut saved = 0usize;
+        for e in &manifest.entries {
+            if let Some(&dst_ty) = req.get(&e.name) {
+                let old_bytes = e.layout.total_bytes();
+                let n_cols = match e.layout {
+                    PackedLayout::Q4qIlv4 { n_cols, .. }
+                    | PackedLayout::Q4qIlv4Pair { n_cols, .. } => n_cols,
+                    PackedLayout::Raw { dims, .. } => dims[0] as usize,
+                    _ => continue,
+                };
+                let n_rows = match e.layout {
+                    PackedLayout::Q4qIlv4 { n_rows, .. }
+                    | PackedLayout::Q4qIlv4Pair { n_rows, .. } => n_rows,
+                    PackedLayout::Raw { dims, .. } => dims[1] as usize,
+                    _ => continue,
+                };
+                let new_bytes = n_rows * dst_ty.row_byte_size(n_cols as u64)?;
+                saved += old_bytes.saturating_sub(new_bytes);
+            } else if let PackedLayout::Q4qIlv4 {
+                ggml_type,
+                n_rows,
+                n_cols,
+                byte_size,
+                ..
+            } = e.layout
+            {
+                let n_blocks = n_cols / 256;
+                let bb = q4q_ilv4_block_bytes(ggml_type);
+                if n_blocks.is_multiple_of(2) && n_rows.is_multiple_of(4) && bb > 0 {
+                    saved += byte_size.saturating_sub(n_rows * n_blocks * bb);
+                }
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Atomic, crash-safe, low-memory DFlash-2 `.lpack` upgrader: upgrades legacy `Q4qIlv4` entries
+    /// to `Q4qIlv4Pair` and requantizes eligible tensors according to `preset` directly from the
+    /// existing `.lpack` (no source GGUF required!).
+    #[cfg(unix)]
+    pub fn upgrade_dflash2_compact(
+        path: impl AsRef<Path>,
+        preset: DFlash2CompactPreset,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<PackUpgradeReport> {
+        let mut file = File::open(path.as_ref())?;
+        let (_, _, manifest) = read_pack_header_and_manifest(&mut file)?;
+        drop(file);
+        let req_owned = dflash2_requant_map_for_entries(&manifest.entries, preset);
+        let req_ref: HashMap<&str, GgmlType> =
+            req_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        Self::upgrade_pack_with_requant(path, &req_ref, progress)
+    }
+
+    /// Fast, atomic, crash-safe, low-memory `.lpack` upgrader: converts every eligible legacy
+    /// `Q4qIlv4` entry (even `n_blocks`) to zero-padding `Q4qIlv4Pair` directly from the existing
+    /// `.lpack` file (no source GGUF required!), preserving `source_fingerprint` and all other
+    /// entries bit-identically. Writes to a sibling temp file, `fsync`s, and atomically renames.
+    #[cfg(unix)]
+    pub fn upgrade_ilv4_to_pair(
+        path: impl AsRef<Path>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<PackUpgradeReport> {
+        let empty: HashMap<&str, GgmlType> = HashMap::new();
+        Self::upgrade_pack_with_requant(path, &empty, progress)
+    }
+
+    /// Atomic, crash-safe, low-memory `.lpack` upgrader that converts legacy `Q4qIlv4` entries to
+    /// `Q4qIlv4Pair` AND optionally requantizes named entries on-the-fly directly from the
+    /// existing `.lpack` (no source GGUF required!).
+    #[cfg(unix)]
+    pub fn upgrade_pack_with_requant(
+        path: impl AsRef<Path>,
+        requant: &HashMap<&str, GgmlType>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<PackUpgradeReport> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicBool;
+        const COPY_CHUNK: usize = 8 << 20;
+
+        let path = path.as_ref();
+        let mut src_file = File::open(path)?;
+        let old_bytes = src_file.metadata()?.len();
+        let (src_data_offset, src_fp, manifest) = read_pack_header_and_manifest(&mut src_file)?;
+
+        let uplan = build_upgrade_plan(&manifest, src_fp, requant)?;
+        if uplan.tensors_upgraded == 0 {
+            return Ok(PackUpgradeReport {
+                upgraded: false,
+                tensors_upgraded: 0,
+                old_bytes,
+                new_bytes: old_bytes,
+                bytes_saved: 0,
+            });
+        }
+
+        let total = (uplan.plan.data_offset + uplan.plan.data_len) as u64;
+        let (dst_file, tmp_path) = create_temp_file(path)?;
+
+        let done = AtomicU64::new(uplan.plan.data_offset as u64);
+        let next = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let report = |n: usize| -> Result<()> {
+            let now = done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if !progress(now.min(total), total) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::other("cancelled").into());
+            }
+            Ok(())
+        };
+
+        let worker = || -> Result<()> {
+            let mut src_buf = Vec::new();
+            let mut dst_buf = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                let Some(job) = uplan.jobs.get(i) else { break };
+                let dst_base = (uplan.plan.data_offset + job.dst_start) as u64;
+                match job.kind {
+                    UpgradeJobKind::CopyVerbatim { src_offset, byte_size } => {
+                        let mut copied = 0usize;
+                        while copied < byte_size {
+                            if stop.load(Ordering::Relaxed) {
+                                return Err(std::io::Error::other("cancelled").into());
+                            }
+                            let chunk = (byte_size - copied).min(COPY_CHUNK);
+                            src_buf.resize(chunk, 0);
+                            src_file.read_exact_at(
+                                &mut src_buf,
+                                (src_data_offset + src_offset + copied) as u64,
+                            )?;
+                            dst_file.write_all_at(&src_buf, dst_base + copied as u64)?;
+                            copied += chunk;
+                            report(chunk)?;
+                        }
+                    }
+                    UpgradeJobKind::Ilv4ToPairChunk {
+                        src_offset,
+                        block_bytes,
+                        n_blocks,
+                        words,
+                        group_start,
+                        group_count,
+                    } => {
+                        let src_group_bytes = n_blocks * words * 16;
+                        let dst_group_bytes = 4 * n_blocks * block_bytes;
+                        let s_len = group_count * src_group_bytes;
+                        let d_len = group_count * dst_group_bytes;
+                        src_buf.resize(s_len, 0);
+                        dst_buf.resize(d_len, 0);
+                        src_file.read_exact_at(
+                            &mut src_buf,
+                            (src_data_offset + src_offset + group_start * src_group_bytes) as u64,
+                        )?;
+                        convert_q4q_ilv4_to_pair_groups(
+                            &src_buf,
+                            block_bytes,
+                            n_blocks,
+                            words,
+                            group_count,
+                            &mut dst_buf,
+                        );
+                        dst_file.write_all_at(&dst_buf, dst_base)?;
+                        report(d_len)?;
+                    }
+                    UpgradeJobKind::RequantPackChunk {
+                        src_offset,
+                        src_layout_kind,
+                        src_type,
+                        dst_type,
+                        n_cols,
+                        group_start,
+                        group_count,
+                        dst_is_pair,
+                    } => {
+                        let rows = group_count * 4;
+                        let src_span = match src_layout_kind {
+                            UpgradeSrcKind::Raw => {
+                                let rb = src_type.row_byte_size(n_cols as u64)?;
+                                (group_start * 4 * rb, rows * rb)
+                            }
+                            UpgradeSrcKind::Ilv4 { words } => {
+                                let gb = (n_cols / 256) * words * 16;
+                                (group_start * gb, group_count * gb)
+                            }
+                            UpgradeSrcKind::Ilv4Pair => {
+                                let gb = 4 * (n_cols / 256) * q4q_ilv4_block_bytes(src_type);
+                                (group_start * gb, group_count * gb)
+                            }
+                        };
+                        src_buf.resize(src_span.1, 0);
+                        src_file.read_exact_at(
+                            &mut src_buf,
+                            (src_data_offset + src_offset + src_span.0) as u64,
+                        )?;
+                        let d_len = job.dst_end - job.dst_start;
+                        dst_buf.resize(d_len, 0);
+                        requantize_pack_groups(
+                            &src_buf,
+                            src_layout_kind,
+                            src_type,
+                            dst_type,
+                            n_cols,
+                            group_count,
+                            dst_is_pair,
+                            &mut dst_buf,
+                        )?;
+                        dst_file.write_all_at(&dst_buf, dst_base)?;
+                        report(d_len)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let written = (|| -> Result<()> {
+            dst_file.set_len(total)?;
+            let mut header = vec![0u8; uplan.plan.data_offset];
+            write_header_and_manifest(&mut header, &uplan.plan)?;
+            dst_file.write_all_at(&header, 0)?;
+            let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..n_threads)
+                    .map(|_| {
+                        s.spawn(|| worker().inspect_err(|_| stop.store(true, Ordering::Relaxed)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .try_for_each(|h| h.join().expect("pack upgrade worker panicked"))
+            })?;
+            dst_file.sync_all()?;
+            Ok(())
+        })();
+        drop(dst_file);
+        drop(src_file);
+
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed?;
+
+        Ok(PackUpgradeReport {
+            upgraded: true,
+            tensors_upgraded: uplan.tensors_upgraded,
+            old_bytes,
+            new_bytes: total,
+            bytes_saved: old_bytes.saturating_sub(total),
+        })
+    }
+
+    /// Portable in-memory `.lpack` upgrader (`Q4qIlv4 -> Q4qIlv4Pair`).
+    pub fn upgrade_ilv4_to_pair_bytes(bytes: &[u8]) -> Result<(Vec<u8>, PackUpgradeReport)> {
+        let empty: HashMap<&str, GgmlType> = HashMap::new();
+        Self::upgrade_pack_bytes_with_requant(bytes, &empty)
+    }
+
+    /// Portable in-memory `.lpack` upgrader with optional tensor requantization.
+    pub fn upgrade_pack_bytes_with_requant(
+        bytes: &[u8],
+        requant: &HashMap<&str, GgmlType>,
+    ) -> Result<(Vec<u8>, PackUpgradeReport)> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        let (src_data_offset, src_fp, manifest) = read_pack_header_and_manifest(&mut cursor)?;
+        let old_bytes = bytes.len() as u64;
+        let uplan = build_upgrade_plan(&manifest, src_fp, requant)?;
+        if uplan.tensors_upgraded == 0 {
+            return Ok((
+                bytes.to_vec(),
+                PackUpgradeReport {
+                    upgraded: false,
+                    tensors_upgraded: 0,
+                    old_bytes,
+                    new_bytes: old_bytes,
+                    bytes_saved: 0,
+                },
+            ));
+        }
+        let total = uplan.plan.data_offset + uplan.plan.data_len;
+        let mut out = vec![0u8; total];
+        write_header_and_manifest(&mut out[..uplan.plan.data_offset], &uplan.plan)?;
+        let src_data = &bytes[src_data_offset..];
+        let dst_data = &mut out[uplan.plan.data_offset..];
+        for job in &uplan.jobs {
+            let dst = &mut dst_data[job.dst_start..job.dst_end];
+            match job.kind {
+                UpgradeJobKind::CopyVerbatim { src_offset, byte_size } => {
+                    dst.copy_from_slice(&src_data[src_offset..src_offset + byte_size]);
+                }
+                UpgradeJobKind::Ilv4ToPairChunk {
+                    src_offset,
+                    block_bytes,
+                    n_blocks,
+                    words,
+                    group_start,
+                    group_count,
+                } => {
+                    let src_group_bytes = n_blocks * words * 16;
+                    let s0 = src_offset + group_start * src_group_bytes;
+                    let s1 = s0 + group_count * src_group_bytes;
+                    convert_q4q_ilv4_to_pair_groups(
+                        &src_data[s0..s1],
+                        block_bytes,
+                        n_blocks,
+                        words,
+                        group_count,
+                        dst,
+                    );
+                }
+                UpgradeJobKind::RequantPackChunk {
+                    src_offset,
+                    src_layout_kind,
+                    src_type,
+                    dst_type,
+                    n_cols,
+                    group_start,
+                    group_count,
+                    dst_is_pair,
+                } => {
+                    let rows = group_count * 4;
+                    let (rel, len) = match src_layout_kind {
+                        UpgradeSrcKind::Raw => {
+                            let rb = src_type.row_byte_size(n_cols as u64)?;
+                            (group_start * 4 * rb, rows * rb)
+                        }
+                        UpgradeSrcKind::Ilv4 { words } => {
+                            let gb = (n_cols / 256) * words * 16;
+                            (group_start * gb, group_count * gb)
+                        }
+                        UpgradeSrcKind::Ilv4Pair => {
+                            let gb = 4 * (n_cols / 256) * q4q_ilv4_block_bytes(src_type);
+                            (group_start * gb, group_count * gb)
+                        }
+                    };
+                    requantize_pack_groups(
+                        &src_data[src_offset + rel..src_offset + rel + len],
+                        src_layout_kind,
+                        src_type,
+                        dst_type,
+                        n_cols,
+                        group_count,
+                        dst_is_pair,
+                        dst,
+                    )?;
+                }
+            }
+        }
+        Ok((
+            out,
+            PackUpgradeReport {
+                upgraded: true,
+                tensors_upgraded: uplan.tensors_upgraded,
+                old_bytes,
+                new_bytes: total as u64,
+                bytes_saved: old_bytes.saturating_sub(total as u64),
+            },
+        ))
     }
 
     fn parse(backing: PackBacking, file: Option<File>, path: Option<PathBuf>) -> Result<Self> {
@@ -1375,6 +1940,22 @@ enum JobKind {
         group_start: usize,
         group_count: usize,
     },
+    RequantQ4qIlv4PairChunk {
+        src_offset: usize,
+        src_type: GgmlType,
+        dst_type: GgmlType,
+        n_cols: usize,
+        group_start: usize,
+        group_count: usize,
+    },
+    RequantRawChunk {
+        src_offset: usize,
+        src_type: GgmlType,
+        dst_type: GgmlType,
+        n_cols: usize,
+        row_start: usize,
+        row_count: usize,
+    },
     RouterF16 {
         src_offset: usize,
         n_elems: usize,
@@ -1513,11 +2094,16 @@ fn parse_blk_layer_suffix(name: &str) -> Option<(usize, &str)> {
 
 fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
     let empty: HashSet<&str> = HashSet::new();
-    build_plan_excluding(gguf, &empty)
+    let empty_req: HashMap<&str, GgmlType> = HashMap::new();
+    build_plan_with_options(gguf, &empty, &empty_req)
 }
 
-fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<PackPlan> {
-    if exclude.is_empty() {
+fn build_plan_with_options(
+    gguf: &GgufFile,
+    exclude: &HashSet<&str>,
+    requant: &HashMap<&str, GgmlType>,
+) -> Result<PackPlan> {
+    if exclude.is_empty() && requant.is_empty() {
         if let Some(arch) = gguf.get_str("general.architecture") {
             if arch.starts_with("qwen4") {
                 return build_qwen4_plan(gguf);
@@ -1719,6 +2305,91 @@ fn build_plan_excluding(gguf: &GgufFile, exclude: &HashSet<&str>) -> Result<Pack
             });
             cur_off = offset + byte_size;
             continue;
+        }
+
+        // On-the-fly requantization (e.g. compact DFlash-2 drafter weights into IQ1_S / IQ2_XXS
+        // Q4qIlv4Pair or Q3_K Raw) without creating an intermediate GGUF.
+        if let Some(&dst_type) = requant.get(t.name.as_str()) {
+            let is_2d = t.ndims == 2 || ((2..=4).contains(&t.ndims) && t.dims[2] == 1 && t.dims[3] == 1);
+            if is_2d && dst_type != t.ggml_type {
+                let n_cols = t.dims[0] as usize;
+                let n_rows = t.dims[1] as usize;
+                if q4q_ilv4_words(dst_type).is_some()
+                    && q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)
+                    && (n_cols / 256).is_multiple_of(2)
+                {
+                    let n_blocks = n_cols / 256;
+                    let n_groups = n_rows / 4;
+                    let block_bytes = q4q_ilv4_block_bytes(dst_type);
+                    let group_bytes = 4 * n_blocks * block_bytes;
+                    let offset = cur_off;
+                    let byte_size = n_groups * group_bytes;
+                    let chunk_groups = 64usize;
+                    let mut gs = 0usize;
+                    while gs < n_groups {
+                        let gc = (n_groups - gs).min(chunk_groups);
+                        jobs.push(PlannedJob {
+                            range_start: offset + gs * group_bytes,
+                            range_end: offset + (gs + gc) * group_bytes,
+                            kind: JobKind::RequantQ4qIlv4PairChunk {
+                                src_offset: t.byte_offset as usize,
+                                src_type: t.ggml_type,
+                                dst_type,
+                                n_cols,
+                                group_start: gs,
+                                group_count: gc,
+                            },
+                        });
+                        gs += gc;
+                    }
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Q4qIlv4Pair {
+                            ggml_type: dst_type,
+                            n_rows,
+                            n_cols,
+                            offset,
+                            byte_size,
+                        },
+                    });
+                    cur_off = offset + byte_size;
+                    continue;
+                } else if n_cols.is_multiple_of(dst_type.block_size()) {
+                    let dst_row_bytes = dst_type.row_byte_size(n_cols as u64)?;
+                    let offset = cur_off;
+                    let byte_size = n_rows * dst_row_bytes;
+                    let chunk_rows = 256usize;
+                    let mut rs = 0usize;
+                    while rs < n_rows {
+                        let rc = (n_rows - rs).min(chunk_rows);
+                        jobs.push(PlannedJob {
+                            range_start: offset + rs * dst_row_bytes,
+                            range_end: offset + (rs + rc) * dst_row_bytes,
+                            kind: JobKind::RequantRawChunk {
+                                src_offset: t.byte_offset as usize,
+                                src_type: t.ggml_type,
+                                dst_type,
+                                n_cols,
+                                row_start: rs,
+                                row_count: rc,
+                            },
+                        });
+                        rs += rc;
+                    }
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Raw {
+                            ggml_type: dst_type,
+                            dims: t.dims,
+                            ndims: t.ndims,
+                            offset,
+                            byte_size,
+                        },
+                    });
+                    cur_off = offset + byte_size;
+                    continue;
+                }
+            }
         }
 
         // Dense IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices ->
@@ -2105,6 +2776,59 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
             let row_bytes = n_blocks * block_bytes;
             let src = &gguf_data[src_offset + group_start * 4 * row_bytes..src_offset + (group_start + group_count) * 4 * row_bytes];
             pack_q4q_ilv4_pair_groups(src, block_bytes, n_blocks, group_count, dst);
+        }
+        JobKind::RequantQ4qIlv4PairChunk {
+            src_offset,
+            src_type,
+            dst_type,
+            n_cols,
+            group_start,
+            group_count,
+        } => {
+            let src_row_bytes = src_type.row_byte_size(n_cols as u64).expect("valid src row size");
+            let dst_block_bytes = q4q_ilv4_block_bytes(dst_type);
+            let n_blocks = n_cols / 256;
+            let dst_row_bytes = n_blocks * dst_block_bytes;
+            let mut f32_row = vec![0.0f32; n_cols];
+            let mut raw_group = vec![0u8; 4 * dst_row_bytes];
+            let dst_group_bytes = 4 * dst_row_bytes;
+            for g in 0..group_count {
+                for r in 0..4 {
+                    let row_idx = (group_start + g) * 4 + r;
+                    let s0 = src_offset + row_idx * src_row_bytes;
+                    dequantize_row(src_type, &gguf_data[s0..s0 + src_row_bytes], &mut f32_row)
+                        .expect("valid source row dequant");
+                    let q = quantize_row(dst_type, &f32_row).expect("valid target row quant");
+                    raw_group[r * dst_row_bytes..(r + 1) * dst_row_bytes].copy_from_slice(&q);
+                }
+                pack_q4q_ilv4_pair_groups(
+                    &raw_group,
+                    dst_block_bytes,
+                    n_blocks,
+                    1,
+                    &mut dst[g * dst_group_bytes..(g + 1) * dst_group_bytes],
+                );
+            }
+        }
+        JobKind::RequantRawChunk {
+            src_offset,
+            src_type,
+            dst_type,
+            n_cols,
+            row_start,
+            row_count,
+        } => {
+            let src_row_bytes = src_type.row_byte_size(n_cols as u64).expect("valid src row size");
+            let dst_row_bytes = dst_type.row_byte_size(n_cols as u64).expect("valid dst row size");
+            let mut f32_row = vec![0.0f32; n_cols];
+            for r in 0..row_count {
+                let row_idx = row_start + r;
+                let s0 = src_offset + row_idx * src_row_bytes;
+                dequantize_row(src_type, &gguf_data[s0..s0 + src_row_bytes], &mut f32_row)
+                    .expect("valid source row dequant");
+                let q = quantize_row(dst_type, &f32_row).expect("valid target row quant");
+                dst[r * dst_row_bytes..(r + 1) * dst_row_bytes].copy_from_slice(&q);
+            }
         }
         JobKind::Q6kPlaneChunk {
             src_offset,
@@ -2549,6 +3273,713 @@ pub fn unpack_q4q_ilv4_pair_row(
             b1[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o1..o1 + 4]);
         }
     }
+}
+
+/// Converts `group_count` 4-row groups directly from legacy `Q4qIlv4` layout into zero-padding
+/// `Q4qIlv4Pair` layout without unpacking to raw GGUF rows. Bit-identical to unpacking and
+/// repacking.
+pub fn convert_q4q_ilv4_to_pair_groups(
+    src: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    words: usize,
+    group_count: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2), "Q4qIlv4Pair requires even n_blocks, got {n_blocks}");
+    assert!(block_bytes >= 6 && (block_bytes - 2).is_multiple_of(4));
+    let w_body = (block_bytes - 2) / 4;
+    assert_eq!(words, 1 + w_body);
+    let blk_stride = words * 16;
+    let body_bytes = w_body * 16;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    debug_assert!(src.len() >= group_count * n_blocks * blk_stride);
+    debug_assert!(dst.len() >= group_count * n_pairs * pair_bytes);
+    for g in 0..group_count {
+        for p in 0..n_pairs {
+            let sb0 = (g * n_blocks + 2 * p) * blk_stride;
+            let sb1 = sb0 + blk_stride;
+            let pb = (g * n_pairs + p) * pair_bytes;
+            for r in 0..4 {
+                let ho = pb + 4 * r;
+                dst[ho..ho + 2].copy_from_slice(&src[sb0 + 4 * r..sb0 + 4 * r + 2]);
+                dst[ho + 2..ho + 4].copy_from_slice(&src[sb1 + 4 * r..sb1 + 4 * r + 2]);
+            }
+            dst[pb + 16..pb + 16 + body_bytes]
+                .copy_from_slice(&src[sb0 + 16..sb0 + 16 + body_bytes]);
+            dst[pb + 16 + body_bytes..pb + 16 + 2 * body_bytes]
+                .copy_from_slice(&src[sb1 + 16..sb1 + 16 + body_bytes]);
+        }
+    }
+}
+
+fn read_pack_header_and_manifest<R: std::io::Read>(
+    reader: &mut R,
+) -> Result<(usize, [u8; 16], PackManifest)> {
+    let mut hdr = [0u8; HEADER_FIXED_BYTES];
+    reader.read_exact(&mut hdr)?;
+    if hdr[0..4] != LOOPY_PACK_MAGIC {
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&hdr[0..4]);
+        return Err(GgufError::InvalidMagic(magic));
+    }
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != LOOPY_PACK_VERSION {
+        return Err(GgufError::UnsupportedVersion(version));
+    }
+    let page_align = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if page_align == 0 || !page_align.is_power_of_two() {
+        return Err(GgufError::InvalidAlignment(page_align));
+    }
+    let mut source_fingerprint = [0u8; 16];
+    source_fingerprint.copy_from_slice(&hdr[16..32]);
+    let meta_len = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+    let data_offset = u64::from_le_bytes(hdr[40..48].try_into().unwrap()) as usize;
+    let meta_end = HEADER_FIXED_BYTES.checked_add(meta_len);
+    if !matches!(meta_end, Some(m) if m <= data_offset) {
+        return Err(GgufError::UnexpectedEof {
+            offset: HEADER_FIXED_BYTES,
+            need: meta_len,
+        });
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    reader.read_exact(&mut meta_buf)?;
+    let manifest_json = std::str::from_utf8(&meta_buf)?;
+    let manifest: PackManifest = serde_json::from_str(manifest_json)
+        .map_err(|e| GgufError::BufferSizeMismatch(format!("invalid lpack manifest: {e}")))?;
+    Ok((data_offset, source_fingerprint, manifest))
+}
+
+fn manifest_ilv4_pair_savings(entries: &[PackedEntry]) -> usize {
+    let mut saved = 0usize;
+    for e in entries {
+        if let PackedLayout::Q4qIlv4 {
+            ggml_type,
+            n_rows,
+            n_cols,
+            byte_size,
+            ..
+        } = e.layout
+        {
+            let n_blocks = n_cols / 256;
+            if n_blocks.is_multiple_of(2) && n_rows.is_multiple_of(4) {
+                let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+                if block_bytes > 0 {
+                    let pair_bytes = n_rows * n_blocks * block_bytes;
+                    saved += byte_size.saturating_sub(pair_bytes);
+                }
+            }
+        }
+    }
+    saved
+}
+
+fn relocate_layout(layout: &PackedLayout, new_base: usize) -> PackedLayout {
+    match *layout {
+        PackedLayout::LoopyQ4_0 {
+            n_rows,
+            n_cols,
+            row_tiles,
+            n_blocks,
+            qs_offset,
+            qs_bytes,
+            scales_offset,
+            scales_bytes,
+        } => PackedLayout::LoopyQ4_0 {
+            n_rows,
+            n_cols,
+            row_tiles,
+            n_blocks,
+            qs_offset: new_base,
+            qs_bytes,
+            scales_offset: new_base + (scales_offset - qs_offset),
+            scales_bytes,
+        },
+        PackedLayout::LoopyMoeQ4_0 {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            base_offset: _,
+            expert_slab_stride,
+            gate_qs_off,
+            up_qs_off,
+            down_qs_off,
+            gate_scales_off,
+            up_scales_off,
+            down_scales_off,
+            gate_row_tiles,
+            gate_n_blocks,
+            down_row_tiles,
+            down_n_blocks,
+        } => PackedLayout::LoopyMoeQ4_0 {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            base_offset: new_base,
+            expert_slab_stride,
+            gate_qs_off,
+            up_qs_off,
+            down_qs_off,
+            gate_scales_off,
+            up_scales_off,
+            down_scales_off,
+            gate_row_tiles,
+            gate_n_blocks,
+            down_row_tiles,
+            down_n_blocks,
+        },
+        PackedLayout::LoopyQ6_K {
+            n_rows,
+            n_cols,
+            row_tiles,
+            n_blocks,
+            ql_offset,
+            ql_bytes,
+            qh_offset,
+            qh_bytes,
+            scales_offset,
+            scales_bytes,
+            d_offset,
+            d_bytes,
+        } => PackedLayout::LoopyQ6_K {
+            n_rows,
+            n_cols,
+            row_tiles,
+            n_blocks,
+            ql_offset: new_base,
+            ql_bytes,
+            qh_offset: new_base + (qh_offset - ql_offset),
+            qh_bytes,
+            scales_offset: new_base + (scales_offset - ql_offset),
+            scales_bytes,
+            d_offset: new_base + (d_offset - ql_offset),
+            d_bytes,
+        },
+        PackedLayout::RouterF16 {
+            n_rows,
+            n_cols,
+            offset: _,
+            byte_size,
+        } => PackedLayout::RouterF16 {
+            n_rows,
+            n_cols,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Qwen4HcDownStream {
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            stream_row_bytes,
+            stream_stride,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Qwen4HcDownStream {
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            stream_row_bytes,
+            stream_stride,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Qwen4HcUpColMajor {
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            d,
+            row_bytes,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Qwen4HcUpColMajor {
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            d,
+            row_bytes,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Qwen4MoeGateUpPair {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Qwen4MoeGateUpPair {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Qwen4MoeDownPacked {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Qwen4MoeDownPacked {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Raw {
+            ggml_type,
+            dims,
+            ndims,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Raw {
+            ggml_type,
+            dims,
+            ndims,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Inkling2Bf16Mat {
+            n_rows,
+            n_cols,
+            transposed,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Inkling2Bf16Mat {
+            n_rows,
+            n_cols,
+            transposed,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Inkling2MoeGateUpPair {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Inkling2MoeGateUpPair {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Inkling2MoeDownNvfp4 {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Inkling2MoeDownNvfp4 {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Q4qIlv4 {
+            ggml_type,
+            n_rows,
+            n_cols,
+            words,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Q4qIlv4 {
+            ggml_type,
+            n_rows,
+            n_cols,
+            words,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Q4qIlv4Pair {
+            ggml_type,
+            n_rows,
+            n_cols,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Q4qIlv4Pair {
+            ggml_type,
+            n_rows,
+            n_cols,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Inkling2MoeDownIq4Nl {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Inkling2MoeDownIq4Nl {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            expert_stride,
+            base_offset: new_base,
+        },
+    }
+}
+
+#[derive(Copy, Clone)]
+enum UpgradeSrcKind {
+    Raw,
+    Ilv4 { words: usize },
+    Ilv4Pair,
+}
+
+enum UpgradeJobKind {
+    CopyVerbatim {
+        src_offset: usize,
+        byte_size: usize,
+    },
+    Ilv4ToPairChunk {
+        src_offset: usize,
+        block_bytes: usize,
+        n_blocks: usize,
+        words: usize,
+        group_start: usize,
+        group_count: usize,
+    },
+    RequantPackChunk {
+        src_offset: usize,
+        src_layout_kind: UpgradeSrcKind,
+        src_type: GgmlType,
+        dst_type: GgmlType,
+        n_cols: usize,
+        group_start: usize,
+        group_count: usize,
+        dst_is_pair: bool,
+    },
+}
+
+struct UpgradeJob {
+    dst_start: usize,
+    dst_end: usize,
+    kind: UpgradeJobKind,
+}
+
+struct UpgradePlan {
+    plan: PackPlan,
+    jobs: Vec<UpgradeJob>,
+    tensors_upgraded: usize,
+}
+
+fn build_upgrade_plan(
+    manifest: &PackManifest,
+    source_fingerprint: [u8; 16],
+    requant: &HashMap<&str, GgmlType>,
+) -> Result<UpgradePlan> {
+    let mut entries = Vec::with_capacity(manifest.entries.len());
+    let mut jobs = Vec::new();
+    let mut cur_off = 0usize;
+    let mut tensors_upgraded = 0usize;
+
+    for e in &manifest.entries {
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+
+        // 1. Optional on-the-fly requantization of existing pack entries.
+        if let Some(&dst_type) = requant.get(e.name.as_str()) {
+            let src_desc = match e.layout {
+                PackedLayout::Q4qIlv4 {
+                    ggml_type,
+                    n_rows,
+                    n_cols,
+                    words,
+                    offset,
+                    ..
+                } => Some((UpgradeSrcKind::Ilv4 { words }, ggml_type, n_rows, n_cols, offset, [n_cols as u64, n_rows as u64, 1, 1], 2u32)),
+                PackedLayout::Q4qIlv4Pair {
+                    ggml_type,
+                    n_rows,
+                    n_cols,
+                    offset,
+                    ..
+                } => Some((UpgradeSrcKind::Ilv4Pair, ggml_type, n_rows, n_cols, offset, [n_cols as u64, n_rows as u64, 1, 1], 2u32)),
+                PackedLayout::Raw {
+                    ggml_type,
+                    dims,
+                    ndims,
+                    offset,
+                    ..
+                } if ndims == 2 || ((2..=4).contains(&ndims) && dims[2] == 1 && dims[3] == 1) => {
+                    Some((UpgradeSrcKind::Raw, ggml_type, dims[1] as usize, dims[0] as usize, offset, dims, ndims))
+                }
+                _ => None,
+            };
+            if let Some((src_layout_kind, src_type, n_rows, n_cols, src_offset, dims, ndims)) = src_desc {
+                if dst_type != src_type && n_rows.is_multiple_of(4) && n_cols.is_multiple_of(dst_type.block_size()) {
+                    let dst_is_pair = q4q_ilv4_words(dst_type).is_some()
+                        && q4q_ilv4_eligible(&e.name, ndims, &dims)
+                        && (n_cols / 256).is_multiple_of(2);
+                    let n_groups = n_rows / 4;
+                    let group_bytes = if dst_is_pair {
+                        4 * (n_cols / 256) * q4q_ilv4_block_bytes(dst_type)
+                    } else {
+                        4 * dst_type.row_byte_size(n_cols as u64)?
+                    };
+                    let offset = cur_off;
+                    let byte_size = n_groups * group_bytes;
+                    let chunk_groups = 64usize;
+                    let mut gs = 0usize;
+                    while gs < n_groups {
+                        let gc = (n_groups - gs).min(chunk_groups);
+                        jobs.push(UpgradeJob {
+                            dst_start: offset + gs * group_bytes,
+                            dst_end: offset + (gs + gc) * group_bytes,
+                            kind: UpgradeJobKind::RequantPackChunk {
+                                src_offset,
+                                src_layout_kind,
+                                src_type,
+                                dst_type,
+                                n_cols,
+                                group_start: gs,
+                                group_count: gc,
+                                dst_is_pair,
+                            },
+                        });
+                        gs += gc;
+                    }
+                    entries.push(PackedEntry {
+                        name: e.name.clone(),
+                        layout: if dst_is_pair {
+                            PackedLayout::Q4qIlv4Pair {
+                                ggml_type: dst_type,
+                                n_rows,
+                                n_cols,
+                                offset,
+                                byte_size,
+                            }
+                        } else {
+                            PackedLayout::Raw {
+                                ggml_type: dst_type,
+                                dims,
+                                ndims,
+                                offset,
+                                byte_size,
+                            }
+                        },
+                    });
+                    cur_off = offset + byte_size;
+                    tensors_upgraded += 1;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Lossless legacy Q4qIlv4 -> zero-padding Q4qIlv4Pair upgrade.
+        if let PackedLayout::Q4qIlv4 {
+            ggml_type,
+            n_rows,
+            n_cols,
+            words,
+            offset: src_offset,
+            ..
+        } = e.layout
+        {
+            let n_blocks = n_cols / 256;
+            let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+            if n_blocks.is_multiple_of(2) && n_rows.is_multiple_of(4) && block_bytes > 0 {
+                let n_groups = n_rows / 4;
+                let group_bytes = 4 * n_blocks * block_bytes;
+                let offset = cur_off;
+                let byte_size = n_groups * group_bytes;
+                // Keep per-job buffers <= ~8 MiB for low-memory iOS streaming.
+                let chunk_groups = ((8 << 20) / group_bytes.max(1)).clamp(1, 1024);
+                let mut gs = 0usize;
+                while gs < n_groups {
+                    let gc = (n_groups - gs).min(chunk_groups);
+                    jobs.push(UpgradeJob {
+                        dst_start: offset + gs * group_bytes,
+                        dst_end: offset + (gs + gc) * group_bytes,
+                        kind: UpgradeJobKind::Ilv4ToPairChunk {
+                            src_offset,
+                            block_bytes,
+                            n_blocks,
+                            words,
+                            group_start: gs,
+                            group_count: gc,
+                        },
+                    });
+                    gs += gc;
+                }
+                entries.push(PackedEntry {
+                    name: e.name.clone(),
+                    layout: PackedLayout::Q4qIlv4Pair {
+                        ggml_type,
+                        n_rows,
+                        n_cols,
+                        offset,
+                        byte_size,
+                    },
+                });
+                cur_off = offset + byte_size;
+                tensors_upgraded += 1;
+                continue;
+            }
+        }
+
+        // 3. Copy all other entries verbatim at tightly aligned offsets.
+        let src_offset = e.layout.base_offset();
+        let byte_size = e.layout.total_bytes();
+        let offset = cur_off;
+        jobs.push(UpgradeJob {
+            dst_start: offset,
+            dst_end: offset + byte_size,
+            kind: UpgradeJobKind::CopyVerbatim {
+                src_offset,
+                byte_size,
+            },
+        });
+        entries.push(PackedEntry {
+            name: e.name.clone(),
+            layout: relocate_layout(&e.layout, offset),
+        });
+        cur_off = offset + byte_size;
+    }
+
+    let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+    let n_entries = entries.len();
+    let new_manifest = PackManifest {
+        version: LOOPY_PACK_VERSION,
+        source_file_len: manifest.source_file_len,
+        source_fingerprint: manifest.source_fingerprint.clone(),
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec(&new_manifest)
+        .map_err(|e| GgufError::BufferSizeMismatch(format!("manifest serialize failed: {e}")))?;
+    let data_offset = align_up(HEADER_FIXED_BYTES + manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+
+    Ok(UpgradePlan {
+        plan: PackPlan {
+            source_file_len: manifest.source_file_len,
+            source_fingerprint,
+            n_entries,
+            manifest_bytes,
+            data_offset,
+            data_len,
+            jobs: Vec::new(),
+        },
+        jobs,
+        tensors_upgraded,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn requantize_pack_groups(
+    src_chunk: &[u8],
+    src_kind: UpgradeSrcKind,
+    src_type: GgmlType,
+    dst_type: GgmlType,
+    n_cols: usize,
+    group_count: usize,
+    dst_is_pair: bool,
+    dst: &mut [u8],
+) -> Result<()> {
+    let src_row_bytes = src_type.row_byte_size(n_cols as u64)?;
+    let dst_row_bytes = dst_type.row_byte_size(n_cols as u64)?;
+    let mut raw_src_row = vec![0u8; src_row_bytes];
+    let mut f32_row = vec![0.0f32; n_cols];
+    let mut raw_dst_group = vec![0u8; 4 * dst_row_bytes];
+    let dst_group_bytes = 4 * dst_row_bytes;
+
+    for g in 0..group_count {
+        for r in 0..4 {
+            let src_slice: &[u8] = match src_kind {
+                UpgradeSrcKind::Raw => {
+                    let s0 = (g * 4 + r) * src_row_bytes;
+                    &src_chunk[s0..s0 + src_row_bytes]
+                }
+                UpgradeSrcKind::Ilv4 { words } => {
+                    unpack_q4q_ilv4_row(
+                        src_chunk,
+                        q4q_ilv4_block_bytes(src_type),
+                        n_cols / 256,
+                        words,
+                        g * 4 + r,
+                        &mut raw_src_row,
+                    );
+                    &raw_src_row
+                }
+                UpgradeSrcKind::Ilv4Pair => {
+                    unpack_q4q_ilv4_pair_row(
+                        src_chunk,
+                        q4q_ilv4_block_bytes(src_type),
+                        n_cols / 256,
+                        g * 4 + r,
+                        &mut raw_src_row,
+                    );
+                    &raw_src_row
+                }
+            };
+            dequantize_row(src_type, src_slice, &mut f32_row)?;
+            let q = quantize_row(dst_type, &f32_row)?;
+            raw_dst_group[r * dst_row_bytes..(r + 1) * dst_row_bytes].copy_from_slice(&q);
+        }
+        let d_out = &mut dst[g * dst_group_bytes..(g + 1) * dst_group_bytes];
+        if dst_is_pair {
+            pack_q4q_ilv4_pair_groups(
+                &raw_dst_group,
+                q4q_ilv4_block_bytes(dst_type),
+                n_cols / 256,
+                1,
+                d_out,
+            );
+        } else {
+            d_out.copy_from_slice(&raw_dst_group);
+        }
+    }
+    Ok(())
 }
 
 fn pack_q4_0_qs_range(
@@ -4203,6 +5634,327 @@ mod cache_tests {
         let got_odd = pack.dequantize_entry_to_f32("blk.99.attn_k.weight").unwrap();
         for (i, (a, b)) in got_odd.iter().zip(expected_odd.iter()).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "odd elem {i}: {a} != {b}");
+        }
+    }
+
+    #[test]
+    fn quantize_q3_k_iq2_xxs_iq1_s_high_cosine_and_zeros() {
+        let n = 1024usize;
+        // Deterministic pseudo-Gaussian weight row (Box-Muller-like sum of sinusoids).
+        let mut row = vec![0.0f32; n];
+        for (i, v) in row.iter_mut().enumerate() {
+            let x = i as f32;
+            *v = 0.04 * (x * 0.37).sin()
+                + 0.03 * (x * 1.13 + 0.5).cos()
+                + 0.02 * (x * 2.71 - 1.1).sin();
+        }
+        let cos = |a: &[f32], b: &[f32]| -> f64 {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt())
+        };
+
+        for (ty, min_cos) in [
+            (GgmlType::Q3_K, 0.985f64),
+            (GgmlType::IQ2_XXS, 0.945f64),
+            (GgmlType::IQ1_S, 0.900f64),
+        ] {
+            let q = crate::quant::quantize_row(ty, &row).unwrap();
+            assert_eq!(q.len(), ty.row_byte_size(n as u64).unwrap());
+            let mut dq = vec![0.0f32; n];
+            crate::quant::dequantize_row(ty, &q, &mut dq).unwrap();
+            let c = cos(&row, &dq);
+            assert!(c >= min_cos, "{ty:?} cosine {c:.4} < {min_cos}");
+
+            let zeros = vec![0.0f32; n];
+            let qz = crate::quant::quantize_row(ty, &zeros).unwrap();
+            let mut dqz = vec![1.0f32; n];
+            crate::quant::dequantize_row(ty, &qz, &mut dqz).unwrap();
+            assert!(
+                dqz.iter().all(|&v| v == 0.0),
+                "{ty:?} zero row did not round-trip to zero"
+            );
+        }
+    }
+
+    #[test]
+    fn upgrade_legacy_ilv4_pack_to_pair_is_bit_exact_and_atomic() {
+        use crate::synthetic::GgufBuilder;
+
+        let types = [
+            GgmlType::IQ1_S,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+        ];
+        let mut b = GgufBuilder::new().kv_str("general.architecture", "glimmer");
+        let rows = 12usize;
+        let cols_even = 512usize;
+        let cols_odd = 256usize;
+        for (idx, &ty) in types.iter().enumerate() {
+            let bb = q4q_ilv4_block_bytes(ty);
+            let mut data = vec![0u8; rows * (cols_even / 256) * bb];
+            for (k, byte) in data.iter_mut().enumerate() {
+                *byte = if k % bb == 1 {
+                    0x38 | ((idx as u8) & 0x03)
+                } else {
+                    ((k * 29 + idx * 19 + 3) & 0xff) as u8
+                };
+            }
+            b.add_raw_tensor(
+                format!("blk.{idx}.ffn_gate.weight"),
+                &[cols_even as u64, rows as u64],
+                ty,
+                data,
+            );
+        }
+        // Include an odd-block IQ tensor (must remain Q4qIlv4) and a Raw F32 tensor.
+        let bb_odd = q4q_ilv4_block_bytes(GgmlType::IQ2_XXS);
+        let mut data_odd = vec![0u8; rows * bb_odd];
+        for (k, byte) in data_odd.iter_mut().enumerate() {
+            *byte = if k % bb_odd == 1 { 0x3a } else { (k as u8).wrapping_mul(7) };
+        }
+        b.add_raw_tensor("blk.9.attn_k.weight", &[cols_odd as u64, rows as u64], GgmlType::IQ2_XXS, data_odd);
+        let norm_bytes: Vec<u8> = (0..64u32).flat_map(|i| (0.5 + i as f32 * 0.01).to_le_bytes()).collect();
+        b.add_raw_tensor("output_norm.weight", &[64], GgmlType::F32, norm_bytes);
+
+        let gguf = GgufFile::from_bytes(b.build()).unwrap();
+        // Force a legacy Q4qIlv4 pack using the internal helper (without mutating global env).
+        let legacy_bytes = {
+            let mut plan = build_plan(&gguf).unwrap();
+            // Build legacy Q4qIlv4 bytes directly via `pack_q4q_ilv4_groups`.
+            let mut entries = Vec::new();
+            let mut jobs = Vec::new();
+            let mut cur_off = 0usize;
+            for t in gguf.tensors() {
+                cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+                if let Some(words) = q4q_ilv4_words(t.ggml_type).filter(|_| q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)) {
+                    let n_cols = t.dims[0] as usize;
+                    let n_rows = t.dims[1] as usize;
+                    let n_blocks = n_cols / 256;
+                    let n_groups = n_rows / 4;
+                    let byte_size = n_groups * n_blocks * words * 16;
+                    jobs.push(PlannedJob {
+                        range_start: cur_off,
+                        range_end: cur_off + byte_size,
+                        kind: JobKind::Q4qIlv4Chunk {
+                            src_offset: t.byte_offset as usize,
+                            block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
+                            n_blocks,
+                            words,
+                            group_start: 0,
+                            group_count: n_groups,
+                        },
+                    });
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Q4qIlv4 {
+                            ggml_type: t.ggml_type,
+                            n_rows,
+                            n_cols,
+                            words,
+                            offset: cur_off,
+                            byte_size,
+                        },
+                    });
+                    cur_off += byte_size;
+                } else {
+                    jobs.push(PlannedJob {
+                        range_start: cur_off,
+                        range_end: cur_off + t.byte_size,
+                        kind: JobKind::CopyRaw {
+                            src_offset: t.byte_offset as usize,
+                            byte_size: t.byte_size,
+                        },
+                    });
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Raw {
+                            ggml_type: t.ggml_type,
+                            dims: t.dims,
+                            ndims: t.ndims,
+                            offset: cur_off,
+                            byte_size: t.byte_size,
+                        },
+                    });
+                    cur_off += t.byte_size;
+                }
+            }
+            let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+            let manifest = PackManifest {
+                version: LOOPY_PACK_VERSION,
+                source_file_len: gguf.file_len(),
+                source_fingerprint: LoopyPack::fingerprint_hex(&plan.source_fingerprint),
+                entries,
+            };
+            plan.manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+            plan.n_entries = manifest.entries.len();
+            plan.data_offset = align_up(HEADER_FIXED_BYTES + plan.manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+            plan.data_len = data_len;
+            plan.jobs = jobs;
+            let mut out = vec![0u8; plan.data_offset + plan.data_len];
+            write_header_and_manifest(&mut out[..plan.data_offset], &plan).unwrap();
+            execute_pack_jobs(&gguf, &plan, &mut out[plan.data_offset..]);
+            out
+        };
+
+        let legacy_pack = LoopyPack::from_bytes(legacy_bytes.clone()).unwrap();
+        assert!(legacy_pack.needs_ilv4_pair_upgrade());
+        // 6 tensors * 12 rows * 2 blocks * 2 bytes wasted per block = 288 bytes saved.
+        assert_eq!(legacy_pack.ilv4_pair_upgrade_savings(), 6 * rows * 2 * 2);
+
+        // 1. In-memory upgrade check
+        let (upgraded_bytes, rep) = LoopyPack::upgrade_ilv4_to_pair_bytes(&legacy_bytes).unwrap();
+        assert!(rep.upgraded);
+        assert_eq!(rep.tensors_upgraded, 6);
+        let upgraded = LoopyPack::from_bytes(upgraded_bytes).unwrap();
+        assert!(!upgraded.needs_ilv4_pair_upgrade());
+        assert_eq!(upgraded.source_fingerprint(), legacy_pack.source_fingerprint());
+        for t in gguf.tensors() {
+            let a = legacy_pack.dequantize_entry_to_f32(&t.name).unwrap();
+            let b = upgraded.dequantize_entry_to_f32(&t.name).unwrap();
+            assert_eq!(a.len(), b.len());
+            for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "{} elem {i} mismatch", t.name);
+            }
+        }
+
+        // 2. On-disk atomic upgrade + cancel safety check
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("loopy_upgrade_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("legacy.lpack");
+            fs::write(&path, &legacy_bytes).unwrap();
+
+            assert_eq!(
+                LoopyPack::inspect_ilv4_pair_upgrade_savings(&path).unwrap(),
+                6 * rows * 2 * 2
+            );
+
+            // Cancelled upgrade must leave the original file intact with no leftover tmp files.
+            let cancelled = LoopyPack::upgrade_ilv4_to_pair(&path, &|_, _| false);
+            assert!(cancelled.is_err());
+            assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+            // Real upgrade succeeds atomically and leaves no temp files.
+            let report = LoopyPack::upgrade_ilv4_to_pair(&path, &|_, _| true).unwrap();
+            assert!(report.upgraded);
+            assert_eq!(report.tensors_upgraded, 6);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            assert_eq!(LoopyPack::inspect_ilv4_pair_upgrade_savings(&path).unwrap(), 0);
+
+            let disk_pack = LoopyPack::open(&path).unwrap();
+            assert_eq!(disk_pack.source_fingerprint(), legacy_pack.source_fingerprint());
+            for t in gguf.tensors() {
+                let a = legacy_pack.dequantize_entry_to_f32(&t.name).unwrap();
+                let b = disk_pack.dequantize_entry_to_f32(&t.name).unwrap();
+                for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "disk {} elem {i} mismatch", t.name);
+                }
+            }
+
+            // Second call is an idempotent no-op.
+            let second = LoopyPack::upgrade_ilv4_to_pair(&path, &|_, _| true).unwrap();
+            assert!(!second.upgraded);
+            assert_eq!(second.tensors_upgraded, 0);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn requantize_dflash2_preset_build_and_upgrade() {
+        use crate::synthetic::GgufBuilder;
+
+        let mut b = GgufBuilder::new().kv_str("general.architecture", "dflash");
+        let n_cols = 512usize;
+        let n_rows = 8usize;
+        let mut weights = vec![0.0f32; n_rows * n_cols];
+        for (i, v) in weights.iter_mut().enumerate() {
+            *v = 0.05 * ((i as f32) * 0.41).sin() + 0.02 * ((i as f32) * 1.19).cos();
+        }
+        let q4k_bytes: Vec<u8> = weights
+            .chunks_exact(n_cols)
+            .flat_map(|r| crate::quant::quantize_row_q4_k(r).unwrap())
+            .collect();
+        let iq2xxs_bytes: Vec<u8> = weights
+            .chunks_exact(n_cols)
+            .flat_map(|r| crate::quant::quantize_row_iq2_xxs(r).unwrap())
+            .collect();
+        b.add_raw_tensor("fc.weight", &[n_cols as u64, n_rows as u64], GgmlType::Q4_K, q4k_bytes);
+        b.add_raw_tensor("blk.0.ffn_gate.weight", &[n_cols as u64, n_rows as u64], GgmlType::IQ2_XXS, iq2xxs_bytes);
+
+        let gguf = GgufFile::from_bytes(b.build()).unwrap();
+        let map = dflash2_requant_map(&gguf, DFlash2CompactPreset::CompactIq1sFfn);
+        assert_eq!(map.get("fc.weight"), Some(&GgmlType::IQ2_XXS));
+        assert_eq!(map.get("blk.0.ffn_gate.weight"), Some(&GgmlType::IQ1_S));
+
+        let req_ref: HashMap<&str, GgmlType> = map.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        let empty: HashSet<&str> = HashSet::new();
+        let compact_bytes = LoopyPack::build_to_bytes_with_requant(&gguf, &empty, &req_ref).unwrap();
+        let compact_pack = LoopyPack::from_bytes(compact_bytes).unwrap();
+        assert!(matches!(
+            compact_pack.entry("fc.weight").unwrap().layout,
+            PackedLayout::Q4qIlv4Pair { ggml_type: GgmlType::IQ2_XXS, .. }
+        ));
+        assert!(matches!(
+            compact_pack.entry("blk.0.ffn_gate.weight").unwrap().layout,
+            PackedLayout::Q4qIlv4Pair { ggml_type: GgmlType::IQ1_S, .. }
+        ));
+
+        // Also test upgrading an already-built standard pack into compact form without the GGUF.
+        let std_bytes = LoopyPack::build_to_bytes(&gguf).unwrap();
+        let (up_bytes, rep) = LoopyPack::upgrade_pack_bytes_with_requant(&std_bytes, &req_ref).unwrap();
+        assert!(rep.upgraded);
+        assert_eq!(rep.tensors_upgraded, 2);
+        let up_pack = LoopyPack::from_bytes(up_bytes).unwrap();
+        assert!(matches!(
+            up_pack.entry("fc.weight").unwrap().layout,
+            PackedLayout::Q4qIlv4Pair { ggml_type: GgmlType::IQ2_XXS, .. }
+        ));
+        assert!(matches!(
+            up_pack.entry("blk.0.ffn_gate.weight").unwrap().layout,
+            PackedLayout::Q4qIlv4Pair { ggml_type: GgmlType::IQ1_S, .. }
+        ));
+        assert!(dflash2_requant_map_for_entries(up_pack.entries(), DFlash2CompactPreset::CompactIq1sFfn).is_empty());
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("loopy_dfl_compact_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("dflash.lpack");
+            fs::write(&path, &std_bytes).unwrap();
+            assert!(
+                LoopyPack::inspect_dflash2_compact_savings(&path, DFlash2CompactPreset::CompactIq1sFfn)
+                    .unwrap()
+                    > 0
+            );
+            let rep = LoopyPack::upgrade_dflash2_compact(
+                &path,
+                DFlash2CompactPreset::CompactIq1sFfn,
+                &|_, _| true,
+            )
+            .unwrap();
+            assert!(rep.upgraded);
+            assert_eq!(rep.tensors_upgraded, 2);
+            assert_eq!(
+                LoopyPack::inspect_dflash2_compact_savings(&path, DFlash2CompactPreset::CompactIq1sFfn)
+                    .unwrap(),
+                0
+            );
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

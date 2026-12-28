@@ -48,9 +48,9 @@ final class ModelStore: NSObject, ObservableObject {
                 : "jstarks/Muse-Glimmer-1.5-30B-Weight-Space-Programming/resolve/59a53ebf63cf89ebc9b6332a69c8a6a05d0cfebe"
             return URL(string: "https://huggingface.co/\(path)/\(fileName)")!
         }
-        var leanPackSize: Int64 { self == .ora ? 8_110_000_000 : 9_500_000_000 }
+        var leanPackSize: Int64 { self == .ora ? 7_920_000_000 : 9_500_000_000 }
         // Layers, embeddings, output, tokenizer and shortlist. The drafter is shared.
-        var retained: Int64 { self == .ora ? 9_260_000_000 : 11_600_000_000 }
+        var retained: Int64 { self == .ora ? 9_060_000_000 : 11_600_000_000 }
         var setupSize: Int64 { fileSize + retained + 500_000_000 }
         var verifiedKey: String { self == .ora ? "verified" : "verifiedWSP" }
         var resumeFile: String { self == .ora ? "model.resume" : "wsp.resume" }
@@ -271,9 +271,9 @@ final class ModelStore: NSObject, ObservableObject {
                 try? FileManager.default.removeItem(at: fullDrafterURL)
             }
             if !attemptedDrafterMigration && needsMigration(drafterSlimURL, isDrafter: true) {
-                // Skip optional in-place drafter migration when free space is tight (<200 MB) and
-                // keep using the existing drafter file cleanly instead of failing.
-                if let free = freeSpace(), free < 200_000_000 {
+                // Skip optional in-place drafter migration when free space is tight (<1 GB, needed
+                // for atomic temp-file + rename `.lpack` upgrade) and keep using the existing files.
+                if let free = freeSpace(), free < 1_000_000_000 {
                     attemptedDrafterMigration = true
                     drafterPhase = .ready
                     return
@@ -291,7 +291,7 @@ final class ModelStore: NSObject, ObservableObject {
         attemptedDrafterMigration = true
         drafterPhase = .preparing
         drafterWork.async { [self] in
-            let need: Int64 = 200_000_000
+            let need: Int64 = 1_000_000_000
             if let free = freeSpace(), free < need {
                 // Tight on free space: keep using the existing drafter file cleanly.
                 DispatchQueue.main.async { self.drafterPhase = .ready }
