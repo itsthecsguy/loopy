@@ -104,7 +104,6 @@ inline void q4q_nax_tile_body(
     auto T = op.template get_destination_cooperative_tensor<TA, TB, float>();
     Q4Q_UNROLL for (ushort i = 0; i < C.get_capacity(); ++i) { C[i] = 0.0f; T[i] = 0.0f; }
 
-    const uint bb = q4q_bbs<QT>();
     const uint NSL = 4u / FC_N_TOK;  // slices a thread decodes per step
     const bool live = tok0 < p.n_tok;
     const uint n_step = p.cols / NAX_KC;
@@ -113,13 +112,18 @@ inline void q4q_nax_tile_body(
         threadgroup half* tile = st + (s & 1u) * (NAX_R * NAX_KC);
         for (uint u = 0u; u < NSL; ++u) {
             uint sl = ltid * NSL + u, r = sl >> 2, g = sl & 3u;
-            device const uchar* blk = q4q_rowp(w, min(tr0 + r, p.rows - 1u), p.row_bytes) + b * bb;
+            device const uchar* rp = q4q_rowp(w, min(tr0 + r, p.rows - 1u), p.row_bytes);
+            device const uchar* blk = q4q_blk_ptr<QT>(rp, b);
             half4 v[4];
             q4q_nax_decode<QT>(blk, 4u * q + g, grid, v);
             Q4Q_UNROLL for (uint kt = 0u; kt < 4u; ++kt) {
                 *(threadgroup half4*)(tile + r * NAX_KC + 16u * kt + 4u * g) = v[kt];
             }
-            if (q == 0u && g == 0u) sc[(b & 1u) * NAX_R + r] = q4q_hq_defer<QT>() ? q4q_hq_scale<QT>(blk) : 1.0f;
+            if (q == 0u && g == 0u) {
+                sc[(b & 1u) * NAX_R + r] = q4q_hq_defer<QT>()
+                    ? (FC_ILV_PAIR ? q4q_blk_d<QT>(rp, b) * q4q_hq_mul<QT>() : q4q_hq_scale<QT>(blk))
+                    : 1.0f;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (live) {
@@ -205,7 +209,7 @@ inline void q4q_nax_reg_body(
         Q4Q_UNROLL for (uint q = 0u; q < 4u; ++q) {
             Q4Q_UNROLL for (uint r = 0u; r < 2u; ++r) {
                 half4 v[4];
-                q4q_nax_decode<QT>(rp[r] + b * bb, 4u * q + g, grid, v);
+                q4q_nax_decode<QT>(q4q_blk_ptr<QT>(rp[r], b), 4u * q + g, grid, v);
                 Q4Q_UNROLL for (uint kt = 0u; kt < 4u; ++kt) {
                     Q4Q_UNROLL for (uint j = 0u; j < 4u; ++j) B[(2u * kt + r) * 4u + j] = v[kt][j];
                 }
@@ -218,7 +222,11 @@ inline void q4q_nax_reg_body(
         }
         float4 sc = 1.0f;
         if (q4q_hq_defer<QT>()) {
-            if (FC_ILV) {
+            if (FC_ILV_PAIR) {
+                // Two consecutive 4-row blocks share one 16-byte header: [d_even_r0, d_odd_r0, ...].
+                uint4 u = *(device const uint4*)(rs[0] + (b >> 1) * (8u * q4q_bb<QT>()));
+                sc = float4(as_type<half4>(ushort4((u >> ((b & 1u) << 4)) & 0xFFFFu))) * q4q_hq_mul<QT>();
+            } else if (FC_ILV) {
                 // The four scales are the low halves of one 16-byte word.
                 uint4 u = *(device const uint4*)(rs[0] + b * bb);
                 sc = float4(as_type<half4>(ushort4(u & 0xFFFFu))) * q4q_hq_mul<QT>();

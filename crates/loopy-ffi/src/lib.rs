@@ -894,7 +894,7 @@ impl GlimmerFiles {
     fn choice_key(&self) -> String {
         let fp = |g: &GgufFile| LoopyPack::fingerprint_hex(&LoopyPack::effective_fingerprint(g));
         format!(
-            "1/{}/{}/{}/{}",
+            "2/{}/{}/{}/{}",
             self.device.name(),
             gpu_limit(&self.device) >> 20,
             fp(&self.target),

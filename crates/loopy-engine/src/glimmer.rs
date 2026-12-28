@@ -939,7 +939,11 @@ impl MetalGlimmerEngine {
             let target_all = GlimmerWeights::estimate_all_resident_gpu_bytes(&gguf, opts.head_disk_refine);
             let ws = device.recommended_max_working_set_size();
             let explicit_stream = opts.stream_drafter == Some(true) || opts.drafter_resident_layers.is_some();
-            let auto_budget = if opts.stream_drafter.is_none() && target_res_override.is_none() {
+            let wants_all_target = target_res_override.is_none()
+                || GlimmerConfig::from_gguf(&gguf)
+                    .ok()
+                    .is_some_and(|c| target_res_override.unwrap() >= c.n_layers);
+            let auto_budget = if opts.stream_drafter.is_none() && wants_all_target {
                 target_max_res.or(if cfg!(target_os = "ios") && ws > 0 { Some(ws) } else { None })
             } else {
                 None
@@ -2007,7 +2011,11 @@ impl MetalGlimmerEngine {
 
     /// Whether loading with all layers in RAM could work here at all.
     pub fn all_layers_worth_trying(&self) -> bool {
-        let dfl = self.drafter.as_ref().map_or(0, |d| d.weights.gpu_bytes());
+        let dfl = self.drafter.as_ref().map_or(0, |d| {
+            let full = d.weights.gpu_bytes();
+            let streamed = DFlash2Weights::estimate_streamed_gpu_bytes(d.weights.gguf(), true, 1);
+            full.min(streamed)
+        });
         worth_trying(self.weights.all_layers_bytes() + dfl, gpu_limit(self.weights.device()))
     }
 
@@ -2556,10 +2564,33 @@ impl MetalGlimmerEngine {
         max_keys_hint: u32,
         capture_taps: bool,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.run_target_pass_ex(tokens, slot, mode, head, max_keys_hint, capture_taps, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_target_pass_ex(
+        &mut self,
+        tokens: &[u32],
+        slot: usize,
+        mode: u32,
+        head: HeadMode,
+        max_keys_hint: u32,
+        capture_taps: bool,
+        defer_disk_head: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
         let before = self.diag.begin_pass();
         let head_secs = self.diag_target_head_secs.get();
         let t0 = Instant::now();
-        let res = self.run_target_pass_inner(tokens, slot, mode, head, max_keys_hint, capture_taps, false, false);
+        let res = self.run_target_pass_inner(
+            tokens,
+            slot,
+            mode,
+            head,
+            max_keys_hint,
+            capture_taps,
+            false,
+            defer_disk_head,
+        );
         // An eight-token prompt chunk or a batch of independent slots is not a draft verification.
         if tokens.len() == VERIFY_TOKENS && head == HeadMode::All && mode != 1
             && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok()
@@ -2954,7 +2985,7 @@ impl MetalGlimmerEngine {
         let mut retried = false;
         loop {
             let res = self.run_target_pass_once(
-                tokens, slot, mode, head, max_keys_hint, capture_taps, force_full_logits,
+                tokens, slot, mode, head, max_keys_hint, capture_taps, force_full_logits, defer_disk_head,
             );
             match (&res, self.weights.streamer()) {
                 (Ok(_), _) | (Err(EngineError::Cancelled), _) | (_, None) => return res,
@@ -2979,6 +3010,7 @@ impl MetalGlimmerEngine {
         max_keys_hint: u32,
         capture_taps: bool,
         force_full_logits: bool,
+        defer_disk_head: bool,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
         let n = tokens.len();
         let cfg = self.weights.config().clone();
@@ -4071,14 +4103,13 @@ impl MetalGlimmerEngine {
         }
         let max_k = (self.slot_seq_len[slot] + tokens.len()) as u32;
         let capture_taps = slot == 0 && !self.tap_layers.is_empty();
-        let res = self.run_target_pass_inner(
+        let res = self.run_target_pass_ex(
             tokens,
             slot,
             0,
             head,
             max_k,
             capture_taps,
-            false,
             defer_disk_head,
         )?;
         self.slot_seq_len[slot] += tokens.len();
@@ -4146,14 +4177,13 @@ impl MetalGlimmerEngine {
 
         let max_k = (self.slot_seq_len[0] + max_d + 1) as u32;
         let capture_taps = !self.tap_layers.is_empty();
-        let res = self.run_target_pass_inner(
+        let res = self.run_target_pass_ex(
             tokens,
             0,
             2,
             HeadMode::All,
             max_k,
             capture_taps,
-            false,
             defer_disk_head,
         )?;
         self.tree_pending_n = n;

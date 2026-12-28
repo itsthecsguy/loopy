@@ -13,7 +13,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use loopy_core::{DFlash2Config, GlimmerConfig, ParamStats};
 use loopy_gguf::{
@@ -36,20 +36,6 @@ const CHUNK_GAP_SPLIT: usize = 64 << 20;
 // On iOS, cap weight buffer chunks at 512 MiB so `MTLResidencySet` can pin right up to the
 // device working set budget (e.g. 8 GiB on iPhone 17 Pro) when a drafter is also loaded.
 const MAX_CHUNK: usize = if cfg!(target_os = "ios") { 512 << 20 } else { 7 << 30 };
-
-/// Shares one process-wide `MTLIOCommandQueue` per Metal device across all target and drafter
-/// streamers (Metal does not release `MTLIOCommandQueue`s, and creating >8 per process can hang).
-fn shared_io_queue(device: &MetalDevice) -> Option<Arc<MetalIoQueue>> {
-    static QUEUES: Mutex<Vec<(usize, Arc<MetalIoQueue>)>> = Mutex::new(Vec::new());
-    let key = device.raw() as *const _ as *const () as usize;
-    let mut guard = QUEUES.lock().ok()?;
-    if let Some((_, q)) = guard.iter().find(|&&(k, _)| k == key) {
-        return Some(q.clone());
-    }
-    let q = Arc::new(MetalIoQueue::new(device, Some("glm_shared_io_queue")).ok()?);
-    guard.push((key, q.clone()));
-    Some(q)
-}
 
 /// Returns `true` when host-side row reads should use `pread` (`FileExt::read_exact_at`)
 /// instead of touching the GGUF `mmap`, avoiding clean page-cache growth on iOS Jetsam.
@@ -1999,7 +1985,11 @@ impl GlimmerWeights {
         }
 
         let limit = gpu_limit(&device);
-        let staging = if n_resident_layers < config.n_layers { 2 * max_layer_bytes } else { 0 };
+        let staging = if n_resident_layers < config.n_layers {
+            2 * per_layer[n_resident_layers..].iter().copied().max().unwrap_or(0)
+        } else {
+            0
+        };
         let target_bytes = fixed_head_bytes + staging + per_layer[..n_resident_layers].iter().sum::<usize>();
         let mode = ResidencyMode::from_env()
             .unwrap_or(wopts.residency)
@@ -2125,7 +2115,7 @@ impl GlimmerWeights {
                         MetalSharedEvent::new(&device, Some("glm_io_done")),
                         MetalSharedEvent::new(&device, Some("glm_slot_free")),
                     ) {
-                        (Some(q), Ok(f), Ok(ev1), Ok(ev2)) => (Some(q), Some(f), Some(ev1), Some(ev2)),
+                        (Ok(q), Ok(f), Ok(ev1), Ok(ev2)) => (Some(q), Some(f), Some(ev1), Some(ev2)),
                         _ => (None, None, None, None),
                     }
                 } else {
@@ -2654,7 +2644,8 @@ impl DFlash2Weights {
             } else {
                 gguf.path()
             };
-            let force_cpu_io = std::env::var("LOOPY_GLIMMER_STREAM_CPU").as_deref() == Ok("1");
+            let force_cpu_io = cfg!(all(target_os = "ios", target_abi = "sim"))
+                || std::env::var("LOOPY_GLIMMER_STREAM_CPU").as_deref() == Ok("1");
             let (io_queue, io_file, fc_io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
                 if let Some(p) = io_path {
                     let fc_fh = if fc_spec.is_some() && fc_use_pack_file != use_pack_file {
@@ -2663,12 +2654,12 @@ impl DFlash2Weights {
                         None
                     };
                     match (
-                        shared_io_queue(&device),
+                        MetalIoQueue::shared(&device),
                         MetalIoFileHandle::open(&device, p),
                         MetalSharedEvent::new(&device, Some("dfl_io_done")),
                         MetalSharedEvent::new(&device, Some("dfl_slot_free")),
                     ) {
-                        (Some(q), Ok(f), Ok(ev1), Ok(ev2)) => {
+                        (Ok(q), Ok(f), Ok(ev1), Ok(ev2)) => {
                             (Some(q), Some(f), fc_fh, Some(ev1), Some(ev2))
                         }
                         _ => (None, None, None, None, None),

@@ -519,7 +519,7 @@ pub fn unpack_q4q_ilv4_pair_row(
 
 /// True when `m` is backed by the zero-padding paired layout (`Q4qIlv4Pair`, `FC_ILV_PAIR`),
 /// detected unambiguously from `m.ilv` + `m.w.len` (`pair_bytes <= len < ilv4_bytes`).
-fn is_ilv_pair(m: &Q4Mat) -> bool {
+pub(crate) fn is_ilv_pair(m: &Q4Mat) -> bool {
     if !m.ilv {
         return false;
     }

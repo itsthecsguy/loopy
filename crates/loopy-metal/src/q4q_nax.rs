@@ -22,7 +22,7 @@ use crate::command::CommandBatch;
 use crate::device::MetalDevice;
 use crate::error::MetalError;
 use crate::pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};
-use crate::qwen4_quant::{hgrid_bytes, mat_row_bytes, Q4Mat};
+use crate::qwen4_quant::{hgrid_bytes, is_ilv_pair, mat_row_bytes, Q4Mat};
 
 /// Tokens a tile dispatch covers per row of threadgroups at most.
 const TILE_TOK: u32 = 64;
@@ -58,11 +58,11 @@ enum Kernel {
 #[derive(Clone, Debug)]
 pub struct NaxQuant {
     cache: Arc<PipelineCache>,
-    /// `(type, interleaved)` of the weights each kernel may read.
-    tile: Vec<(QuantType, bool)>,
-    reg: Vec<(QuantType, bool)>,
+    /// `(type, interleaved, ilv_pair)` of the weights each kernel may read.
+    tile: Vec<(QuantType, bool, bool)>,
+    reg: Vec<(QuantType, bool, bool)>,
     /// Weights that went through their check, passed or not.
-    checked: Vec<(QuantType, bool)>,
+    checked: Vec<(QuantType, bool, bool)>,
     max_err: f64,
     use_reg: bool,
     short_windows: bool,
@@ -128,13 +128,28 @@ impl NaxQuant {
     }
 
     /// Loads the kernels for every `(type, interleaved)` that was not checked before, and runs
-    /// them once. Types that fail stay on the other kernels.
+    /// them once. Types that fail stay on the other kernels. Interleaved IQ types check both
+    /// legacy `Q4qIlv4` and zero-pad `Q4qIlv4Pair`.
     pub fn check_weights(&mut self, weights: &[(QuantType, bool)]) {
+        let mut expanded: Vec<(QuantType, bool, bool)> = Vec::with_capacity(weights.len() * 2);
+        for &(ty, ilv) in weights {
+            if !Self::supports(ty) {
+                continue;
+            }
+            if ilv {
+                expanded.push((ty, true, false));
+                if crate::qwen4_quant::ilv_words(ty).is_some() {
+                    expanded.push((ty, true, true));
+                }
+            } else {
+                expanded.push((ty, false, false));
+            }
+        }
         // Arm only around actual pipeline compilation and numeric checks. Slow
         // model loads and memory trials outside this window leave no marker.
         #[cfg(target_os = "ios")]
         let _probe = {
-            if !weights.iter().any(|w| Self::supports(w.0) && !self.checked.contains(w)) {
+            if !expanded.iter().any(|w| !self.checked.contains(w)) {
                 return;
             }
             match probe::begin() {
@@ -145,8 +160,8 @@ impl NaxQuant {
                 }
             }
         };
-        for &w in weights {
-            if !Self::supports(w.0) || self.checked.contains(&w) {
+        for w in expanded {
+            if self.checked.contains(&w) {
                 continue;
             }
             self.checked.push(w);
@@ -159,8 +174,8 @@ impl NaxQuant {
         }
     }
 
-    fn passes(&mut self, kernel: Kernel, (ty, ilv): (QuantType, bool)) -> bool {
-        match self.check(kernel, ty, ilv) {
+    fn passes(&mut self, kernel: Kernel, (ty, ilv, ilv_pair): (QuantType, bool, bool)) -> bool {
+        match self.check(kernel, ty, ilv, ilv_pair) {
             Ok(e) if e <= self.max_err => return true,
             Ok(e) => self.why = format!("{ty:?} is off by {e:.0e}"),
             // Short, because the kernel line of the phone's test report cuts it at 40 characters.
@@ -181,7 +196,7 @@ impl NaxQuant {
     /// Whether [`NaxQuant::mats`] takes `m` for a window of `n_tok` tokens and is faster than the
     /// kernels of `Qwen4QuantKernels` there.
     pub fn takes(&self, m: &Q4Mat, n_tok: u32) -> bool {
-        let key = (m.ty, m.ilv);
+        let key = (m.ty, m.ilv, is_ilv_pair(m));
         if m.cols == 0 || !m.cols.is_multiple_of(256) || !self.tile.contains(&key) {
             return false;
         }
@@ -265,8 +280,9 @@ impl NaxQuant {
     /// [`NaxQuant::stage`]. Inputs are rounded to f16 and sums are f32, like `mmh_multi`.
     pub fn mats(&self, cmd: &CommandBatch<'_>, mats: &[Q4Mat], xh: &BufferView, x_stride: u32, n_tok: u32) -> Result<(), MetalError> {
         for m in mats {
-            let reg = self.reg.contains(&(m.ty, m.ilv));
-            if !(reg || self.tile.contains(&(m.ty, m.ilv))) || !m.cols.is_multiple_of(256) || m.cols > x_stride {
+            let key = (m.ty, m.ilv, is_ilv_pair(m));
+            let reg = self.reg.contains(&key);
+            if !(reg || self.tile.contains(&key)) || !m.cols.is_multiple_of(256) || m.cols > x_stride {
                 return Err(MetalError::InvalidParams(format!("nax: {:?} {} x {}, stride {x_stride}", m.ty, m.rows, m.cols)));
             }
             // Whole tiles, then up to 32 tokens on the register kernel. Few rows cannot pay for
@@ -297,11 +313,13 @@ impl NaxQuant {
             Kernel::Tile => (ShaderSuite::Q4qNaxTile, "q4q_nax_tile"),
             Kernel::Reg => (ShaderSuite::Q4qNaxReg, "q4q_nax_reg"),
         };
+        let pair = is_ilv_pair(m);
         let pso = self.cache.get_pipeline(PipelineKey {
             suite,
             fn_name,
             quant_type: m.ty,
-            ilv: m.ilv,
+            ilv: m.ilv && !pair,
+            ilv_pair: pair,
             n_tok: if kernel == Kernel::Tile { share } else { 16 },
             ..Default::default()
         })?;
@@ -330,12 +348,12 @@ impl NaxQuant {
 
     /// Relative RMS error of `kernel` against the CPU decoder on a small matrix, the worst over
     /// every pipeline `encode` can pick for the type.
-    fn check(&self, kernel: Kernel, ty: QuantType, ilv: bool) -> Result<f64, MetalError> {
+    fn check(&self, kernel: Kernel, ty: QuantType, ilv: bool, ilv_pair: bool) -> Result<f64, MetalError> {
         // Not a multiple of the row tiles, so the last threadgroup is a partial one.
         const ROWS: usize = 100;
         const COLS: usize = 512;
         const TOK: usize = 64;
-        let (packed, w) = random_blocks(ty, ilv, ROWS, COLS)?;
+        let (packed, w) = random_blocks(ty, ilv, ilv_pair, ROWS, COLS)?;
         let mut next = xorshift(1);
         let x: Vec<f32> = (0..TOK * COLS).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
 
@@ -382,7 +400,7 @@ fn xorshift(salt: u64) -> impl FnMut() -> u64 {
 }
 
 /// Random weights as the bytes a kernel reads, and decoded on the CPU.
-fn random_blocks(ty: QuantType, ilv: bool, rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<f32>), MetalError> {
+fn random_blocks(ty: QuantType, ilv: bool, ilv_pair: bool, rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<f32>), MetalError> {
     let mut next = xorshift(0);
     let bb = ty.block_bytes();
     let mut raw: Vec<u8> = (0..rows * cols / 256 * bb).map(|_| (next() >> 24) as u8).collect();
@@ -401,6 +419,11 @@ fn random_blocks(ty: QuantType, ilv: bool, rows: usize, cols: usize) -> Result<(
         loopy_gguf::dequantize_row(gt, src, dst).map_err(bad)?;
     }
     let packed = match loopy_gguf::q4q_ilv4_words(gt) {
+        Some(_) if ilv && ilv_pair => {
+            let mut p = vec![0u8; rows * (cols / 256) * bb];
+            loopy_gguf::pack_q4q_ilv4_pair_groups(&raw, bb, cols / 256, rows / 4, &mut p);
+            p
+        }
         Some(words) if ilv => {
             let mut p = vec![0u8; rows / 4 * (cols / 256) * words * 16];
             loopy_gguf::pack_q4q_ilv4_groups(&raw, bb, cols / 256, words, rows / 4, &mut p);
@@ -443,7 +466,22 @@ mod tests {
         (QuantType::Q5K, false),
     ];
 
-    fn all_types(k: &NaxQuant, kernel: Kernel) -> Vec<(QuantType, bool)> {
+    fn expected_types() -> Vec<(QuantType, bool, bool)> {
+        let mut out = Vec::new();
+        for &(ty, ilv) in &TYPES {
+            if ilv {
+                out.push((ty, true, false));
+                if crate::qwen4_quant::ilv_words(ty).is_some() {
+                    out.push((ty, true, true));
+                }
+            } else {
+                out.push((ty, false, false));
+            }
+        }
+        out
+    }
+
+    fn all_types(k: &NaxQuant, kernel: Kernel) -> Vec<(QuantType, bool, bool)> {
         if kernel == Kernel::Tile { k.tile.clone() } else { k.reg.clone() }
     }
 
@@ -465,16 +503,17 @@ mod tests {
     #[test]
     fn check_passes_for_every_type() {
         let Some((_, k)) = nax(false) else { return };
-        assert_eq!(all_types(&k, Kernel::Tile), TYPES);
+        let exp = expected_types();
+        assert_eq!(all_types(&k, Kernel::Tile), exp);
         if objc2::available!(macos = 26.2, ios = 26.2) {
-            assert_eq!(all_types(&k, Kernel::Reg), TYPES);
+            assert_eq!(all_types(&k, Kernel::Reg), exp);
         }
     }
 
     #[test]
     fn tile_only_leaves_short_windows_alone() {
         let Some((dev, k)) = nax(true) else { return };
-        assert_eq!(k.n_types(), (TYPES.len(), 0));
+        assert_eq!(k.n_types(), (expected_types().len(), 0));
         let b = dev.alloc_private(16, None).unwrap().full_view();
         let m = |rows| Q4Mat { w: b.clone(), ty: QuantType::IQ2XXS, rows, cols: 512, out: b.clone(), out_stride: rows, ilv: true };
         assert!([1, 8, 9, 16].iter().all(|&t| !k.takes(&m(4096), t)));
@@ -502,7 +541,7 @@ mod tests {
         let b = dev.alloc_private(16, None).unwrap().full_view();
         let m = |rows| Q4Mat { w: b.clone(), ty: QuantType::IQ2XXS, rows, cols: 512, out: b.clone(), out_stride: rows, ilv: true };
         let k = k.with_short_windows().without_reg();
-        assert_eq!(k.n_types(), (TYPES.len(), 0));
+        assert_eq!(k.n_types(), (expected_types().len(), 0));
         assert!((1..=16).all(|t| !k.takes(&m(4096), t)));
         assert!([17, 32, 64, 80].iter().all(|&t| k.takes(&m(4096), t)));
         assert!(k.ready().is_ok());
@@ -544,8 +583,8 @@ mod tests {
         let garbage: Vec<u16> = (0..NaxQuant::x_halves(COLS as u32, 64)).map(|i| [0x7E00, 0, 0x7BFF, 0xFC00][i % 4]).collect();
         let x: Vec<f32> = (0..64 * COLS).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
         let xb = dev.alloc_shared_init(&x, None).unwrap().full_view();
-        for (ty, ilv) in TYPES {
-            let wb = dev.alloc_shared_init(&random_blocks(ty, ilv, ROWS, COLS).unwrap().0, None).unwrap().full_view();
+        for (ty, ilv, ilv_pair) in expected_types() {
+            let wb = dev.alloc_shared_init(&random_blocks(ty, ilv, ilv_pair, ROWS, COLS).unwrap().0, None).unwrap().full_view();
             let run = |k: &NaxQuant, kernel: Kernel, nt: u32| {
                 let y = dev.alloc_shared_init(&vec![-7.0f32; 64 * ROWS], None).unwrap();
                 let m = Q4Mat { w: wb.clone(), ty, rows: ROWS as u32, cols: COLS as u32, out: y.full_view(), out_stride: ROWS as u32, ilv };
@@ -558,7 +597,7 @@ mod tests {
                 y.read_vec::<f32>(64 * ROWS)
             };
             let mut sets = vec![(Kernel::Tile, 32, vec![1, 2, 5, 16, 17, 31]), (Kernel::Tile, 64, vec![33, 40, 49, 63])];
-            if first.reg.contains(&(ty, ilv)) {
+            if first.reg.contains(&(ty, ilv, ilv_pair)) {
                 sets.push((Kernel::Reg, 32, (1..=32).collect()));
             }
             for (kernel, longest, windows) in sets {
@@ -568,8 +607,8 @@ mod tests {
                 for nt in windows {
                     let got = run(&second, kernel, nt);
                     let n = nt as usize * ROWS;
-                    assert!(got[..n] == want[..n], "{ty:?} ilv {ilv} {kernel:?} T{nt}");
-                    assert!(got[n..].iter().all(|v| *v == -7.0), "{ty:?} ilv {ilv} {kernel:?} T{nt} wrote behind the window");
+                    assert!(got[..n] == want[..n], "{ty:?} ilv {ilv} pair {ilv_pair} {kernel:?} T{nt}");
+                    assert!(got[n..].iter().all(|v| *v == -7.0), "{ty:?} ilv {ilv} pair {ilv_pair} {kernel:?} T{nt} wrote behind the window");
                 }
             }
         }
@@ -626,10 +665,10 @@ mod tests {
         for tile_only in [false, true] {
             let Some((dev, k)) = nax(tile_only) else { return };
             let old = Old::new(k.cache.clone());
-            for (ty, ilv) in TYPES {
+            for (ty, ilv, ilv_pair) in expected_types() {
                 // 1100 rows run on the tile kernel, 100 on the register kernel.
                 for (rows, cols, xs) in [(1100usize, 1024usize, 1088usize), (100, 2048, 2048)] {
-                    let (raw, w) = random_blocks(ty, ilv, rows, cols).unwrap();
+                    let (raw, w) = random_blocks(ty, ilv, ilv_pair, rows, cols).unwrap();
                     drop(w);
                     let wb = dev.alloc_shared_init(&raw, None).unwrap().full_view();
                     for nt in [3usize, 8, 9, 16, 17, 32, 33, 48, 63, 64, 65, 80, 100, 128] {
