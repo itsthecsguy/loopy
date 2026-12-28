@@ -413,7 +413,9 @@ impl MetalGlimmerEngine {
 
     /// A tree pass writes no context, so it can be thrown away.
     fn trace_full_pass(&mut self, p: &mut Probes) -> Result<()> {
-        let n = if self.max_draft() > 0 { 8 } else { 1 }.min(self.scratch.max_head_tok).min(self.opts.max_tok);
+        let n = if self.max_draft() > 0 { self.verify_tokens() } else { 1 }
+            .min(self.scratch.max_head_tok)
+            .min(self.opts.max_tok);
         if self.slot_seq_len[0] + n > self.opts.ctx_len {
             return Ok(());
         }
@@ -522,7 +524,19 @@ impl MetalGlimmerEngine {
 
     /// Runs the FFN projections of the middle resident layer once on whatever is in the scratch buffers.
     pub(super) fn ffn_probe(&self, q4q: &Qwen4QuantKernels, mode: &str, n_tok: u32, nsg: u32) -> Result<CommandTiming> {
-        let lm = &self.weights.layers[self.weights.layers.len() / 2];
+        self.ffn_probe_layer(self.weights.layers.len() / 2, q4q, mode, n_tok, nsg)
+    }
+
+    /// Runs the FFN projections of resident layer `l_idx` once on whatever is in the scratch buffers.
+    pub(super) fn ffn_probe_layer(
+        &self,
+        l_idx: usize,
+        q4q: &Qwen4QuantKernels,
+        mode: &str,
+        n_tok: u32,
+        nsg: u32,
+    ) -> Result<CommandTiming> {
+        let lm = &self.weights.layers[l_idx];
         let cfg = self.weights.config();
         let (d, ff) = (cfg.hidden_size as u32, cfg.ff_dim as u32);
         let xh_v = full_view(&self.scratch.xh);

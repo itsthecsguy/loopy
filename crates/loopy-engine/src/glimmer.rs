@@ -34,7 +34,10 @@ mod context;
 pub use context::{remove_saved_context, remove_unfinished_context, SavedContext};
 
 use crate::error::{EngineError, Result};
-use crate::glimmer_head::{dot_f32_fast, dot_row_f32_fast, mul_f32_fast};
+use crate::glimmer_head::{
+    cpu_pool_max_threads, dequant_mul_row_fast, dequant_row_fast, dot_f32_fast, dot_row_f32_fast,
+    parallel_for,
+};
 use crate::glimmer_memory_choice::{worth_trying, StepTime};
 use crate::glimmer_residency::{gpu_limit, ResidencyMode};
 use crate::glimmer_spec::*;
@@ -289,9 +292,13 @@ fn validate_tree_len(n: usize, parents: usize, max_tok: usize) -> Result<()> {
     Ok(())
 }
 
-fn thermal_tree_nodes(is_ios: bool, streamed: bool, level: u32) -> usize {
+fn thermal_tree_nodes(is_ios: bool, streamed: bool, nax_reg: bool, level: u32) -> usize {
     let base = if is_ios {
-        7
+        if nax_reg {
+            15
+        } else {
+            7
+        }
     } else if streamed {
         31
     } else {
@@ -299,9 +306,80 @@ fn thermal_tree_nodes(is_ios: bool, streamed: bool, level: u32) -> usize {
     };
     match level {
         0 | 1 => base.min(GLM_MAX_TREE - 1),
-        2 => 8.min(base),
-        _ => 4.min(base),
+        2 => if is_ios && nax_reg { 15.min(base) } else { 8.min(base) },
+        _ => if is_ios && nax_reg { 7.min(base) } else { 4.min(base) },
     }
+}
+
+/// Estimates target + drafter scratch and KV-cache GPU bytes (for accurate 1-slot vs 2-slot
+/// drafter streaming selection against `recommendedMaxWorkingSetSize`).
+fn estimate_engine_scratch_kv_bytes(
+    gguf: &GgufFile,
+    drafter_gguf: Option<&GgufFile>,
+    opts: &GlimmerMetalOptions,
+) -> usize {
+    let Ok(cfg) = GlimmerConfig::from_gguf(gguf) else {
+        return 64 << 20;
+    };
+    let mt = if std::env::var("LOOPY_GLIMMER_MAX_TOK").is_err()
+        && opts.max_tok == 512
+        && (cfg!(target_os = "ios") || opts.head_disk_refine || opts.kv_q8)
+    {
+        64
+    } else {
+        opts.max_tok.clamp(1, GLM_MAX_TOK)
+    };
+    let d = cfg.hidden_size;
+    let q_dim = cfg.q_dim();
+    let kv_dim = cfg.kv_dim();
+    let ff = cfg.ff_dim;
+    let n_taps = drafter_gguf
+        .and_then(|dg| DFlash2Config::from_gguf(dg).ok())
+        .map_or(0, |dc| dc.target_layers.len());
+
+    // Target working scratch buffers (matches allocations in `load_inner`).
+    let target_scratch = mt * (3 * d + 3 * q_dim + 2 * kv_dim + 2 * ff + n_taps * d) * 4
+        + mt * d.max(q_dim).max(ff) * 2
+        + (2 << 20);
+
+    // Target KV cache at full context (SWA layers capped to sliding_window + mt).
+    let swa_cap = if cfg.sliding_window > 0 {
+        (cfg.sliding_window + GLM_MAX_TREE.max(mt)).min(opts.ctx_len)
+    } else {
+        opts.ctx_len
+    };
+    let mut kv_bytes = 0usize;
+    for il in 0..cfg.n_layers {
+        let cap = if cfg.layer_is_swa[il] { swa_cap } else { opts.ctx_len };
+        let q8 = opts.kv_q8 && (!opts.kv_q8_hybrid || cfg.layer_is_swa[il]);
+        let row_bytes = if q8 { 2 * kv_dim + 4 * cfg.n_kv_heads } else { 4 * kv_dim };
+        kv_bytes += cap * row_bytes + GLM_MAX_TREE * row_bytes;
+    }
+
+    // Drafter KV + small unaliased scratch.
+    let dfl_kv = drafter_gguf
+        .and_then(|dg| DFlash2Config::from_gguf(dg).ok())
+        .map_or(0, |dc| {
+            let d_kv_dim = dc.kv_dim();
+            let d_row = if opts.kv_q8 { 2 * d_kv_dim + 4 * dc.n_kv_heads } else { 4 * d_kv_dim };
+            let d_swa = if dc.sliding_window > 0 {
+                (dc.sliding_window + GLM_MAX_TREE).min(opts.ctx_len)
+            } else {
+                opts.ctx_len
+            };
+            let mut sum = 0usize;
+            for il in 0..dc.n_layers {
+                let cap = if dc.layer_is_swa.get(il).copied().unwrap_or(false) {
+                    d_swa
+                } else {
+                    opts.ctx_len
+                };
+                sum += cap * d_row;
+            }
+            sum + (8 << 20)
+        });
+
+    target_scratch + kv_bytes + dfl_kv
 }
 
 fn sub_view(buf: &Arc<MetalBuffer>, byte_offset: usize, byte_len: usize) -> BufferView {
@@ -467,48 +545,30 @@ impl DiskHeadRowCache {
 
         let row_bytes = self.row_bytes;
         let mut raw = vec![0u8; n_misses * row_bytes];
-        let max_workers = if cfg!(target_os = "ios") { 4 } else { 6 };
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, max_workers)
-            .min(n_misses);
+        let n_threads = cpu_pool_max_threads().min(n_misses);
         let chunk_rows = n_misses.div_ceil(n_threads);
-        let mut first_err: Option<EngineError> = None;
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            let mut rem_bytes = raw.as_mut_slice();
-            let mut idx0 = 0usize;
-            while idx0 < n_misses {
-                let cnt = (n_misses - idx0).min(chunk_rows);
-                let (dst_chunk, rest) = rem_bytes.split_at_mut(cnt * row_bytes);
-                rem_bytes = rest;
-                let row_chunk = &misses[idx0..idx0 + cnt];
-                handles.push(s.spawn(move || -> Result<()> {
-                    for (i, &r) in row_chunk.iter().enumerate() {
-                        read(r, &mut dst_chunk[i * row_bytes..(i + 1) * row_bytes])?;
+        let n_chunks = n_misses.div_ceil(chunk_rows);
+        let raw_ptr = raw.as_mut_ptr() as usize;
+        let first_err: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+        parallel_for(n_chunks, n_threads, |ci| {
+            let idx0 = ci * chunk_rows;
+            let cnt = (n_misses - idx0).min(chunk_rows);
+            // Safety: each chunk index `ci` owns a strictly disjoint byte slice of `raw`.
+            let dst_chunk = unsafe {
+                std::slice::from_raw_parts_mut((raw_ptr as *mut u8).add(idx0 * row_bytes), cnt * row_bytes)
+            };
+            let row_chunk = &misses[idx0..idx0 + cnt];
+            for (i, &r) in row_chunk.iter().enumerate() {
+                if let Err(e) = read(r, &mut dst_chunk[i * row_bytes..(i + 1) * row_bytes]) {
+                    let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                    if g.is_none() {
+                        *g = Some(e);
                     }
-                    Ok(())
-                }));
-                idx0 += cnt;
-            }
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(EngineError::Unsupported("disk row cache worker panicked".into()));
-                        }
-                    }
+                    break;
                 }
             }
-        });
-        if let Some(e) = first_err {
+        })?;
+        if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
             return Err(e);
         }
 
@@ -937,23 +997,35 @@ impl MetalGlimmerEngine {
         let dfl_reserve = if let Some(ref dg) = drafter_gguf {
             let full_dfl = DFlash2Weights::estimate_gpu_bytes(dg);
             let target_all = GlimmerWeights::estimate_all_resident_gpu_bytes(&gguf, opts.head_disk_refine);
-            let ws = device.recommended_max_working_set_size();
+            let ws = gpu_limit(&device);
             let explicit_stream = opts.stream_drafter == Some(true) || opts.drafter_resident_layers.is_some();
             let wants_all_target = target_res_override.is_none()
                 || GlimmerConfig::from_gguf(&gguf)
                     .ok()
                     .is_some_and(|c| target_res_override.unwrap() >= c.n_layers);
+            let limit_active = cfg!(target_os = "ios")
+                || std::env::var("LOOPY_GPU_LIMIT_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|mb| mb > 0);
             let auto_budget = if opts.stream_drafter.is_none() && wants_all_target {
-                target_max_res.or(if cfg!(target_os = "ios") && ws > 0 { Some(ws) } else { None })
+                target_max_res.or(if limit_active && ws > 0 { Some(ws) } else { None })
             } else {
                 None
             };
             let dfl_2 = DFlash2Weights::estimate_streamed_gpu_bytes(dg, true, 2);
             let dfl_1 = DFlash2Weights::estimate_streamed_gpu_bytes(dg, true, 1);
+            // Account for actual target+drafter scratch + full-context KV bytes (plus 64 MiB
+            // runtime slack) so existing legacy `Q4qIlv4` packs (~8.03 GiB in 2-slot) auto-select
+            // 1-slot (~7.91 GiB <= 8.00 GiB) while zero-pad `Q4qIlv4Pair` packs (~7.84 GiB) keep
+            // 2-slot double-buffered streaming cleanly under the 8.00 GiB working set.
+            let scratch_kv_est = estimate_engine_scratch_kv_bytes(&gguf, Some(dg), &opts);
+            let runtime_slack = if target_all > (1 << 30) { 64 << 20 } else { 0 };
+            let overhead_2slot = scratch_kv_est.saturating_add(runtime_slack);
             if explicit_stream {
                 let slots = if opts.drafter_stream_slots != 0 {
                     opts.drafter_stream_slots.clamp(1, 2)
-                } else if ws > 0 && target_all + dfl_2 > ws && target_all + dfl_1 <= ws {
+                } else if ws > 0
+                    && target_all + dfl_2 + overhead_2slot > ws
+                    && target_all + dfl_1 <= ws
+                {
                     1
                 } else {
                     2
@@ -969,12 +1041,12 @@ impl MetalGlimmerEngine {
                 // If all target layers + full drafter exceed budget, but all target layers +
                 // streamed drafter fit, stream the drafter instead of evicting 8 target layers!
                 if target_all > 0
-                    && target_all + full_dfl + (96 << 20) > budget
+                    && target_all + full_dfl + scratch_kv_est.max(96 << 20) > budget
                     && target_all + dfl_1 <= budget
                 {
                     let slots = if opts.drafter_stream_slots != 0 {
                         opts.drafter_stream_slots.clamp(1, 2)
-                    } else if target_all + dfl_2 + (64 << 20) <= budget {
+                    } else if target_all + dfl_2 + overhead_2slot <= budget {
                         2
                     } else {
                         1
@@ -1014,16 +1086,11 @@ impl MetalGlimmerEngine {
         )?;
         // When layers are streamed from NVMe on desktop Macs, widen DFlash-2 verify trees (T up to
         // 32) by default so each NVMe streaming pass amortizes across maximum accepted tokens.
-        // On iOS (6-core A19 Pro), keep T=8 (tree_nodes=7) to stay on the RT=1 roofline ridge.
-        if cfg!(target_os = "ios")
-            && std::env::var("LOOPY_GLIMMER_TREE").is_err()
-            && opts.tree_nodes == GlimmerMetalOptions::default().tree_nodes
-        {
-            opts.tree_nodes = 7;
-        } else if weights.has_streamed_layers()
-            && std::env::var("LOOPY_GLIMMER_TREE").is_err()
-            && opts.tree_nodes == GlimmerMetalOptions::default().tree_nodes
-        {
+        // On iOS, default `tree_nodes` is settled after `nax_check` joins below (15 when `q4q_nax_reg`
+        // is active, 7 otherwise).
+        let tree_nodes_is_default = std::env::var("LOOPY_GLIMMER_TREE").is_err()
+            && opts.tree_nodes == GlimmerMetalOptions::default().tree_nodes;
+        if !cfg!(target_os = "ios") && weights.has_streamed_layers() && tree_nodes_is_default {
             opts.tree_nodes = (GLM_MAX_TREE - 1).min(31);
         }
         let cfg = weights.config().clone();
@@ -1658,7 +1725,46 @@ impl MetalGlimmerEngine {
         if let Some(k) = kernels {
             engine.set_kernel_choice(k);
         }
+        // On iOS, keep T=16 (tree_nodes=15) when `q4q_nax_reg` is active (`NAX_M=16` runs all quant
+        // types in the same tile as T=8), and fall back to T=8 (tree_nodes=7) without NAX reg.
+        if cfg!(target_os = "ios") && tree_nodes_is_default {
+            engine.opts.tree_nodes = if engine.nax_reg_active() { 15 } else { 7 };
+        }
         Ok(engine)
+    }
+
+    /// True when the Metal 4 Neural Accelerator register kernel (`q4q_nax_reg`, `NAX_M = 16`)
+    /// passed its numeric & speed checks and is active for decode verification.
+    #[inline]
+    pub fn nax_reg_active(&self) -> bool {
+        self.q4q.nax.as_ref().is_some_and(|n| n.n_types().1 > 0)
+    }
+
+    /// Recommended speculative draft length for the current device and active kernels.
+    /// On iOS with active NAX `reg` (`NAX_M = 16`), returns up to 15 (full DFlash-2 block = T=16);
+    /// without NAX `reg`, caps at 7 (`T=8`) to stay on the RT=1 `q4q_mma` roofline ridge.
+    #[inline]
+    pub fn recommended_draft_len(&self) -> usize {
+        if cfg!(target_os = "ios") && !self.nax_reg_active() {
+            self.max_draft().min(7)
+        } else {
+            self.max_draft()
+        }
+    }
+
+    /// Active verification pass size (`16` when NAX `reg` + 15-node drafting are active, else `8`)
+    /// used by `measure_step`, `take_verify_median_ms`, and diagnostic trace probes.
+    #[inline]
+    pub(super) fn verify_tokens(&self) -> usize {
+        if self.nax_reg_active()
+            && self.opts.max_tok >= 16
+            && self.opts.tree_nodes >= 15
+            && self.max_draft() >= 15
+        {
+            16
+        } else {
+            VERIFY_TOKENS
+        }
     }
 
     pub fn hw_io_streaming(&self) -> bool {
@@ -1802,14 +1908,39 @@ impl MetalGlimmerEngine {
         };
 
         // Use the winning ordinary kernel for weights that cannot use the accelerators.
+        // Pick a resident layer whose FFN matrices are actually eligible for `short_windows` at T=8
+        // (e.g. L0 on Ora/RCO has 1/2-bit FFN weights, whereas mid-model L26 is mixed IQ2_S + IQ3_S
+        // which would bypass NAX on 2/3 of the layer and split fused gate+up).
         let na8 = match base_nax.as_ref().filter(|n| q4q.nax.is_some() && n.n_types().1 > 0) {
             Some(nax) => {
+                let short_nax = Arc::new(nax.with_short_windows());
+                let dummy = full_view(&self.scratch.x);
+                let na8_layer = self
+                    .weights
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| {
+                        l.ffn_gate.cols.is_multiple_of(256)
+                            && l.ffn_up.cols.is_multiple_of(256)
+                            && l.ffn_down.cols.is_multiple_of(256)
+                    })
+                    .max_by_key(|(idx, l)| {
+                        let hits = [&l.ffn_gate, &l.ffn_up, &l.ffn_down]
+                            .into_iter()
+                            .filter(|m| short_nax.takes(&m.to_q4_mat(dummy.clone(), m.rows), 8))
+                            .count();
+                        // Prefer full 3/3 NAX coverage; break ties toward `l_idx` (and earlier layers).
+                        (hits, usize::from(*idx == l_idx), usize::MAX - *idx)
+                    })
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(l_idx);
                 let mut q = q4q.clone();
-                q.nax = Some(Arc::new(nax.with_short_windows()));
+                q.nax = Some(short_nax);
                 let (on, _, ms) = time_accelerator(
                     true,
-                    || run_once(&usual, &mode, 8, nsg),
-                    || run_once(&q, &mode, 8, nsg),
+                    || self.ffn_probe_layer(na8_layer, &usual, &mode, 8, nsg).map(|t| t.wall_ms),
+                    || self.ffn_probe_layer(na8_layer, &q, &mode, 8, nsg).map(|t| t.wall_ms),
                 )?;
                 q4q.nax = if on { q.nax } else { base_nax.clone() };
                 Some((on, ms))
@@ -1863,6 +1994,14 @@ impl MetalGlimmerEngine {
         self.q4q = q4q;
         self.nax = base_nax;
         self.nax_off = nax_off;
+        // If T=16 speed check disabled `q4q_nax_reg` on iOS, step default tree_nodes back down to 7.
+        if cfg!(target_os = "ios")
+            && std::env::var("LOOPY_GLIMMER_TREE").is_err()
+            && !self.nax_reg_active()
+            && self.opts.tree_nodes == 15
+        {
+            self.opts.tree_nodes = 7;
+        }
         // Also measure one warm T=8 drafter pass with the winning kernel + pack status.
         let dfl_str = if let Some(dfl) = self.drafter.as_ref() {
             let dpack = if dfl.weights.packed_weights() { "y" } else { "n" };
@@ -2036,6 +2175,9 @@ impl MetalGlimmerEngine {
             .history
             .last()
             .ok_or_else(|| EngineError::InvalidArgument("measure_step needs a context".into()))?;
+        let vt = self.verify_tokens().min(self.opts.max_tok).min(self.scratch.max_head_tok);
+        let parents: Vec<u8> = (0..vt).map(|i| i.saturating_sub(1) as u8).collect();
+        let draft_k = vt.saturating_sub(1);
         let mut steps = Vec::with_capacity(STEPS);
         for i in 0..WARM_UP + STEPS {
             if i == WARM_UP {
@@ -2043,11 +2185,11 @@ impl MetalGlimmerEngine {
             }
             let start = Instant::now();
             let mut toks = vec![anchor];
-            if self.max_draft() > 0 {
-                toks.extend(self.draft(anchor, self.max_draft().min(7), 0.0)?);
+            if self.max_draft() > 0 && draft_k > 0 {
+                toks.extend(self.draft(anchor, self.max_draft().min(draft_k), 0.0)?);
             }
-            toks.resize(VERIFY_TOKENS, anchor);
-            self.forward_tree(&toks, &[0, 0, 1, 2, 3, 4, 5, 6])?;
+            toks.resize(vt, anchor);
+            self.forward_tree(&toks, &parents)?;
             if i >= WARM_UP {
                 steps.push(start.elapsed().as_secs_f64() * 1e3);
             }
@@ -2133,11 +2275,16 @@ impl MetalGlimmerEngine {
     }
 
     /// Adjusts speculative draft width for iOS `ProcessInfo.thermalState`:
-    /// - `0` (nominal) / `1` (fair): restore full tree width (7 on iOS to stay on RT=1 T=8)
-    /// - `2` (serious): cap tree nodes at 8 (or 7 on iOS) to hold steady thermals
-    /// - `3` (critical): cap tree nodes at 4
+    /// - `0` (nominal) / `1` (fair): restore full tree width (15 on iOS with NAX `reg`, 7 otherwise)
+    /// - `2` (serious): cap tree nodes at 15 (NAX `reg` on iOS), 8 (non-iOS), or 7 (iOS non-NAX)
+    /// - `3` (critical): cap tree nodes at 7 (NAX `reg` on iOS) or 4
     pub fn set_thermal_level(&mut self, level: u32) {
-        let nodes = thermal_tree_nodes(cfg!(target_os = "ios"), self.weights.has_streamed_layers(), level);
+        let nodes = thermal_tree_nodes(
+            cfg!(target_os = "ios"),
+            self.weights.has_streamed_layers(),
+            self.nax_reg_active(),
+            level,
+        );
         self.opts.tree_nodes = nodes;
         self.thermal_tree_cap = if level >= 2 { nodes } else { GLM_MAX_TREE - 1 };
     }
@@ -2331,19 +2478,35 @@ impl MetalGlimmerEngine {
             }
         }
 
-        // Long windows go to the neural accelerators, for the types that passed their check.
+        // Long windows (and NAX-eligible matrices) go to the neural accelerators for types that
+        // passed their check — including any non-Q4K types (`Q3_K`, `Q8_0`, etc.) that `NaxQuant`
+        // supports directly.
         if let (Some(nax), Some(xhv)) = (&q4q.nax, xh) {
             if !matches!(mat_mode, "gemv" | "gemm_pf" | "mma_f16" | "mmh64")
                 && NaxQuant::can_stage(x, xhv, x_stride, n_tok)
             {
-                let (on_nax, rest): (Vec<_>, Vec<_>) = q4_list.into_iter().partition(|m| nax.takes(m, n_tok));
+                let (mut on_nax, rest): (Vec<_>, Vec<_>) = q4_list.into_iter().partition(|m| nax.takes(m, n_tok));
                 q4_list = rest;
+                let mut rest_ink = Vec::with_capacity(ink_list.len());
+                for (m, out, stride) in ink_list {
+                    let qm = m.to_q4_mat(out.clone(), stride);
+                    if nax.takes(&qm, n_tok) {
+                        on_nax.push(qm);
+                    } else {
+                        rest_ink.push((m, out, stride));
+                    }
+                }
+                ink_list = rest_ink;
                 if !on_nax.is_empty() {
                     nax.stage(cmd, x, xhv, x_stride, n_tok)?;
                     cmd.memory_barrier_buffers();
                     nax.mats(cmd, &on_nax, xhv, x_stride, n_tok)?;
-                    if !q4_list.is_empty() {
-                        // `to_half` below writes the same buffer in another layout.
+                    // Only synchronize before the fallback path if `to_half` may overwrite `xhv`
+                    // (i.e. `mmh` paths at `n_tok >= 17` or `mmh_small`); `mma_multi_tiled` and
+                    // `gemv` read `x` directly and never touch `xhv`.
+                    let rest_uses_xh = !q4_list.is_empty()
+                        && (n_tok >= 17 || mat_mode == "mmh_small" || (mat_mode == "gemv_small" && n_tok >= 9));
+                    if rest_uses_xh {
                         cmd.memory_barrier_buffers();
                     }
                 }
@@ -2591,8 +2754,8 @@ impl MetalGlimmerEngine {
             false,
             defer_disk_head,
         );
-        // An eight-token prompt chunk or a batch of independent slots is not a draft verification.
-        if tokens.len() == VERIFY_TOKENS && head == HeadMode::All && mode != 1
+        // An eight- or sixteen-token prompt chunk or a batch of independent slots is not a draft verification.
+        if tokens.len() == self.verify_tokens() && head == HeadMode::All && mode != 1
             && self.slot_seq_len[slot] <= VERIFY_MAX_CONTEXT && res.is_ok()
         {
             self.verify_ms.push(t0.elapsed().as_secs_f64() * 1e3);
@@ -3054,7 +3217,7 @@ impl MetalGlimmerEngine {
 
         // When target layers are 100% resident and DFlash-2 streams its weights via HW IO,
         // prefetch `fc.weight` (+ `blk.0` in 2-slot mode) in parallel with the 52-layer target pass!
-        if self.weights.streamer().is_none() && (mode == 2 || head != HeadMode::None) {
+        if self.weights.streamer().is_none() && (mode == 2 || head != HeadMode::None || capture_taps) {
             if let Some(dfl_st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
                 if dfl_st.has_hw_io() {
                     dfl_st.prefetch_for_next_step();
@@ -3583,84 +3746,72 @@ impl MetalGlimmerEngine {
 
         let mut out_tok = vec![u32::MAX; n_tok * k_want];
         let mut out_val = vec![f32::NEG_INFINITY; n_tok * k_want];
-        let max_workers = if cfg!(target_os = "ios") { 4 } else { 6 };
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, max_workers);
+        let n_threads = cpu_pool_max_threads();
 
         if n_tok >= 2 {
-            type TokenRefineRow = (usize, Vec<u32>, Vec<f32>);
             let nt_use = n_threads.min(n_tok);
-            let chunk = n_tok.div_ceil(nt_use);
-            let results: Vec<Result<Vec<TokenRefineRow>>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(nt_use);
-                let mut t0 = 0usize;
-                while t0 < n_tok {
-                    let t1 = (t0 + chunk).min(n_tok);
-                    let score_ref = &score_rows;
-                    let rows_all = &per_tok_rows;
-                    handles.push(s.spawn(move || -> Result<Vec<TokenRefineRow>> {
-                        let mut local = Vec::with_capacity(t1 - t0);
-                        for t in t0..t1 {
-                            let best = score_ref(&x_all[t * d..(t + 1) * d], &rows_all[t])?;
-                            let (toks, vals) = finalize_best(best);
-                            local.push((t, toks, vals));
+            let out_tok_ptr = out_tok.as_mut_ptr() as usize;
+            let out_val_ptr = out_val.as_mut_ptr() as usize;
+            let first_err: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+            parallel_for(n_tok, nt_use, |t| {
+                match score_rows(&x_all[t * d..(t + 1) * d], &per_tok_rows[t]) {
+                    Ok(best) => {
+                        let (toks, vals) = finalize_best(best);
+                        // Safety: each token index `t` writes its own disjoint `[t*k_want .. (t+1)*k_want]`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                toks.as_ptr(),
+                                (out_tok_ptr as *mut u32).add(t * k_want),
+                                k_want,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                vals.as_ptr(),
+                                (out_val_ptr as *mut f32).add(t * k_want),
+                                k_want,
+                            );
                         }
-                        Ok(local)
-                    }));
-                    t0 = t1;
+                    }
+                    Err(e) => {
+                        let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                    }
                 }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().map_err(|_| EngineError::Unsupported("head refine worker panicked".into()))?)
-                    .collect()
-            });
-            for res in results {
-                for (t, toks, vals) in res? {
-                    out_tok[t * k_want..(t + 1) * k_want].copy_from_slice(&toks);
-                    out_val[t * k_want..(t + 1) * k_want].copy_from_slice(&vals);
-                }
+            })?;
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+                return Err(e);
             }
         } else if n_tok == 1 {
             let rows0 = &per_tok_rows[0];
             let best = if n_threads > 1 && rows0.len() >= 16 {
                 let nt_use = n_threads.min(rows0.len() / 8).max(1);
                 let chunk = rows0.len().div_ceil(nt_use);
-                let partials: Vec<Result<Vec<(u32, f32)>>> = std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(nt_use);
-                    let mut r0 = 0usize;
-                    while r0 < rows0.len() {
-                        let r1 = (r0 + chunk).min(rows0.len());
-                        let score_ref = &score_rows;
-                        let x0 = &x_all[0..d];
-                        let sub_rows = &rows0[r0..r1];
-                        handles.push(s.spawn(move || score_ref(x0, sub_rows)));
-                        r0 = r1;
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().map_err(|_| {
-                                EngineError::Unsupported("head refine worker panicked".into())
-                            })?
-                        })
-                        .collect()
-                });
+                let n_chunks = rows0.len().div_ceil(chunk);
+                type PartialTopK = std::sync::Mutex<Option<Result<Vec<(u32, f32)>>>>;
+                let partials: Vec<PartialTopK> = (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+                parallel_for(n_chunks, nt_use, |ci| {
+                    let r0 = ci * chunk;
+                    let r1 = (r0 + chunk).min(rows0.len());
+                    let res = score_rows(&x_all[0..d], &rows0[r0..r1]);
+                    *partials[ci].lock().unwrap_or_else(|x| x.into_inner()) = Some(res);
+                })?;
                 let mut merged: Vec<(u32, f32)> = Vec::with_capacity(k_want + 1);
-                for res in partials {
-                    for (r, v) in res? {
-                        if merged.len() < k_want
-                            || v > merged.last().unwrap().1
-                            || (v == merged.last().unwrap().1 && r < merged.last().unwrap().0)
-                        {
-                            let pos = merged
-                                .iter()
-                                .position(|&(br, bv)| v > bv || (v == bv && r < br))
-                                .unwrap_or(merged.len());
-                            merged.insert(pos, (r, v));
-                            if merged.len() > k_want {
-                                merged.pop();
+                for slot in partials {
+                    if let Some(res) = slot.into_inner().unwrap_or_else(|x| x.into_inner()) {
+                        for (r, v) in res? {
+                            if merged.len() < k_want
+                                || v > merged.last().unwrap().1
+                                || (v == merged.last().unwrap().1 && r < merged.last().unwrap().0)
+                            {
+                                let pos = merged
+                                    .iter()
+                                    .position(|&(br, bv)| v > bv || (v == bv && r < br))
+                                    .unwrap_or(merged.len());
+                                merged.insert(pos, (r, v));
+                                if merged.len() > k_want {
+                                    merged.pop();
+                                }
                             }
                         }
                     }
@@ -3767,39 +3918,27 @@ impl MetalGlimmerEngine {
             Ok((best_r, best_v))
         };
 
-        let max_workers = if cfg!(target_os = "ios") { 4 } else { 6 };
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, max_workers);
+        let n_threads = cpu_pool_max_threads();
 
         let (best_r, _) = if n_threads > 1 && rows.len() >= 16 {
             let nt_use = n_threads.min(rows.len() / 8).max(1);
             let chunk = rows.len().div_ceil(nt_use);
-            let partials: Vec<Result<(u32, f32)>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(nt_use);
-                let mut r0 = 0usize;
-                while r0 < rows.len() {
-                    let r1 = (r0 + chunk).min(rows.len());
-                    let sub = &rows[r0..r1];
-                    let score_ref = &score_slice;
-                    handles.push(s.spawn(move || score_ref(sub)));
-                    r0 = r1;
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().map_err(|_| {
-                            EngineError::Unsupported("head refine worker panicked".into())
-                        })?
-                    })
-                    .collect()
-            });
+            let n_chunks = rows.len().div_ceil(chunk);
+            type PartialTop1 = std::sync::Mutex<Option<Result<(u32, f32)>>>;
+            let partials: Vec<PartialTop1> = (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+            parallel_for(n_chunks, nt_use, |ci| {
+                let r0 = ci * chunk;
+                let r1 = (r0 + chunk).min(rows.len());
+                let res = score_slice(&rows[r0..r1]);
+                *partials[ci].lock().unwrap_or_else(|x| x.into_inner()) = Some(res);
+            })?;
             let mut best = (u32::MAX, f32::NEG_INFINITY);
-            for res in partials {
-                let (r, v) = res?;
-                if v > best.1 || (v == best.1 && r < best.0) {
-                    best = (r, v);
+            for slot in partials {
+                if let Some(res) = slot.into_inner().unwrap_or_else(|x| x.into_inner()) {
+                    let (r, v) = res?;
+                    if v > best.1 || (v == best.1 && r < best.0) {
+                        best = (r, v);
+                    }
                 }
             }
             best
@@ -4282,7 +4421,7 @@ impl MetalGlimmerEngine {
         self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
         if self.drafter.is_some() {
             cmd.memory_barrier_buffers();
-            self.encode_inject_drafter_selected(&mut cmd, keep, pos0)?;
+            self.encode_inject_drafter_selected(&mut cmd, keep, pos0, false)?;
         }
         cmd.commit_and_wait()?;
 
@@ -4395,12 +4534,16 @@ impl MetalGlimmerEngine {
     }
 
     /// Encodes DFlash-2 tap injection from `taps_src` (`[n][fc_in]`) into `ctx_k/v[pos0..pos0+n]`.
+    /// When `release_fc_for_draft` is true and `fc.weight` is streamed via HW IO, immediately
+    /// releases staging slot 0 after `fc` completes and starts prefetching the next drafter layer
+    /// in parallel with `enc_norm` + 5x `wk`/`wv` + `qk_norm_rope`.
     fn encode_inject_drafter_from(
         &self,
         cmd: &mut CommandBatch<'_>,
         taps_src: &BufferView,
         n: usize,
         pos0: usize,
+        release_fc_for_draft: bool,
     ) -> Result<()> {
         let Some(dfl) = self.drafter.as_ref() else {
             return Ok(());
@@ -4469,6 +4612,35 @@ impl MetalGlimmerEngine {
                 self.mma_nsg,
             )?;
             cmd.memory_barrier_buffers();
+
+            // On the last chunk before an immediate draft pass, `staging[0]` (`fc.weight`) is no
+            // longer needed: flush asynchronously, signal slot 0 free, and start loading Layer 0
+            // (1-slot) or Layer 1 (2-slot) in parallel with `enc_norm` + 5x `wk`/`wv`!
+            if release_fc_for_draft && off + cnt >= n {
+                if let Some(st) = dfl.weights.streamer() {
+                    if st.has_hw_io() && st.fc.is_some() && !st.layers.is_empty() {
+                        let free_ev = st.slot_free_event().unwrap();
+                        let free_v = st.next_event_value();
+                        cmd.encode_signal_event(free_ev, free_v)?;
+                        cmd.flush_async("dfl_fc_free")?;
+                        st.record_slot_free(0, free_v);
+                        if st.n_slots() >= 2 {
+                            if st.slot_item(1) == Some(DflStreamItem::Layer(0)) {
+                                if st.layers.len() > 1 {
+                                    let _ = st.enqueue_hw_load_bg(DflStreamItem::Layer(1), 0);
+                                }
+                            } else {
+                                let _ = st.enqueue_hw_load_bg(DflStreamItem::Layer(0), 0);
+                                if st.layers.len() > 1 {
+                                    let _ = st.enqueue_hw_load_bg(DflStreamItem::Layer(1), 1);
+                                }
+                            }
+                        } else {
+                            let _ = st.enqueue_hw_load_bg(DflStreamItem::Layer(0), 0);
+                        }
+                    }
+                }
+            }
 
             self.ops.rms_norm(
                 cmd,
@@ -4558,6 +4730,7 @@ impl MetalGlimmerEngine {
         cmd: &mut CommandBatch<'_>,
         keep: &[u32],
         pos0: usize,
+        release_fc_for_draft: bool,
     ) -> Result<()> {
         let Some(dfl) = self.drafter.as_ref() else {
             return Ok(());
@@ -4568,7 +4741,13 @@ impl MetalGlimmerEngine {
         }
         let contiguous = keep.iter().enumerate().all(|(i, &k)| k as usize == i);
         if contiguous {
-            return self.encode_inject_drafter_from(cmd, &full_view(&self.scratch.taps), n_keep, pos0);
+            return self.encode_inject_drafter_from(
+                cmd,
+                &full_view(&self.scratch.taps),
+                n_keep,
+                pos0,
+                release_fc_for_draft,
+            );
         }
         let d = self.weights.config().hidden_size as u32;
         let n_taps = self.tap_layers.len() as u32;
@@ -4601,7 +4780,7 @@ impl MetalGlimmerEngine {
             }
         }
         cmd.memory_barrier_buffers();
-        self.encode_inject_drafter_from(cmd, &dfl.tap_gather, n_keep, pos0)
+        self.encode_inject_drafter_from(cmd, &dfl.tap_gather, n_keep, pos0, release_fc_for_draft)
     }
 
     /// Injects `n` contiguous tap vectors from `self.scratch.taps[0..n]` into the DFlash-2 KV cache at `pos0`.
@@ -4615,7 +4794,7 @@ impl MetalGlimmerEngine {
         self.ensure_kv_capacity(pos0 + n)?;
         self.note_drafter_write(pos0 + n);
         let mut cmd = self.begin_drafter_cmd("dfl_inject")?;
-        self.encode_inject_drafter_from(&mut cmd, &full_view(&self.scratch.taps), n, pos0)?;
+        self.encode_inject_drafter_from(&mut cmd, &full_view(&self.scratch.taps), n, pos0, false)?;
         cmd.commit_and_wait()?;
         if let Some(dfl) = self.drafter.as_mut() {
             dfl.n_ctx = pos0 + n;
@@ -5219,8 +5398,9 @@ impl MetalGlimmerEngine {
             &self.mat_mode,
             self.mma_nsg,
         )?;
-        if self.q4q.nax.is_some() {
-            // The head below stages its own input into `xh_v`.
+        // `head_coarse_1b` (disk-backed path) does not touch `xh_v`, so it can overlap directly
+        // with `selector_hidden`; only insert a barrier when the head below reuses `xh_v`.
+        if self.q4q.nax.is_some() && !(self.weights.output_disk_backed && self.weights.output_1b.is_some()) {
             cmd.memory_barrier_buffers();
         }
 
@@ -5416,22 +5596,34 @@ impl MetalGlimmerEngine {
         let score_slot = |s: usize, sc_out: &mut [f32]| -> Result<()> {
             let g_row = &gates[s * rank..(s + 1) * rank];
             let n_preds = if s == 0 { 1 } else { top_k };
-            let mut pred_buf = vec![0.0f32; rank];
-            let mut succ_buf = vec![0.0f32; rank];
-            let mut pred_rows = vec![0.0f32; n_preds * rank];
+            // Avoid heap allocations for the standard DFlash-2 case (`rank <= 256, top_k <= 16`).
+            let mut pred_stack = [0.0f32; GLM_MAX_TOPK * 256];
+            let mut succ_stack = [0.0f32; 256];
+            let mut pred_heap = Vec::new();
+            let mut succ_heap = Vec::new();
+            let pred_rows: &mut [f32] = if rank <= 256 && n_preds <= GLM_MAX_TOPK {
+                &mut pred_stack[..n_preds * rank]
+            } else {
+                pred_heap.resize(n_preds * rank, 0.0);
+                &mut pred_heap
+            };
+            let succ_buf: &mut [f32] = if rank <= 256 {
+                &mut succ_stack[..rank]
+            } else {
+                succ_heap.resize(rank, 0.0);
+                &mut succ_heap
+            };
             for j in 0..n_preds {
                 let ptok = if s == 0 { anchor } else { cand[(s - 1) * top_k + j] };
                 let raw = prev_cache_ref.row(prev_staged_ref, ptok)?;
-                dequantize_row(prev_ty, raw, &mut pred_buf)?;
-                mul_f32_fast(&pred_buf, g_row, &mut pred_rows[j * rank..(j + 1) * rank]);
+                dequant_mul_row_fast(prev_ty, raw, g_row, &mut pred_rows[j * rank..(j + 1) * rank])?;
             }
             for ci in 0..top_k {
                 let ctok = cand[s * top_k + ci];
                 let raw = next_cache_ref.row(next_staged_ref, ctok)?;
-                dequantize_row(next_ty, raw, &mut succ_buf)?;
                 let u = unary[s * top_k + ci];
                 if s == 0 {
-                    let dot = dot_f32_fast(&succ_buf, &pred_rows[0..rank]);
+                    let dot = dot_row_f32_fast(next_ty, raw, &pred_rows[0..rank])?;
                     let mut sc = u + dot;
                     if softcap_post > 0.0 {
                         sc = softcap_post * (sc / softcap_post).tanh();
@@ -5440,8 +5632,9 @@ impl MetalGlimmerEngine {
                         sc_out[ci + top_k * j] = sc;
                     }
                 } else {
+                    dequant_row_fast(next_ty, raw, succ_buf)?;
                     for j in 0..top_k {
-                        let dot = dot_f32_fast(&succ_buf, &pred_rows[j * rank..(j + 1) * rank]);
+                        let dot = dot_f32_fast(succ_buf, &pred_rows[j * rank..(j + 1) * rank]);
                         let mut sc = u + dot;
                         if softcap_post > 0.0 {
                             sc = softcap_post * (sc / softcap_post).tanh();
@@ -5453,46 +5646,27 @@ impl MetalGlimmerEngine {
             Ok(())
         };
 
-        let max_workers = if cfg!(target_os = "ios") { 4 } else { 6 };
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, max_workers);
+        let n_threads = cpu_pool_max_threads();
+        let slot_stride = top_k * top_k;
         if n_slots >= 4 && n_threads > 1 {
-            let slot_stride = top_k * top_k;
-            let nt_use = n_threads.min(n_slots);
-            let slots_per_worker = n_slots.div_ceil(nt_use);
-            let results: Vec<Result<()>> = std::thread::scope(|sc| {
-                let mut handles = Vec::with_capacity(nt_use);
-                let mut s_base = 0usize;
-                for chunk in scores.chunks_mut(slots_per_worker * slot_stride) {
-                    let s0 = s_base;
-                    let cnt = chunk.len() / slot_stride;
-                    s_base += cnt;
-                    let score_ref = &score_slot;
-                    handles.push(sc.spawn(move || -> Result<()> {
-                        for local_s in 0..cnt {
-                            score_ref(
-                                s0 + local_s,
-                                &mut chunk[local_s * slot_stride..(local_s + 1) * slot_stride],
-                            )?;
-                        }
-                        Ok(())
-                    }));
+            let scores_ptr = scores.as_mut_ptr() as usize;
+            let first_err: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+            parallel_for(n_slots, n_threads.min(n_slots), |s| {
+                // Safety: each slot `s` writes a strictly disjoint `[s*slot_stride..(s+1)*slot_stride]`.
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut((scores_ptr as *mut f32).add(s * slot_stride), slot_stride)
+                };
+                if let Err(e) = score_slot(s, out_slice) {
+                    let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
                 }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .map_err(|_| EngineError::Unsupported("selector worker panicked".into()))?
-                    })
-                    .collect()
-            });
-            for res in results {
-                res?;
+            })?;
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+                return Err(e);
             }
         } else {
-            let slot_stride = top_k * top_k;
             for s in 0..n_slots {
                 score_slot(s, &mut scores[s * slot_stride..(s + 1) * slot_stride])?;
             }
@@ -5606,15 +5780,17 @@ impl MetalGlimmerEngine {
             self.encode_tree_commit(&cmd, n_keep, pos0 as u32)?;
             cmd.memory_barrier_buffers();
         }
+        let release_fc = next_nb.is_some();
         if let Some(keep) = keep_tree {
-            self.encode_inject_drafter_selected(&mut cmd, keep, pos0)?;
+            self.encode_inject_drafter_selected(&mut cmd, keep, pos0, release_fc)?;
         } else {
-            self.encode_inject_drafter_from(&mut cmd, &full_view(&self.scratch.taps), n_keep, pos0)?;
+            self.encode_inject_drafter_from(&mut cmd, &full_view(&self.scratch.taps), n_keep, pos0, release_fc)?;
         }
         let new_n_ctx = (pos0 + n_keep) as u32;
         if let Some(nb) = next_nb {
             cmd.memory_barrier_buffers();
-            cmd = self.encode_draft_lattice(cmd, nb, new_n_ctx, new_n_ctx, true)?;
+            // `fc` was already released & flushed inside `encode_inject_drafter_from` when HW IO is active.
+            cmd = self.encode_draft_lattice(cmd, nb, new_n_ctx, new_n_ctx, false)?;
         }
         cmd.commit_and_wait()?;
         if let Some(st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
@@ -5931,23 +6107,39 @@ impl MetalGlimmerEngine {
         let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 47.) as usize;
         let skip_warm_ema = tuning("LOOPY_GLIMMER_SKIP_WARM_EMA", 0.0).clamp(0.0, 1.0);
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
-        // Calibrated for Apple M6 Metal (`mma_h4x4` q4q_mma_hq_body at T<=8, `mma_h4x4` at T<=16,
-        // `mmh141` at T>=17, M4R 2-stage 1-bit head, GQA-16 + DFlash-2 GQA-4 FlashAttention-2).
+        // Calibrated for Apple Silicon Metal (NAX `q4q_nax_reg` at T<=16, `q4q_nax_tile` at T>=17,
+        // or fallback `mma_h4x4` at T<=8/T<=16 and `mmh141` at T>=17).
         let streamed = self.weights.has_streamed_layers();
-        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", if streamed { 55.0 } else { 19.0 });
-        let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", 7.) as usize).clamp(7, GLM_MAX_TREE - 1);
-        let tree_max_default = if cfg!(target_os = "ios") { 7. } else { 31. };
+        let nax_reg = self.nax_reg_active();
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", if streamed { 55.0 } else { 16.0 });
+        // When `q4q_nax_reg` (`NAX_M=16`) is active, T=16 executes in the same tile as T=8 and
+        // unlocks NAX for all 3/4/5-bit weight types, so floor `tree_min_k` at 15 (unless capped).
+        let tree_min_default = if nax_reg && max_d >= 15 && self.opts.tree_nodes >= 15 { 15. } else { 7. };
+        let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", tree_min_default) as usize).clamp(7, GLM_MAX_TREE - 1);
+        let tree_max_default = if cfg!(target_os = "ios") {
+            if nax_reg { 15. } else { 7. }
+        } else if nax_reg && !streamed {
+            15.
+        } else {
+            31.
+        };
         let tree_max = (tuning("LOOPY_GLIMMER_TREE_MAX", tree_max_default) as usize).min(GLM_MAX_TREE - 1);
         let cut_tail_scale = tuning("LOOPY_GLIMMER_CUT_TAIL_SCALE", 1.0).clamp(0.05, 2.0);
         let cut_corr_decay = tuning("LOOPY_GLIMMER_CUT_CORR_DECAY", 0.0).clamp(0.0, 1.0);
         let tree_lat = if std::env::var("LOOPY_GLIMMER_TREE_LAT_MS").is_ok() {
             TreeLatencyCurve::from_env()
+        } else if streamed && nax_reg {
+            // Streamed-layer NAX profile (e.g. WSP 36/52 on 8 GiB iPhone): NVMe DMA is fixed
+            // across T=8..16 and NAX makes T=16 faster than T=8 non-NAX.
+            TreeLatencyCurve { ms_t8: 440.0, ms: [440.0, 520.0, 520.0, 660.0, 800.0, 1100.0, 1400.0] }
         } else if streamed {
-            // Streamed-layer profile (e.g. 44/52 + 8 HW-DMA layers on 8 GiB iPhone): NVMe DMA is
-            // fixed across T=8..16, so T=16 verify is almost as fast as T=8 and amortizes DMA.
+            // Streamed-layer non-NAX profile: NVMe DMA is fixed across T=8..16.
             TreeLatencyCurve { ms_t8: 440.0, ms: [520.0, 680.0, 820.0, 1100.0, 1400.0, 1950.0, 2500.0] }
+        } else if nax_reg {
+            // Measured Apple10 NAX curve: T8=110ms, T16=108ms (full NAX_M=16 tile!), T32=171ms.
+            TreeLatencyCurve { ms_t8: 110.0, ms: [108.0, 171.0, 171.0, 245.0, 320.0, 480.0, 640.0] }
         } else {
-            // Measured Apple M6 curve: T8=113ms, T16=196ms, T24/32=355ms, T48=520ms, T64=680ms.
+            // Measured pre-NAX Apple M6 curve: T8=113ms, T16=196ms, T24/32=355ms, T48=520ms, T64=680ms.
             TreeLatencyCurve { ms_t8: 113.0, ms: [196.0, 355.0, 355.0, 520.0, 680.0, 1000.0, 1320.0] }
         };
         let mut tree_cal = TreeCalibration::from_env();
@@ -6879,16 +7071,42 @@ mod tests {
     }
 
     #[test]
-    fn thermal_tree_nodes_preserves_ios_t8_cap() {
-        assert_eq!(thermal_tree_nodes(true, true, 0), 7);
-        assert_eq!(thermal_tree_nodes(true, false, 0), 7);
-        assert_eq!(thermal_tree_nodes(true, true, 1), 7);
-        assert_eq!(thermal_tree_nodes(true, true, 2), 7);
-        assert_eq!(thermal_tree_nodes(true, true, 3), 4);
-        assert_eq!(thermal_tree_nodes(false, true, 0), 31);
-        assert_eq!(thermal_tree_nodes(false, false, 0), 15);
-        assert_eq!(thermal_tree_nodes(false, true, 2), 8);
-        assert_eq!(thermal_tree_nodes(false, false, 3), 4);
+    fn thermal_tree_nodes_respects_ios_nax_and_fallback_caps() {
+        // Without NAX reg: preserve legacy iOS T=8 cap.
+        assert_eq!(thermal_tree_nodes(true, true, false, 0), 7);
+        assert_eq!(thermal_tree_nodes(true, false, false, 0), 7);
+        assert_eq!(thermal_tree_nodes(true, true, false, 1), 7);
+        assert_eq!(thermal_tree_nodes(true, true, false, 2), 7);
+        assert_eq!(thermal_tree_nodes(true, true, false, 3), 4);
+        // With NAX reg (`NAX_M=16`): unlock T=16 (15 nodes) on iOS, stepping down to 7 on critical heat.
+        assert_eq!(thermal_tree_nodes(true, false, true, 0), 15);
+        assert_eq!(thermal_tree_nodes(true, true, true, 1), 15);
+        assert_eq!(thermal_tree_nodes(true, false, true, 2), 15);
+        assert_eq!(thermal_tree_nodes(true, false, true, 3), 7);
+        // Desktop macOS unchanged.
+        assert_eq!(thermal_tree_nodes(false, true, true, 0), 31);
+        assert_eq!(thermal_tree_nodes(false, false, true, 0), 15);
+        assert_eq!(thermal_tree_nodes(false, true, false, 2), 8);
+        assert_eq!(thermal_tree_nodes(false, false, false, 3), 4);
+    }
+
+    #[test]
+    fn scratch_kv_estimate_scales_with_model_and_kv_q8() {
+        use loopy_gguf::synthetic::{build_mini_dflash2_gguf, build_mini_glimmer_gguf, MiniDFlash2Spec, MiniGlimmerSpec};
+        let target = GgufFile::from_bytes(build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        let drafter = GgufFile::from_bytes(build_mini_dflash2_gguf(&MiniDFlash2Spec::default())).unwrap();
+        let mut opts_q8 = GlimmerMetalOptions {
+            ctx_len: 4096,
+            max_tok: 64,
+            kv_q8: true,
+            kv_q8_hybrid: false,
+            head_disk_refine: true,
+            ..Default::default()
+        };
+        let est_q8 = estimate_engine_scratch_kv_bytes(&target, Some(&drafter), &opts_q8);
+        opts_q8.kv_q8 = false;
+        let est_f16 = estimate_engine_scratch_kv_bytes(&target, Some(&drafter), &opts_q8);
+        assert!(est_q8 > 0 && est_q8 < est_f16, "q8 ({est_q8}) should be < f16 ({est_f16})");
     }
 
     #[test]

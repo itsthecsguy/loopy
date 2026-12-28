@@ -128,7 +128,8 @@ impl LoopyGlimmerHandle {
                 engine.truncate(ids.len())?;
             }
             if engine.max_draft() > 0 {
-                let _ = engine.draft(tok, engine.max_draft().min(7), 0.0)?;
+                let d_len = engine.recommended_draft_len();
+                let _ = engine.draft(tok, d_len, 0.0)?;
             }
             Ok(())
         });
@@ -265,13 +266,9 @@ impl LoopyGlimmerHandle {
         }
         let feed_secs = t0.elapsed().as_secs_f64();
 
-        // On iOS (6-core A19 Pro), cap draft_len at 7 (n_block=8) so both DFlash-2 and target
-        // stay on the RT=1 deferred-scale MMA path and halve disk-head / selector refinement rows.
-        let draft_len = if cfg!(target_os = "ios") {
-            self.engine.max_draft().min(7)
-        } else {
-            self.engine.max_draft()
-        };
+        // On iOS with active Metal 4 NAX (`q4q_nax_reg`, `NAX_M=16`), draft the full 15-token
+        // DFlash-2 block (`T=16`); without NAX `reg`, cap at 7 (`T=8`) for RT=1 `q4q_mma`.
+        let draft_len = self.engine.recommended_draft_len();
         let mut stats = GlimmerRunStats::default();
         let mut finish = FINISH_CANCELLED;
         if !cancelled {
@@ -642,8 +639,21 @@ const DRAFTER_STRIP_KV: &[&str] = &[
 ];
 
 fn drafter_slim_needs_upgrade(gguf: &GgufFile) -> bool {
+    let sel_q5 = !matches!(
+        std::env::var("LOOPY_GLIMMER_DFL_SEL_Q5").ok().as_deref().map(str::trim),
+        Some("0" | "false" | "FALSE" | "off")
+    );
+    let legacy_q8_selectors = sel_q5
+        && ["selector_predecessor.weight", "selector_successor.weight"]
+            .into_iter()
+            .any(|name| {
+                gguf.tensor(name).is_some_and(|t| {
+                    t.ggml_type == GgmlType::Q8_0 && t.dims[0].is_multiple_of(32)
+                })
+            });
     gguf.tensor("selector_hidden.weight").is_some()
         || gguf.get_metadata("tokenizer.ggml.tokens").is_some()
+        || legacy_q8_selectors
 }
 
 /// Returns `true` when an existing slim GGUF + `.lpack` pair (e.g. from Build 4) needs in-place
@@ -696,7 +706,10 @@ pub unsafe extern "C" fn loopy_glimmer_migrate_slim(
                     return Err("cancelled".into());
                 }
             }
-            let keep = ["selector_predecessor.weight", "selector_successor.weight"];
+            let mut keep = vec!["selector_predecessor.weight", "selector_successor.weight"];
+            if gguf.tensor("fc.weight").is_some() {
+                keep.insert(0, "fc.weight");
+            }
             let sel_q5 = !matches!(
                 std::env::var("LOOPY_GLIMMER_DFL_SEL_Q5").ok().as_deref().map(str::trim),
                 Some("0" | "false" | "FALSE" | "off")
@@ -894,7 +907,7 @@ impl GlimmerFiles {
     fn choice_key(&self) -> String {
         let fp = |g: &GgufFile| LoopyPack::fingerprint_hex(&LoopyPack::effective_fingerprint(g));
         format!(
-            "2/{}/{}/{}/{}",
+            "3/{}/{}/{}/{}",
             self.device.name(),
             gpu_limit(&self.device) >> 20,
             fp(&self.target),
