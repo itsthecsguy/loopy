@@ -75,31 +75,30 @@ def test_01_generate_cot() -> None:
         assert forbidden not in payload, f"Glimmer greedy payload must omit {forbidden}"
 
     # 3. Multi-format teacher output extraction (OpenAI reasoning_content, <think>, Glimmer to=self/to=user)
-    t1, a1, e1 = m.extract_thinking_and_answer("Final answer is \\boxed{8040}.", "Sum multiples of 3 and 5 minus 15...")
-    assert e1 is None and "8040" in a1 and "multiples" in t1
+    t1, a1, e1 = m.extract_thinking_and_answer("Final answer is \\boxed{8003}.", "Sum multiples of 3 and 5 minus 15...")
+    assert e1 is None and "8003" in a1 and "multiples" in t1
 
     t2, a2, e2 = m.extract_thinking_and_answer(
-        "<think>First compute 3*(66*67/2) = 6633, plus 5*(40*41/2) = 4100, minus 2*15*(13*14/2) = 2730.</think>\nThe answer is \\boxed{8040}."
+        "<think>First compute 3*(66*67/2) = 6633, plus 5*(40*41/2) = 4100, minus 2*15*(13*14/2) = 2730.</think>\nThe answer is \\boxed{8003}."
     )
-    assert e2 is None and "6633" in t2 and "8040" in a2
+    assert e2 is None and "6633" in t2 and "8003" in a2
 
     glimmer_raw = (
         " to=self<|message|>Let's compute multiples of 3 up to 200 (66 terms -> 6633), "
         "multiples of 5 (40 terms -> 4100), and subtract twice multiples of 15 (13 terms -> 2730). "
-        "6633 + 4100 - 2730 = 8003? Wait: 15*13*14/2 = 1365, twice is 2730, 10733 - 2730 = 8003; "
-        "actually let's double check exact sum.<|eom|>"
-        "<|start|>assistant to=user<|message|>The sum is \\boxed{8040}.<|eot|>"
+        "6633 + 4100 - 2730 = 8003.<|eom|>"
+        "<|start|>assistant to=user<|message|>The sum is \\boxed{8003}.<|eot|>"
     )
     t3, a3, e3 = m.extract_thinking_and_answer(glimmer_raw)
-    assert e3 is None and "<|message|>" not in t3 and "<|eot|>" not in a3 and "8040" in a3
+    assert e3 is None and "<|message|>" not in t3 and "<|eot|>" not in a3 and "8003" in a3
 
     # 4. Rejection filtering tests
     math_item = seeds[0]
-    assert math_item.expected_answer == "8040"
+    assert math_item.expected_answer == "8003"
     ok_res = m.filter_cot_sample(
         math_item,
-        "<think>We sum multiples of 3 up to 200 and multiples of 5 up to 200, then exclude multiples of 15 cleanly.</think>\n"
-        "Therefore the required sum is \\boxed{8040}.",
+        "<think>We sum multiples of 3 up to 200 (6633) and multiples of 5 up to 200 (4100), then subtract 2*1365 = 2730 cleanly.</think>\n"
+        "Therefore the required sum is \\boxed{8003}.",
     )
     assert ok_res.accepted, f"valid math sample rejected: {ok_res.reason}"
     assert ok_res.assistant_text.startswith("<think>\n") and "</think>\n\n" in ok_res.assistant_text
@@ -113,12 +112,12 @@ def test_01_generate_cot() -> None:
     assert not bad_num.accepted and "numeric_mismatch" in bad_num.reason
 
     # Unclosed <think> tag must be rejected
-    bad_tag = m.filter_cot_sample(math_item, "<think>Never closed reasoning with 8040")
+    bad_tag = m.filter_cot_sample(math_item, "<think>Never closed reasoning with 8003")
     assert not bad_tag.accepted and "unclosed" in bad_tag.reason
 
     # Degenerate n-gram loop must be rejected
     loop_think = " ".join(["we check the next step carefully and verify"] * 8)
-    bad_loop = m.filter_cot_sample(math_item, f"<think>{loop_think}</think>\nFinal answer \\boxed{{8040}}.")
+    bad_loop = m.filter_cot_sample(math_item, f"<think>{loop_think}</think>\nFinal answer \\boxed{{8003}}.")
     assert not bad_loop.accepted and "loop" in bad_loop.reason or "ngram" in bad_loop.reason
 
     # Missing fenced code block on require_code=True prompt must be rejected
@@ -408,6 +407,15 @@ fn main() {{
 
 def test_04_dflash2_gguf(verify_rust: bool = True) -> None:
     m = _load_module("muse_04_dflash2", "04_train_dflash2.py")
+
+    # 0. Verify exact DFlash-2 anchor/target/position alignment matching dflash2_cpu_ref.rs:
+    #    ctx = seq[0..n], anchor = seq[n] at pos n, gt_tokens = seq[n+1..n+block_size] at pos n+1..n+block_size-1
+    seq = list(range(100, 140))
+    ctx_ids, anchor_id, gt_tokens, ctx_pos, blk_pos = m.sample_dflash2_block_window(seq, ctx_len_now=12, block_size=16)
+    assert ctx_ids == seq[:12] and ctx_pos == list(range(0, 12))
+    assert anchor_id == seq[12] and anchor_id not in ctx_ids, "anchor must be seq[n], not duplicated seq[n-1]"
+    assert gt_tokens == seq[13:28] and len(gt_tokens) == 15
+    assert blk_pos == list(range(12, 28)) and blk_pos[0] == len(ctx_ids)
 
     # 1. Verify production Qwen3-4B & Qwen3-1.7B specs have Q4qIlv4Pair-compatible dims (cols % 512 == 0)
     for label, d_model, n_target_layers in [("Qwen3-4B", 2560, 36), ("Qwen3-1.7B", 2048, 28)]:

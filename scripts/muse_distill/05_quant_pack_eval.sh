@@ -6,7 +6,7 @@
 #   - ora-4b-1.6g   : Muse-Distill-4B  ~1.56-1.65 GiB (IQ3_XXS base + IQ3_S sensitive + Q4_K/Q6_K emb/out)
 #   - ora-4b-1.7g   : Muse-Distill-4B  ~1.68-1.72 GiB (IQ3_S base + Q4_K/Q6_K emb/out)
 #   - ora-1.7b-1.0g : Muse-Distill-1.7B ~0.99 GiB     (Q4_K base + Q5_K attn_v/out + Q4_K emb)
-#   - 2L DFlash-2   : IQ2_S base + Q3_K fc.weight + Q5_0 selector_{hidden,predecessor,successor}
+#   - 2L DFlash-2   : IQ2_S base + Q3_K fc.weight + BF16 selector_hidden + Q5_0 selector_{predecessor,successor}
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -270,7 +270,9 @@ STUDENT_GIB="$(python3 -c "print(f'{$STUDENT_BYTES / (1024**3):.3f}')")"
 log "Student quantized GGUF: $OUT_GGUF ($STUDENT_GIB GiB)"
 
 # -----------------------------------------------------------------------------
-# 4. Quantize 2L DFlash-2 Drafter (IQ2_S + Q3_K fc + Q5_0 selectors)
+# 4. Quantize 2L DFlash-2 Drafter (IQ2_S + Q3_K fc + BF16 selector_hidden + Q5_0 CPU selectors)
+#    NOTE: selector_hidden.weight is loaded on GPU (glimmer_weights.rs:2595) where Metal
+#    QuantType does NOT support Q5_0; keep it BF16 (~320 KiB) while CPU-only predecessor/successor use Q5_0.
 # -----------------------------------------------------------------------------
 DFLASH_QUANT=""
 if [[ -n "$DFLASH_F16" && -f "$DFLASH_F16" ]]; then
@@ -279,7 +281,7 @@ if [[ -n "$DFLASH_F16" && -f "$DFLASH_F16" ]]; then
     "$QUANTIZE_BIN" \
         --allow-requantize \
         --tensor-type 'fc\.weight=q3_k' \
-        --tensor-type 'selector_hidden\.weight=q5_0' \
+        --tensor-type 'selector_hidden\.weight=bf16' \
         --tensor-type 'selector_predecessor\.weight=q5_0' \
         --tensor-type 'selector_successor\.weight=q5_0' \
         --tensor-type 'attn_conv_proj\.weight=bf16' \
@@ -355,8 +357,8 @@ if [[ "$SKIP_EVAL" -eq 0 ]]; then
 import json, pathlib, sys
 p = json.loads(pathlib.Path(sys.argv[1]).read_text())
 s = json.loads(pathlib.Path(sys.argv[2]).read_text())
-pt = p.get("tokens", p.get("output_tokens", []))
-st = s.get("tokens", s.get("output_tokens", []))
+pt = p.get("generated_tokens", p.get("tokens", p.get("output_tokens", [])))
+st = s.get("generated_tokens", s.get("tokens", s.get("output_tokens", [])))
 match = (pt == st) and len(pt) > 0
 report = {"exact_greedy_parity": match, "plain_len": len(pt), "dflash_len": len(st)}
 pathlib.Path(sys.argv[3]).write_text(json.dumps(report, indent=2))

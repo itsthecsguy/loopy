@@ -93,7 +93,7 @@ BUILTIN_SEED_SPECS: List[Tuple[str, str, Optional[str], bool]] = [
     (
         "math",
         "Find the sum of all positive integers n <= 200 that are divisible by 3 or 5, but not by 15. End with \\boxed{answer}.",
-        "8040",
+        "8003",
         False,
     ),
     (

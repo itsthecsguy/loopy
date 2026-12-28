@@ -362,14 +362,13 @@ def train_main(args: argparse.Namespace) -> None:
     except Exception:
         optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=args.weight_decay)
 
-    # Resume state if checkpoint exists
+    # Resume state if checkpoint exists (for qlora & full-bf16 where weights are checkpointed)
     start_step = 0
     best_eval_loss = float("inf")
     resume_path = pathlib.Path(args.resume_from) if args.resume_from else _find_latest_checkpoint(ckpt_root)
-    if resume_path is not None and (resume_path / "trainer_state.json").is_file():
+    if not is_fsdp2 and resume_path is not None and (resume_path / "trainer_state.json").is_file():
         st = json.loads((resume_path / "trainer_state.json").read_text())
-        start_step = int(st.get("global_step", 0))
-        best_eval_loss = float(st.get("best_eval_loss", float("inf")))
+        weight_restored = False
         if args.mode == "qlora":
             from peft import set_peft_model_state_dict
             from safetensors.torch import load_file
@@ -377,15 +376,20 @@ def train_main(args: argparse.Namespace) -> None:
             adapter_sf = resume_path / "adapter_model.safetensors"
             if adapter_sf.is_file():
                 set_peft_model_state_dict(model, load_file(str(adapter_sf)))
-        elif not is_fsdp2:
+                weight_restored = True
+        else:
             state_pt = resume_path / "model_state.pt"
             if state_pt.is_file():
                 model.load_state_dict(torch.load(state_pt, map_location=device))
-        opt_pt = resume_path / "optimizer.pt"
-        if opt_pt.is_file() and not is_fsdp2:
-            optimizer.load_state_dict(torch.load(opt_pt, map_location=device))
-        if is_main:
-            print(f"[02_train_student] Resumed from {resume_path} at global_step={start_step}")
+                weight_restored = True
+        if weight_restored:
+            start_step = int(st.get("global_step", 0))
+            best_eval_loss = float(st.get("best_eval_loss", float("inf")))
+            opt_pt = resume_path / "optimizer.pt"
+            if opt_pt.is_file():
+                optimizer.load_state_dict(torch.load(opt_pt, map_location=device))
+            if is_main:
+                print(f"[02_train_student] Resumed from {resume_path} at global_step={start_step}")
 
     steps_per_epoch = max(1, math.ceil(len(train_loader) / args.grad_accum))
     total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
@@ -403,16 +407,17 @@ def train_main(args: argparse.Namespace) -> None:
         model.train()
         return sum(losses) / max(1, len(losses))
 
-    def save_checkpoint(step: int, eval_loss: float) -> pathlib.Path:
+    def save_checkpoint(step: int, eval_loss: float) -> Optional[pathlib.Path]:
+        if is_fsdp2:
+            return None
         cdir = ckpt_root / f"checkpoint-{step}"
         if is_main:
             cdir.mkdir(parents=True, exist_ok=True)
             if args.mode == "qlora":
                 model.save_pretrained(cdir)
-            elif not is_fsdp2:
+            else:
                 torch.save(model.state_dict(), cdir / "model_state.pt")
-            if not is_fsdp2:
-                torch.save(optimizer.state_dict(), cdir / "optimizer.pt")
+            torch.save(optimizer.state_dict(), cdir / "optimizer.pt")
             (cdir / "trainer_state.json").write_text(
                 json.dumps(
                     {"global_step": step, "eval_loss": eval_loss, "best_eval_loss": best_eval_loss},

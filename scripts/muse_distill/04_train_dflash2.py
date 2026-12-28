@@ -165,6 +165,29 @@ class DFlash2Spec:
         return 2 * self.conv_kernel * self.conv_groups
 
 
+def sample_dflash2_block_window(
+    seq: Sequence[int],
+    ctx_len_now: int,
+    block_size: int,
+) -> Tuple[List[int], int, List[int], List[int], List[int]]:
+    """Slices `(ctx_ids, anchor_id, gt_tokens, ctx_positions, blk_positions)` matching `dflash2_cpu_ref.rs`.
+
+    Context holds positions `0 .. n-1` (`ctx_ids = seq[:n]`).
+    Block slot 0 sits at position `n` with `anchor = seq[n]`.
+    Block slots `1 .. block_size-1` sit at positions `n+1 .. n+block_size-1` and predict
+    `gt_tokens = seq[n+1 : n+block_size]`.
+    """
+    n = int(ctx_len_now)
+    if n < 1 or n + block_size > len(seq):
+        raise ValueError(f"Invalid DFlash-2 window: n={n}, block_size={block_size}, len(seq)={len(seq)}")
+    ctx_ids = list(seq[:n])
+    anchor_id = int(seq[n])
+    gt_tokens = list(seq[n + 1 : n + block_size])
+    ctx_positions = list(range(0, n))
+    blk_positions = list(range(n, n + block_size))
+    return ctx_ids, anchor_id, gt_tokens, ctx_positions, blk_positions
+
+
 def default_target_layers(n_target_layers: int, n_taps: int = 4) -> List[int]:
     """Selects 4 evenly spaced target layer tap indices in `[1, n_target_layers - 1]`."""
     if n_target_layers <= n_taps:
@@ -788,13 +811,16 @@ def train_dflash2(args: argparse.Namespace) -> None:
 
         for _ in range(args.grad_accum):
             seq = rng.choice(sequences)
-            # Sample anchor position leaving room for a full draft block
+            # Sample context length n in [16, len(seq) - block_size] so:
+            #   ctx = seq[:n] (positions 0..n-1)
+            #   anchor = seq[n] (position n, block slot 0)
+            #   gt_tokens = seq[n+1 : n+block_size] (positions n+1..n+block_size-1, block slots 1..block_size-1)
             max_ctx = len(seq) - spec.block_size
             ctx_len_now = rng.randint(16, max(16, max_ctx))
-            ctx_ids = torch.tensor([seq[:ctx_len_now]], device=device, dtype=torch.long)
-            anchor_id = seq[ctx_len_now - 1]
-            # Target future tokens: positions ctx_len_now .. ctx_len_now + block_size - 2
-            gt_tokens = seq[ctx_len_now : ctx_len_now + spec.block_size - 1]
+            ctx_list, anchor_id, gt_tokens, ctx_pos_list, blk_pos_list = sample_dflash2_block_window(
+                seq, ctx_len_now, spec.block_size
+            )
+            ctx_ids = torch.tensor([ctx_list], device=device, dtype=torch.long)
 
             with torch.no_grad():
                 t_out = target(input_ids=ctx_ids, output_hidden_states=True, use_cache=False)
@@ -806,8 +832,8 @@ def train_dflash2(args: argparse.Namespace) -> None:
             blk_ids[0, 0] = anchor_id
             blk_embeds = F.embedding(blk_ids, embed_weight).to(torch.bfloat16)
 
-            ctx_pos = torch.arange(0, ctx_len_now, device=device, dtype=torch.long)
-            blk_pos = torch.arange(ctx_len_now, ctx_len_now + spec.block_size, device=device, dtype=torch.long)
+            ctx_pos = torch.tensor(ctx_pos_list, device=device, dtype=torch.long)
+            blk_pos = torch.tensor(blk_pos_list, device=device, dtype=torch.long)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 h_out = drafter(taps_cat, blk_embeds, ctx_pos, blk_pos)  # [1, block_size, d]
