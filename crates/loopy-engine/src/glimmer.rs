@@ -477,6 +477,7 @@ impl DiskHeadRowCache {
     /// Reads the rows of `needed` (sorted, unique) that are not cached yet. All of them, hits too, stay
     /// readable through `row` until the next call. If they do not all fit in the cache, the missing ones
     /// go to the returned staging area and nothing is evicted.
+    #[cfg(test)]
     fn load(&mut self, needed: &[u32], mut read: impl FnMut(u32, &mut [u8]) -> Result<()>) -> Result<StagedHeadRows> {
         let mut staged = StagedHeadRows::default();
         let mut misses = Vec::new();
@@ -884,6 +885,12 @@ pub struct MetalGlimmerEngine {
     /// See `take_verify_median_ms`.
     verify_ms: Vec<f64>,
     kernel_profile: String,
+    /// Measured warm FFN probe times at T=16 and T=32 (ms) and drafter probe time (ms) for
+    /// dynamic `TreeLatencyCurve` calibration (auto-unlocks T=32 trees when single-weight-read
+    /// `M=32` NAX is active).
+    t16_ffn_ms: Option<f64>,
+    t32_ffn_ms: Option<f64>,
+    dfl_probe_ms: Option<f64>,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     diag_draft_head_secs: std::cell::Cell<f64>,
     diag_target_head_secs: std::cell::Cell<f64>,
@@ -906,6 +913,9 @@ pub struct KernelChoice {
     nax_off: String,
     nax_check_ms: (f64, f64),
     load_ffn: Option<(CommandTiming, CommandTiming)>,
+    t16_ffn_ms: Option<f64>,
+    t32_ffn_ms: Option<f64>,
+    dfl_probe_ms: Option<f64>,
 }
 
 /// Passes counted by `take_verify_median_ms`: the usual size on a phone, early in a chat.
@@ -1039,30 +1049,60 @@ impl MetalGlimmerEngine {
                 est.saturating_add(96 << 20)
             } else if let Some(budget) = auto_budget {
                 // If all target layers + full drafter exceed budget, but all target layers +
-                // streamed drafter fit, stream the drafter instead of evicting 8 target layers!
+                // streamed drafter fit, stream the minimum number of drafter layers needed
+                // (maximizing resident drafter layers + resident `fc` inside `budget`) instead of
+                // evicting 8 target layers or dropping straight from 5/5 to 0/5!
                 if target_all > 0
                     && target_all + full_dfl + scratch_kv_est.max(96 << 20) > budget
                     && target_all + dfl_1 <= budget
                 {
-                    let slots = if opts.drafter_stream_slots != 0 {
-                        opts.drafter_stream_slots.clamp(1, 2)
-                    } else if target_all + dfl_2 + overhead_2slot <= budget {
-                        2
-                    } else {
-                        1
-                    };
+                    let n_dfl_layers = DFlash2Config::from_gguf(dg).map_or(0, |c| c.n_layers);
+                    let mut chosen: Option<(usize, bool, usize, usize)> = None;
+                    // Try keeping as many drafter layers (and `fc`) resident as fit cleanly under
+                    // `budget` (preferring 2-slot double-buffered streaming when it fits).
+                    'search: for n_res_dfl in (0..n_dfl_layers).rev() {
+                        for stream_fc in [false, true] {
+                            let slot_candidates: &[usize] = if opts.drafter_stream_slots != 0 {
+                                &[opts.drafter_stream_slots.clamp(1, 2)]
+                            } else {
+                                &[2, 1]
+                            };
+                            for &slots in slot_candidates {
+                                let est = DFlash2Weights::estimate_partial_gpu_bytes(
+                                    dg, n_res_dfl, stream_fc, slots,
+                                );
+                                let need = target_all
+                                    .saturating_add(est)
+                                    .saturating_add(if slots >= 2 { overhead_2slot } else { scratch_kv_est });
+                                if need <= budget {
+                                    chosen = Some((n_res_dfl, stream_fc, slots, est));
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                    let (n_res_dfl, stream_fc, slots, est) = chosen.unwrap_or_else(|| {
+                        let slots = if opts.drafter_stream_slots != 0 {
+                            opts.drafter_stream_slots.clamp(1, 2)
+                        } else if target_all + dfl_2 + overhead_2slot <= budget {
+                            2
+                        } else {
+                            1
+                        };
+                        let est = if slots == 1 { dfl_1 } else { dfl_2 };
+                        (0, true, slots, est)
+                    });
                     dfl_load_opts = DFlash2WeightLoadOptions {
-                        resident_layers: Some(0),
-                        stream_fc: true,
+                        resident_layers: Some(n_res_dfl),
+                        stream_fc,
                         stream_slots: slots,
                     };
-                    // Keep all target layers resident (we just freed 490-614 MiB from the drafter).
+                    // Keep all target layers resident (we just freed GPU RAM from the drafter).
                     if target_max_res.is_some() {
                         target_max_res = Some(target_all.max(budget));
                     } else if let Ok(tcfg) = GlimmerConfig::from_gguf(&gguf) {
                         target_res_override = Some(tcfg.n_layers);
                     }
-                    let est = if slots == 1 { dfl_1 } else { dfl_2 };
                     est.saturating_add(64 << 20)
                 } else {
                     full_dfl.saturating_add(256 << 20)
@@ -1198,13 +1238,17 @@ impl MetalGlimmerEngine {
             std::env::var("LOOPY_GLIMMER_HEAD_CACHE_ROWS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(8192)
+                .unwrap_or(if cfg!(target_os = "ios") { 8192 } else { 16384 })
         } else {
             0
         };
         let head_row_cache = RefCell::new(DiskHeadRowCache::new(head_row_bytes, head_cache_cap));
         let embd_row_bytes = weights.token_embd.ggml_type.row_byte_size(d as u64).unwrap_or(0);
-        let embd_cache_cap = if embd_row_bytes > 0 { 2048 } else { 0 };
+        let embd_cache_cap = if embd_row_bytes > 0 {
+            if cfg!(target_os = "ios") { 2048 } else { 4096 }
+        } else {
+            0
+        };
         let embd_row_cache = RefCell::new(DiskHeadRowCache::new(embd_row_bytes, embd_cache_cap));
         let part_elems = if use_2stage { 4 } else { max_head_tok * (GLM_METAL_ARGMAX_TGS as usize) };
         let part_tok = alloc_priv(part_elems, 4, "glm_ptok")?;
@@ -1583,7 +1627,7 @@ impl MetalGlimmerEngine {
                 let sel_cache_cap = std::env::var("LOOPY_GLIMMER_SEL_CACHE_ROWS")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(if cfg!(target_os = "ios") { 8192 } else { 4096 });
+                    .unwrap_or(if cfg!(target_os = "ios") { 16384 } else { 32768 });
                 let selector_prev_cache = RefCell::new(DiskHeadRowCache::new(
                     sel_prev_row_bytes,
                     if sel_prev_row_bytes > 0 { sel_cache_cap } else { 0 },
@@ -1712,6 +1756,9 @@ impl MetalGlimmerEngine {
             active: true,
             verify_ms: Vec::new(),
             kernel_profile: String::new(),
+            t16_ffn_ms: None,
+            t32_ffn_ms: None,
+            dfl_probe_ms: None,
             cancel_flag: None,
             diag_draft_head_secs: std::cell::Cell::new(0.0),
             diag_target_head_secs: std::cell::Cell::new(0.0),
@@ -1950,19 +1997,38 @@ impl MetalGlimmerEngine {
         // Longer windows on the usual kernels (m4, mmh) and on the neural accelerators (na). A kernel
         // that is right but slow on this GPU goes the way of one that failed its check.
         let mut long_str = String::new();
+        let mut measured_t16: Option<f64> = None;
+        let mut measured_t32: Option<f64> = None;
         if self.opts.max_tok >= 16 {
             long_str += " | T16 m4 ";
             match q4q.nax.clone().filter(|n| n.n_types().1 > 0) {
                 Some(nax) => {
-                    let (fast, times) = long_window(&q4q, 16)?;
-                    long_str += &times;
+                    let (fast, base, ms) = time_accelerator(
+                        false,
+                        || run_once(&usual, "auto", 16, 4),
+                        || run_once(&q4q, "auto", 16, 4),
+                    )?;
+                    long_str += &format!("{base:.1} na {ms:.1}");
                     if !fast {
                         long_str += " slow";
                         base_nax = Some(Arc::new(nax.without_reg()));
                         q4q.nax = base_nax.clone();
+                        measured_t16 = Some(base);
+                    } else {
+                        measured_t16 = Some(ms);
                     }
                 }
-                None => long_str += &format!("{:.1}", bench_mode("auto", 16, 4)?),
+                None => {
+                    let ms = bench_mode("auto", 16, 4)?;
+                    measured_t16 = Some(ms);
+                    long_str += &format!("{ms:.1}");
+                }
+            }
+        }
+        if self.opts.max_tok >= 32 && q4q.nax.is_some() {
+            if let Ok(ms32) = bench(&q4q, "auto", 32, 4) {
+                measured_t32 = Some(ms32);
+                long_str += &format!(", T32 na {ms32:.1}");
             }
         }
         if self.opts.max_tok >= 64 {
@@ -1994,6 +2060,8 @@ impl MetalGlimmerEngine {
         self.q4q = q4q;
         self.nax = base_nax;
         self.nax_off = nax_off;
+        self.t16_ffn_ms = measured_t16;
+        self.t32_ffn_ms = measured_t32;
         // If T=16 speed check disabled `q4q_nax_reg` on iOS, step default tree_nodes back down to 7.
         if cfg!(target_os = "ios")
             && std::env::var("LOOPY_GLIMMER_TREE").is_err()
@@ -2003,6 +2071,7 @@ impl MetalGlimmerEngine {
             self.opts.tree_nodes = 7;
         }
         // Also measure one warm T=8 drafter pass with the winning kernel + pack status.
+        let mut measured_dfl: Option<f64> = None;
         let dfl_str = if let Some(dfl) = self.drafter.as_ref() {
             let dpack = if dfl.weights.packed_weights() { "y" } else { "n" };
             let nb = dfl.weights.config().block_size.min(8);
@@ -2022,6 +2091,7 @@ impl MetalGlimmerEngine {
                 (Ok(a), Err(_)) | (Err(_), Ok(a)) => Some(a),
                 _ => None,
             };
+            measured_dfl = dms;
             let dstr = if dfl.weights.n_streamed_layers() > 0 {
                 format!(", dstream {}L", dfl.weights.n_streamed_layers())
             } else {
@@ -2034,6 +2104,7 @@ impl MetalGlimmerEngine {
         } else {
             String::new()
         };
+        self.dfl_probe_ms = measured_dfl;
         let io_str = match io1_ms {
             Some(ms) => format!(", io1 {ms:.1} ms"),
             None => String::new(),
@@ -2226,6 +2297,9 @@ impl MetalGlimmerEngine {
             nax_off: self.nax_off.clone(),
             nax_check_ms: self.nax_check_ms,
             load_ffn: self.diag.load_ffn.get(),
+            t16_ffn_ms: self.t16_ffn_ms,
+            t32_ffn_ms: self.t32_ffn_ms,
+            dfl_probe_ms: self.dfl_probe_ms,
         }
     }
 
@@ -2238,6 +2312,39 @@ impl MetalGlimmerEngine {
         self.nax_off = k.nax_off;
         self.nax_check_ms = k.nax_check_ms;
         self.diag.load_ffn.set(k.load_ffn);
+        self.t16_ffn_ms = k.t16_ffn_ms;
+        self.t32_ffn_ms = k.t32_ffn_ms;
+        self.dfl_probe_ms = k.dfl_probe_ms;
+    }
+
+    /// Lightweight one-shot T=16 vs T=32 FFN probe when `autotune_small_batch_kernel` was not
+    /// called (e.g. CLI runs) so `TreeLatencyCurve` automatically detects single-weight-read M=32.
+    fn ensure_t32_calibrated(&mut self) {
+        if self.t32_ffn_ms.is_some()
+            || !self.nax_reg_active()
+            || self.opts.max_tok < 32
+            || self.weights.layers.len() < 16
+        {
+            return;
+        }
+        let l_idx = self.weights.layers.len() / 2;
+        let lm = &self.weights.layers[l_idx];
+        if !lm.ffn_gate.cols.is_multiple_of(256)
+            || !lm.ffn_up.cols.is_multiple_of(256)
+            || !lm.ffn_down.cols.is_multiple_of(256)
+        {
+            return;
+        }
+        let probe = |n_tok: u32| -> Option<f64> {
+            let _ = self.ffn_probe(&self.q4q, &self.mat_mode, n_tok, self.mma_nsg).ok()?;
+            let a = self.ffn_probe(&self.q4q, &self.mat_mode, n_tok, self.mma_nsg).ok()?.wall_ms;
+            let b = self.ffn_probe(&self.q4q, &self.mat_mode, n_tok, self.mma_nsg).ok()?.wall_ms;
+            Some(a.min(b))
+        };
+        let t16 = if self.t16_ffn_ms.is_none() { probe(16) } else { self.t16_ffn_ms };
+        let t32 = probe(32);
+        self.t16_ffn_ms = t16;
+        self.t32_ffn_ms = t32;
     }
 
     /// Shrinks the longer rings and keeps them short until `allow_long_rings`. Unlike the rest of
@@ -2695,21 +2802,58 @@ impl MetalGlimmerEngine {
         needed.sort_unstable();
         needed.dedup();
         let mut cache = embd_cache.borrow_mut();
-        let staged = cache.load(&needed, |r, buf| embd.read_row_bytes(gguf, r as usize, buf))?;
+        let (staged, _misses) = cache.load_parallel(&needed, &|r, buf| embd.read_row_bytes(gguf, r as usize, buf))?;
 
         let d = embd.cols as usize;
-        let mut raw = vec![0.0f32; d];
-        let mut normed = vec![0.0f32; d];
-        for (t, &tok) in tokens.iter().enumerate() {
-            let row_bytes = cache.row(&staged, tok)?;
-            dequantize_row(embd.ggml_type, row_bytes, &mut raw)?;
-            // Muse Glimmer target embeddings pass through a weightless RMSNorm.
-            let ss: f32 = raw.iter().map(|&v| v * v).sum();
-            let inv = 1.0f32 / (ss / d as f32 + eps).sqrt();
-            for (o, &v) in normed.iter_mut().zip(&raw) {
-                *o = v * inv;
+        let cache_ref = &*cache;
+        let staged_ref = &staged;
+        let dst_ptr = dst.contents_ptr() as usize;
+        let n_threads = cpu_pool_max_threads();
+        if tokens.len() >= 4 && n_threads > 1 {
+            let first_err: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+            parallel_for(tokens.len(), n_threads.min(tokens.len()), |t| {
+                let tok = tokens[t];
+                let mut raw = vec![0.0f32; d];
+                // Safety: each token index `t` writes its own disjoint `[t*d..(t+1)*d]` f32 slice in shared `dst`.
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(t * d), d)
+                };
+                let res = cache_ref
+                    .row(staged_ref, tok)
+                    .and_then(|row_bytes| dequantize_row(embd.ggml_type, row_bytes, &mut raw).map_err(EngineError::from));
+                match res {
+                    Ok(()) => {
+                        let ss: f32 = raw.iter().map(|&v| v * v).sum();
+                        let inv = 1.0f32 / (ss / d as f32 + eps).sqrt();
+                        for (o, &v) in out_slice.iter_mut().zip(&raw) {
+                            *o = v * inv;
+                        }
+                    }
+                    Err(e) => {
+                        let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                    }
+                }
+            })?;
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+                return Err(e);
             }
-            dst.write_slice(t * d * 4, &normed);
+        } else {
+            let mut raw = vec![0.0f32; d];
+            for (t, &tok) in tokens.iter().enumerate() {
+                let row_bytes = cache_ref.row(staged_ref, tok)?;
+                dequantize_row(embd.ggml_type, row_bytes, &mut raw)?;
+                let out_slice = unsafe {
+                    std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(t * d), d)
+                };
+                let ss: f32 = raw.iter().map(|&v| v * v).sum();
+                let inv = 1.0f32 / (ss / d as f32 + eps).sqrt();
+                for (o, &v) in out_slice.iter_mut().zip(&raw) {
+                    *o = v * inv;
+                }
+            }
         }
         Ok(())
     }
@@ -3262,7 +3406,7 @@ impl MetalGlimmerEngine {
             match self.diag.trace_chunk().or(override_val) {
                 Some(v) => v,
                 None if cfg!(target_os = "ios") => {
-                    if n <= 16 { 8 } else { 4 }
+                    if n <= 32 { 8 } else { 4 }
                 }
                 None => 0,
             }
@@ -3576,7 +3720,7 @@ impl MetalGlimmerEngine {
                 if defer_disk_head {
                     return Ok((Vec::new(), Vec::new()));
                 }
-                self.refine_head_from_disk(
+                let _ = self.refine_head_from_disk(
                     &h_v,
                     &self.scratch.cand_ids,
                     &self.scratch.cand_logits,
@@ -3611,8 +3755,11 @@ impl MetalGlimmerEngine {
     /// 2. Serves hot vocabulary rows from an in-memory LRU cache (~10 MiB on iOS), `pread`ing only
     ///    cache misses in ascending file-offset order.
     /// 3. Computes exact quantized dot products directly on CPU against the unified shared `x_in`
-    ///    buffer (parallelized across tokens when `n_tok >= 4`), eliminating the second Metal
+    ///    buffer (parallelized across tokens when `n_tok >= 2`), eliminating the second Metal
     ///    command buffer and GPU-CPU round-trip completely!
+    ///
+    /// Returns `Some(lse_top_m)` (log-sum-exp over all `top_m` refined candidates per slot) when
+    /// `top_k > 1` so the DFlash-2 tree builder can use true out-of-top-k tail probability mass.
     #[allow(clippy::too_many_arguments)]
     fn refine_head_from_disk(
         &self,
@@ -3625,7 +3772,7 @@ impl MetalGlimmerEngine {
         top_k: u32,
         logit_scale: f32,
         softcap: f32,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<f32>>> {
         let t_head = Instant::now();
         let h1b = self
             .weights
@@ -3639,25 +3786,42 @@ impl MetalGlimmerEngine {
         let total = n_tok * m_cand;
         let k_want = (top_k as usize).clamp(1, 16);
 
-        let top_m = if k_want == 1 {
+        let (top_m_base, drafter_explicit) = if k_want == 1 {
             static TARGET_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *TARGET_M.get_or_init(|| {
+            let m = *TARGET_M.get_or_init(|| {
                 std::env::var("LOOPY_GLIMMER_HEAD_TOPM")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(if cfg!(target_os = "ios") { 48 } else { 64 })
-            })
+            });
+            (m, true)
         } else {
-            static DRAFTER_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *DRAFTER_M.get_or_init(|| {
-                std::env::var("LOOPY_GLIMMER_DRAFTER_HEAD_TOPM")
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(48)
+            static DRAFTER_M: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
+            *DRAFTER_M.get_or_init(|| match std::env::var("LOOPY_GLIMMER_DRAFTER_HEAD_TOPM")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+            {
+                Some(v) => (v, true),
+                None => (48, false),
             })
-        }
-        .max(k_want * 2)
-        .min(m_cand);
+        };
+        let top_m_floor = (k_want * 2).min(m_cand);
+        let top_m_for_slot = |t: usize| -> usize {
+            let m = if k_want > 1 && !drafter_explicit {
+                // Shallow slots (0..4) dominate tree branching; deeper slots need fewer coarse
+                // candidates, cutting `output.weight` `pread` misses & CPU dot-products ~30%.
+                if t < 4 {
+                    top_m_base
+                } else if t < 8 {
+                    top_m_base.min(36)
+                } else {
+                    top_m_base.min(28)
+                }
+            } else {
+                top_m_base
+            };
+            m.max(top_m_floor).min(m_cand)
+        };
 
         // Safety: the preceding command buffer has completed via commit_and_wait.
         let cand_ids = unsafe { &cand_ids_buf.as_slice::<u32>()[..total] };
@@ -3671,6 +3835,7 @@ impl MetalGlimmerEngine {
         let mut per_tok_rows: Vec<Vec<u32>> = Vec::with_capacity(n_tok);
         let mut scratch_pairs: Vec<(u32, f32)> = Vec::with_capacity(m_cand);
         for t in 0..n_tok {
+            let top_m = top_m_for_slot(t);
             scratch_pairs.clear();
             let base = t * m_cand;
             for i in 0..m_cand {
@@ -3702,13 +3867,19 @@ impl MetalGlimmerEngine {
         })?;
         self.diag_head_misses.set(self.diag_head_misses.get() + misses);
 
-        // 3. Exact quantized dot products + top-k selection on CPU (zero extra Metal CB / sync!).
+        // 3. Exact quantized dot products + top-k selection (+ exact top-M LSE) on CPU.
         let ggml_ty = out_mat.ggml_type;
         let cache_ref = &*cache;
         let staged_ref = &staged;
+        let want_lse = k_want > 1;
 
-        let score_rows = |x_tok: &[f32], rows: &[u32]| -> Result<Vec<(u32, f32)>> {
-            let mut best: Vec<(u32, f32)> = Vec::with_capacity(k_want + 1);
+        type TopKRes = ([(u32, f32); 16], usize, f32);
+        let score_rows = |x_tok: &[f32], rows: &[u32]| -> Result<TopKRes> {
+            let mut best = [(u32::MAX, f32::NEG_INFINITY); 16];
+            let mut n_best = 0usize;
+            // Track exact log-sum-exp over all refined rows in one streaming pass.
+            let mut lse_max = f32::NEG_INFINITY;
+            let mut lse_sum = 0.0f32;
             for &r in rows {
                 let raw = cache_ref.row(staged_ref, r)?;
                 let mut v = dot_row_f32_fast(ggml_ty, raw, x_tok)?;
@@ -3718,57 +3889,71 @@ impl MetalGlimmerEngine {
                 if softcap > 0.0 {
                     v = softcap * (v / softcap).tanh();
                 }
-                if best.len() < k_want
-                    || v > best.last().unwrap().1
-                    || (v == best.last().unwrap().1 && r < best.last().unwrap().0)
-                {
-                    let pos = best
-                        .iter()
-                        .position(|&(br, bv)| v > bv || (v == bv && r < br))
-                        .unwrap_or(best.len());
-                    best.insert(pos, (r, v));
-                    if best.len() > k_want {
-                        best.pop();
+                if want_lse && v.is_finite() {
+                    if v > lse_max {
+                        if lse_max.is_finite() {
+                            lse_sum = lse_sum * (lse_max - v).exp() + 1.0;
+                        } else {
+                            lse_sum = 1.0;
+                        }
+                        lse_max = v;
+                    } else {
+                        lse_sum += (v - lse_max).exp();
                     }
                 }
+                if n_best < k_want
+                    || v > best[n_best - 1].1
+                    || (v == best[n_best - 1].1 && r < best[n_best - 1].0)
+                {
+                    let mut pos = n_best;
+                    while pos > 0
+                        && (v > best[pos - 1].1 || (v == best[pos - 1].1 && r < best[pos - 1].0))
+                    {
+                        pos -= 1;
+                    }
+                    let new_len = (n_best + 1).min(k_want);
+                    if pos < new_len {
+                        for j in (pos + 1..new_len).rev() {
+                            best[j] = best[j - 1];
+                        }
+                        best[pos] = (r, v);
+                    }
+                    n_best = new_len;
+                }
             }
-            Ok(best)
-        };
-
-        let finalize_best = |mut best: Vec<(u32, f32)>| -> (Vec<u32>, Vec<f32>) {
-            while best.len() < k_want {
-                best.push((u32::MAX, f32::NEG_INFINITY));
-            }
-            let toks = best.iter().map(|&(r, _)| r).collect();
-            let vals = best.iter().map(|&(_, v)| v).collect();
-            (toks, vals)
+            let lse = if want_lse && lse_sum > 0.0 && lse_max.is_finite() {
+                lse_max + lse_sum.ln()
+            } else {
+                f32::NAN
+            };
+            Ok((best, n_best, lse))
         };
 
         let mut out_tok = vec![u32::MAX; n_tok * k_want];
         let mut out_val = vec![f32::NEG_INFINITY; n_tok * k_want];
+        let mut lse_out = if want_lse { vec![f32::NAN; n_tok] } else { Vec::new() };
         let n_threads = cpu_pool_max_threads();
 
         if n_tok >= 2 {
             let nt_use = n_threads.min(n_tok);
             let out_tok_ptr = out_tok.as_mut_ptr() as usize;
             let out_val_ptr = out_val.as_mut_ptr() as usize;
+            let lse_ptr = lse_out.as_mut_ptr() as usize;
             let first_err: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
             parallel_for(n_tok, nt_use, |t| {
                 match score_rows(&x_all[t * d..(t + 1) * d], &per_tok_rows[t]) {
-                    Ok(best) => {
-                        let (toks, vals) = finalize_best(best);
+                    Ok((best, _n_best, lse)) => {
                         // Safety: each token index `t` writes its own disjoint `[t*k_want .. (t+1)*k_want]`.
                         unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                toks.as_ptr(),
-                                (out_tok_ptr as *mut u32).add(t * k_want),
-                                k_want,
-                            );
-                            std::ptr::copy_nonoverlapping(
-                                vals.as_ptr(),
-                                (out_val_ptr as *mut f32).add(t * k_want),
-                                k_want,
-                            );
+                            let tp = (out_tok_ptr as *mut u32).add(t * k_want);
+                            let vp = (out_val_ptr as *mut f32).add(t * k_want);
+                            for (j, &(tok_r, tok_v)) in best.iter().enumerate().take(k_want) {
+                                *tp.add(j) = tok_r;
+                                *vp.add(j) = tok_v;
+                            }
+                            if want_lse {
+                                *(lse_ptr as *mut f32).add(t) = lse;
+                            }
                         }
                     }
                     Err(e) => {
@@ -3784,45 +3969,87 @@ impl MetalGlimmerEngine {
             }
         } else if n_tok == 1 {
             let rows0 = &per_tok_rows[0];
-            let best = if n_threads > 1 && rows0.len() >= 16 {
-                let nt_use = n_threads.min(rows0.len() / 8).max(1);
+            if n_threads > 1 && rows0.len() >= 16 {
+                let nt_use = n_threads.min(rows0.len() / 8).clamp(1, 8);
                 let chunk = rows0.len().div_ceil(nt_use);
                 let n_chunks = rows0.len().div_ceil(chunk);
-                type PartialTopK = std::sync::Mutex<Option<Result<Vec<(u32, f32)>>>>;
-                let partials: Vec<PartialTopK> = (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+                let mut partials = [([(u32::MAX, f32::NEG_INFINITY); 16], 0usize, f32::NAN); 8];
+                let partials_ptr = partials.as_mut_ptr() as usize;
+                let first_err: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
                 parallel_for(n_chunks, nt_use, |ci| {
                     let r0 = ci * chunk;
                     let r1 = (r0 + chunk).min(rows0.len());
-                    let res = score_rows(&x_all[0..d], &rows0[r0..r1]);
-                    *partials[ci].lock().unwrap_or_else(|x| x.into_inner()) = Some(res);
-                })?;
-                let mut merged: Vec<(u32, f32)> = Vec::with_capacity(k_want + 1);
-                for slot in partials {
-                    if let Some(res) = slot.into_inner().unwrap_or_else(|x| x.into_inner()) {
-                        for (r, v) in res? {
-                            if merged.len() < k_want
-                                || v > merged.last().unwrap().1
-                                || (v == merged.last().unwrap().1 && r < merged.last().unwrap().0)
-                            {
-                                let pos = merged
-                                    .iter()
-                                    .position(|&(br, bv)| v > bv || (v == bv && r < br))
-                                    .unwrap_or(merged.len());
-                                merged.insert(pos, (r, v));
-                                if merged.len() > k_want {
-                                    merged.pop();
-                                }
+                    match score_rows(&x_all[0..d], &rows0[r0..r1]) {
+                        Ok(res) => unsafe {
+                            *(partials_ptr as *mut ([(u32, f32); 16], usize, f32)).add(ci) = res;
+                        },
+                        Err(e) => {
+                            let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                            if g.is_none() {
+                                *g = Some(e);
                             }
                         }
                     }
+                })?;
+                if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+                    return Err(e);
                 }
-                merged
+                let mut merged = [(u32::MAX, f32::NEG_INFINITY); 16];
+                let mut n_merged = 0usize;
+                let mut lse_max = f32::NEG_INFINITY;
+                let mut lse_sum = 0.0f32;
+                for &(best_c, nb_c, lse_c) in &partials[..n_chunks] {
+                    if want_lse && lse_c.is_finite() {
+                        if lse_c > lse_max {
+                            if lse_max.is_finite() {
+                                lse_sum = lse_sum * (lse_max - lse_c).exp() + 1.0;
+                            } else {
+                                lse_sum = 1.0;
+                            }
+                            lse_max = lse_c;
+                        } else {
+                            lse_sum += (lse_c - lse_max).exp();
+                        }
+                    }
+                    for &(r, v) in &best_c[..nb_c] {
+                        if n_merged < k_want
+                            || v > merged[n_merged - 1].1
+                            || (v == merged[n_merged - 1].1 && r < merged[n_merged - 1].0)
+                        {
+                            let mut pos = n_merged;
+                            while pos > 0
+                                && (v > merged[pos - 1].1 || (v == merged[pos - 1].1 && r < merged[pos - 1].0))
+                            {
+                                pos -= 1;
+                            }
+                            let new_len = (n_merged + 1).min(k_want);
+                            if pos < new_len {
+                                for j in (pos + 1..new_len).rev() {
+                                    merged[j] = merged[j - 1];
+                                }
+                                merged[pos] = (r, v);
+                            }
+                            n_merged = new_len;
+                        }
+                    }
+                }
+                for j in 0..k_want {
+                    out_tok[j] = merged[j].0;
+                    out_val[j] = merged[j].1;
+                }
+                if want_lse && lse_sum > 0.0 && lse_max.is_finite() {
+                    lse_out[0] = lse_max + lse_sum.ln();
+                }
             } else {
-                score_rows(&x_all[0..d], rows0)?
-            };
-            let (toks, vals) = finalize_best(best);
-            out_tok[0..k_want].copy_from_slice(&toks);
-            out_val[0..k_want].copy_from_slice(&vals);
+                let (best, _nb, lse) = score_rows(&x_all[0..d], rows0)?;
+                for j in 0..k_want {
+                    out_tok[j] = best[j].0;
+                    out_val[j] = best[j].1;
+                }
+                if want_lse {
+                    lse_out[0] = lse;
+                }
+            }
         }
 
         out_tok_buf.write_slice(0, &out_tok);
@@ -3833,6 +4060,76 @@ impl MetalGlimmerEngine {
         } else {
             self.diag_target_head_secs.set(self.diag_target_head_secs.get() + elapsed);
         }
+        Ok(if want_lse { Some(lse_out) } else { None })
+    }
+
+    #[inline]
+    fn target_head_top_m(m_cand: usize) -> usize {
+        static TARGET_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        (*TARGET_M.get_or_init(|| {
+            std::env::var("LOOPY_GLIMMER_HEAD_TOPM")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if cfg!(target_os = "ios") { 48 } else { 64 })
+        }))
+        .max(2)
+        .min(m_cand)
+    }
+
+    /// Batch-prefetches `output.weight` rows for the likely-visited prefix nodes (`node_indices`)
+    /// into `head_row_cache` in ONE parallel `load_parallel` pass so subsequent lazy
+    /// `refine_target_node_from_disk` calls hit RAM with zero serial `pread` stalls.
+    fn prefetch_target_nodes_from_disk(&self, node_indices: &[usize]) -> Result<()> {
+        if node_indices.len() <= 1 {
+            return Ok(());
+        }
+        let Some(h1b) = self.weights.output_1b.as_ref() else {
+            return Ok(());
+        };
+        let t_head = Instant::now();
+        let out_mat = &self.weights.output;
+        let vocab = out_mat.rows;
+        let m_cand = (h1b.n_tg * h1b.k_tg) as usize;
+        let top_m = Self::target_head_top_m(m_cand);
+
+        let mut needed: Vec<u32> = Vec::with_capacity(node_indices.len() * top_m);
+        let mut scratch_pairs: Vec<(u32, f32)> = Vec::with_capacity(m_cand);
+        let total_cands = unsafe { self.scratch.cand_ids.as_slice::<u32>() };
+        let total_vals = unsafe { self.scratch.cand_logits.as_slice::<f32>() };
+        for &node_idx in node_indices {
+            let off = node_idx * m_cand;
+            if off + m_cand > total_cands.len() {
+                continue;
+            }
+            scratch_pairs.clear();
+            for i in 0..m_cand {
+                let r = total_cands[off + i];
+                if r < vocab {
+                    scratch_pairs.push((r, total_vals[off + i]));
+                }
+            }
+            if scratch_pairs.len() > top_m {
+                scratch_pairs.select_nth_unstable_by(top_m, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                scratch_pairs.truncate(top_m);
+            }
+            for &(r, _) in &scratch_pairs {
+                needed.push(r);
+            }
+        }
+        needed.sort_unstable();
+        needed.dedup();
+        let mut cache = self.scratch.head_row_cache.borrow_mut();
+        if needed.len() <= cache.cap {
+            let gguf = self.weights.gguf();
+            let (_staged, misses) = cache.load_parallel(&needed, &|r, dst| {
+                out_mat.read_row_bytes(gguf, r as usize, dst)
+            })?;
+            self.diag_head_misses.set(self.diag_head_misses.get() + misses);
+        }
+        self.diag_target_head_secs
+            .set(self.diag_target_head_secs.get() + t_head.elapsed().as_secs_f64());
         Ok(())
     }
 
@@ -3849,17 +4146,7 @@ impl MetalGlimmerEngine {
         let vocab = out_mat.rows;
         let d = out_mat.cols as usize;
         let m_cand = (h1b.n_tg * h1b.k_tg) as usize;
-        let top_m = {
-            static TARGET_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *TARGET_M.get_or_init(|| {
-                std::env::var("LOOPY_GLIMMER_HEAD_TOPM")
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(if cfg!(target_os = "ios") { 48 } else { 64 })
-            })
-        }
-        .max(2)
-        .min(m_cand);
+        let top_m = Self::target_head_top_m(m_cand);
 
         let cand_off = node_idx * m_cand;
         // Safety: the preceding command buffer completed via commit_and_wait.
@@ -3921,24 +4208,34 @@ impl MetalGlimmerEngine {
         let n_threads = cpu_pool_max_threads();
 
         let (best_r, _) = if n_threads > 1 && rows.len() >= 16 {
-            let nt_use = n_threads.min(rows.len() / 8).max(1);
+            let nt_use = n_threads.min(rows.len() / 8).clamp(1, 8);
             let chunk = rows.len().div_ceil(nt_use);
             let n_chunks = rows.len().div_ceil(chunk);
-            type PartialTop1 = std::sync::Mutex<Option<Result<(u32, f32)>>>;
-            let partials: Vec<PartialTop1> = (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+            let mut partials = [(u32::MAX, f32::NEG_INFINITY); 8];
+            let partials_ptr = partials.as_mut_ptr() as usize;
+            let first_err: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
             parallel_for(n_chunks, nt_use, |ci| {
                 let r0 = ci * chunk;
                 let r1 = (r0 + chunk).min(rows.len());
-                let res = score_slice(&rows[r0..r1]);
-                *partials[ci].lock().unwrap_or_else(|x| x.into_inner()) = Some(res);
-            })?;
-            let mut best = (u32::MAX, f32::NEG_INFINITY);
-            for slot in partials {
-                if let Some(res) = slot.into_inner().unwrap_or_else(|x| x.into_inner()) {
-                    let (r, v) = res?;
-                    if v > best.1 || (v == best.1 && r < best.0) {
-                        best = (r, v);
+                match score_slice(&rows[r0..r1]) {
+                    Ok(res) => unsafe {
+                        *(partials_ptr as *mut (u32, f32)).add(ci) = res;
+                    },
+                    Err(e) => {
+                        let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
                     }
+                }
+            })?;
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+                return Err(e);
+            }
+            let mut best = (u32::MAX, f32::NEG_INFINITY);
+            for &(r, v) in &partials[..n_chunks] {
+                if v > best.1 || (v == best.1 && r < best.0) {
+                    best = (r, v);
                 }
             }
             best
@@ -4659,20 +4956,50 @@ impl MetalGlimmerEngine {
             )?;
             cmd.memory_barrier_buffers();
 
+            // Stage `fused_v` ONCE across all 5 drafter KV layers when NAX handles them,
+            // avoiding 4 redundant `q4q_nax_x` staging dispatches + barriers per step!
+            let all_kv_nax = self.q4q.nax.as_ref().is_some_and(|nax| {
+                !matches!(self.mat_mode.as_str(), "gemv" | "gemm_pf" | "mma_f16" | "mmh64")
+                    && NaxQuant::can_stage(&fused_v, &dfl_xh_v, d, cnt_u32)
+                    && (0..dcfg.n_layers).all(|il| {
+                        let (wk, wv, _) = dfl.weights.layer_kv(il);
+                        nax.takes(&wk.to_q4_mat(k_v.clone(), kv_dim), cnt_u32)
+                            && nax.takes(&wv.to_q4_mat(v_v.clone(), kv_dim), cnt_u32)
+                    })
+            });
+            if all_kv_nax {
+                self.q4q.nax.as_ref().unwrap().stage(cmd, &fused_v, &dfl_xh_v, d, cnt_u32)?;
+                cmd.memory_barrier_buffers();
+            }
+
             for il in 0..dcfg.n_layers {
                 let (wk, wv, k_norm) = dfl.weights.layer_kv(il);
-                Self::dispatch_mats(
-                    &self.q4q,
-                    &self.ink2q,
-                    cmd,
-                    &[(wk, k_v.clone(), kv_dim), (wv, v_v.clone(), kv_dim)],
-                    &fused_v,
-                    Some(&dfl_xh_v),
-                    d,
-                    cnt_u32,
-                    &self.mat_mode,
-                    self.mma_nsg,
-                )?;
+                if all_kv_nax {
+                    let nax = self.q4q.nax.as_ref().unwrap();
+                    nax.mats(
+                        cmd,
+                        &[
+                            wk.to_q4_mat(k_v.clone(), kv_dim),
+                            wv.to_q4_mat(v_v.clone(), kv_dim),
+                        ],
+                        &dfl_xh_v,
+                        d,
+                        cnt_u32,
+                    )?;
+                } else {
+                    Self::dispatch_mats(
+                        &self.q4q,
+                        &self.ink2q,
+                        cmd,
+                        &[(wk, k_v.clone(), kv_dim), (wv, v_v.clone(), kv_dim)],
+                        &fused_v,
+                        Some(&dfl_xh_v),
+                        d,
+                        cnt_u32,
+                        &self.mat_mode,
+                        self.mma_nsg,
+                    )?;
+                }
                 cmd.memory_barrier_buffers();
 
                 let qk_p = DflQkRopeParams {
@@ -5208,12 +5535,25 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
-    /// Writes `[anchor, <mask> * (n_block - 1)]` into `dfl.x` and encodes one DFlash-2 draft block pass
-    /// into `cmd`, using `n_ctx_eff` context tokens and RoPE position `rope_pos0`.
+    /// Encodes one DFlash-2 draft block pass into `cmd` with predictions starting at `start_slot`
+    /// (`1` for `[anchor, <mask>*]`, `2` for `[anchor, fork_tok, <mask>*]`), using `n_ctx_eff`
+    /// context tokens and RoPE position `rope_pos0`.
     fn encode_draft_lattice<'a>(
+        &'a self,
+        cmd: CommandBatch<'a>,
+        n_block: usize,
+        n_ctx_eff: u32,
+        rope_pos0: u32,
+        fc_in_flight: bool,
+    ) -> Result<CommandBatch<'a>> {
+        self.encode_draft_lattice_from(cmd, n_block, 1, n_ctx_eff, rope_pos0, fc_in_flight)
+    }
+
+    fn encode_draft_lattice_from<'a>(
         &'a self,
         mut cmd: CommandBatch<'a>,
         n_block: usize,
+        start_slot: usize,
         n_ctx_eff: u32,
         rope_pos0: u32,
         fc_in_flight: bool,
@@ -5223,7 +5563,12 @@ impl MetalGlimmerEngine {
             .as_ref()
             .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
         let dcfg = dfl.weights.config();
-        let n_slots = n_block - 1;
+        let n_slots = n_block.saturating_sub(start_slot);
+        if n_slots == 0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "encode_draft_lattice_from: start_slot {start_slot} >= n_block {n_block}"
+            )));
+        }
         let top_k = dcfg.selector_top_k;
         let rank = dcfg.selector_rank;
         let d = dcfg.hidden_size as u32;
@@ -5241,6 +5586,33 @@ impl MetalGlimmerEngine {
         let attn_scale = 1.0f32 / (dcfg.head_dim as f32).sqrt();
 
         let n_res = dfl.weights.n_resident_layers();
+        // When partial-resident drafter (`n_res > 0`) AND streamed layers coexist, kick off
+        // background HW IO prefetch for streamed `Layer(0)` (and `Layer(1)` in 2-slot mode)
+        // BEFORE encoding the resident layers so DMA overlaps with resident drafter compute!
+        if n_res > 0 {
+            if let Some(st) = dfl.weights.streamer() {
+                let ns = st.layers.len();
+                if ns > 0 && st.has_hw_io() && !(fc_in_flight && st.fc.is_some()) {
+                    let n_buf_slots = st.n_slots();
+                    let base_slot = if n_buf_slots >= 2
+                        && st.slot_item(1) == Some(DflStreamItem::Layer(0))
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    if st.slot_item(base_slot) != Some(DflStreamItem::Layer(0)) {
+                        let _ = st.enqueue_hw_load_bg(DflStreamItem::Layer(0), base_slot);
+                    }
+                    if n_buf_slots >= 2 && ns > 1 {
+                        let s1_slot = (base_slot + 1) % n_buf_slots;
+                        if st.slot_item(s1_slot) != Some(DflStreamItem::Layer(1)) {
+                            let _ = st.enqueue_hw_load_bg(DflStreamItem::Layer(1), s1_slot);
+                        }
+                    }
+                }
+            }
+        }
         for il in 0..n_res {
             self.encode_draft_layer(
                 &cmd,
@@ -5362,10 +5734,10 @@ impl MetalGlimmerEngine {
             }
         }
 
-        // Final output norm on slots 1..n_block (skipping slot 0!)
+        // Final output norm on slots `start_slot..n_block` (skipping fixed prefix slots!)
         let x_slots = BufferView {
             buffer: dfl.x.buffer.clone(),
-            offset: dfl.x.offset + (d as usize) * 4,
+            offset: dfl.x.offset + start_slot * (d as usize) * 4,
             len: n_slots * (d as usize) * 4,
         };
         self.ops.rms_norm(
@@ -5507,23 +5879,32 @@ impl MetalGlimmerEngine {
         Ok(cmd)
     }
 
-    /// Reads back `(cand, unary, gates)` after a drafter CB completes and builds pairwise scores.
+    /// Reads back `(cand, unary, gates)` after a drafter CB completes and builds pairwise scores
+    /// (plus optional per-slot `lse_top_m` from disk-backed head refinement).
     #[allow(clippy::type_complexity)]
     fn finish_draft_lattice(
         &self,
         anchor: u32,
         n_block: usize,
-    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize)> {
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize, Option<Vec<f32>>)> {
+        self.finish_draft_lattice_slots(anchor, n_block - 1)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_draft_lattice_slots(
+        &self,
+        pred0: u32,
+        n_slots: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize, Option<Vec<f32>>)> {
         let dfl = self
             .drafter
             .as_ref()
             .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
         let dcfg = dfl.weights.config();
-        let n_slots = n_block - 1;
         let top_k = dcfg.selector_top_k;
         let rank = dcfg.selector_rank;
 
-        if self.weights.output_disk_backed && self.weights.output_1b.is_some() {
+        let lse_top_m = if self.weights.output_disk_backed && self.weights.output_1b.is_some() {
             let act_q = act_code(self.opts.drafter_act);
             let head_in = if act_q != 0 {
                 dfl.h.clone()
@@ -5545,8 +5926,10 @@ impl MetalGlimmerEngine {
                 top_k as u32,
                 dcfg.logit_scale,
                 softcap_pre,
-            )?;
-        }
+            )?
+        } else {
+            None
+        };
 
         let t_sel = Instant::now();
         let cand = dfl.out_cand.read_vec::<u32>(n_slots * top_k);
@@ -5561,7 +5944,7 @@ impl MetalGlimmerEngine {
         // Collect all unique selector rows needed this step, sort by row index, and serve hits
         // from the clock caches (parallel-preading misses in ascending file-offset order).
         let mut prev_needed: Vec<u32> = Vec::with_capacity(1 + n_slots.saturating_sub(1) * top_k);
-        prev_needed.push(anchor);
+        prev_needed.push(pred0);
         if n_slots > 1 {
             prev_needed.extend_from_slice(&cand[..(n_slots - 1) * top_k]);
         }
@@ -5614,7 +5997,7 @@ impl MetalGlimmerEngine {
                 &mut succ_heap
             };
             for j in 0..n_preds {
-                let ptok = if s == 0 { anchor } else { cand[(s - 1) * top_k + j] };
+                let ptok = if s == 0 { pred0 } else { cand[(s - 1) * top_k + j] };
                 let raw = prev_cache_ref.row(prev_staged_ref, ptok)?;
                 dequant_mul_row_fast(prev_ty, raw, g_row, &mut pred_rows[j * rank..(j + 1) * rank])?;
             }
@@ -5673,29 +6056,38 @@ impl MetalGlimmerEngine {
         }
         self.diag_draft_head_secs
             .set(self.diag_draft_head_secs.get() + t_sel.elapsed().as_secs_f64());
-        Ok((cand, unary, scores, top_k))
+        Ok((cand, unary, scores, top_k, lse_top_m))
     }
 
-    fn write_drafter_anchor(&self, anchor: u32, n_block: usize) -> Result<()> {
+    fn write_drafter_prefix(&self, prefix: &[u32], n_block: usize) -> Result<()> {
         let dfl = self
             .drafter
             .as_ref()
             .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
         let du = dfl.weights.config().hidden_size;
-        let mut anchor_row = vec![0.0f32; du];
+        let mut needed: Vec<u32> = prefix.to_vec();
+        needed.sort_unstable();
+        needed.dedup();
+        let embd = &self.weights.token_embd;
+        let gguf = self.weights.gguf();
         let mut embd_cache = self.scratch.embd_row_cache.borrow_mut();
-        let staged = embd_cache.load(&[anchor], |r, dst| {
-            self.weights
-                .token_embd
-                .read_row_bytes(self.weights.gguf(), r as usize, dst)
+        let (staged, _) = embd_cache.load_parallel(&needed, &|r, dst| {
+            embd.read_row_bytes(gguf, r as usize, dst)
         })?;
-        let raw = embd_cache.row(&staged, anchor)?;
-        dequantize_row(self.weights.token_embd.ggml_type, raw, &mut anchor_row)?;
-        dfl.x.buffer.write_slice(dfl.x.offset, &anchor_row);
-        for s in 1..n_block {
+        let mut row = vec![0.0f32; du];
+        for (i, &tok) in prefix.iter().enumerate() {
+            let raw = embd_cache.row(&staged, tok)?;
+            dequantize_row(self.weights.token_embd.ggml_type, raw, &mut row)?;
+            dfl.x.buffer.write_slice(dfl.x.offset + i * du * 4, &row);
+        }
+        for s in prefix.len()..n_block {
             dfl.x.buffer.write_slice(dfl.x.offset + s * du * 4, &dfl.mask_embd);
         }
         Ok(())
+    }
+
+    fn write_drafter_anchor(&self, anchor: u32, n_block: usize) -> Result<()> {
+        self.write_drafter_prefix(&[anchor], n_block)
     }
 
     /// Runs one DFlash-2 draft block pass (`[anchor, <mask> * (n_block - 1)]`).
@@ -5705,6 +6097,16 @@ impl MetalGlimmerEngine {
         anchor: u32,
         n_block: usize,
     ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize)> {
+        let (c, u, sc, tk, _) = self.draft_lattice_with_lse(anchor, n_block)?;
+        Ok((c, u, sc, tk))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn draft_lattice_with_lse(
+        &mut self,
+        anchor: u32,
+        n_block: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize, Option<Vec<f32>>)> {
         let (n_block, n_ctx) = {
             let dfl = self
                 .drafter
@@ -5730,7 +6132,7 @@ impl MetalGlimmerEngine {
         spine_leaf: u32,
         n_block: usize,
         pos_offset: usize,
-    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize)> {
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize, Option<Vec<f32>>)> {
         let (n_block, n_ctx) = {
             let dfl = self
                 .drafter
@@ -5748,6 +6150,33 @@ impl MetalGlimmerEngine {
         self.finish_draft_lattice(spine_leaf, n_block)
     }
 
+    /// Runs a conditional depth-1 fork DFlash-2 pass (`[anchor, fork_tok, <mask>*(n_block-2)]`)
+    /// without mutating `dfl.n_ctx`, returning conditioned slots `0..(n_block-2)` starting right
+    /// after `fork_tok` with exact pairwise selector conditioning on `fork_tok`.
+    #[allow(clippy::type_complexity)]
+    fn draft_lattice_fork(
+        &mut self,
+        anchor: u32,
+        fork_tok: u32,
+        n_block: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<f32>, usize, Option<Vec<f32>>)> {
+        let (n_block, n_ctx) = {
+            let dfl = self
+                .drafter
+                .as_ref()
+                .ok_or_else(|| EngineError::Unsupported("no DFlash-2 drafter loaded".into()))?;
+            (n_block.clamp(3, dfl.weights.config().block_size), dfl.n_ctx as u32)
+        };
+        self.write_drafter_prefix(&[anchor, fork_tok], n_block)?;
+        let cmd = self.begin_drafter_cmd("dfl_fork")?;
+        let cmd = self.encode_draft_lattice_from(cmd, n_block, 2, n_ctx, n_ctx, false)?;
+        cmd.commit_and_wait()?;
+        if let Some(st) = self.drafter.as_ref().and_then(|d| d.weights.streamer()) {
+            st.mark_gpu_idle();
+        }
+        self.finish_draft_lattice_slots(fork_tok, n_block - 2)
+    }
+
     /// Fused single-command-buffer commit + tap gather + drafter KV inject + next DFlash-2 draft pass!
     /// Eliminates 3 intermediate GPU-CPU synchronization round-trips per speculative step.
     #[allow(clippy::type_complexity)]
@@ -5758,7 +6187,7 @@ impl MetalGlimmerEngine {
         pos0: usize,
         next_anchor: u32,
         next_n_block: Option<usize>,
-    ) -> Result<Option<(Vec<u32>, Vec<f32>, Vec<f32>, usize)>> {
+    ) -> Result<Option<(Vec<u32>, Vec<f32>, Vec<f32>, usize, Option<Vec<f32>>)>> {
         let n_keep = accepted_tokens.len();
         self.ensure_kv_capacity(pos0 + n_keep)?;
         if let Some(keep) = keep_tree {
@@ -6089,8 +6518,10 @@ impl MetalGlimmerEngine {
             return Ok((out, stats));
         }
 
-        // Wave 5.6 Speculative DFlash-2 + depth-32 adaptive trees + 2-block chaining + SAM copy-lookup
-        // with fused single-CB `commit_inject_and_draft` (exact greedy parity!).
+        // Wave 5.6+ Speculative DFlash-2 + depth-32 adaptive trees + 2-block chaining + Depth1Fork
+        // + SAM copy-lookup (skip & post-block linear extension) + exact `lse_top_m` + dynamic
+        // T=16/T=32 latency curve calibration (100% exact greedy parity!).
+        self.ensure_t32_calibrated();
         let mut sam = SamLookup::new();
         sam.update(&self.history);
         let lookup_max = self.opts.lookup.min(self.opts.max_tok.saturating_sub(1));
@@ -6104,21 +6535,44 @@ impl MetalGlimmerEngine {
             .and_then(|v| v.trim().parse::<usize>().ok());
         let skip_min_explicit = skip_min_env.is_some();
         let skip_min = skip_min_env.unwrap_or(self.opts.lookup_strong_match);
+        let skip_min_len = std::env::var("LOOPY_GLIMMER_SKIP_DRAFT_MIN_LEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(max_d, |v| v.clamp(4, max_d.max(4)));
         let cold_skip_cap = tuning("LOOPY_GLIMMER_LOOKUP_COLD_SKIP_CAP", 47.) as usize;
         let skip_warm_ema = tuning("LOOPY_GLIMMER_SKIP_WARM_EMA", 0.0).clamp(0.0, 1.0);
+        let ext_min_path_p = tuning("LOOPY_GLIMMER_LOOKUP_EXT_PATH_P", 0.05);
+        let hybrid_copy_min_p = tuning("LOOPY_GLIMMER_HYBRID_COPY_MIN_P", 0.25).clamp(0.0, 1.0);
         let adaptive_tree = env_flag("LOOPY_GLIMMER_ADAPTIVE_TREE", true);
-        // Calibrated for Apple Silicon Metal (NAX `q4q_nax_reg` at T<=16, `q4q_nax_tile` at T>=17,
-        // or fallback `mma_h4x4` at T<=8/T<=16 and `mmh141` at T>=17).
+        // Calibrated for Apple Silicon Metal using live measured T=16 vs T=32 FFN probe ratio
+        // when available (auto-unlocks T=32 trees when single-weight-read `M=32` NAX is active!).
         let streamed = self.weights.has_streamed_layers();
+        let dfl_streamed = self.drafter_streamed_layers() > 0;
         let nax_reg = self.nax_reg_active();
-        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", if streamed { 55.0 } else { 16.0 });
+        let t32_ratio = match (self.t16_ffn_ms, self.t32_ffn_ms) {
+            (Some(t16), Some(t32)) if t16 > 0.05 && t32 > 0.05 => Some((t32 / t16) as f32),
+            _ => None,
+        };
+        let fast_m32 = nax_reg && t32_ratio.is_some_and(|r| r <= 1.25);
+        let default_draft_ms = if let Some(dms) = self.dfl_probe_ms {
+            (dms as f32 * 1.35).clamp(6.0, 300.0)
+        } else if streamed || dfl_streamed {
+            48.0
+        } else {
+            16.0
+        };
+        let adaptive_draft_ms = tuning("LOOPY_GLIMMER_ADAPTIVE_DRAFT_MS", default_draft_ms);
         // When `q4q_nax_reg` (`NAX_M=16`) is active, T=16 executes in the same tile as T=8 and
         // unlocks NAX for all 3/4/5-bit weight types, so floor `tree_min_k` at 15 (unless capped).
         let tree_min_default = if nax_reg && max_d >= 15 && self.opts.tree_nodes >= 15 { 15. } else { 7. };
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", tree_min_default) as usize).clamp(7, GLM_MAX_TREE - 1);
-        let tree_max_default = if cfg!(target_os = "ios") {
+        let tree_max_default = if fast_m32 && self.opts.max_tok >= 32 {
+            // Single-weight-read M=32 NAX active: T=32 costs nearly the same as T=16 on both
+            // Mac and iPhone 17 Pro, unlocking wider trees + 2-block chaining + Depth1Fork!
+            31.
+        } else if cfg!(target_os = "ios") {
             if nax_reg { 15. } else { 7. }
-        } else if nax_reg && !streamed {
+        } else if nax_reg && !streamed && !dfl_streamed {
             15.
         } else {
             31.
@@ -6131,13 +6585,27 @@ impl MetalGlimmerEngine {
         } else if streamed && nax_reg {
             // Streamed-layer NAX profile (e.g. WSP 36/52 on 8 GiB iPhone): NVMe DMA is fixed
             // across T=8..16 and NAX makes T=16 faster than T=8 non-NAX.
-            TreeLatencyCurve { ms_t8: 440.0, ms: [440.0, 520.0, 520.0, 660.0, 800.0, 1100.0, 1400.0] }
+            let r = t32_ratio.unwrap_or(1.18).clamp(1.0, 1.8);
+            TreeLatencyCurve {
+                ms_t8: 440.0,
+                ms: [440.0, 440.0 * r, 440.0 * r, 660.0, 800.0, 1100.0, 1400.0],
+            }
         } else if streamed {
             // Streamed-layer non-NAX profile: NVMe DMA is fixed across T=8..16.
             TreeLatencyCurve { ms_t8: 440.0, ms: [520.0, 680.0, 820.0, 1100.0, 1400.0, 1950.0, 2500.0] }
         } else if nax_reg {
-            // Measured Apple10 NAX curve: T8=110ms, T16=108ms (full NAX_M=16 tile!), T32=171ms.
-            TreeLatencyCurve { ms_t8: 110.0, ms: [108.0, 171.0, 171.0, 245.0, 320.0, 480.0, 640.0] }
+            // Scale target latency directly from live measured `t16_ffn_ms` / `t32_ffn_ms`
+            // (FFN probe * n_layers ~= full target pass ms on both Mac and iPhone 17 Pro).
+            let scale = self.weights.config().n_layers as f32;
+            let t16 = self
+                .t16_ffn_ms
+                .map_or(100.0f32, |m| (m as f32 * scale).clamp(30.0, 500.0));
+            let r = t32_ratio.unwrap_or(1.58).clamp(1.02, 2.2);
+            let t32 = t16 * r;
+            TreeLatencyCurve {
+                ms_t8: t16 * 1.02,
+                ms: [t16, t32, t32, t32 * 1.45, t32 * 1.88, t32 * 2.80, t32 * 3.70],
+            }
         } else {
             // Measured pre-NAX Apple M6 curve: T8=113ms, T16=196ms, T24/32=355ms, T48=520ms, T64=680ms.
             TreeLatencyCurve { ms_t8: 113.0, ms: [196.0, 355.0, 355.0, 520.0, 680.0, 1000.0, 1320.0] }
@@ -6164,8 +6632,13 @@ impl MetalGlimmerEngine {
             }
         }
         let dyn_block = env_flag("LOOPY_GLIMMER_DYN_BLOCK", true);
-        let chain_tree_p = tuning("LOOPY_GLIMMER_CHAIN_TREE_P", 0.65);
+        let default_chain_p = if fast_m32 && !dfl_streamed { 0.45 } else { 0.65 };
+        let chain_tree_p = tuning("LOOPY_GLIMMER_CHAIN_TREE_P", default_chain_p);
         let chain_tree_bias = tuning("LOOPY_GLIMMER_CHAIN_TREE_BIAS", -0.35).min(0.0);
+        let fork_draft = env_flag("LOOPY_GLIMMER_FORK_DRAFT", false);
+        let fork_max_p1 = tuning("LOOPY_GLIMMER_FORK_MAX_P1", 0.55);
+        let fork_min_p2 = tuning("LOOPY_GLIMMER_FORK_MIN_P2", 0.25);
+        let fork_block = (tuning("LOOPY_GLIMMER_FORK_BLOCK", 8.0) as usize).clamp(4, GLM_MAX_BLOCK);
 
         let mut lookup_level = 0usize;
         let mut ema = 0.35f32;
@@ -6175,7 +6648,7 @@ impl MetalGlimmerEngine {
 
         // Prefetched DFlash-2 lattice from the previous step's fused `commit_inject_and_draft` CB.
         #[allow(clippy::type_complexity)]
-        let mut pending_lattice: Option<(u32, usize, Vec<u32>, Vec<f32>, Vec<f32>, usize)> = None;
+        let mut pending_lattice: Option<(u32, usize, Vec<u32>, Vec<f32>, Vec<f32>, usize, Option<Vec<f32>>)> = None;
         let mut window_buf: Vec<u32> = Vec::with_capacity(max_d + 2);
 
         while out.len() < max_tokens && self.seq_len() < self.opts.ctx_len {
@@ -6221,7 +6694,7 @@ impl MetalGlimmerEngine {
                     eff_skip_min,
                     cold_skip_cap,
                     max_d,
-                    max_d,
+                    skip_min_len,
                     cooldown,
                 )
             } else {
@@ -6240,7 +6713,15 @@ impl MetalGlimmerEngine {
                 let (matched, next_anchor) = if lazy_disk_head {
                     self.forward_slot_coarse(0, &pass)?;
                     let mut m = 0usize;
+                    let mut wave = [0usize; 16];
                     let next_a = loop {
+                        if m.is_multiple_of(16) {
+                            let w_end = (m + 16).min(pass.len());
+                            for (wi, idx) in (m..w_end).enumerate() {
+                                wave[wi] = idx;
+                            }
+                            self.prefetch_target_nodes_from_disk(&wave[..w_end - m])?;
+                        }
                         let pred = self.refine_target_node_from_disk(m)?;
                         if m < cap_len && pred == copy_toks[m] {
                             m += 1;
@@ -6335,10 +6816,10 @@ impl MetalGlimmerEngine {
                 } else {
                     None
                 };
-                if let Some((c, u, sc, tk)) =
+                if let Some((c, u, sc, tk, lse)) =
                     self.commit_inject_and_draft(None, &pass[..accept_total], pos_before, anchor, next_nb)?
                 {
-                    pending_lattice = Some((anchor, next_nb.unwrap(), c, u, sc, tk));
+                    pending_lattice = Some((anchor, next_nb.unwrap(), c, u, sc, tk, lse));
                 }
                 stats.draft_secs += t_dr.elapsed().as_secs_f64();
                 continue;
@@ -6367,18 +6848,20 @@ impl MetalGlimmerEngine {
             }
             .min(eff_tree_cap);
             let n_block = (step_d + 1).min(room + 1);
-            let (cand, _unary, scores, top_k) = match pending_lattice.take() {
-                Some((pa, pnb, c, u, sc, tk)) if pa == anchor && pnb == n_block => (c, u, sc, tk),
+            let (cand, _unary, scores, top_k, lse_top_m) = match pending_lattice.take() {
+                Some((pa, pnb, c, u, sc, tk, lse)) if pa == anchor && pnb == n_block => {
+                    (c, u, sc, tk, lse)
+                }
                 _ => {
                     let t_dr = Instant::now();
-                    let lat = self.draft_lattice(anchor, n_block)?;
+                    let lat = self.draft_lattice_with_lse(anchor, n_block)?;
                     stats.draft_secs += t_dr.elapsed().as_secs_f64();
                     lat
                 }
             };
             let n_slots = n_block - 1;
 
-            // Walk Block 1's greedy spine + confidence product for 2-block chaining decision.
+            // Walk Block 1's greedy spine + confidence product for 2-block chaining & linear lookup ext.
             let mut spine_tokens = [0u32; GLM_MAX_BLOCK];
             let mut spine_len = 0usize;
             let mut path_p = 1.0f32;
@@ -6404,7 +6887,65 @@ impl MetalGlimmerEngine {
                 }
             }
 
-            let use_tree = self.opts.tree_nodes > 0 && room >= 2 && p_min == 0.0;
+            // Linear post-block SAM lookup extension (ported from CUDA engine): when DFlash-2's
+            // confident 15-token block enters a strong/warm suffix match, swallow 16..112 copied
+            // tokens in one linear verification pass instead of trapping them inside a 15/31 tree.
+            let mut linear_ext_toks: Vec<u32> = Vec::new();
+            let mut linear_ext_level: usize = 0;
+            let linear_room = room.min(verify_cap);
+            if lookup_max > 0
+                && spine_len == max_d
+                && linear_room > spine_len
+                && (lookup_level > 0 || self.opts.lookup_strong_match > 0)
+            {
+                window_buf.clear();
+                window_buf.push(anchor);
+                window_buf.extend_from_slice(&spine_tokens[..spine_len]);
+                let min_m = if ema < 0.25 {
+                    self.opts.lookup_min_match.max(6)
+                } else {
+                    self.opts.lookup_min_match
+                };
+                let ext_cap = lookup_max.min(linear_room - spine_len);
+                let (mut more, matched) = sam.query(&self.history, &window_buf, min_m, ext_cap);
+                let strong = self.opts.lookup_strong_match;
+                let confident_block = path_p >= ext_min_path_p || self.opts.tree_nodes == 0;
+                let cap_level = max_lookup_level.min(3);
+                let level = if self.opts.tree_nodes > 0 && graft_cfg.enabled {
+                    if strong > 0 && matched >= strong {
+                        if graft_cfg.hybrid_copy_tree && lookup_level == 0 && path_p < hybrid_copy_min_p {
+                            0
+                        } else if lookup_level == 0 && matched < 16 {
+                            2.min(cap_level)
+                        } else {
+                            lookup_level.max(strong_level).min(cap_level)
+                        }
+                    } else if confident_block && lookup_level >= 1 && matched >= 6 {
+                        lookup_level.min(cap_level)
+                    } else {
+                        0
+                    }
+                } else if strong > 0 && matched >= strong {
+                    if lookup_level == 0 && matched < 16 {
+                        2.min(cap_level)
+                    } else {
+                        lookup_level.max(strong_level).min(cap_level)
+                    }
+                } else if (self.opts.tree_nodes > 0 && matched < 6) || (ema < 0.25 && lookup_level <= 1) {
+                    0
+                } else {
+                    lookup_level.min(cap_level)
+                };
+                if level > 0 && !more.is_empty() {
+                    more.truncate(LOOKUP_STEPS[level].min(ext_cap));
+                    if !more.is_empty() {
+                        linear_ext_toks = more;
+                        linear_ext_level = level;
+                    }
+                }
+            }
+
+            let use_tree = linear_ext_toks.is_empty() && self.opts.tree_nodes > 0 && room >= 2 && p_min == 0.0;
             if use_tree {
                 let max_depth = (GLM_TREE_DEPTH - 1).min(room);
                 let limit = verify_cap.min(GLM_MAX_TREE - 1).min(self.thermal_tree_cap);
@@ -6416,7 +6957,9 @@ impl MetalGlimmerEngine {
                 .min(limit)
                 .min(room);
 
-                // Optional tree-preserving 2-block speculative chaining when Block 1 is confident!
+                // Optional secondary DFlash-2 lattice merged into the unified tree:
+                // 1) Tree-preserving 2-block speculative chaining when Block 1 is confident, OR
+                // 2) Conditional depth-1 fork drafting (`LOOPY_GLIMMER_FORK_DRAFT`) on high-entropy forks.
                 let can_chain = can_chain_tree_step(
                     chain_tree_p,
                     path_p,
@@ -6436,27 +6979,53 @@ impl MetalGlimmerEngine {
                 } else {
                     false
                 };
-                let sec_lat_owned = if can_chain && !sam_leaf_matched {
-                    let td2 = Instant::now();
-                    let (c2, _u2, sc2, tk2) =
-                        self.draft_lattice_chain(spine_tokens[spine_len - 1], n_block, spine_len)?;
-                    stats.draft_secs += td2.elapsed().as_secs_f64();
-                    stats.chained_steps += 1;
-                    Some((c2, sc2, tk2))
-                } else {
-                    None
-                };
-                let sec_ref = sec_lat_owned.as_ref().map(|(c2, sc2, tk2)| SecondaryLattice {
-                    attach: SecondaryAttach::DepthEndLeaf {
-                        spine_tokens,
-                        spine_len,
-                        attach_logp_bias: chain_tree_bias,
-                    },
+                #[allow(clippy::type_complexity)]
+                let sec_lat_owned: Option<(SecondaryAttach, Vec<u32>, Vec<f32>, usize, usize, Option<Vec<f32>>)> =
+                    if can_chain && !sam_leaf_matched {
+                        let td2 = Instant::now();
+                        let (c2, _u2, sc2, tk2, lse2) =
+                            self.draft_lattice_chain(spine_tokens[spine_len - 1], n_block, spine_len)?;
+                        stats.draft_secs += td2.elapsed().as_secs_f64();
+                        stats.chained_steps += 1;
+                        Some((
+                            SecondaryAttach::DepthEndLeaf {
+                                spine_tokens,
+                                spine_len,
+                                attach_logp_bias: chain_tree_bias,
+                            },
+                            c2,
+                            sc2,
+                            tk2,
+                            n_slots,
+                            lse2,
+                        ))
+                    } else if fork_draft && !dfl_streamed && n_slots >= 2 && max_depth >= 2 && max_budget >= 15 {
+                        if let Some(fork_tok) = select_depth1_fork(&cand, &scores, top_k, fork_max_p1, fork_min_p2) {
+                            let td2 = Instant::now();
+                            let fb = fork_block.min(n_block).max(4);
+                            let (c2, _u2, sc2, tk2, lse2) = self.draft_lattice_fork(anchor, fork_tok, fb)?;
+                            stats.draft_secs += td2.elapsed().as_secs_f64();
+                            Some((
+                                SecondaryAttach::Depth1Fork { fork_tok },
+                                c2,
+                                sc2,
+                                tk2,
+                                fb - 2,
+                                lse2,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                let sec_ref = sec_lat_owned.as_ref().map(|(attach, c2, sc2, tk2, ns2, lse2)| SecondaryLattice {
+                    attach: *attach,
                     cand: c2.as_slice(),
                     scores: sc2.as_slice(),
                     top_k: *tk2,
-                    n_slots,
-                    lse_top_m: None,
+                    n_slots: *ns2,
+                    lse_top_m: lse2.as_deref(),
                 });
 
                 let (mut tree_toks, mut tree_parents, tree_logps, mut tree_is_lookup) =
@@ -6468,7 +7037,7 @@ impl MetalGlimmerEngine {
                         max_budget,
                         max_depth,
                         tree_cal,
-                        None,
+                        lse_top_m.as_deref(),
                         sec_ref.as_ref(),
                         if lookup_max > 0 || tree_cal.context_prior > 0.0 {
                             Some(&sam)
@@ -6518,6 +7087,23 @@ impl MetalGlimmerEngine {
                 let mut lk_acc = 0usize;
                 let next_anchor = if lazy_disk_head {
                     self.forward_tree_coarse(&pass_toks, &pass_parents)?;
+                    // Batch-prefetch the first 4 greedy-spine tree nodes in ONE `load_parallel`
+                    // call so the lazy walk hits RAM with zero serial `pread` round-trips.
+                    let mut pref_nodes = [0usize; 4];
+                    let mut n_pref = 1usize;
+                    let mut p_cur = 0usize;
+                    while n_pref < pref_nodes.len() {
+                        if let Some(ch) = (p_cur + 1..pass_toks.len())
+                            .find(|&i| pass_parents[i] as usize == p_cur)
+                        {
+                            pref_nodes[n_pref] = ch;
+                            n_pref += 1;
+                            p_cur = ch;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.prefetch_target_nodes_from_disk(&pref_nodes[..n_pref])?;
                     let mut cur = 0usize;
                     let mut final_pred = None;
                     while accepted_drafts.len() < room {
@@ -6633,14 +7219,14 @@ impl MetalGlimmerEngine {
                 } else {
                     None
                 };
-                if let Some((c, u, sc, tk)) = self.commit_inject_and_draft(
+                if let Some((c, u, sc, tk, lse)) = self.commit_inject_and_draft(
                     Some(&keep),
                     &accepted_pass,
                     pos_before,
                     next_anchor,
                     next_nb,
                 )? {
-                    pending_lattice = Some((next_anchor, next_nb.unwrap(), c, u, sc, tk));
+                    pending_lattice = Some((next_anchor, next_nb.unwrap(), c, u, sc, tk, lse));
                 }
                 stats.draft_secs += t_dr.elapsed().as_secs_f64();
                 sam.update(&self.history);
@@ -6650,8 +7236,11 @@ impl MetalGlimmerEngine {
                 }
                 anchor = next_anchor;
             } else {
-                // Linear chain walk
-                let draft = spine_tokens[..spine_len].to_vec();
+                // Linear chain walk (or DFlash-2 block + linear SAM lookup extension)
+                let mut draft = Vec::with_capacity(spine_len + linear_ext_toks.len());
+                draft.extend_from_slice(&spine_tokens[..spine_len]);
+                let ext_len = linear_ext_toks.len();
+                draft.extend_from_slice(&linear_ext_toks);
                 let mut pass = Vec::with_capacity(1 + draft.len());
                 pass.push(anchor);
                 pass.extend_from_slice(&draft);
@@ -6660,7 +7249,15 @@ impl MetalGlimmerEngine {
                 let (matched, next_anchor) = if lazy_disk_head {
                     self.forward_slot_coarse(0, &pass)?;
                     let mut m = 0usize;
+                    let mut wave = [0usize; 16];
                     let next_a = loop {
+                        if m.is_multiple_of(16) {
+                            let w_end = (m + 16).min(pass.len());
+                            for (wi, idx) in (m..w_end).enumerate() {
+                                wave[wi] = idx;
+                            }
+                            self.prefetch_target_nodes_from_disk(&wave[..w_end - m])?;
+                        }
                         let pred = self.refine_target_node_from_disk(m)?;
                         if m < draft.len() && pred == draft[m] {
                             m += 1;
@@ -6681,6 +7278,7 @@ impl MetalGlimmerEngine {
                 stats.pass_tokens += pass.len();
                 stats.spec.steps += 1;
                 stats.spec.drafted += draft.len();
+                stats.lookup_drafted += ext_len;
 
                 let accept_total = matched + 1;
                 let keep_pos = pos_before + accept_total;
@@ -6689,8 +7287,25 @@ impl MetalGlimmerEngine {
                 }
 
                 stats.spec.accepted += matched;
+                let lk_acc = matched.saturating_sub(spine_len);
+                stats.lookup_accepted += lk_acc;
                 let hb = matched.min(hist_cap - 1);
                 stats.spec.hist[hb] += 1;
+                if ext_len > 0 {
+                    lookup_level = if matched == draft.len() {
+                        promote_lookup_level(
+                            linear_ext_level,
+                            lookup_level,
+                            self.opts.lookup_ramp,
+                            max_lookup_level,
+                        )
+                    } else if lk_acc > 0 {
+                        lookup_level.max(1).min(max_lookup_level)
+                    } else {
+                        0
+                    };
+                    ema = 0.7 * ema + 0.3 * (matched as f32 / draft.len().max(1) as f32);
+                }
 
                 let mut stopped = false;
                 for &t in &draft[..matched] {
@@ -6708,19 +7323,23 @@ impl MetalGlimmerEngine {
                 let t_dr = Instant::now();
                 let next_room = (max_tokens.saturating_sub(out.len()))
                     .min(self.opts.ctx_len.saturating_sub(self.seq_len() + 1));
-                let next_nb = if !will_stop && next_room >= 2 {
+                let next_has_skip = lookup_max > 0 && ext_len > 0 && {
+                    let (_, nm) = sam.query(&self.history, &[next_anchor], self.opts.lookup_min_match.max(4), 1);
+                    nm >= eff_skip_min
+                };
+                let next_nb = if !will_stop && !next_has_skip && next_room >= 2 {
                     Some((max_d + 1).min(next_room + 1))
                 } else {
                     None
                 };
-                if let Some((c, u, sc, tk)) = self.commit_inject_and_draft(
+                if let Some((c, u, sc, tk, lse)) = self.commit_inject_and_draft(
                     None,
                     &pass[..accept_total],
                     pos_before,
                     next_anchor,
                     next_nb,
                 )? {
-                    pending_lattice = Some((next_anchor, next_nb.unwrap(), c, u, sc, tk));
+                    pending_lattice = Some((next_anchor, next_nb.unwrap(), c, u, sc, tk, lse));
                 }
                 stats.draft_secs += t_dr.elapsed().as_secs_f64();
                 sam.update(&self.history);

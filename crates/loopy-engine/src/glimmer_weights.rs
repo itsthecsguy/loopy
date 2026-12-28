@@ -790,19 +790,31 @@ impl DFlash2LayerStreamer {
         Some(done_val)
     }
 
-    /// Prefetches `fc.weight` (slot 0) and streamed `Layer(0)` (slot 1 when 2 slots exist) in the
+    /// Prefetches `fc.weight` (when streamed) and the first 1..2 streamed drafter layers in the
     /// background while the 52-layer resident target model executes on GPU.
     pub fn prefetch_for_next_step(&self) {
         if !self.has_hw_io() {
             return;
         }
-        if self.fc.is_some() && self.slot_item(0) != Some(DflStreamItem::Fc) {
-            let _ = self.enqueue_hw_load_bg(DflStreamItem::Fc, 0);
-        }
-        if self.staging.len() >= 2 && !self.layers.is_empty() {
-            let l0_slot = usize::from(self.fc.is_some());
-            if self.slot_item(l0_slot) != Some(DflStreamItem::Layer(0)) {
-                let _ = self.enqueue_hw_load_bg(DflStreamItem::Layer(0), l0_slot);
+        if self.fc.is_some() {
+            if self.slot_item(0) != Some(DflStreamItem::Fc) {
+                let _ = self.enqueue_hw_load_bg(DflStreamItem::Fc, 0);
+            }
+            if self.staging.len() >= 2
+                && !self.layers.is_empty()
+                && self.slot_item(1) != Some(DflStreamItem::Layer(0))
+            {
+                let _ = self.enqueue_hw_load_bg(DflStreamItem::Layer(0), 1);
+            }
+        } else if !self.layers.is_empty() {
+            if self.slot_item(0) != Some(DflStreamItem::Layer(0)) {
+                let _ = self.enqueue_hw_load_bg(DflStreamItem::Layer(0), 0);
+            }
+            if self.staging.len() >= 2
+                && self.layers.len() > 1
+                && self.slot_item(1) != Some(DflStreamItem::Layer(1))
+            {
+                let _ = self.enqueue_hw_load_bg(DflStreamItem::Layer(1), 1);
             }
         }
     }
@@ -2376,17 +2388,27 @@ impl DFlash2Weights {
         }
     }
 
-    /// Estimates the GPU weight bytes required when streaming `fc` (optional) and all drafter
-    /// layer bodies through `n_slots` (`1` or `2`) staging buffers while keeping `wk`/`wv` and
-    /// `selector_hidden` resident (~156 MiB for 1 slot, ~280 MiB for 2 slots on Q2_K_S-MIX).
-    pub fn estimate_streamed_gpu_bytes(gguf: &GgufFile, stream_fc: bool, n_slots: usize) -> usize {
+    /// Estimates the GPU weight bytes required when keeping `n_res` drafter layers resident
+    /// (plus `fc` unless `stream_fc && n_res < n_layers`) and streaming the remaining layers
+    /// through `n_slots` (`1` or `2`) staging buffers.
+    pub fn estimate_partial_gpu_bytes(
+        gguf: &GgufFile,
+        n_res: usize,
+        stream_fc: bool,
+        n_slots: usize,
+    ) -> usize {
         let Ok(config) = DFlash2Config::from_gguf(gguf) else {
             return Self::estimate_gpu_bytes(gguf);
         };
+        let n_res = n_res.min(config.n_layers);
+        if n_res == config.n_layers {
+            return Self::estimate_gpu_bytes(gguf);
+        }
         let pack = resolve_glimmer_pack(gguf);
         let p = pack.as_deref();
         let slots = n_slots.clamp(1, 2);
-        let mut max_stage = if stream_fc {
+        let eff_stream_fc = stream_fc && n_res < config.n_layers;
+        let mut max_stage = if eff_stream_fc {
             align_up(dfl_tensor_bytes(gguf, p, "fc.weight"), 64)
         } else {
             0
@@ -2394,21 +2416,39 @@ impl DFlash2Weights {
         let mut resident = dfl_tensor_bytes(gguf, p, "selector_hidden.weight")
             + dfl_tensor_bytes(gguf, p, "enc.output_norm.weight")
             + dfl_tensor_bytes(gguf, p, "output_norm.weight");
-        if !stream_fc {
+        if !eff_stream_fc {
             resident += dfl_tensor_bytes(gguf, p, "fc.weight");
         }
         for il in 0..config.n_layers {
-            let mut layer_stage = 0usize;
-            for sfx in DFL_STREAMED_LAYER_MAT_SUFFIXES {
-                layer_stage = align_up(layer_stage, 64)
-                    + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.{sfx}.weight"));
-            }
-            max_stage = max_stage.max(align_up(layer_stage, 16384));
             resident += dfl_tensor_bytes(gguf, p, &format!("blk.{il}.attn_k.weight"))
                 + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.attn_v.weight"))
-                + (512 << 10);
+                + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.attn_norm.weight"))
+                + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.ffn_norm.weight"))
+                + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.attn_q_norm.weight"))
+                + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.attn_k_norm.weight"))
+                + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.attn_conv_base"))
+                + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.ffn_conv_base"));
+            if il < n_res {
+                for sfx in DFL_STREAMED_LAYER_MAT_SUFFIXES {
+                    resident += dfl_tensor_bytes(gguf, p, &format!("blk.{il}.{sfx}.weight"));
+                }
+            } else {
+                let mut layer_stage = 0usize;
+                for sfx in DFL_STREAMED_LAYER_MAT_SUFFIXES {
+                    layer_stage = align_up(layer_stage, 64)
+                        + dfl_tensor_bytes(gguf, p, &format!("blk.{il}.{sfx}.weight"));
+                }
+                max_stage = max_stage.max(align_up(layer_stage, 16384));
+            }
         }
         resident + slots * align_up(max_stage, 16384)
+    }
+
+    /// Estimates the GPU weight bytes required when streaming `fc` (optional) and all drafter
+    /// layer bodies through `n_slots` (`1` or `2`) staging buffers while keeping `wk`/`wv` and
+    /// `selector_hidden` resident (~156 MiB for 1 slot, ~280 MiB for 2 slots on Q2_K_S-MIX).
+    pub fn estimate_streamed_gpu_bytes(gguf: &GgufFile, stream_fc: bool, n_slots: usize) -> usize {
+        Self::estimate_partial_gpu_bytes(gguf, 0, stream_fc, n_slots)
     }
 
     pub fn load_from_gguf(device: MetalDevice, path: impl AsRef<Path>, vocab: usize) -> Result<Self> {

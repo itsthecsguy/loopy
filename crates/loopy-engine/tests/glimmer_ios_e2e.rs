@@ -456,3 +456,89 @@ fn glimmer_q4q_ilv4_pair_lpack_roundtrip_and_backward_compat() {
     let _ = std::fs::remove_dir_all(&pack_dir_pair);
     let _ = std::fs::remove_dir_all(&pack_dir_legacy);
 }
+
+#[test]
+fn glimmer_partial_resident_drafter_fork_and_lse_exact_parity() {
+    let dev = MetalDevice::system_default().expect("Metal device");
+
+    let spec = MiniGlimmerSpec {
+        n_layers: 8,
+        layer_is_swa: vec![true, true, true, false, true, true, true, false],
+        ..MiniGlimmerSpec::default()
+    };
+    let dspec = MiniDFlash2Spec {
+        n_layers: 4,
+        ..MiniDFlash2Spec::default()
+    };
+    let model_path = write_temp_gguf("partial_dfl_target", &build_mini_glimmer_gguf(&spec));
+    let draft_path = write_temp_gguf("partial_dfl_drafter", &build_mini_dflash2_gguf(&dspec));
+
+    let gguf = Arc::new(GgufFile::open(&model_path).unwrap());
+    let dgguf = Arc::new(GgufFile::open(&draft_path).unwrap());
+    // Include repeated pattern so both SAM copy-lookup and linear post-block extension exercise cleanly.
+    let prompt = vec![
+        MINI_GLIMMER_BOS, 65, 66, 67, 68, 69, 70, 71, 65, 66, 67, 68, 69, 70, 71,
+    ];
+    let n_gen = 24usize;
+
+    let base_opts = GlimmerMetalOptions {
+        ctx_len: 128,
+        max_tok: 64,
+        head_disk_refine: true,
+        kv_q8: true,
+        stream_drafter: Some(false),
+        ..GlimmerMetalOptions::default()
+    };
+    let mut ref_eng =
+        MetalGlimmerEngine::load_with_drafter(dev.clone(), gguf.clone(), dgguf.clone(), base_opts.clone())
+            .unwrap();
+    let max_d = ref_eng.max_draft();
+    let (ref_toks, _) = ref_eng.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    assert_eq!(ref_toks.len(), n_gen);
+
+    // 1. Partial-resident drafter (2/4 resident + 2/4 streamed, 1-slot) must match all-resident bit-for-bit!
+    let mut partial_opts = base_opts.clone();
+    partial_opts.stream_drafter = Some(true);
+    partial_opts.drafter_resident_layers = Some(2);
+    partial_opts.drafter_stream_slots = 1;
+    let mut partial_eng =
+        MetalGlimmerEngine::load_with_drafter(dev.clone(), gguf.clone(), dgguf.clone(), partial_opts)
+            .unwrap();
+    assert_eq!(partial_eng.drafter_resident_layers(), 2);
+    assert_eq!(partial_eng.drafter_streamed_layers(), 2);
+    let (partial_toks, _) = partial_eng
+        .generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {})
+        .unwrap();
+    assert_eq!(
+        partial_toks, ref_toks,
+        "Partial-resident drafter (2/4) diverged from all-resident drafter!"
+    );
+
+    // 2. Conditional Depth1Fork (`LOOPY_GLIMMER_FORK_DRAFT=1`) with deterministic trigger must match bit-for-bit!
+    std::env::set_var("LOOPY_GLIMMER_FORK_DRAFT", "1");
+    std::env::set_var("LOOPY_GLIMMER_FORK_MAX_P1", "1.0");
+    std::env::set_var("LOOPY_GLIMMER_FORK_MIN_P2", "0.0");
+    std::env::set_var("LOOPY_GLIMMER_FORK_BLOCK", "8");
+    ref_eng.reset().unwrap();
+    let (fork_toks, _) = ref_eng.generate_dflash2(&prompt, n_gen, &[], max_d, 0.0, |_| {}).unwrap();
+    std::env::remove_var("LOOPY_GLIMMER_FORK_DRAFT");
+    std::env::remove_var("LOOPY_GLIMMER_FORK_MAX_P1");
+    std::env::remove_var("LOOPY_GLIMMER_FORK_MIN_P2");
+    std::env::remove_var("LOOPY_GLIMMER_FORK_BLOCK");
+    assert_eq!(
+        fork_toks, ref_toks,
+        "Depth1Fork conditional branching diverged from baseline!"
+    );
+
+    // 3. `DFlash2Weights::estimate_partial_gpu_bytes` monotonicity across resident layer counts.
+    let b0 = loopy_engine::DFlash2Weights::estimate_partial_gpu_bytes(&dgguf, 0, true, 1);
+    let b2 = loopy_engine::DFlash2Weights::estimate_partial_gpu_bytes(&dgguf, 2, true, 1);
+    let b4 = loopy_engine::DFlash2Weights::estimate_partial_gpu_bytes(&dgguf, 4, false, 1);
+    assert!(
+        b0 < b2 && b2 <= b4,
+        "expected partial drafter GPU estimates monotonic: 0L={b0}, 2L={b2}, 4L={b4}"
+    );
+
+    let _ = std::fs::remove_file(&model_path);
+    let _ = std::fs::remove_file(&draft_path);
+}
