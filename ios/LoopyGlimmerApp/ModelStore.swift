@@ -2,9 +2,9 @@ import Combine
 import CryptoKit
 import Foundation
 
-/// Gets the target model (and optional DFlash-2 speculative drafter) onto the phone: downloads the
-/// GGUF, verifies SHA-256, builds a lean `.lpack` + `.head1b` + slim GGUF, and deletes the full
-/// GGUF after conversion. Both targets can share the same drafter.
+/// Gets the target model (and optional per-target DFlash-2 speculative drafter) onto the phone:
+/// downloads the GGUF, verifies SHA-256, builds a lean `.lpack` + `.head1b` + slim GGUF, and
+/// deletes the full GGUF after conversion. Targets that share a `DrafterSpec` reuse one drafter.
 final class ModelStore: NSObject, ObservableObject {
     enum Phase: Equatable {
         case missing
@@ -31,7 +31,14 @@ final class ModelStore: NSObject, ObservableObject {
         }
 
         var other: Target { self == .ora ? .wsp : .ora }
+        var otherTargets: [Target] { Self.allCases.filter { $0 != self } }
+        var familyTitle: String {
+            switch self {
+            case .ora, .wsp: return "Muse Glimmer 1.5 30B"
+            }
+        }
         var title: String { self == .ora ? "Ora" : "WSP IQ3" }
+        var navigationTitle: String { self == .wsp ? "Loopy · WSP IQ3" : "Loopy" }
         var fileName: String {
             self == .ora ? "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf"
                 : "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S_RCO-WSP-v4-Baked.gguf"
@@ -49,23 +56,26 @@ final class ModelStore: NSObject, ObservableObject {
             return URL(string: "https://huggingface.co/\(path)/\(fileName)")!
         }
         var leanPackSize: Int64 { self == .ora ? 7_920_000_000 : 9_500_000_000 }
-        // Layers, embeddings, output, tokenizer and shortlist. The drafter is shared.
+        // Layers, embeddings, output, tokenizer and shortlist.
         var retained: Int64 { self == .ora ? 9_060_000_000 : 11_600_000_000 }
-        var setupSize: Int64 { fileSize + retained + 500_000_000 }
+        var setupHeadroom: Int64 { min(max(fileSize / 10, 200_000_000), 500_000_000) }
+        var setupSize: Int64 { fileSize + retained + setupHeadroom }
+        var migrationFreeSpace: Int64 { leanPackSize + setupHeadroom }
         var verifiedKey: String { self == .ora ? "verified" : "verifiedWSP" }
         var resumeFile: String { self == .ora ? "model.resume" : "wsp.resume" }
+
+        /// Per-target optional DFlash-2 speculative drafter. Targets that share an equal
+        /// `DrafterSpec` (e.g. `ora` and `wsp`) share one installed drafter on disk; 1–2 GB
+        /// targets can specify their own compact 45–61 MiB 2L drafter or `nil`.
+        var drafter: DrafterSpec? {
+            switch self {
+            case .ora, .wsp: return .glimmer30B
+            }
+        }
     }
 
     @Published private(set) var target: Target = .selected
     static let sessionID = "loopy.model-download"
-
-    // Compact DFlash-2 speculative drafter (~887 MiB, 0% accuracy loss via exact target verification).
-    static let drafterFileName = "dflash-Muse-Glimmer-1.5-30B-Q2_K_S-MIX.gguf"
-    static let drafterSlimFileName = "dflash-Muse-Glimmer-1.5-30B-Q2_K_S-MIX.slim.gguf"
-    static let drafterFileSize: Int64 = 930_578_688
-    static let drafterFileSHA256 = "119463eefd2066e19f1869dd7f10d89cae71f3a0ae9598b1cfe6bebb3fc0109a"
-    static let drafterSource = URL(string:
-        "https://huggingface.co/prakharprasad/Muse-Glimmer-1.5-30B-DFlash2-Q2_K_S-MIX-GGUF/resolve/5b446eed53fd6feff4dbba4136fed7ef65015035/\(drafterFileName)")!
     static let drafterSessionID = "loopy.drafter-download"
 
     @Published private(set) var phase: Phase = .missing
@@ -79,15 +89,16 @@ final class ModelStore: NSObject, ObservableObject {
     var modelURL: URL {
         FileManager.default.fileExists(atPath: slimModelURL.path) ? slimModelURL : fullModelURL
     }
-    var fullDrafterURL: URL { folder.appendingPathComponent(Self.drafterFileName) }
-    var drafterSlimURL: URL { folder.appendingPathComponent(Self.drafterSlimFileName) }
+    var fullDrafterURL: URL? { target.drafter.map { folder.appendingPathComponent($0.fileName) } }
+    var drafterSlimURL: URL? { target.drafter.map { folder.appendingPathComponent($0.slimFileName) } }
     var drafterPath: String? {
         guard drafterPhase == .ready else { return nil }
-        if FileManager.default.fileExists(atPath: drafterSlimURL.path) { return drafterSlimURL.path }
-        if FileManager.default.fileExists(atPath: fullDrafterURL.path) { return fullDrafterURL.path }
+        if let slim = drafterSlimURL, FileManager.default.fileExists(atPath: slim.path) { return slim.path }
+        if let full = fullDrafterURL, FileManager.default.fileExists(atPath: full.path) { return full.path }
         return nil
     }
     var drafterStatusDescription: String {
+        guard target.drafter != nil else { return "unavailable" }
         switch drafterPhase {
         case .idle: return "idle"
         case .downloading(let p): return String(format: "downloading %.0f%%", min(max(p, 0), 1) * 100)
@@ -103,6 +114,7 @@ final class ModelStore: NSObject, ObservableObject {
     private var resumeURL: URL { support.appendingPathComponent(target.resumeFile) }
     private var task: URLSessionDownloadTask?
     private var drafterTask: URLSessionDownloadTask?
+    private var activeDrafterSpec: DrafterSpec?
     private var speedMark = (time: Date.distantPast, bytes: Int64(0), rate: 0.0)
     private var moveError: String?
     private var attemptedTargetMigration = false
@@ -140,9 +152,14 @@ final class ModelStore: NSObject, ObservableObject {
     /// Called after the engine has let go of the former model and the transfer queues are idle.
     func select(_ new: Target) {
         guard new != target, canSwitch else { return }
+        let drafterChanged = new.drafter != target.drafter
         UserDefaults.standard.set(new.rawValue, forKey: "glimmerTarget")
         target = new
         attemptedTargetMigration = false
+        if drafterChanged {
+            attemptedDrafterMigration = false
+            drafterPhase = .idle
+        }
         moveError = nil
         phase = .missing
         restoreSelection()
@@ -228,19 +245,28 @@ final class ModelStore: NSObject, ObservableObject {
         task?.cancel(byProducingResumeData: { _ in })
     }
 
-    /// Delete only this target. Keep the drafter while another model is installed.
+    /// Delete only this target. Keep its drafter if another installed target shares the same spec.
     func deleteFiles() {
         guard canSwitch else { return }
         let fm = FileManager.default
         for url in [slimModelURL, fullModelURL, resumeURL] { try? fm.removeItem(at: url) }
         UserDefaults.standard.removeObject(forKey: target.verifiedKey)
         attemptedTargetMigration = false
-        let other = target.other
-        if ![other.slimFileName, other.fileName].contains(where: { fm.fileExists(atPath: folder.appendingPathComponent($0).path) }) {
-            for url in [drafterSlimURL, fullDrafterURL] { try? fm.removeItem(at: url) }
-            UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
-            attemptedDrafterMigration = false
-            drafterPhase = .idle
+        if let spec = target.drafter {
+            let installed: [(id: String, drafter: DrafterSpec?)] = Target.allCases.compactMap { candidate in
+                let present = [candidate.slimFileName, candidate.fileName].contains {
+                    fm.fileExists(atPath: folder.appendingPathComponent($0).path)
+                }
+                return present ? (candidate.rawValue, candidate.drafter) : nil
+            }
+            if !DrafterSpec.shouldRetain(spec, excludingTargetID: target.rawValue, installedTargets: installed) {
+                for url in [folder.appendingPathComponent(spec.slimFileName), folder.appendingPathComponent(spec.fileName)] {
+                    try? fm.removeItem(at: url)
+                }
+                UserDefaults.standard.removeObject(forKey: spec.verifiedKey)
+                attemptedDrafterMigration = false
+                drafterPhase = .idle
+            }
         }
         pruneOrphanedPacks()
         phase = .missing
@@ -249,61 +275,68 @@ final class ModelStore: NSObject, ObservableObject {
     // MARK: Drafter download & slim prepare (non-blocking background speedup)
 
     func ensureDrafter() {
-        guard phase == .ready else { return }
+        guard phase == .ready, let spec = target.drafter else { return }
         checkDrafter(autoPrepare: true)
         switch drafterPhase {
         case .idle, .failed: break
         case .downloading, .preparing, .ready: return
         }
-        if let free = freeSpace(), free < Self.drafterFileSize * 2 + 500_000_000 {
-            drafterPhase = .failed("Not enough free storage for the 0.9 GB fast drafter.")
+        if let free = freeSpace(), free < spec.setupFreeSpace {
+            drafterPhase = .failed("Not enough free storage for the \(spec.displaySize) fast drafter.")
             return
         }
-        try? FileManager.default.removeItem(at: fullDrafterURL)
+        let fullURL = folder.appendingPathComponent(spec.fileName)
+        try? FileManager.default.removeItem(at: fullURL)
+        activeDrafterSpec = spec
         drafterPhase = .downloading(0)
-        drafterTask = drafterSession.downloadTask(with: Self.drafterSource)
+        drafterTask = drafterSession.downloadTask(with: spec.source)
         drafterTask?.resume()
     }
 
     private func checkDrafter(autoPrepare: Bool) {
-        if hasReadySlimDrafter() {
-            if FileManager.default.fileExists(atPath: fullDrafterURL.path) {
-                try? FileManager.default.removeItem(at: fullDrafterURL)
+        guard let spec = target.drafter else {
+            drafterPhase = .idle
+            return
+        }
+        let fullURL = folder.appendingPathComponent(spec.fileName)
+        let slimURL = folder.appendingPathComponent(spec.slimFileName)
+        if hasReadySlimDrafter(spec) {
+            if FileManager.default.fileExists(atPath: fullURL.path) {
+                try? FileManager.default.removeItem(at: fullURL)
             }
-            if !attemptedDrafterMigration && needsMigration(drafterSlimURL, isDrafter: true) {
-                // Skip optional in-place drafter migration when free space is tight (<1 GB, needed
-                // for atomic temp-file + rename `.lpack` upgrade) and keep using the existing files.
-                if let free = freeSpace(), free < 1_000_000_000 {
+            if !attemptedDrafterMigration && needsMigration(slimURL, isDrafter: true) {
+                // Skip optional in-place drafter migration when free space is tight and keep using the existing files.
+                if let free = freeSpace(), free < spec.migrationFreeSpace {
                     attemptedDrafterMigration = true
                     drafterPhase = .ready
                     return
                 }
-                if autoPrepare { migrateDrafter() }
+                if autoPrepare { migrateDrafter(spec) }
                 return
             }
             drafterPhase = .ready
-        } else if autoPrepare && fileLength(fullDrafterURL) == Self.drafterFileSize {
-            prepareDrafter()
+        } else if autoPrepare && fileLength(fullURL) == spec.fileSize {
+            prepareDrafter(spec)
         }
     }
 
-    private func migrateDrafter() {
+    private func migrateDrafter(_ spec: DrafterSpec) {
         attemptedDrafterMigration = true
         drafterPhase = .preparing
+        let slimURL = folder.appendingPathComponent(spec.slimFileName)
         drafterWork.async { [self] in
-            let need: Int64 = 1_000_000_000
-            if let free = freeSpace(), free < need {
+            if let free = freeSpace(), free < spec.migrationFreeSpace {
                 // Tight on free space: keep using the existing drafter file cleanly.
                 DispatchQueue.main.async { self.drafterPhase = .ready }
                 return
             }
             var err = [CChar](repeating: 0, count: 512)
             let rc = loopy_glimmer_migrate_slim(
-                drafterSlimURL.path, folder.path, true,
+                slimURL.path, folder.path, true,
                 nil, nil, &err, err.count)
             guard rc == 0 else {
                 removeLeftovers()
-                if hasReadySlimDrafter() {
+                if hasReadySlimDrafter(spec) {
                     DispatchQueue.main.async { self.drafterPhase = .ready }
                 } else {
                     let msg = String(cString: err)
@@ -311,26 +344,28 @@ final class ModelStore: NSObject, ObservableObject {
                 }
                 return
             }
-            excludeFromBackup(drafterSlimURL)
+            excludeFromBackup(slimURL)
             for url in contents() where url.pathExtension == "lpack" { excludeFromBackup(url) }
             pruneOrphanedPacks()
             DispatchQueue.main.async { self.drafterPhase = .ready }
         }
     }
 
-    private func prepareDrafter() {
+    private func prepareDrafter(_ spec: DrafterSpec) {
         drafterPhase = .preparing
-        excludeFromBackup(fullDrafterURL)
+        let fullURL = folder.appendingPathComponent(spec.fileName)
+        let slimURL = folder.appendingPathComponent(spec.slimFileName)
+        excludeFromBackup(fullURL)
         drafterWork.async { [self] in
-            if UserDefaults.standard.string(forKey: "verifiedDrafter") != Self.drafterFileSHA256 {
+            if UserDefaults.standard.string(forKey: spec.verifiedKey) != spec.fileSHA256 {
                 do {
-                    let sum = try sha256(of: fullDrafterURL, totalSize: Self.drafterFileSize, reportProgress: false)
-                    guard sum == Self.drafterFileSHA256 else {
-                        try? FileManager.default.removeItem(at: fullDrafterURL)
+                    let sum = try sha256(of: fullURL, totalSize: spec.fileSize, reportProgress: false)
+                    guard sum == spec.fileSHA256 else {
+                        try? FileManager.default.removeItem(at: fullURL)
                         DispatchQueue.main.async { self.drafterPhase = .failed("Drafter download damaged.") }
                         return
                     }
-                    UserDefaults.standard.set(sum, forKey: "verifiedDrafter")
+                    UserDefaults.standard.set(sum, forKey: spec.verifiedKey)
                 } catch {
                     DispatchQueue.main.async { self.drafterPhase = .failed(error.localizedDescription) }
                     return
@@ -338,15 +373,15 @@ final class ModelStore: NSObject, ObservableObject {
             }
             var err = [CChar](repeating: 0, count: 512)
             let rc = loopy_glimmer_prepare_slim(
-                fullDrafterURL.path, folder.path, drafterSlimURL.path, true,
+                fullURL.path, folder.path, slimURL.path, true,
                 nil, nil, &err, err.count)
             guard rc == 0 else {
                 let msg = String(cString: err)
                 DispatchQueue.main.async { self.drafterPhase = .failed(msg) }
                 return
             }
-            try? FileManager.default.removeItem(at: fullDrafterURL)
-            excludeFromBackup(drafterSlimURL)
+            try? FileManager.default.removeItem(at: fullURL)
+            excludeFromBackup(slimURL)
             for url in contents() where url.pathExtension == "lpack" { excludeFromBackup(url) }
             pruneOrphanedPacks()
             DispatchQueue.main.async { self.drafterPhase = .ready }
@@ -365,7 +400,7 @@ final class ModelStore: NSObject, ObservableObject {
                     self.checkDrafter(autoPrepare: false)
                 }
             }
-            if let free = freeSpace(), free < target.leanPackSize + 500_000_000 {
+            if let free = freeSpace(), free < target.migrationFreeSpace {
                 // Tight on free space: keep using the existing slim target + pack cleanly.
                 finishReady()
                 return
@@ -482,11 +517,12 @@ final class ModelStore: NSObject, ObservableObject {
         return hex.count == 32 ? hex : nil
     }
 
-    /// Removes any `.lpack` / `.head1b` whose fingerprint no longer matches an installed model.
+    /// Removes any `.lpack` / `.head1b` whose fingerprint no longer matches an installed model or drafter.
     private func pruneOrphanedPacks() {
         var keep = Set<String>()
-        let targets = Target.allCases.flatMap { [$0.slimFileName, $0.fileName] }
-        let models = targets.map { folder.appendingPathComponent($0) } + [drafterSlimURL, fullDrafterURL]
+        let targetFiles = Target.allCases.flatMap { [$0.slimFileName, $0.fileName] }
+        let drafterFiles = Set(Target.allCases.compactMap(\.drafter)).flatMap { [$0.slimFileName, $0.fileName] }
+        let models = (targetFiles + drafterFiles).map { folder.appendingPathComponent($0) }
         for url in models where FileManager.default.fileExists(atPath: url.path) {
             // A missing or unreadable fingerprint is never a reason to discard an installed pack.
             guard let fp = packFingerprint(of: url) else { return }
@@ -508,13 +544,14 @@ final class ModelStore: NSObject, ObservableObject {
         return false
     }
 
-    private func hasReadySlimDrafter() -> Bool {
-        guard FileManager.default.fileExists(atPath: drafterSlimURL.path) else { return false }
-        if let fp = packFingerprint(of: drafterSlimURL) {
+    private func hasReadySlimDrafter(_ spec: DrafterSpec) -> Bool {
+        let slimURL = folder.appendingPathComponent(spec.slimFileName)
+        guard FileManager.default.fileExists(atPath: slimURL.path) else { return false }
+        if let fp = packFingerprint(of: slimURL) {
             return FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(fp).lpack").path)
         }
-        return contents().contains {
-            $0.pathExtension == "lpack" && (fileLength($0) ?? 0) > 500_000_000 && (fileLength($0) ?? 0) < 1_500_000_000
+        return contents().contains { url in
+            url.pathExtension == "lpack" && spec.matchesLegacyPackSize(fileLength(url))
         }
     }
 
@@ -554,7 +591,9 @@ extension ModelStore: URLSessionDownloadDelegate {
         totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
     ) {
         if downloadTask === drafterTask {
-            drafterPhase = .downloading(Double(totalBytesWritten) / Double(Self.drafterFileSize))
+            let expected = activeDrafterSpec?.fileSize ?? target.drafter?.fileSize ?? totalBytesExpectedToWrite
+            let frac = expected > 0 ? Double(totalBytesWritten) / Double(expected) : 0
+            drafterPhase = .downloading(frac)
             return
         }
         guard downloadTask === task else { return }
@@ -569,14 +608,19 @@ extension ModelStore: URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
         if downloadTask === drafterTask {
-            guard (200..<300).contains(status), fileLength(location) == Self.drafterFileSize else {
+            guard let spec = activeDrafterSpec ?? target.drafter else {
+                drafterPhase = .failed("Drafter download canceled.")
+                return
+            }
+            guard (200..<300).contains(status), fileLength(location) == spec.fileSize else {
                 drafterPhase = .failed("Drafter download failed (HTTP \(status)).")
                 return
             }
+            let dest = folder.appendingPathComponent(spec.fileName)
             do {
-                try? FileManager.default.removeItem(at: fullDrafterURL)
-                try FileManager.default.moveItem(at: location, to: fullDrafterURL)
-                UserDefaults.standard.removeObject(forKey: "verifiedDrafter")
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: location, to: dest)
+                UserDefaults.standard.removeObject(forKey: spec.verifiedKey)
             } catch {
                 drafterPhase = .failed("Could not save drafter: \(error.localizedDescription)")
             }
@@ -599,14 +643,16 @@ extension ModelStore: URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if task === drafterTask {
             self.drafterTask = nil
+            let spec = activeDrafterSpec ?? target.drafter
+            activeDrafterSpec = nil
             if let error = error as NSError? {
                 if error.code != NSURLErrorCancelled {
                     drafterPhase = .failed("Drafter download stopped: \(error.localizedDescription)")
                 } else {
                     drafterPhase = .idle
                 }
-            } else if fileLength(fullDrafterURL) == Self.drafterFileSize {
-                prepareDrafter()
+            } else if let spec, fileLength(folder.appendingPathComponent(spec.fileName)) == spec.fileSize {
+                prepareDrafter(spec)
             }
             return
         }

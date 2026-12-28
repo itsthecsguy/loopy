@@ -31,7 +31,7 @@ struct ContentView: View {
                 }
             }
             .disabled(switchingModel)
-            .navigationTitle(store.target == .wsp ? "Loopy · WSP IQ3" : "Loopy")
+            .navigationTitle(store.target.navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { menu }
@@ -150,24 +150,28 @@ struct ContentView: View {
         case .failed:
             return "Retry fast drafter download"
         case .idle:
-            return "Download fast drafter (0.9 GB)"
+            if let drafter = store.target.drafter {
+                return "Download fast drafter (\(drafter.displaySize))"
+            }
+            return "Fast drafter unavailable"
         }
     }
 
     private var menu: some View {
         Menu {
-            Button("Use \(store.target.other.title)", systemImage: "arrow.triangle.2.circlepath") {
-                guard !working, store.canSwitch else { return }
-                let next = store.target.other
-                switchingModel = true
-                bridge.unload {
-                    store.select(next)
-                    switchingModel = false
-                    copied = false
+            ForEach(store.target.otherTargets, id: \.self) { next in
+                Button("Use \(next.title)", systemImage: "arrow.triangle.2.circlepath") {
+                    guard !working, store.canSwitch else { return }
+                    switchingModel = true
+                    bridge.unload {
+                        store.select(next)
+                        switchingModel = false
+                        copied = false
+                    }
                 }
+                .disabled(working || !store.canSwitch)
             }
-            .disabled(working || !store.canSwitch)
-            if store.phase == .ready {
+            if store.phase == .ready, store.target.drafter != nil {
                 Button(drafterMenuTitle, systemImage: "bolt.fill") {
                     switch store.drafterPhase {
                     case .ready:
@@ -214,13 +218,13 @@ struct SetupView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Muse Glimmer 1.5 30B · \(store.target.title)").font(.title2.bold())
+                Text("\(store.target.familyTitle) · \(store.target.title)").font(.title2.bold())
                 switch store.phase {
                 case .missing:
                     if store.target == .wsp {
                         Text("This experimental IQ3 model uses weight-space programming to help Glimmer finish answers. It is based on the uncensored AtomicChat model. Answers may differ from Ora.")
                     }
-                    Text("Download \(ModelStore.gb(store.target.fileSize)) over Wi-Fi. Setup needs \(ModelStore.gb(store.target.setupSize)) free and keeps about \(ModelStore.gb(store.target.retained)). Both models share a 0.9 GB accelerator.")
+                    Text(setupSummary)
                         .foregroundStyle(.secondary)
                     Text("Switch models anytime from the ••• menu. Your chats stay on this phone.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -247,6 +251,15 @@ struct SetupView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
         }
+    }
+
+    private var setupSummary: String {
+        let base = "Download \(ModelStore.gb(store.target.fileSize)) over Wi-Fi. Setup needs \(ModelStore.gb(store.target.setupSize)) free and keeps about \(ModelStore.gb(store.target.retained))."
+        guard let drafter = store.target.drafter else { return base }
+        if drafter == .glimmer30B {
+            return "\(base) Both models share a \(drafter.displaySize) accelerator."
+        }
+        return "\(base) Includes an optional \(drafter.displaySize) fast drafter."
     }
 
     private func bigButton(_ title: String, action: @escaping () -> Void) -> some View {
