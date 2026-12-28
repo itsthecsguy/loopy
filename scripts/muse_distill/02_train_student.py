@@ -309,7 +309,7 @@ def train_main(args: argparse.Namespace) -> None:
             quantization_config=bnb_cfg,
             torch_dtype=torch.bfloat16,
             attn_implementation=attn_impl,
-            device_map={"": device.index if device.type == "cuda" else "cpu"},
+            device_map={"": f"cuda:{device.index or 0}" if device.type == "cuda" else "cpu"},
             trust_remote_code=True,
         )
         model.config.use_cache = False
