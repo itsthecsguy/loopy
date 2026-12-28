@@ -2026,9 +2026,19 @@ impl MetalGlimmerEngine {
             }
         }
         if self.opts.max_tok >= 32 && q4q.nax.is_some() {
-            if let Ok(ms32) = bench(&q4q, "auto", 32, 4) {
-                measured_t32 = Some(ms32);
-                long_str += &format!(", T32 na {ms32:.1}");
+            let run_gpu = |n_tok: u32| -> Option<f64> {
+                let ct = self.ffn_probe(&q4q, "auto", n_tok, 4).ok()?;
+                Some(if ct.gpu_ms > 0.01 { ct.gpu_ms } else { ct.wall_ms })
+            };
+            if run_gpu(32).is_some() && run_gpu(16).is_some() {
+                if let (Some(a16), Some(a32), Some(b16), Some(b32)) =
+                    (run_gpu(16), run_gpu(32), run_gpu(16), run_gpu(32))
+                {
+                    measured_t16 = Some(a16.min(b16));
+                    let ms32 = a32.min(b32);
+                    measured_t32 = Some(ms32);
+                    long_str += &format!(", T32 na {ms32:.1}");
+                }
             }
         }
         if self.opts.max_tok >= 64 {
@@ -2317,8 +2327,8 @@ impl MetalGlimmerEngine {
         self.dfl_probe_ms = k.dfl_probe_ms;
     }
 
-    /// Lightweight one-shot T=16 vs T=32 FFN probe when `autotune_small_batch_kernel` was not
-    /// called (e.g. CLI runs) so `TreeLatencyCurve` automatically detects single-weight-read M=32.
+    /// Lightweight one-shot warm interleaved T=16 vs T=32 FFN probe (GPU ms only, after prefill
+    /// so GPU clocks and weights are warm) when `autotune_small_batch_kernel` was not called.
     fn ensure_t32_calibrated(&mut self) {
         if self.t32_ffn_ms.is_some()
             || !self.nax_reg_active()
@@ -2335,16 +2345,23 @@ impl MetalGlimmerEngine {
         {
             return;
         }
-        let probe = |n_tok: u32| -> Option<f64> {
-            let _ = self.ffn_probe(&self.q4q, &self.mat_mode, n_tok, self.mma_nsg).ok()?;
-            let a = self.ffn_probe(&self.q4q, &self.mat_mode, n_tok, self.mma_nsg).ok()?.wall_ms;
-            let b = self.ffn_probe(&self.q4q, &self.mat_mode, n_tok, self.mma_nsg).ok()?.wall_ms;
-            Some(a.min(b))
+        let run_gpu = |n_tok: u32| -> Option<f64> {
+            let ct = self.ffn_probe(&self.q4q, &self.mat_mode, n_tok, self.mma_nsg).ok()?;
+            Some(if ct.gpu_ms > 0.01 { ct.gpu_ms } else { ct.wall_ms })
         };
-        let t16 = if self.t16_ffn_ms.is_none() { probe(16) } else { self.t16_ffn_ms };
-        let t32 = probe(32);
-        self.t16_ffn_ms = t16;
-        self.t32_ffn_ms = t32;
+        // Warm both sizes first, then interleave 16/32/16/32 so neither size gets a cold-GPU bias.
+        if run_gpu(32).is_none() || run_gpu(16).is_none() {
+            return;
+        }
+        let (Some(a16), Some(a32), Some(b16), Some(b32)) =
+            (run_gpu(16), run_gpu(32), run_gpu(16), run_gpu(32))
+        else {
+            return;
+        };
+        if self.t16_ffn_ms.is_none() {
+            self.t16_ffn_ms = Some(a16.min(b16));
+        }
+        self.t32_ffn_ms = Some(a32.min(b32));
     }
 
     /// Shrinks the longer rings and keeps them short until `allow_long_rings`. Unlike the rest of
@@ -6374,9 +6391,6 @@ impl MetalGlimmerEngine {
         if max_tokens == 0 {
             return Ok((Vec::new(), stats));
         }
-        if draft_len > 0 {
-            self.ensure_t32_calibrated();
-        }
 
         let t0 = Instant::now();
         let mut anchor = self.prefill(prompt)?;
@@ -6387,6 +6401,11 @@ impl MetalGlimmerEngine {
         if !on_token(anchor) || stop.contains(&anchor) || max_tokens == 1 {
             stats.generated = out.len();
             return Ok((out, stats));
+        }
+
+        // Calibrate T=16 vs T=32 once on a warm GPU (after prefill, before decode timer).
+        if draft_len > 0 {
+            self.ensure_t32_calibrated();
         }
 
         let td = Instant::now();
@@ -6555,7 +6574,7 @@ impl MetalGlimmerEngine {
             (Some(t16), Some(t32)) if t16 > 0.05 && t32 > 0.05 => Some((t32 / t16) as f32),
             _ => None,
         };
-        let fast_m32 = nax_reg && t32_ratio.is_some_and(|r| r <= 1.15);
+        let fast_m32 = nax_reg && t32_ratio.is_some_and(|r| r <= 1.10);
         let default_draft_ms = if let Some(dms) = self.dfl_probe_ms {
             (dms as f32 * 1.35).clamp(6.0, 300.0)
         } else if streamed || dfl_streamed {
@@ -6569,8 +6588,8 @@ impl MetalGlimmerEngine {
         let tree_min_default = if nax_reg && max_d >= 15 && self.opts.tree_nodes >= 15 { 15. } else { 7. };
         let tree_min_k = (tuning("LOOPY_GLIMMER_TREE_MIN_K", tree_min_default) as usize).clamp(7, GLM_MAX_TREE - 1);
         let tree_max_default = if fast_m32 && self.opts.max_tok >= 32 {
-            // Single-weight-read M=32 NAX active with <=15% overhead over T=16: unlocks wider
-            // trees + 2-block chaining + Depth1Fork on both Mac and iPhone 17 Pro!
+            // Single-weight-read M=32 NAX active with <=10% warm GPU overhead over T=16: unlocks
+            // wider trees + 2-block chaining + Depth1Fork on both Mac and iPhone 17 Pro.
             31.
         } else if cfg!(target_os = "ios") {
             if nax_reg { 15. } else { 7. }
@@ -6597,12 +6616,13 @@ impl MetalGlimmerEngine {
             TreeLatencyCurve { ms_t8: 440.0, ms: [520.0, 680.0, 820.0, 1100.0, 1400.0, 1950.0, 2500.0] }
         } else if nax_reg {
             // Scale target latency directly from live measured `t16_ffn_ms` / `t32_ffn_ms`.
-            // FFN is ~65% of a full target layer (attn + QKVG + Wo + head_1b add ~50% on top).
+            // FFN is ~65% of a full target layer (QKVG + Wo + GQA attn + head_coarse_1b add ~50%
+            // on top and grow faster than FFN from T=16 to T=32, so full-pass ratio >= 1.28 on M6).
             let scale = self.weights.config().n_layers as f32 * 1.50;
             let t16 = self
                 .t16_ffn_ms
                 .map_or(108.0f32, |m| (m as f32 * scale).clamp(50.0, 500.0));
-            let r = t32_ratio.unwrap_or(1.58).clamp(1.02, 2.2);
+            let r = t32_ratio.map_or(1.58, |r| (r * 1.12).max(1.28)).clamp(1.08, 2.2);
             let t32 = t16 * r;
             TreeLatencyCurve {
                 ms_t8: t16 * 1.02,
