@@ -415,8 +415,35 @@ def _extract_boxed_answer(text: str) -> Optional[str]:
     return None
 
 
+def _extract_first_user_turn(row: Dict[str, Any]) -> str:
+    """Extracts the first substantive `role == 'user'` turn from a chat dataset row."""
+    msgs = row.get("messages")
+    if isinstance(msgs, list):
+        for msg in msgs:
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                text = str(msg.get("content", "")).strip()
+                if text:
+                    return text
+    if row.get("role") == "prompter" and row.get("lang", "en") == "en":
+        return str(row.get("text", "")).strip()
+    return ""
+
+
+def _classify_magpie_category(raw_cat: Any) -> str:
+    cat = str(raw_cat or "").strip().lower()
+    if any(k in cat for k in ("analysis", "information", "reasoning", "science", "math", "data", "planning")):
+        return "analysis"
+    return "creative_muse"
+
+
 def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
-    """Loads a balanced high-bar prompt mix from open HuggingFace datasets."""
+    """Loads a balanced high-bar prompt mix from open HuggingFace datasets.
+
+    Target mix:
+      - 35% math (15% GSM8K + 20% competition math cascading MATH-500 -> competition_math -> NuminaMath-CoT)
+      - 30% code (Magicoder-OSS-Instruct-75K -> Evol-Instruct-Code-80k)
+      - 35% analysis / general / Muse creative (`HuggingFaceTB/smoltalk` `smol-magpie-ultra` -> `oasst2`)
+    """
     try:
         from datasets import load_dataset  # type: ignore
     except ImportError:
@@ -425,13 +452,19 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
 
     rng = random.Random(seed)
     items: List[PromptItem] = []
-    # Proportions: 35% math, 30% code, 20% analysis/stem, 15% conversational/creative
-    targets = {
-        "math_gsm8k": int(num_prompts * 0.15),
-        "math_comp": int(num_prompts * 0.20),
-        "code": int(num_prompts * 0.30),
-        "general": max(0, num_prompts - int(num_prompts * 0.65)),
-    }
+    seen_ids: Set[str] = set()
+
+    def add_item(item: PromptItem) -> bool:
+        if item.id in seen_ids:
+            return False
+        seen_ids.add(item.id)
+        items.append(item)
+        return True
+
+    target_gsm8k = int(num_prompts * 0.15)
+    target_math_comp = int(num_prompts * 0.20)
+    target_code = int(num_prompts * 0.30)
+    target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_code)
 
     def try_load(name: str, config: Optional[str], split: str):
         try:
@@ -441,17 +474,20 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
             return None
 
     # 1. GSM8K math with exact ground-truth numeric answers
+    gsm_added = 0
     ds = try_load("openai/gsm8k", "main", "train")
-    if ds is not None and targets["math_gsm8k"] > 0:
+    if ds is not None and target_gsm8k > 0:
         idxs = list(range(len(ds)))
         rng.shuffle(idxs)
-        for i in idxs[: targets["math_gsm8k"]]:
+        for i in idxs:
+            if gsm_added >= target_gsm8k:
+                break
             row = ds[i]
             q = str(row.get("question", "")).strip()
             exp = _extract_gsm8k_answer(str(row.get("answer", "")))
             if q:
                 prompt = f"{q}\n\nSolve step by step and end with \\boxed{{answer}}."
-                items.append(
+                if add_item(
                     PromptItem(
                         id=make_prompt_id("math", prompt),
                         category="math",
@@ -459,86 +495,118 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
                         expected_answer=exp,
                         source="openai/gsm8k",
                     )
+                ):
+                    gsm_added += 1
+
+    # Roll any unmet GSM8K quota (e.g. when 15% of num_prompts > 7473) into competition math
+    target_math_comp += max(0, target_gsm8k - gsm_added)
+
+    # 2. Competition math: cascade MATH-500 -> qwedsacf/competition_math -> AI-MO/NuminaMath-CoT
+    math_comp_added = 0
+    math_sources = [
+        ("HuggingFaceH4/MATH-500", None, "test", "math_500"),
+        ("qwedsacf/competition_math", None, "train", "competition_math"),
+        ("AI-MO/NuminaMath-CoT", None, "train", "numina_math_cot"),
+    ]
+    for ds_name, ds_cfg, ds_split, src_tag in math_sources:
+        if math_comp_added >= target_math_comp:
+            break
+        ds = try_load(ds_name, ds_cfg, ds_split)
+        if ds is None:
+            continue
+        need = target_math_comp - math_comp_added
+        n_rows = len(ds)
+        # Avoid allocating/shuffling an 860K index list unless needed; sample cleanly
+        sample_n = min(n_rows, max(need * 2, need + 256))
+        idxs = rng.sample(range(n_rows), sample_n) if sample_n < n_rows else rng.sample(range(n_rows), n_rows)
+        for i in idxs:
+            if math_comp_added >= target_math_comp:
+                break
+            row = ds[i]
+            q = str(row.get("problem", "")).strip()
+            if not (15 <= len(q) <= 3000):
+                continue
+            exp = str(row.get("answer", "")).strip() or _extract_boxed_answer(str(row.get("solution", "")))
+            prompt = f"{q}\n\nShow clear reasoning and put the final answer in \\boxed{{...}}."
+            if add_item(
+                PromptItem(
+                    id=make_prompt_id("math", prompt),
+                    category="math",
+                    prompt=prompt,
+                    expected_answer=exp or None,
+                    source=src_tag,
                 )
+            ):
+                math_comp_added += 1
 
-    # 2. Competition math (MATH-500 / Hendrycks MATH fallback)
-    if targets["math_comp"] > 0:
-        ds = try_load("HuggingFaceH4/MATH-500", None, "test") or try_load(
-            "hendrycks/competition_math", None, "train"
-        )
-        if ds is not None:
-            idxs = list(range(len(ds)))
-            rng.shuffle(idxs)
-            for i in idxs[: targets["math_comp"]]:
-                row = ds[i]
-                q = str(row.get("problem", "")).strip()
-                exp = str(row.get("answer", "")).strip() or _extract_boxed_answer(
-                    str(row.get("solution", ""))
-                )
-                if q:
-                    prompt = f"{q}\n\nShow clear reasoning and put the final answer in \\boxed{{...}}."
-                    items.append(
-                        PromptItem(
-                            id=make_prompt_id("math", prompt),
-                            category="math",
-                            prompt=prompt,
-                            expected_answer=exp or None,
-                            source="math_comp",
-                        )
+    # 3. High-bar coding prompts (cascade Magicoder -> Evol-Instruct-Code)
+    code_added = 0
+    code_sources = [
+        ("ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train", "magicoder"),
+        ("nickrosh/Evol-Instruct-Code-80k-v1", None, "train", "evol_code"),
+    ]
+    for ds_name, ds_cfg, ds_split, src_tag in code_sources:
+        if code_added >= target_code:
+            break
+        ds = try_load(ds_name, ds_cfg, ds_split)
+        if ds is None:
+            continue
+        need = target_code - code_added
+        n_rows = len(ds)
+        sample_n = min(n_rows, max(need * 2, need + 256))
+        idxs = rng.sample(range(n_rows), sample_n) if sample_n < n_rows else rng.sample(range(n_rows), n_rows)
+        for i in idxs:
+            if code_added >= target_code:
+                break
+            row = ds[i]
+            q = str(row.get("problem") or row.get("instruction") or "").strip()
+            if 20 <= len(q) <= 3000:
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("code", q),
+                        category="code",
+                        prompt=q,
+                        require_code=True,
+                        source=src_tag,
                     )
+                ):
+                    code_added += 1
 
-    # 3. High-bar coding prompts
-    if targets["code"] > 0:
-        ds = try_load("ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train") or try_load(
-            "nickrosh/Evol-Instruct-Code-80k-v1", None, "train"
-        )
-        if ds is not None:
-            idxs = list(range(len(ds)))
-            rng.shuffle(idxs)
-            for i in idxs[: targets["code"]]:
-                row = ds[i]
-                q = str(row.get("problem") or row.get("instruction") or "").strip()
-                if 20 <= len(q) <= 3000:
-                    items.append(
-                        PromptItem(
-                            id=make_prompt_id("code", q),
-                            category="code",
-                            prompt=q,
-                            require_code=True,
-                            source="hf_code",
-                        )
+    # 4. Analysis / STEM / general / Muse creative prompts (`smol-magpie-ultra` -> `oasst2`)
+    gen_added = 0
+    gen_sources = [
+        ("HuggingFaceTB/smoltalk", "smol-magpie-ultra", "train", "smol_magpie_ultra"),
+        ("OpenAssistant/oasst2", None, "train", "oasst2"),
+    ]
+    for ds_name, ds_cfg, ds_split, src_tag in gen_sources:
+        if gen_added >= target_general:
+            break
+        ds = try_load(ds_name, ds_cfg, ds_split)
+        if ds is None:
+            continue
+        need = target_general - gen_added
+        n_rows = len(ds)
+        sample_n = min(n_rows, max(need * 3, need + 512))
+        idxs = rng.sample(range(n_rows), sample_n) if sample_n < n_rows else rng.sample(range(n_rows), n_rows)
+        for i in idxs:
+            if gen_added >= target_general:
+                break
+            row = ds[i]
+            qual = str(row.get("quality", "")).strip().lower()
+            if qual and qual in ("poor", "very poor", "average"):
+                continue
+            q = _extract_first_user_turn(row)
+            if 20 <= len(q) <= 2500:
+                cat = _classify_magpie_category(row.get("category"))
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id(cat, q),
+                        category=cat,
+                        prompt=q,
+                        source=src_tag,
                     )
-
-    # 4. General / analysis / conversational prompts
-    if targets["general"] > 0:
-        ds = try_load("HuggingFaceTB/smoltalk", "everyday-conversations", "train") or try_load(
-            "OpenAssistant/oasst2", None, "train"
-        )
-        if ds is not None:
-            idxs = list(range(len(ds)))
-            rng.shuffle(idxs)
-            added = 0
-            for i in idxs:
-                if added >= targets["general"]:
-                    break
-                row = ds[i]
-                q = ""
-                if "messages" in row and isinstance(row["messages"], list) and row["messages"]:
-                    first = row["messages"][0]
-                    if isinstance(first, dict) and first.get("role") == "user":
-                        q = str(first.get("content", "")).strip()
-                elif row.get("role") == "prompter" and row.get("lang", "en") == "en":
-                    q = str(row.get("text", "")).strip()
-                if 20 <= len(q) <= 2500:
-                    items.append(
-                        PromptItem(
-                            id=make_prompt_id("creative_muse", q),
-                            category="creative_muse",
-                            prompt=q,
-                            source="hf_general",
-                        )
-                    )
-                    added += 1
+                ):
+                    gen_added += 1
 
     return items
 

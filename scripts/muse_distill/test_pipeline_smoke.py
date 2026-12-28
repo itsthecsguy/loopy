@@ -158,6 +158,19 @@ def test_01_generate_cot() -> None:
         seen = m.load_seen_ids(p_ok, p_rej)
         assert seen == {s0[0].id, s0[1].id}
 
+    # 6. smol-magpie-ultra first user turn extraction (handles leading system turn) & category routing
+    magpie_row = {
+        "messages": [
+            {"role": "system", "content": "Be helpful."},
+            {"role": "user", "content": "Compare lock-free queues and mutex-backed queues under contention."},
+            {"role": "assistant", "content": "..."},
+        ],
+        "category": "information-seeking",
+    }
+    assert m._extract_first_user_turn(magpie_row).startswith("Compare lock-free queues")
+    assert m._classify_magpie_category("information-seeking") == "analysis"
+    assert m._classify_magpie_category("creative-writing") == "creative_muse"
+
     print("[PASS] (a) 01_generate_cot.py sharding, Glimmer/CoT parsing, rejection filters, resume")
 
 
