@@ -19,7 +19,7 @@ struct Message: Identifiable, Codable, Equatable {
 
 /// The reply that is being written. Only its own row watches it, so a new piece of text does not rebuild the
 /// rest of the conversation.
-final class LiveReply: ObservableObject {
+@MainActor final class LiveReply: ObservableObject {
     /// For the rows of finished messages.
     static let none = LiveReply()
     @Published fileprivate(set) var message: Message?
@@ -93,6 +93,7 @@ final class LiveReply: ObservableObject {
         messages = []
         loaded = true
         writing = nil
+        live.message = nil
         file.delete()
         endExtraTime()
     }

@@ -34,9 +34,6 @@ struct ChatView: View {
                             scrollToBottom()
                         }
                     )
-                    // Inside the row, not between rows. The list loses its place when older messages are added
-                    // while its top edge is in a gap.
-                    .padding(.bottom, 24)
                 }
             }
             .scrollTargetLayout(isEnabled: holding)
@@ -159,102 +156,168 @@ struct ChatView: View {
     }
 }
 
-/// One row of the conversation. The row of the reply being written follows `live`.
+/// One row of the conversation. Emits sections directly into the parent `LazyVStack` so long
+/// expanded thoughts are virtualized lazily instead of allocating a single oversized backing store,
+/// and only the row of the reply being written follows `live`.
 private struct MessageRow: View {
     let message: Message
     @ObservedObject var live: LiveReply
     let canContinue: Bool
     let onContinue: () -> Void
+    @State private var showThinking = false
 
     var body: some View {
-        MessageView(
-            message: live.message ?? message, active: live.message != nil,
-            canContinue: canContinue, onContinue: onContinue
-        )
-        .equatable()
+        let current = live.message ?? message
+        let active = live.message != nil
+
+        if current.fromUser {
+            UserBubbleView(text: current.text)
+                .equatable()
+                // Inside the row, not between rows. The list loses its place when older messages are added
+                // while its top edge is in a gap.
+                .padding(.bottom, 24)
+        } else {
+            let hasThinking = current.thinking.hasVisibleContent
+            let running = active && current.text.isEmpty
+            let showThinkingHeader = running || hasThinking
+            let showThinkingBody = showThinking && hasThinking
+            let hasAnswer = !current.text.isEmpty
+            let hasNote = current.note != nil
+            let hasFooter = !active && hasAnswer
+            let hasAfterThinking = hasAnswer || hasNote || hasFooter
+
+            if showThinkingHeader {
+                // Toggle without wrapping the LazyVStack height change in `withAnimation`: animating
+                // structural insertions inside a bottom-anchored LazyVStack can trigger layout loops
+                // and transient backing-store spikes under tight iOS memory limits.
+                Button {
+                    showThinking.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        if running { ProgressView().controlSize(.small) }
+                        Text(running ? "Thinking…" : "Thoughts")
+                        if hasThinking {
+                            Image(systemName: "chevron.right").font(.caption2)
+                                .rotationEffect(.degrees(showThinking ? 90 : 0))
+                                .animation(.easeInOut(duration: 0.2), value: showThinking)
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasThinking)
+                .padding(.bottom, (showThinkingBody || hasAfterThinking) ? 10 : 24)
+            }
+
+            if showThinkingBody {
+                let chunks = current.thinking.thinkingChunks(trimTrailing: !active)
+                let lineGap = UIFont.preferredFont(forTextStyle: .footnote).leading
+                ForEach(Array(chunks.enumerated()), id: \.offset) { offset, chunk in
+                    let isLast = offset == chunks.count - 1
+                    ThinkingChunkView(
+                        text: chunk.isEmpty ? " " : String(chunk),
+                        selectable: !active
+                    )
+                    .equatable()
+                    .padding(.bottom, isLast ? (hasAfterThinking ? 10 : 24) : lineGap)
+                }
+            }
+
+            if hasAnswer {
+                MessageAnswerView(text: current.text, active: active)
+                    .equatable()
+                    .padding(.bottom, (hasNote || hasFooter) ? 10 : 24)
+            }
+
+            if let note = current.note {
+                HStack(spacing: 10) {
+                    Text(note).font(.footnote).foregroundStyle(.secondary)
+                    if canContinue {
+                        Button("Continue", action: onContinue)
+                            .font(.footnote.weight(.medium))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(.bottom, hasFooter ? 10 : 24)
+            }
+
+            if hasFooter {
+                MessageFooterView(
+                    text: current.text,
+                    tokS: current.tokS,
+                    specTokPerStep: current.specTokPerStep
+                )
+                .equatable()
+                .padding(.bottom, 24)
+            }
+        }
     }
 }
 
-private struct MessageView: View, Equatable {
-    let message: Message
-    /// The reply is still being written.
-    let active: Bool
-    let canContinue: Bool
-    let onContinue: () -> Void
-    @State private var showThinking = false
-
-    static func == (a: Self, b: Self) -> Bool {
-        a.message == b.message && a.active == b.active && a.canContinue == b.canContinue
-    }
+private struct UserBubbleView: View, Equatable {
+    let text: String
 
     var body: some View {
-        if message.fromUser {
-            Text(message.text)
+        Text(verbatim: text)
+            .textSelection(.enabled)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.accentColor.opacity(0.2), in: RoundedRectangle(cornerRadius: 20))
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.leading, 48)
+    }
+}
+
+private struct ThinkingChunkView: View, Equatable {
+    let text: String
+    /// Only enable text selection on finished, immutable chunks — never while streaming at 30 Hz.
+    let selectable: Bool
+
+    var body: some View {
+        if selectable {
+            Text(verbatim: text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.accentColor.opacity(0.2), in: RoundedRectangle(cornerRadius: 20))
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.leading, 48)
+                .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            VStack(alignment: .leading, spacing: 10) {
-                if active && message.text.isEmpty || !message.thinking.isEmpty { thinking }
-                if !message.text.isEmpty {
-                    // Render plain text while streaming so SwiftUI never re-runs regex Markdown
-                    // parsing on every update; switch to full MarkdownView when finished.
-                    if active {
-                        StreamingText(text: message.text)
-                    } else {
-                        MarkdownView(message.text)
-                    }
-                }
-                if let note = message.note {
-                    HStack(spacing: 10) {
-                        Text(note).font(.footnote).foregroundStyle(.secondary)
-                        if canContinue {
-                            Button("Continue", action: onContinue)
-                                .font(.footnote.weight(.medium))
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        }
-                    }
-                }
-                if !active && !message.text.isEmpty { footer }
-            }
+            Text(verbatim: text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+}
 
-    @ViewBuilder private var thinking: some View {
-        let running = active && message.text.isEmpty
-        Button {
-            withAnimation { showThinking.toggle() }
-        } label: {
-            HStack(spacing: 6) {
-                if running { ProgressView().controlSize(.small) }
-                Text(running ? "Thinking…" : "Thoughts")
-                if !message.thinking.isEmpty {
-                    Image(systemName: "chevron.right").font(.caption2)
-                        .rotationEffect(.degrees(showThinking ? 90 : 0))
-                }
-            }
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)
-        .disabled(message.thinking.isEmpty)
-        if showThinking && !message.thinking.isEmpty {
-            Text(message.thinking.trimmingCharacters(in: .whitespacesAndNewlines))
-                .font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
+private struct MessageAnswerView: View, Equatable {
+    let text: String
+    let active: Bool
+
+    var body: some View {
+        // Render plain text while streaming so SwiftUI never re-runs regex Markdown
+        // parsing on every update; switch to full MarkdownView when finished.
+        if active {
+            StreamingText(text: text)
+        } else {
+            MarkdownView(text)
         }
     }
+}
 
-    private var footer: some View {
+private struct MessageFooterView: View, Equatable {
+    let text: String
+    let tokS: Double?
+    let specTokPerStep: Double?
+
+    var body: some View {
         HStack(spacing: 12) {
-            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
+            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)
-            if let tokS = message.tokS {
-                if let spec = message.specTokPerStep, spec > 1.2 {
+            if let tokS {
+                if let spec = specTokPerStep, spec > 1.2 {
                     Text(String(format: "%.1f tok/s · %.1f tok/step", tokS, spec))
                 } else {
                     Text(String(format: "%.1f tok/s", tokS))
@@ -275,8 +338,8 @@ private struct StreamingText: View {
         let lines = text.textLines
         // The gap that one Text would leave between its lines.
         VStack(alignment: .leading, spacing: UIFont.preferredFont(forTextStyle: .body).leading) {
-            ForEach(lines.indices, id: \.self) { i in
-                Text(lines[i].isEmpty ? " " : String(lines[i])).accessibilityHidden(true)
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                Text(verbatim: line.isEmpty ? " " : String(line)).accessibilityHidden(true)
             }
         }
         // Without its own geometry group, every line is drawn again whenever the text grows.
