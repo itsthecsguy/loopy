@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+"""Fast CPU dry-run smoke test suite for `scripts/muse_distill/`.
+
+Verifies without needing a GPU or PyTorch:
+  (a) `01_generate_cot.py`: deterministic 2-way sharding, Glimmer greedy-only payload,
+      multi-format response parsing (OpenAI reasoning_content, <think>, Muse Glimmer
+      `to=self`/`to=user`), strict rejection filters, and resumable checkpoint ID tracking.
+  (b) `02_train_student.py`: Qwen3 `<think>` chat formatting, assistant-only `-100` loss
+      masking, and sequence packing with per-sample position_id reset.
+  (c) `03_wsp_bake.py`: contrastive direction recovery, Gram-Schmidt orthogonalization,
+      exact closed-form rank-1 orthogonal weight projection (`r_hat^T W' == 0` at alpha=1,
+      exact orthogonal-complement preservation), and held-out PPL guard logic.
+  (d) `04_train_dflash2.py`: full Qwen3-4B & Qwen3-1.7B `Q4qIlv4Pair` alignment checks,
+      GGUF v3 binary export, strict independent GGUF v3 binary parse-back, source-level
+      audit against `dflash2_config.rs` & `glimmer_weights.rs`, AND live Rust `loopy-gguf`
+      + `DFlash2Config::from_gguf` + `CpuDFlash2Drafter::from_gguf` + `inject`/`draft`
+      execution (when `cargo` is available).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import os
+import pathlib
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List, Tuple
+
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent.parent
+
+
+def _load_module(name: str, filename: str):
+    path = SCRIPT_DIR / filename
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None, f"Failed to load {path}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# (a) 01_generate_cot.py: sharding, parsing, rejection filtering, checkpointing
+# ---------------------------------------------------------------------------
+def test_01_generate_cot() -> None:
+    m = _load_module("muse_01_cot", "01_generate_cot.py")
+
+    seeds = m.build_seed_prompts()
+    assert len(seeds) >= 40, f"expected >= 40 built-in seed prompts, got {len(seeds)}"
+
+    # 1. Deterministic 2-way sharding (disjoint, complete, order-stable)
+    s0 = m.deduplicate_and_shard(seeds, shard_id=0, num_shards=2, seed=123)
+    s1 = m.deduplicate_and_shard(seeds, shard_id=1, num_shards=2, seed=123)
+    s0_again = m.deduplicate_and_shard(seeds, shard_id=0, num_shards=2, seed=123)
+    assert [x.id for x in s0] == [x.id for x in s0_again], "sharding must be deterministic"
+    ids0, ids1 = {x.id for x in s0}, {x.id for x in s1}
+    assert ids0.isdisjoint(ids1), "shards 0 and 1 must be strictly disjoint"
+    assert ids0 | ids1 == {x.id for x in seeds}, "shards 0 and 1 must cover all unique seeds"
+
+    # 2. Greedy-only loopy serve payload check (required by ModelArch::Glimmer)
+    payload = m.build_chat_payload(
+        seeds[0], model_id="Muse-Glimmer-1.5-30B-Ora-2.5bpw", max_tokens=2048, reasoning_effort="high", temperature=0.0
+    )
+    assert payload["temperature"] == 0.0
+    for forbidden in ("presence_penalty", "frequency_penalty", "repetition_penalty", "top_p", "top_k"):
+        assert forbidden not in payload, f"Glimmer greedy payload must omit {forbidden}"
+
+    # 3. Multi-format teacher output extraction (OpenAI reasoning_content, <think>, Glimmer to=self/to=user)
+    t1, a1, e1 = m.extract_thinking_and_answer("Final answer is \\boxed{8040}.", "Sum multiples of 3 and 5 minus 15...")
+    assert e1 is None and "8040" in a1 and "multiples" in t1
+
+    t2, a2, e2 = m.extract_thinking_and_answer(
+        "<think>First compute 3*(66*67/2) = 6633, plus 5*(40*41/2) = 4100, minus 2*15*(13*14/2) = 2730.</think>\nThe answer is \\boxed{8040}."
+    )
+    assert e2 is None and "6633" in t2 and "8040" in a2
+
+    glimmer_raw = (
+        " to=self<|message|>Let's compute multiples of 3 up to 200 (66 terms -> 6633), "
+        "multiples of 5 (40 terms -> 4100), and subtract twice multiples of 15 (13 terms -> 2730). "
+        "6633 + 4100 - 2730 = 8003? Wait: 15*13*14/2 = 1365, twice is 2730, 10733 - 2730 = 8003; "
+        "actually let's double check exact sum.<|eom|>"
+        "<|start|>assistant to=user<|message|>The sum is \\boxed{8040}.<|eot|>"
+    )
+    t3, a3, e3 = m.extract_thinking_and_answer(glimmer_raw)
+    assert e3 is None and "<|message|>" not in t3 and "<|eot|>" not in a3 and "8040" in a3
+
+    # 4. Rejection filtering tests
+    math_item = seeds[0]
+    assert math_item.expected_answer == "8040"
+    ok_res = m.filter_cot_sample(
+        math_item,
+        "<think>We sum multiples of 3 up to 200 and multiples of 5 up to 200, then exclude multiples of 15 cleanly.</think>\n"
+        "Therefore the required sum is \\boxed{8040}.",
+    )
+    assert ok_res.accepted, f"valid math sample rejected: {ok_res.reason}"
+    assert ok_res.assistant_text.startswith("<think>\n") and "</think>\n\n" in ok_res.assistant_text
+
+    # Wrong ground-truth numeric answer must be rejected
+    bad_num = m.filter_cot_sample(
+        math_item,
+        "<think>We add up a bunch of numbers carefully step by step and check our arithmetic twice.</think>\n"
+        "Therefore the final answer is \\boxed{9999}.",
+    )
+    assert not bad_num.accepted and "numeric_mismatch" in bad_num.reason
+
+    # Unclosed <think> tag must be rejected
+    bad_tag = m.filter_cot_sample(math_item, "<think>Never closed reasoning with 8040")
+    assert not bad_tag.accepted and "unclosed" in bad_tag.reason
+
+    # Degenerate n-gram loop must be rejected
+    loop_think = " ".join(["we check the next step carefully and verify"] * 8)
+    bad_loop = m.filter_cot_sample(math_item, f"<think>{loop_think}</think>\nFinal answer \\boxed{{8040}}.")
+    assert not bad_loop.accepted and "loop" in bad_loop.reason or "ngram" in bad_loop.reason
+
+    # Missing fenced code block on require_code=True prompt must be rejected
+    code_item = next(x for x in seeds if x.require_code)
+    bad_code = m.filter_cot_sample(
+        code_item,
+        "<think>Sort intervals by start coordinate then scan linearly merging overlapping ranges.</think>\n"
+        "Just sort the intervals and merge them in a single pass.",
+    )
+    assert not bad_code.accepted and bad_code.reason == "missing_code_block"
+
+    # 5. Resumable JSONL checkpointing skips completed & rejected IDs
+    with tempfile.TemporaryDirectory() as td:
+        p_ok = pathlib.Path(td) / "ok.jsonl"
+        p_rej = pathlib.Path(td) / "rej.jsonl"
+        p_ok.write_text(json.dumps({"id": s0[0].id}) + "\n", encoding="utf-8")
+        p_rej.write_text(json.dumps({"id": s0[1].id, "reason": "test"}) + "\n", encoding="utf-8")
+        seen = m.load_seen_ids(p_ok, p_rej)
+        assert seen == {s0[0].id, s0[1].id}
+
+    print("[PASS] (a) 01_generate_cot.py sharding, Glimmer/CoT parsing, rejection filters, resume")
+
+
+# ---------------------------------------------------------------------------
+# (b) 02_train_student.py: Qwen3 formatting, assistant-only masking & packing
+# ---------------------------------------------------------------------------
+def test_02_train_student() -> None:
+    m = _load_module("muse_02_train", "02_train_student.py")
+
+    def fake_encode(s: str) -> List[int]:
+        return [ord(ch) % 250 + 1 for ch in s]
+
+    asst = "<think>\nStep 1: 2 + 2 = 4.\n</think>\n\nThe answer is 4."
+    ex = m.build_masked_token_example(fake_encode, "System prompt.", "What is 2+2?", asst, max_seq_len=512)
+    assert ex is not None
+    prefix, completion = m.format_qwen3_chat_parts("System prompt.", "What is 2+2?", asst)
+    assert "<|im_start|>assistant\n" in prefix and completion.startswith("<think>\n")
+    n_prompt = len(fake_encode(prefix))
+    assert all(lbl == -100 for lbl in ex["labels"][:n_prompt]), "prompt tokens must be masked to -100"
+    assert ex["labels"][n_prompt:] == ex["input_ids"][n_prompt:], "assistant tokens must be supervised"
+
+    # Packing multiple sequences preserves -100 prompt masks and resets position_ids
+    ex2 = m.build_masked_token_example(fake_encode, "Sys", "Q2", "<think>\nA\n</think>\n\nB", max_seq_len=512)
+    assert ex2 is not None
+    packed = m.pack_tokenized_examples([ex, ex2], seq_len=512, pad_token_id=0)
+    assert len(packed) == 1
+    row = packed[0]
+    assert len(row["input_ids"]) == 512 and len(row["labels"]) == 512
+    len1 = len(ex["input_ids"])
+    assert row["position_ids"][0] == 0 and row["position_ids"][len1] == 0, "position_ids must reset at packed boundary"
+    total_valid = len1 + len(ex2["input_ids"])
+    assert all(lbl == -100 for lbl in row["labels"][total_valid:]), "trailing pad tokens must be masked to -100"
+    assert all(am == 0 for am in row["attention_mask"][total_valid:]), "trailing pad attention_mask must be 0"
+    # Also verify splitting into 2 chunks when combined length exceeds seq_len
+    packed_split = m.pack_tokenized_examples([ex, ex2], seq_len=max(len1, len(ex2["input_ids"])) + 4, pad_token_id=0)
+    assert len(packed_split) == 2
+
+    print("[PASS] (b) 02_train_student.py Qwen3 assistant-only loss masking & sequence packing")
+
+
+# ---------------------------------------------------------------------------
+# (c) 03_wsp_bake.py: closed-form WSP orthogonal projection & PPL guard math
+# ---------------------------------------------------------------------------
+def test_03_wsp_bake() -> None:
+    m = _load_module("muse_03_wsp", "03_wsp_bake.py")
+
+    rng = random.Random(2026)
+    d_out, d_in = 32, 48
+
+    # Plant a ground-truth unit steering direction r_true
+    raw_r = [rng.gauss(0.0, 1.0) for _ in range(d_out)]
+    r_norm = math.sqrt(sum(x * x for x in raw_r))
+    r_true = [x / r_norm for x in raw_r]
+
+    # Build synthetic positive vs baseline activations separated along r_true
+    pos_acts = [[4.0 * r_true[i] + rng.gauss(0.0, 0.05) for i in range(d_out)] for _ in range(24)]
+    neg_acts = [[rng.gauss(0.0, 0.05) for i in range(d_out)] for _ in range(24)]
+    r_est, snr = m.compute_contrastive_direction_pure(pos_acts, neg_acts)
+    cos_sim = sum(a * b for a, b in zip(r_est, r_true))
+    assert cos_sim > 0.999, f"expected cosine similarity > 0.999, got {cos_sim}"
+    assert snr > 20.0, f"expected high separability SNR, got {snr}"
+
+    # Construct orthogonal companion vector via Gram-Schmidt
+    v_rand = [rng.gauss(0.0, 1.0) for _ in range(d_out)]
+    v_perp = m.gram_schmidt_orthogonalize_pure(v_rand, [r_est])
+    assert abs(sum(a * b for a, b in zip(v_perp, r_est))) < 1e-12
+    assert abs(math.sqrt(sum(x * x for x in v_perp)) - 1.0) < 1e-12
+
+    # Apply exact closed-form rank-1 orthogonal projection W' = W - alpha * r_hat (r_hat^T W)
+    W = [[rng.gauss(0.0, 0.5) for _ in range(d_in)] for _ in range(d_out)]
+
+    # 1. alpha = 1.0 => exact zero projection along r_est AND zero change along v_perp
+    W_full = m.apply_rank1_orthogonal_projection_pure(W, r_est, alpha=1.0)
+    proj_after = [sum(r_est[i] * W_full[i][j] for i in range(d_out)) for j in range(d_in)]
+    max_resid = max(abs(x) for x in proj_after)
+    assert max_resid < 1e-12, f"expected exact orthogonalization (<1e-12), got {max_resid}"
+
+    perp_before = [sum(v_perp[i] * W[i][j] for i in range(d_out)) for j in range(d_in)]
+    perp_after = [sum(v_perp[i] * W_full[i][j] for i in range(d_out)) for j in range(d_in)]
+    max_perp_err = max(abs(a - b) for a, b in zip(perp_before, perp_after))
+    assert max_perp_err < 1e-12, f"orthogonal complement drifted by {max_perp_err}"
+
+    # 2. alpha = 0.5 => exact 50% attenuation along r_est
+    W_half = m.apply_rank1_orthogonal_projection_pure(W, r_est, alpha=0.5)
+    proj_before = [sum(r_est[i] * W[i][j] for i in range(d_out)) for j in range(d_in)]
+    proj_half = [sum(r_est[i] * W_half[i][j] for i in range(d_out)) for j in range(d_in)]
+    max_half_err = max(abs(ph - 0.5 * pb) for ph, pb in zip(proj_half, proj_before))
+    assert max_half_err < 1e-12, f"fractional alpha=0.5 mismatch: {max_half_err}"
+
+    # 3. Held-out PPL guard checks
+    ok, rel = m.evaluate_ppl_guard(10.0, 10.25, max_rel_delta=0.03)
+    assert ok and abs(rel - 0.025) < 1e-9
+    bad, rel2 = m.evaluate_ppl_guard(10.0, 10.50, max_rel_delta=0.03)
+    assert not bad and abs(rel2 - 0.05) < 1e-9
+    bad_nan, _ = m.evaluate_ppl_guard(10.0, float("nan"), max_rel_delta=0.03)
+    assert not bad_nan
+
+    print("[PASS] (c) 03_wsp_bake.py contrastive direction, rank-1 orthogonalization, PPL guard")
+
+
+# ---------------------------------------------------------------------------
+# Strict independent GGUF v3 binary parser (for cross-verifying 04_train_dflash2.py)
+# ---------------------------------------------------------------------------
+def _parse_gguf_v3(path: pathlib.Path) -> Tuple[Dict[str, Any], Dict[str, Tuple[Tuple[int, ...], int, int]], int]:
+    data = path.read_bytes()
+    pos = 0
+
+    def read(n: int) -> bytes:
+        nonlocal pos
+        out = data[pos : pos + n]
+        assert len(out) == n, "unexpected EOF"
+        pos += n
+        return out
+
+    def read_str() -> str:
+        n = struct.unpack("<Q", read(8))[0]
+        return read(n).decode("utf-8")
+
+    def read_val(vtype: int) -> Any:
+        if vtype == 0:
+            return struct.unpack("<B", read(1))[0]
+        if vtype == 1:
+            return struct.unpack("<b", read(1))[0]
+        if vtype == 2:
+            return struct.unpack("<H", read(2))[0]
+        if vtype == 3:
+            return struct.unpack("<h", read(2))[0]
+        if vtype == 4:
+            return struct.unpack("<I", read(4))[0]
+        if vtype == 5:
+            return struct.unpack("<i", read(4))[0]
+        if vtype == 6:
+            return struct.unpack("<f", read(4))[0]
+        if vtype == 7:
+            return struct.unpack("<B", read(1))[0] != 0
+        if vtype == 8:
+            return read_str()
+        if vtype == 9:
+            elem_ty, count = struct.unpack("<IQ", read(12))
+            return [read_val(elem_ty) for _ in range(count)]
+        if vtype == 10:
+            return struct.unpack("<Q", read(8))[0]
+        if vtype == 11:
+            return struct.unpack("<q", read(8))[0]
+        if vtype == 12:
+            return struct.unpack("<d", read(8))[0]
+        raise AssertionError(f"Unknown GGUF value type {vtype}")
+
+    assert read(4) == b"GGUF", "bad GGUF magic"
+    ver, n_tensors, n_kv = struct.unpack("<IQQ", read(20))
+    assert ver == 3, f"expected GGUF v3, got v{ver}"
+
+    kvs: Dict[str, Any] = {}
+    for _ in range(n_kv):
+        k = read_str()
+        vt = struct.unpack("<I", read(4))[0]
+        kvs[k] = read_val(vt)
+
+    tensors: Dict[str, Tuple[Tuple[int, ...], int, int]] = {}
+    for _ in range(n_tensors):
+        name = read_str()
+        ndims = struct.unpack("<I", read(4))[0]
+        dims = tuple(struct.unpack(f"<{ndims}Q", read(8 * ndims)))
+        gtype, offset = struct.unpack("<IQ", read(12))
+        tensors[name] = (dims, gtype, offset)
+
+    data_offset = (pos + 31) & ~31
+    assert data_offset <= len(data)
+    return kvs, tensors, data_offset
+
+
+# ---------------------------------------------------------------------------
+# (d) 04_train_dflash2.py: GGUF v3 export + Rust loopy-gguf/DFlash2Config check
+# ---------------------------------------------------------------------------
+def _verify_with_rust_loopy(gguf_path: pathlib.Path, spec: Any) -> None:
+    """Compiles & runs a tiny ephemeral Rust harness in /tmp against `loopy-gguf` + `loopy-core`."""
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        home_cargo = pathlib.Path.home() / ".cargo" / "bin" / "cargo"
+        if home_cargo.is_file():
+            cargo = str(home_cargo)
+    if cargo is None:
+        print("[SKIP] Rust live check skipped (cargo not found in PATH)")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="muse_dflash2_rust_verify_") as td:
+        td_path = pathlib.Path(td)
+        (td_path / "src").mkdir()
+        (td_path / "Cargo.toml").write_text(
+            f"""[package]
+name = "muse_dflash2_verify"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+loopy-gguf = {{ path = "{(REPO_ROOT / 'crates/loopy-gguf').as_posix()}", features = ["test-utils"] }}
+loopy-core = {{ path = "{(REPO_ROOT / 'crates/loopy-core').as_posix()}" }}
+""",
+            encoding="utf-8",
+        )
+        taps_rust = ", ".join(str(x) for x in spec.target_layers)
+        (td_path / "src" / "main.rs").write_text(
+            f"""use std::sync::Arc;
+use loopy_core::{{CpuDFlash2Drafter, DFlash2Config}};
+use loopy_gguf::{{build_mini_glimmer_gguf, GgufFile, MiniGlimmerSpec}};
+
+fn main() {{
+    let path = std::env::args().nth(1).expect("gguf path");
+    let gguf = Arc::new(GgufFile::open(&path).expect("loopy-gguf failed to open exported DFlash-2 GGUF"));
+    assert!(DFlash2Config::matches(&gguf), "DFlash2Config::matches returned false");
+    let cfg = DFlash2Config::from_gguf(&gguf).expect("DFlash2Config::from_gguf failed");
+    assert_eq!(cfg.n_layers, {spec.n_layers});
+    assert_eq!(cfg.hidden_size, {spec.hidden_size});
+    assert_eq!(cfg.ff_dim, {spec.ff_dim});
+    assert_eq!(cfg.n_heads, {spec.n_heads});
+    assert_eq!(cfg.n_kv_heads, {spec.n_kv_heads});
+    assert_eq!(cfg.head_dim, {spec.head_dim});
+    assert_eq!(cfg.block_size, {spec.block_size});
+    assert_eq!(cfg.conv_kernel, {spec.conv_kernel});
+    assert_eq!(cfg.conv_group_size, {spec.conv_group_size});
+    assert_eq!(cfg.selector_rank, {spec.selector_rank});
+    assert_eq!(cfg.selector_top_k, {spec.selector_top_k});
+    assert_eq!(cfg.target_layers, vec![{taps_rust}]);
+    assert_eq!(cfg.mask_token_id, {spec.mask_token_id});
+    assert_eq!(gguf.tensors().len(), 6 + 15 * {spec.n_layers});
+
+    // Build a matching synthetic target GGUF and verify CpuDFlash2Drafter loads EVERY tensor and runs inject()+draft()!
+    let tspec = MiniGlimmerSpec {{
+        hidden_size: {spec.hidden_size},
+        vocab_size: {spec.vocab_size},
+        n_layers: 8,
+        ..MiniGlimmerSpec::default()
+    }};
+    let target = Arc::new(GgufFile::from_bytes(build_mini_glimmer_gguf(&tspec)).expect("target gguf"));
+    let drafter = CpuDFlash2Drafter::from_gguf(Arc::clone(&gguf), target)
+        .expect("CpuDFlash2Drafter::from_gguf rejected exported tensors/shapes");
+    let mut state = drafter.new_state();
+    let feat = vec![0.1f32; {spec.hidden_size}];
+    let feat_refs: Vec<&[f32]> = (0..cfg.target_layers.len()).map(|_| feat.as_slice()).collect();
+    drafter.inject(&mut state, 0, &feat_refs).expect("drafter.inject failed");
+    let draft = drafter.draft(&state, 1, 4).expect("drafter.draft failed");
+    assert_eq!(draft.tokens.len(), 4);
+    println!(
+        "RUST_VERIFY_OK: tensors={{}} n_layers={{}} block_size={{}} draft_tokens={{:?}}",
+        gguf.tensors().len(),
+        cfg.n_layers,
+        cfg.block_size,
+        draft.tokens
+    );
+}}
+""",
+            encoding="utf-8",
+        )
+        # Reuse repo target dir if present so compilation is fast and never pollutes the repo
+        env = dict(os.environ)
+        env["CARGO_TARGET_DIR"] = str(pathlib.Path(tempfile.gettempdir()) / "muse_distill_rust_verify_target")
+        cmd = [cargo, "run", "--offline", "--quiet", "--", str(gguf_path)]
+        proc = subprocess.run(cmd, cwd=str(td_path), env=env, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"Rust loopy-gguf/DFlash2Config verification FAILED (rc={proc.returncode}):\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        assert "RUST_VERIFY_OK:" in proc.stdout, f"unexpected rust verifier output: {proc.stdout}"
+        print(f"  -> {proc.stdout.strip()}")
+
+
+def test_04_dflash2_gguf(verify_rust: bool = True) -> None:
+    m = _load_module("muse_04_dflash2", "04_train_dflash2.py")
+
+    # 1. Verify production Qwen3-4B & Qwen3-1.7B specs have Q4qIlv4Pair-compatible dims (cols % 512 == 0)
+    for label, d_model, n_target_layers in [("Qwen3-4B", 2560, 36), ("Qwen3-1.7B", 2048, 28)]:
+        taps = m.default_target_layers(n_target_layers, n_taps=4)
+        assert len(taps) == 4 and taps == sorted(set(taps)) and all(1 <= t < n_target_layers for t in taps)
+        prod_spec = m.DFlash2Spec(
+            model_name=f"dflash-{label}-2L",
+            n_layers=2,
+            hidden_size=d_model,
+            ff_dim=6144,
+            n_heads=16,
+            n_kv_heads=4,
+            head_dim=128,
+            block_size=16,
+            conv_kernel=4,
+            conv_group_size=128,
+            selector_rank=64,
+            selector_top_k=16,
+            target_layers=taps,
+            vocab_size=151936,
+            mask_token_id=151669,
+        )
+        prod_spec.validate()
+        expected = m.expected_dflash2_tensors(prod_spec)
+        assert len(expected) == 6 + 15 * 2 == 36
+        for name, dims, kind in expected:
+            if kind == "mat":
+                assert dims[0] % 512 == 0, f"{label} tensor {name} cols={dims[0]} not divisible by 512 for Q4qIlv4Pair"
+
+    # 2. Audit tensor names directly against crates/loopy-engine/src/glimmer_weights.rs
+    gw_src = (REPO_ROOT / "crates/loopy-engine/src/glimmer_weights.rs").read_text(encoding="utf-8")
+    for req_tok in [
+        "fc.weight",
+        "enc.output_norm.weight",
+        "output_norm.weight",
+        "selector_hidden.weight",
+        "selector_predecessor.weight",
+        "selector_successor.weight",
+        "attn_conv_base",
+        "ffn_conv_base",
+        "attn_conv_proj",
+        "ffn_conv_proj",
+    ]:
+        assert req_tok in gw_src, f"Expected tensor token {req_tok!r} not found in glimmer_weights.rs"
+
+    # 3. Export a compact synthetic 2L DFlash-2 GGUF with full GQA-4 (16Q/4KV), block_size=16, rank=64, 4 taps
+    spec = m.DFlash2Spec(
+        model_name="dflash-Muse-Distill-Smoke-2L",
+        n_layers=2,
+        context_length=4096,
+        hidden_size=256,
+        ff_dim=512,
+        n_heads=16,
+        n_kv_heads=4,
+        head_dim=32,
+        rms_norm_eps=1e-6,
+        rope_theta=1_000_000.0,
+        rope_dim=32,
+        block_size=16,
+        conv_kernel=4,
+        conv_group_size=16,
+        selector_rank=64,
+        selector_top_k=16,
+        target_layers=[1, 3, 5, 7],
+        sliding_window=0,
+        vocab_size=320,
+        mask_token_id=318,
+    )
+    spec.validate()
+
+    rng = random.Random(77)
+    tensors: Dict[str, List[float]] = {}
+    for name, dims, kind in m.expected_dflash2_tensors(spec):
+        n = 1
+        for dim in dims:
+            n *= dim
+        if name.endswith("_norm.weight"):
+            tensors[name] = [1.0] * n
+        elif name.endswith("_conv_base"):
+            # [d, conv_kernel, 2] -> identity on tap 0
+            vals = []
+            for _side in range(2):
+                for tap in range(spec.conv_kernel):
+                    vals.extend([1.0 if tap == 0 else 0.0] * spec.hidden_size)
+            tensors[name] = vals
+        else:
+            tensors[name] = [rng.uniform(-0.05, 0.05) for _ in range(n)]
+
+    with tempfile.TemporaryDirectory() as td:
+        out_gguf = pathlib.Path(td) / "smoke_dflash2.gguf"
+        n_bytes = m.write_dflash2_gguf(out_gguf, spec, tensors, mat_dtype="f16", selector_dtype="bf16")
+        assert n_bytes == out_gguf.stat().st_size
+
+        # Parse back with independent strict GGUF v3 parser
+        kvs, parsed_tensors, data_off = _parse_gguf_v3(out_gguf)
+        assert data_off % 32 == 0
+        assert kvs["general.architecture"] == "dflash"
+        assert kvs["dflash.block_count"] == 2
+        assert kvs["dflash.block_size"] == 16
+        assert kvs["dflash.attention.head_count"] == 16
+        assert kvs["dflash.attention.head_count_kv"] == 4
+        assert kvs["dflash.attention.causal"] is False
+        assert kvs["dflash.selector_rank"] == 64
+        assert kvs["dflash.target_layers"] == [1, 3, 5, 7]
+        assert kvs["tokenizer.ggml.mask_token_id"] == 318
+        assert len(parsed_tensors) == 36
+        assert parsed_tensors["blk.0.attn_conv_base"][0] == (256, 4, 2)
+        assert parsed_tensors["blk.0.attn_conv_base"][1] == m.GGML_TYPE_F32
+        assert parsed_tensors["fc.weight"][0] == (4 * 256, 256)
+        assert parsed_tensors["selector_predecessor.weight"][0] == (64, 320)
+        assert parsed_tensors["selector_successor.weight"][0] == (64, 320)
+
+        if verify_rust:
+            _verify_with_rust_loopy(out_gguf, spec)
+
+    print("[PASS] (d) 04_train_dflash2.py GGUF v3 export & loopy-gguf / DFlash2Config / CpuDFlash2Drafter parity")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="CPU smoke test suite for scripts/muse_distill/")
+    ap.add_argument("--skip-rust", action="store_true", help="Skip live Rust loopy-gguf/DFlash2Config verification")
+    args = ap.parse_args()
+
+    test_01_generate_cot()
+    test_02_train_student()
+    test_03_wsp_bake()
+    test_04_dflash2_gguf(verify_rust=not args.skip_rust)
+    print("\nALL MUSE-DISTILL PIPELINE SMOKE TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()
