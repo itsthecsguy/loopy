@@ -403,7 +403,7 @@ HARD_SEED_SPECS: List[Tuple[str, str, Optional[str], bool]] = [
     (
         "math",
         "Let S be the sum of all positive integers n <= 1000 that are multiples of 4 or 6, but not both. Compute S. End with \\boxed{answer}.",
-        "125500",
+        "125002",
         False,
     ),
     (
@@ -415,7 +415,7 @@ HARD_SEED_SPECS: List[Tuple[str, str, Optional[str], bool]] = [
     (
         "math",
         "Compute the remainder when 3^2025 is divided by 17. End with \\boxed{answer}.",
-        "3",
+        "14",
         False,
     ),
     (
@@ -432,7 +432,7 @@ HARD_SEED_SPECS: List[Tuple[str, str, Optional[str], bool]] = [
     ),
     (
         "math",
-        "How many 6-letter arrangements of the letters in MISSISSIPPI? Wait: use the word BANANA instead. How many distinct arrangements of the letters in BANANA exist? End with \\boxed{answer}.",
+        "How many distinct arrangements of the letters in the word BANANA exist? End with \\boxed{answer}.",
         "60",
         False,
     ),
@@ -463,7 +463,7 @@ HARD_SEED_SPECS: List[Tuple[str, str, Optional[str], bool]] = [
     # --- Hard Algorithmic Code (Rust + Python, self-contained & compiler/exec verifiable) ---
     (
         "code",
-        "Write a self-contained Rust function `has_cycle(n: usize, edges: &[(usize, usize)]) -> bool` that detects whether a directed graph on vertices 0..n contains a cycle using 3-color DFS (White/Gray/Black), plus a `#[cfg(test)]` module testing a DAG, a self-loop, a 3-cycle, and a disconnected graph.",
+        "Write a self-contained Rust function `bellman_ford(n: usize, edges: &[(usize, usize, i64)], src: usize) -> Option<Vec<Option<i64>>>` that computes shortest path distances from `src` in a directed weighted graph (supporting negative edge weights) and returns `None` if a negative-weight cycle is reachable from `src`, plus a `#[cfg(test)]` module testing normal weights, unreachable vertices, and a negative cycle.",
         None,
         True,
     ),
@@ -678,7 +678,33 @@ def load_hf_prompt_mix(
     rng = random.Random(seed)
     items: List[PromptItem] = []
     seen_ids: Set[str] = set()
-    excl = exclude_hashes or set()
+    excl: Set[str] = set(exclude_hashes or ())
+
+    def try_load(name: str, config: Optional[str], split: str):
+        try:
+            return load_dataset(name, config, split=split) if config else load_dataset(name, split=split)
+        except Exception as exc:
+            print(f"[01_generate_cot] Skipping HF dataset {name} ({config}/{split}): {exc}", file=sys.stderr)
+            return None
+
+    # Auto-exclude HuggingFaceH4/MATH-500:test and openai/gsm8k:test so qwedsacf/competition_math
+    # (whose "train" split contains all 12.5k MATH problems) can never leak eval test problems.
+    if hard_mix:
+        auto_excl = 0
+        for ds_name, ds_cfg, ds_split, field_name in (
+            ("HuggingFaceH4/MATH-500", None, "test", "problem"),
+            ("openai/gsm8k", "main", "test", "question"),
+        ):
+            eval_ds = try_load(ds_name, ds_cfg, ds_split)
+            if eval_ds is None:
+                continue
+            for row in eval_ds:
+                q_txt = str(row.get(field_name, "")).strip()
+                if q_txt:
+                    excl.add(prompt_text_hash(q_txt))
+                    auto_excl += 1
+        if auto_excl > 0:
+            print(f"[01_generate_cot] Auto-excluded {auto_excl} eval-test prompts (MATH-500/GSM8K test) from hard_mix.")
 
     def is_excluded(raw_q: str, wrapped_q: str = "") -> bool:
         if not excl:
@@ -708,13 +734,6 @@ def load_hf_prompt_mix(
         target_math_comp = int(num_prompts * 0.20)
         target_code = int(num_prompts * 0.30)
         target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_code)
-
-    def try_load(name: str, config: Optional[str], split: str):
-        try:
-            return load_dataset(name, config, split=split) if config else load_dataset(name, split=split)
-        except Exception as exc:
-            print(f"[01_generate_cot] Skipping HF dataset {name} ({config}/{split}): {exc}", file=sys.stderr)
-            return None
 
     # 1. GSM8K math (train split ONLY) with exact ground-truth numeric answers
     gsm_added = 0

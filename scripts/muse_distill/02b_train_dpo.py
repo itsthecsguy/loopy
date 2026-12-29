@@ -430,9 +430,13 @@ def ingest_failures_jsonl(
 
             split_tag = str(obj.get("split") or "").strip().lower()
             bench_tag = str(obj.get("benchmark") or obj.get("suite") or "").strip().lower()
+            src_tag = str(obj.get("source") or "").strip().lower()
             is_eval_row = (
-                bool(obj.get("is_eval", False))
+                bool(obj.get("eval_split", False))
+                or bool(obj.get("is_eval", False))
                 or split_tag in ("test", "eval", "val", "validation")
+                or (":test" in src_tag)
+                or ("builtin_" in src_tag)
                 or any(k in bench_tag for k in ("gsm8k", "math500", "math-500", "mbpp", "humaneval", "eval"))
                 or is_prompt_contaminated(prompt, excluded_hashes)
             )
@@ -464,7 +468,7 @@ def ingest_failures_jsonl(
                         rec = cot_by_hash[h]
                         break
             if rec is not None:
-                reason = str(obj.get("reason") or obj.get("error") or "eval_failure_dump")
+                reason = str(obj.get("failure_reason") or obj.get("reason") or obj.get("error") or "eval_failure_dump")
                 pair = build_preference_pair(rec, rejected, f"external_failure:{reason}")
                 if pair is not None:
                     pairs.append(pair)
@@ -563,6 +567,34 @@ def select_mining_candidates(
 
     rng.shuffle(chosen)
     return chosen[:max_prompts]
+
+
+_TRAILING_CHAT_END_RE = re.compile(r"(?:\s*(?:<\|im_end\|>|<\|endoftext\|>|<\|eot_id\|>))+\s*$")
+
+
+def decode_student_generation(
+    gen_ids: Sequence[int],
+    eos_ids: Sequence[int],
+    pad_token_id: Optional[int],
+    decode_fn: Callable[[List[int]], str],
+    max_new_tokens: int,
+) -> Tuple[str, bool]:
+    """Trims generated token IDs at the first EOS/pad token and preserves `<think>` & special markers."""
+    stop_set: Set[int] = {int(x) for x in eos_ids}
+    if pad_token_id is not None:
+        stop_set.add(int(pad_token_id))
+    trimmed: List[int] = []
+    hit_stop = False
+    for tok in gen_ids:
+        t = int(tok)
+        if t in stop_set:
+            hit_stop = True
+            break
+        trimmed.append(t)
+    truncated = (not hit_stop) and (len(gen_ids) >= max_new_tokens)
+    text = decode_fn(trimmed)
+    text = _TRAILING_CHAT_END_RE.sub("", text).strip()
+    return text, truncated
 
 
 def run_mine_pairs(args: argparse.Namespace) -> pathlib.Path:
@@ -733,10 +765,13 @@ def run_mine_pairs(args: argparse.Namespace) -> pathlib.Path:
 
             for idx, rec in enumerate(batch_recs):
                 gen_slice = out_ids[idx, in_len:]
-                # Strip trailing pad / eos tokens cleanly
-                gen_list = gen_slice.tolist()
-                truncated = len(gen_list) >= args.mine_max_new_tokens and (not gen_list or gen_list[-1] not in eos_ids)
-                student_text = tokenizer.decode(gen_slice, skip_special_tokens=True).strip()
+                student_text, truncated = decode_student_generation(
+                    gen_slice.tolist(),
+                    eos_ids=eos_ids,
+                    pad_token_id=tokenizer.pad_token_id,
+                    decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=False),
+                    max_new_tokens=args.mine_max_new_tokens,
+                )
                 graded_now += 1
                 mf.write(rec["id"] + "\n")
 
