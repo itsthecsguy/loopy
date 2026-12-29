@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 4: Train a 2-layer DFlash-2 drafter & export directly to a valid loopy GGUF v3 file.
+"""Stage 4: Train a 2L/3L DFlash-2 drafter & export directly to a valid loopy GGUF v3 file.
 
 Matches `crates/loopy-core/src/dflash2_config.rs`, `crates/loopy-core/src/dflash2_cpu_ref.rs`,
 and `crates/loopy-engine/src/glimmer_weights.rs` 100% verbatim:
@@ -7,7 +7,7 @@ and `crates/loopy-engine/src/glimmer_weights.rs` 100% verbatim:
 Metadata keys:
   - general.architecture = "dflash"
   - general.name
-  - dflash.block_count = 2
+  - dflash.block_count = 2 (or 3)
   - dflash.context_length
   - dflash.embedding_length = target hidden_size (2560 for Qwen3-4B, 2048 for Qwen3-1.7B)
   - dflash.feed_forward_length (e.g. 6144; divisible by 512 for Q4qIlv4Pair!)
@@ -22,7 +22,7 @@ Metadata keys:
   - dflash.block_size = 16
   - dflash.conv_kernel_size = 4
   - dflash.conv_group_size = 128
-  - dflash.selector_rank = 64
+  - dflash.selector_rank = 64 (or 128)
   - dflash.selector_top_k = 16
   - dflash.target_layers = [t0, t1, t2, t3] (4 taps, I32 array)
   - dflash.attention.sliding_window = 0
@@ -31,7 +31,7 @@ Metadata keys:
   - dflash.selector_softcap_after_correction = false
   - tokenizer.ggml.mask_token_id = <u32>
 
-Tensors (6 global + 15 per layer = 36 tensors for 2L; GGML dims `[cols, rows]`):
+Tensors (6 global + 15 per layer = 36 tensors for 2L, 51 tensors for 3L; GGML dims `[cols, rows]`):
   Global:
     fc.weight                      [len(target_layers)*d, d]   (F16 / BF16)
     enc.output_norm.weight         [d]                         (F32)
@@ -67,7 +67,7 @@ import random
 import struct
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +186,98 @@ def sample_dflash2_block_window(
     ctx_positions = list(range(0, n))
     blk_positions = list(range(n, n + block_size))
     return ctx_ids, anchor_id, gt_tokens, ctx_positions, blk_positions
+
+
+def build_selector_predecessors(anchor_id: int, sel_target: Sequence[int]) -> List[int]:
+    """Builds exact predecessor tokens `[anchor_id, sel_target[0], ..., sel_target[K-2]]`.
+
+    Ensures slot `i` (`1..block_size-1`) always conditions on the exact target greedy
+    predecessor from slot `i - 1`, eliminating predecessor mismatch when `gt_tokens != t_argmax`.
+    """
+    if not sel_target:
+        return []
+    return [int(anchor_id)] + [int(t) for t in sel_target[:-1]]
+
+
+def sample_window_anchors(
+    seq_len: int,
+    block_size: int,
+    windows_per_seq: int,
+    min_anchor: int = 16,
+    rng: Optional[random.Random] = None,
+    deterministic: bool = False,
+) -> List[int]:
+    """Selects sorted, unique anchor positions in `[lo, seq_len - block_size]`.
+
+    Prefers anchoring inside the assistant response (`>= min_anchor`), falling back to
+    `16` (or `1`) only if the sequence is too short after `min_anchor`.
+    """
+    max_ctx = seq_len - block_size
+    if max_ctx < 1:
+        raise ValueError(f"Sequence too short (len={seq_len}) for block_size={block_size}")
+    lo = int(min_anchor)
+    if lo > max_ctx:
+        lo = min(16, max_ctx)
+    lo = max(1, lo)
+
+    span = max_ctx - lo
+    # Cap windows so anchors stay well-spread across the available span
+    max_possible = span + 1
+    n_win = min(max(1, int(windows_per_seq)), max_possible)
+    if n_win == 1:
+        if deterministic or rng is None:
+            return [(lo + max_ctx) // 2]
+        return [rng.randint(lo, max_ctx)]
+
+    anchors: List[int] = []
+    seen = set()
+    for wi in range(n_win):
+        seg_lo = lo + (wi * (span + 1)) // n_win
+        seg_hi = lo + ((wi + 1) * (span + 1)) // n_win - 1
+        seg_hi = max(seg_lo, min(seg_hi, max_ctx))
+        if deterministic or rng is None:
+            pos = (seg_lo + seg_hi) // 2
+        else:
+            pos = rng.randint(seg_lo, seg_hi)
+        if pos not in seen:
+            seen.add(pos)
+            anchors.append(pos)
+    anchors.sort()
+    return anchors
+
+
+def format_dataset_row_parts(obj: Dict[str, Any]) -> Tuple[str, str]:
+    """Returns `(prompt_prefix, assistant_completion)` matching Qwen3 ChatML."""
+    sys_txt = str(obj.get("system") or "").strip()
+    prompt_txt = str(obj.get("prompt") or "").strip()
+    asst_txt = str(obj.get("assistant_text") or "").strip()
+    if not asst_txt:
+        if obj.get("thinking") and obj.get("answer"):
+            asst_txt = f"<think>\n{str(obj['thinking']).strip()}\n</think>\n\n{str(obj['answer']).strip()}"
+        else:
+            asst_txt = str(obj.get("answer") or "").strip()
+    if sys_txt:
+        prefix = (
+            f"<|im_start|>system\n{sys_txt}<|im_end|>\n"
+            f"<|im_start|>user\n{prompt_txt}<|im_end|>\n"
+            f"<|im_start|>assistant\n"
+        )
+    else:
+        prefix = f"<|im_start|>user\n{prompt_txt}<|im_end|>\n<|im_start|>assistant\n"
+    completion = f"{asst_txt}<|im_end|>\n"
+    return prefix, completion
+
+
+def split_train_eval_sequences(
+    sequences: Sequence[Tuple[List[int], int]],
+    eval_samples: int,
+) -> Tuple[List[Tuple[List[int], int]], List[Tuple[List[int], int]]]:
+    """Deterministically holds out the tail `eval_samples` sequences with zero train/eval overlap."""
+    n = len(sequences)
+    if eval_samples <= 0 or n < 4:
+        return list(sequences), []
+    n_eval = min(eval_samples, max(1, n // 10))
+    return list(sequences[:-n_eval]), list(sequences[-n_eval:])
 
 
 def default_target_layers(n_target_layers: int, n_taps: int = 4) -> List[int]:
@@ -461,7 +553,7 @@ def write_dflash2_gguf(
 
 
 # ---------------------------------------------------------------------------
-# PyTorch 2L DFlash-2 Drafter Architecture (1:1 with dflash2_cpu_ref.rs)
+# PyTorch 2L/3L DFlash-2 Drafter Architecture (1:1 with dflash2_cpu_ref.rs)
 # ---------------------------------------------------------------------------
 def build_torch_dflash2_model(spec: DFlash2Spec):
     import torch
@@ -482,14 +574,18 @@ def build_torch_dflash2_model(spec: DFlash2Spec):
 
     def apply_rope_neox(x: torch.Tensor, positions: torch.Tensor, theta: float, rope_dim: int) -> torch.Tensor:
         """Rotate-half NeoX RoPE matching `rope_neox_inplace` in `crates/loopy-core/src/ops.rs`.
-        x: [B, T, H, D], positions: [T]
+        x: [B, T, H, D], positions: [T] or [B, T]
         """
         orig = x.dtype
         half = rope_dim // 2
         inv_freq = 1.0 / (theta ** (torch.arange(0, half, device=x.device, dtype=torch.float32) * 2.0 / rope_dim))
-        ang = torch.outer(positions.to(torch.float32), inv_freq)  # [T, half]
-        cos = ang.cos()[None, :, None, :]
-        sin = ang.sin()[None, :, None, :]
+        pos_f = positions.to(torch.float32)
+        if pos_f.ndim == 1:
+            ang = torch.outer(pos_f, inv_freq)[None, :, None, :]  # [1, T, 1, half]
+        else:
+            ang = (pos_f.unsqueeze(-1) * inv_freq[None, None, :]).unsqueeze(2)  # [B, T, 1, half]
+        cos = ang.cos()
+        sin = ang.sin()
         x_rot = x[..., :rope_dim].to(torch.float32)
         a, b = x_rot[..., :half], x_rot[..., half:]
         y_rot = torch.cat([a * cos - b * sin, a * sin + b * cos], dim=-1).to(orig)
@@ -531,22 +627,32 @@ def build_torch_dflash2_model(spec: DFlash2Spec):
         def _dyn_conv(
             self, x: torch.Tensor, dyn: torch.Tensor, base: torch.Tensor, side: int
         ) -> torch.Tensor:
-            """Exact dynamic block convolution matching `CpuDFlash2Drafter::conv`."""
+            """Exact out-of-place dynamic block convolution matching `CpuDFlash2Drafter::conv`."""
             # x: [B, T, d], dyn: [B, T, 2 * kernel * groups], base: [2, kernel, d]
-            bsz, tlen, d = x.shape
+            bsz, tlen, _ = x.shape
             k = self.spec.conv_kernel
             g = self.spec.conv_groups
             gs = self.spec.conv_group_size
             # dyn reshaped: [B, T, 2, k, g]
             dyn_s = dyn.view(bsz, tlen, 2, k, g)[:, :, side]  # [B, T, k, g]
-            out = torch.zeros_like(x)
-            for tap in range(min(k, tlen)):
-                # coeff: [B, T-tap, d]
+            n_taps = min(k, tlen)
+            acc: Optional[torch.Tensor] = None
+            for tap in range(n_taps):
                 c_dyn = dyn_s[:, tap:, tap, :].repeat_interleave(gs, dim=-1)  # [B, T-tap, d]
                 c_base = base[side, tap, :].to(x.dtype)[None, None, :]
-                src = x[:, : tlen - tap, :]
-                out[:, tap:, :] = out[:, tap:, :] + (c_dyn + c_base) * src
-            return out
+                term = (c_dyn + c_base) * x[:, : tlen - tap, :]
+                if tap > 0:
+                    term = F.pad(term, (0, 0, tap, 0))
+                acc = term if acc is None else (acc + term)
+            return acc if acc is not None else torch.zeros_like(x)
+
+        def _ffn_block(self, f: torch.Tensor) -> torch.Tensor:
+            hf = self.ffn_norm(f)
+            dyn_f = self.ffn_conv_proj(hf)
+            cf = self._dyn_conv(hf, dyn_f, self.ffn_conv_base, side=0)
+            ffn_out = self.ffn_down(F.silu(self.ffn_gate(cf)) * self.ffn_up(cf))
+            ffn_out = self._dyn_conv(ffn_out, dyn_f, self.ffn_conv_base, side=1)
+            return f + ffn_out
 
         def forward(
             self,
@@ -589,15 +695,74 @@ def build_torch_dflash2_model(spec: DFlash2Spec):
             attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, n_blk, s.q_dim)
             y = self.attn_output(attn_out)
             y = self._dyn_conv(y, dyn_a, self.attn_conv_base, side=1)
-            f = x + y
+            return self._ffn_block(x + y)
 
-            # 2. SwiGLU FFN with input/output dynamic convolution
-            hf = self.ffn_norm(f)
-            dyn_f = self.ffn_conv_proj(hf)
-            cf = self._dyn_conv(hf, dyn_f, self.ffn_conv_base, side=0)
-            ffn_out = self.ffn_down(F.silu(self.ffn_gate(cf)) * self.ffn_up(cf))
-            ffn_out = self._dyn_conv(ffn_out, dyn_f, self.ffn_conv_base, side=1)
-            return f + ffn_out
+        def forward_batched_shared_ctx(
+            self,
+            x: torch.Tensor,
+            ctx_g_full: torch.Tensor,
+            ctx_positions: torch.Tensor,
+            blk_positions: torch.Tensor,
+            attn_mask: torch.Tensor,
+        ) -> torch.Tensor:
+            """Batched forward for W block windows sharing one target context prefix.
+
+            x:             [W, n_blk, d]
+            ctx_g_full:    [1, max_n, d]
+            ctx_positions: [max_n]
+            blk_positions: [W, n_blk]
+            attn_mask:     [W, 1, 1 or n_blk, max_n + n_blk] bool (True = attend)
+            """
+            s = self.spec
+            w_cnt, n_blk, _ = x.shape
+            max_n = ctx_g_full.shape[1]
+
+            # 1. Batched attention input norm + dynamic conv across all W windows
+            h = self.attn_norm(x)
+            dyn_a = self.attn_conv_proj(h)
+            c_in = self._dyn_conv(h, dyn_a, self.attn_conv_base, side=0)
+
+            q = self.attn_q(c_in).view(w_cnt, n_blk, s.n_heads, s.head_dim)
+            k_blk = self.attn_k(c_in).view(w_cnt, n_blk, s.n_kv_heads, s.head_dim)
+            v_blk = self.attn_v(c_in).view(w_cnt, n_blk, s.n_kv_heads, s.head_dim)
+
+            # Shared context K/V projected ONCE for 0..max_n-1
+            k_ctx = self.attn_k(ctx_g_full).view(1, max_n, s.n_kv_heads, s.head_dim)
+            v_ctx = self.attn_v(ctx_g_full).view(1, max_n, s.n_kv_heads, s.head_dim)
+
+            q = apply_rope_neox(self.attn_q_norm(q), blk_positions, s.rope_theta, s.rope_dim)
+            k_blk = apply_rope_neox(self.attn_k_norm(k_blk), blk_positions, s.rope_theta, s.rope_dim)
+            k_ctx = apply_rope_neox(self.attn_k_norm(k_ctx), ctx_positions, s.rope_theta, s.rope_dim)
+
+            rep = s.n_heads // s.n_kv_heads
+            k_ctx_t = k_ctx.transpose(1, 2)  # [1, n_kv, max_n, hd]
+            v_ctx_t = v_ctx.transpose(1, 2)
+            k_blk_t = k_blk.transpose(1, 2)  # [W, n_kv, n_blk, hd]
+            v_blk_t = v_blk.transpose(1, 2)
+
+            if rep > 1:
+                k_ctx_t = k_ctx_t.unsqueeze(2).expand(1, s.n_kv_heads, rep, max_n, s.head_dim).reshape(
+                    1, s.n_heads, max_n, s.head_dim
+                )
+                v_ctx_t = v_ctx_t.unsqueeze(2).expand(1, s.n_kv_heads, rep, max_n, s.head_dim).reshape(
+                    1, s.n_heads, max_n, s.head_dim
+                )
+                k_blk_t = k_blk_t.unsqueeze(2).expand(w_cnt, s.n_kv_heads, rep, n_blk, s.head_dim).reshape(
+                    w_cnt, s.n_heads, n_blk, s.head_dim
+                )
+                v_blk_t = v_blk_t.unsqueeze(2).expand(w_cnt, s.n_kv_heads, rep, n_blk, s.head_dim).reshape(
+                    w_cnt, s.n_heads, n_blk, s.head_dim
+                )
+
+            k_all = torch.cat([k_ctx_t.expand(w_cnt, s.n_heads, max_n, s.head_dim), k_blk_t], dim=2)
+            v_all = torch.cat([v_ctx_t.expand(w_cnt, s.n_heads, max_n, s.head_dim), v_blk_t], dim=2)
+            q_t = q.transpose(1, 2)  # [W, nh, n_blk, hd]
+
+            attn_out = F.scaled_dot_product_attention(q_t, k_all, v_all, attn_mask=attn_mask, is_causal=False)
+            attn_out = attn_out.transpose(1, 2).contiguous().view(w_cnt, n_blk, s.q_dim)
+            y = self.attn_output(attn_out)
+            y = self._dyn_conv(y, dyn_a, self.attn_conv_base, side=1)
+            return self._ffn_block(x + y)
 
     class DFlash2Drafter(nn.Module):
         def __init__(self, s: DFlash2Spec) -> None:
@@ -624,6 +789,50 @@ def build_torch_dflash2_model(spec: DFlash2Spec):
             x = block_embeds
             for layer in self.layers:
                 x = layer(x, ctx_g, ctx_positions, blk_positions)
+            return self.output_norm(x)
+
+        def forward_multi_window(
+            self,
+            taps_full: torch.Tensor,
+            block_embeds: torch.Tensor,
+            anchor_positions: torch.Tensor,
+        ) -> torch.Tensor:
+            """Exact batched forward for W block windows sharing one target context prefix.
+
+            taps_full:        [1, max_n, fc_in]
+            block_embeds:     [W, block_size, d]
+            anchor_positions: [W] context lengths n_w (1 <= n_w <= max_n)
+            Returns:          [W, block_size, d]
+            """
+            w_cnt, n_blk, _ = block_embeds.shape
+            max_n = taps_full.shape[1]
+            device = block_embeds.device
+
+            ctx_g_full = self.enc_norm(self.fc(taps_full))  # [1, max_n, d]
+            ctx_positions = torch.arange(max_n, device=device, dtype=torch.long)
+            blk_offsets = torch.arange(n_blk, device=device, dtype=torch.long)
+            blk_positions = anchor_positions.unsqueeze(1) + blk_offsets.unsqueeze(0)  # [W, n_blk]
+
+            if self.spec.sliding_window > 0:
+                sw = self.spec.sliding_window
+                first_vis = (blk_positions - sw + 1).clamp_min(0)  # [W, n_blk]
+                ctx_vis = (ctx_positions[None, None, :] < anchor_positions[:, None, None]) & (
+                    ctx_positions[None, None, :] >= first_vis.unsqueeze(-1)
+                )  # [W, n_blk, max_n]
+                blk_vis = (blk_offsets[:, None] < blk_offsets[None, :]) | (
+                    (blk_offsets[:, None] - blk_offsets[None, :]) < sw
+                )  # [n_blk, n_blk]
+                attn_mask = torch.cat(
+                    [ctx_vis, blk_vis.unsqueeze(0).expand(w_cnt, n_blk, n_blk)], dim=-1
+                ).unsqueeze(1)  # [W, 1, n_blk, max_n + n_blk]
+            else:
+                ctx_vis = ctx_positions.unsqueeze(0) < anchor_positions.unsqueeze(1)  # [W, max_n]
+                blk_vis = torch.ones((w_cnt, n_blk), device=device, dtype=torch.bool)
+                attn_mask = torch.cat([ctx_vis, blk_vis], dim=1)[:, None, None, :]  # [W, 1, 1, max_n + n_blk]
+
+            x = block_embeds
+            for layer in self.layers:
+                x = layer.forward_batched_shared_ctx(x, ctx_g_full, ctx_positions, blk_positions, attn_mask)
             return self.output_norm(x)
 
         def export_gguf_tensors(self) -> Dict[str, Any]:
@@ -658,12 +867,220 @@ def build_torch_dflash2_model(spec: DFlash2Spec):
 
 
 # ---------------------------------------------------------------------------
+# Dataset loading & Target feature/logit extraction helpers
+# ---------------------------------------------------------------------------
+def _load_tokenized_jsonl(
+    path: pathlib.Path,
+    tokenizer: Any,
+    min_len: int,
+    max_seq_len: int,
+    label: str,
+) -> List[Tuple[List[int], int]]:
+    """Loads `(token_ids, min_anchor)` pairs from a JSONL file.
+
+    When a row contains pre-tokenized `token_ids` (from `04a_gen_onpolicy_rollouts.py`),
+    uses those exact IDs verbatim with zero BPE round-trip drift!
+    """
+    seqs: List[Tuple[List[int], int]] = []
+    exact_id_rows = 0
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            raw_ids = obj.get("token_ids")
+            if isinstance(raw_ids, list) and raw_ids and isinstance(raw_ids[0], int):
+                ids = [int(t) for t in raw_ids[:max_seq_len]]
+                prompt_len = int(obj.get("prompt_len", 16))
+                exact_id_rows += 1
+            else:
+                prefix, completion = format_dataset_row_parts(obj)
+                p_ids = tokenizer.encode(prefix, add_special_tokens=False)
+                a_ids = tokenizer.encode(completion, add_special_tokens=False)
+                ids = (p_ids + a_ids)[:max_seq_len]
+                prompt_len = len(p_ids)
+            if len(ids) >= min_len:
+                seqs.append((ids, max(16, prompt_len)))
+    print(
+        f"[04_train_dflash2] Loaded {len(seqs)} {label} sequences from {path} "
+        f"(exact_token_ids={exact_id_rows})."
+    )
+    return seqs
+
+
+def _extract_target_taps_and_slot_logits(
+    target: Any,
+    full_ids: Any,
+    max_n: int,
+    anchors: Sequence[int],
+    spec: DFlash2Spec,
+    use_fast_sliced_head: bool,
+) -> Tuple[Any, Any]:
+    """Runs one frozen target forward pass and returns `(taps_full, t_slot_logits)`.
+
+    taps_full:     [1, max_n, fc_in] (BF16)
+    t_slot_logits: [W, K, vocab_size] (FP32) where K = block_size - 1
+    """
+    import torch
+
+    k_slots = spec.block_size - 1
+    w_cnt = len(anchors)
+    slot_pos = torch.tensor(
+        [[n + s for s in range(k_slots)] for n in anchors],
+        device=full_ids.device,
+        dtype=torch.long,
+    )  # [W, K]
+
+    with torch.no_grad():
+        if use_fast_sliced_head:
+            base_out = target.model(input_ids=full_ids, output_hidden_states=True, use_cache=False)
+            taps_full = torch.cat(
+                [base_out.hidden_states[l][:, :max_n, :] for l in spec.target_layers], dim=-1
+            ).to(torch.bfloat16)
+            slot_hidden = base_out.last_hidden_state[:, slot_pos.reshape(-1), :]  # [1, W*K, d]
+            t_slot_logits = target.lm_head(slot_hidden)[0].to(torch.float32).view(w_cnt, k_slots, -1)
+        else:
+            t_out = target(input_ids=full_ids, output_hidden_states=True, use_cache=False)
+            taps_full = torch.cat(
+                [t_out.hidden_states[l][:, :max_n, :] for l in spec.target_layers], dim=-1
+            ).to(torch.bfloat16)
+            t_slot_logits = t_out.logits[0][slot_pos.reshape(-1)].to(torch.float32).view(w_cnt, k_slots, -1)
+    return taps_full, t_slot_logits
+
+
+def _evaluate_drafter_acceptance(
+    drafter: Any,
+    drafter_fn: Callable[..., Any],
+    target: Any,
+    eval_sequences: Sequence[Tuple[List[int], int]],
+    spec: DFlash2Spec,
+    embed_weight: Any,
+    lm_head_weight: Any,
+    device: Any,
+    eval_windows_per_seq: int,
+    use_fast_sliced_head: bool,
+) -> Dict[str, float]:
+    """True simulated DFlash-2 inference-time greedy walk evaluation on held-out sequences.
+
+    Matches `CpuDFlash2Drafter::walk()` in `crates/loopy-core/src/dflash2_cpu_ref.rs` verbatim:
+    each slot `s` conditions on the drafter's OWN chosen predecessor from slot `s - 1` (NOT
+    teacher-forced), and counts exact prefix acceptance length against `target` greedy argmax.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    k_slots = spec.block_size - 1
+    top_k = spec.selector_top_k
+
+    was_training = drafter.training
+    drafter.eval()
+
+    total_acc = 0.0
+    total_unary_acc = 0.0
+    total_onpolicy_agree = 0.0
+    slot_prefix_hits = torch.zeros(k_slots, device=device, dtype=torch.float64)
+    total_windows = 0
+
+    with torch.no_grad():
+        for seq, min_anchor in eval_sequences:
+            anchors = sample_window_anchors(
+                len(seq),
+                spec.block_size,
+                eval_windows_per_seq,
+                min_anchor=min_anchor,
+                deterministic=True,
+            )
+            w_cnt = len(anchors)
+            max_n = anchors[-1]
+            need_len = max_n + spec.block_size
+            full_ids = torch.tensor([seq[:need_len]], device=device, dtype=torch.long)
+
+            taps_full, t_slot_logits = _extract_target_taps_and_slot_logits(
+                target=target,
+                full_ids=full_ids,
+                max_n=max_n,
+                anchors=anchors,
+                spec=spec,
+                use_fast_sliced_head=use_fast_sliced_head,
+            )
+            t_argmax = t_slot_logits.argmax(dim=-1)  # [W, K]
+
+            anchor_ids = torch.tensor([seq[n] for n in anchors], device=device, dtype=torch.long)
+            gt_t = torch.tensor([seq[n + 1 : n + spec.block_size] for n in anchors], device=device, dtype=torch.long)
+            blk_ids = torch.full((w_cnt, spec.block_size), spec.mask_token_id, device=device, dtype=torch.long)
+            blk_ids[:, 0] = anchor_ids
+            blk_embeds = F.embedding(blk_ids, embed_weight).to(torch.bfloat16)
+            anchor_pos_t = torch.tensor(anchors, device=device, dtype=torch.long)
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                h_out = drafter_fn(taps_full, blk_embeds, anchor_pos_t)  # [W, block_size, d]
+                h_slots = h_out[:, 1:, :]  # [W, K, d]
+                logits = F.linear(h_slots.to(lm_head_weight.dtype), lm_head_weight).to(torch.float32)  # [W, K, V]
+
+            unary_top, cand_ids = torch.topk(logits, k=top_k, dim=-1)  # [W, K, top_k]
+            gates = drafter.selector_hidden(h_slots.to(drafter.selector_hidden.weight.dtype)).to(torch.float32)  # [W, K, rank]
+
+            # Sequential greedy walk matching CpuDFlash2Drafter::walk()
+            row_idx = torch.arange(w_cnt, device=device)
+            prev_tok = anchor_ids
+            drafted_slots: List[Any] = []
+            for s in range(k_slots):
+                prev_vec = drafter.selector_predecessor(prev_tok).to(torch.float32) * gates[:, s, :]  # [W, rank]
+                succ_vecs = drafter.selector_successor(cand_ids[:, s, :]).to(torch.float32)  # [W, top_k, rank]
+                scores_s = unary_top[:, s, :] + (succ_vecs * prev_vec.unsqueeze(1)).sum(dim=-1)  # [W, top_k]
+                best_idx = scores_s.argmax(dim=-1)  # [W]
+                chosen = cand_ids[row_idx, s, best_idx]  # [W]
+                drafted_slots.append(chosen)
+                prev_tok = chosen
+            drafted = torch.stack(drafted_slots, dim=1)  # [W, K]
+
+            matches = drafted == t_argmax
+            prefix_ok = torch.cumprod(matches.to(torch.int64), dim=1)  # [W, K]
+            total_acc += float(prefix_ok.sum().item())
+            slot_prefix_hits += prefix_ok.sum(dim=0).to(torch.float64)
+
+            unary_matches = cand_ids[:, :, 0] == t_argmax
+            unary_prefix_ok = torch.cumprod(unary_matches.to(torch.int64), dim=1)
+            total_unary_acc += float(unary_prefix_ok.sum().item())
+
+            total_onpolicy_agree += float((gt_t == t_argmax).to(torch.float32).mean().item()) * w_cnt
+            total_windows += w_cnt
+
+    if was_training:
+        drafter.train()
+
+    denom = max(1, total_windows)
+    mean_acc = total_acc / denom
+    unary_mean_acc = total_unary_acc / denom
+    surv = (slot_prefix_hits / denom).detach().cpu().tolist()
+    metrics: Dict[str, float] = {
+        "mean_acc_len": mean_acc,
+        "tok_per_step": 1.0 + mean_acc,
+        "unary_tok_per_step": 1.0 + unary_mean_acc,
+        "onpolicy_agree": total_onpolicy_agree / denom,
+        "n_windows": float(total_windows),
+    }
+    for s_idx in (1, 2, 4, 8, k_slots):
+        if 1 <= s_idx <= len(surv):
+            metrics[f"p@{s_idx}"] = float(surv[s_idx - 1])
+    return metrics
+
+
+def _clean_state_dict(sd: Dict[str, Any]) -> Dict[str, Any]:
+    return {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
+
+
+# ---------------------------------------------------------------------------
 # Training Loop
 # ---------------------------------------------------------------------------
 def train_dflash2(args: argparse.Namespace) -> None:
     import torch
     import torch.nn.functional as F
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if not args.dataset and not args.onpolicy_dataset:
+        raise ValueError("Provide at least one of --dataset or --onpolicy-dataset")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)
@@ -695,6 +1112,14 @@ def train_dflash2(args: argparse.Namespace) -> None:
     rope_theta = float(getattr(tcfg, "rope_theta", 1_000_000.0))
     rms_eps = float(getattr(tcfg, "rms_norm_eps", 1e-6))
     ctx_len = int(getattr(tcfg, "max_position_embeddings", 40960))
+
+    # Only slice lm_head when target has standard `.model` + `.lm_head` with no custom logit softcap/scale
+    use_fast_sliced_head = (
+        hasattr(target, "model")
+        and hasattr(target, "lm_head")
+        and not getattr(tcfg, "final_logit_softcapping", None)
+        and not getattr(tcfg, "logit_scale", None)
+    )
 
     if args.target_layers:
         tap_layers = [int(x) for x in args.target_layers.split(",") if x.strip()]
@@ -739,7 +1164,8 @@ def train_dflash2(args: argparse.Namespace) -> None:
     print(
         f"[04_train_dflash2] Spec: {spec.n_layers}L, d={spec.hidden_size}, ff={spec.ff_dim}, "
         f"GQA {spec.n_heads}Q/{spec.n_kv_heads}KV hd={spec.head_dim}, block={spec.block_size}, "
-        f"taps={spec.target_layers}, rank={spec.selector_rank}, mask_id={spec.mask_token_id}"
+        f"taps={spec.target_layers}, rank={spec.selector_rank}, mask_id={spec.mask_token_id}, "
+        f"fast_sliced_head={use_fast_sliced_head}"
     )
 
     drafter = build_torch_dflash2_model(spec).to(device=device, dtype=torch.bfloat16)
@@ -750,31 +1176,54 @@ def train_dflash2(args: argparse.Namespace) -> None:
 
     optimizer = torch.optim.AdamW(drafter.parameters(), lr=args.lr, weight_decay=0.01)
 
-    # Load tokenized sequences from CoT JSONL
-    sequences: List[List[int]] = []
-    with open(args.dataset, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            text = (
-                f"<|im_start|>user\n{obj.get('prompt', '')}<|im_end|>\n"
-                f"<|im_start|>assistant\n{obj.get('assistant_text', obj.get('answer', ''))}<|im_end|>\n"
-            )
-            ids = tokenizer.encode(text, add_special_tokens=False)
-            if len(ids) >= spec.block_size + 32:
-                sequences.append(ids[: args.max_seq_len])
-    if not sequences:
-        raise RuntimeError(f"No sequences of length >= {spec.block_size + 32} in {args.dataset}")
-    print(f"[04_train_dflash2] Loaded {len(sequences)} training sequences.")
+    # Load datasets (on-policy rollouts and/or off-policy CoT dataset) with strict train/eval holdout
+    min_seq_len = spec.block_size + 32
+    onpolicy_seqs: List[Tuple[List[int], int]] = []
+    offpolicy_seqs: List[Tuple[List[int], int]] = []
+
+    if args.onpolicy_dataset:
+        onpolicy_seqs = _load_tokenized_jsonl(
+            pathlib.Path(args.onpolicy_dataset), tokenizer, min_seq_len, args.max_seq_len, label="on-policy"
+        )
+    if args.dataset:
+        offpolicy_seqs = _load_tokenized_jsonl(
+            pathlib.Path(args.dataset), tokenizer, min_seq_len, args.max_seq_len, label="off-policy"
+        )
+
+    eval_seqs: List[Tuple[List[int], int]] = []
+    if args.eval_every > 0 and args.eval_samples > 0:
+        if onpolicy_seqs:
+            onpolicy_seqs, eval_seqs = split_train_eval_sequences(onpolicy_seqs, args.eval_samples)
+            eval_source = "on-policy"
+        else:
+            offpolicy_seqs, eval_seqs = split_train_eval_sequences(offpolicy_seqs, args.eval_samples)
+            eval_source = "off-policy"
+        print(
+            f"[04_train_dflash2] Held out {len(eval_seqs)} {eval_source} sequences for greedy-walk acceptance eval "
+            f"(train onpolicy={len(onpolicy_seqs)}, offpolicy={len(offpolicy_seqs)})."
+        )
+
+    if not onpolicy_seqs and not offpolicy_seqs:
+        raise RuntimeError(f"No training sequences of length >= {min_seq_len} found in provided datasets.")
+
+    onpolicy_ratio = max(0.0, min(1.0, float(args.onpolicy_ratio)))
+    if onpolicy_seqs and not offpolicy_seqs:
+        onpolicy_ratio = 1.0
+    elif offpolicy_seqs and not onpolicy_seqs:
+        onpolicy_ratio = 0.0
+    print(
+        f"[04_train_dflash2] Training mix: onpolicy_ratio={onpolicy_ratio:.2f} "
+        f"(onpolicy={len(onpolicy_seqs)}, offpolicy={len(offpolicy_seqs)}), "
+        f"windows_per_seq={args.windows_per_seq}, grad_accum={args.grad_accum}, kl_top_k={args.kl_top_k}"
+    )
 
     embed_weight = target.get_input_embeddings().weight
     lm_head_weight = target.get_output_embeddings().weight
 
     # Exponential slot weight decay for block positions 1..block_size-1
+    k_slots = spec.block_size - 1
     slot_weights = torch.tensor(
-        [args.slot_decay ** i for i in range(spec.block_size - 1)],
+        [args.slot_decay ** i for i in range(k_slots)],
         device=device,
         dtype=torch.float32,
     )
@@ -782,25 +1231,55 @@ def train_dflash2(args: argparse.Namespace) -> None:
 
     # Resume checkpoint or warm-start weights if present
     ckpt_pt = work_dir / "dflash2_latest.pt"
+    best_pt = work_dir / "dflash2_best.pt"
     start_step = 0
+    best_tok_per_step = 0.0
     if ckpt_pt.is_file() and not args.no_resume:
         saved = torch.load(ckpt_pt, map_location=device)
-        drafter.load_state_dict(saved["model"])
+        drafter.load_state_dict(_clean_state_dict(saved["model"]))
         optimizer.load_state_dict(saved["optimizer"])
         start_step = int(saved.get("step", 0))
-        print(f"[04_train_dflash2] Resumed from {ckpt_pt} at step={start_step}")
+        best_tok_per_step = float(saved.get("best_tok_per_step", 0.0))
+        print(f"[04_train_dflash2] Resumed from {ckpt_pt} at step={start_step} (best_tok/step={best_tok_per_step:.2f})")
     elif args.init_from and pathlib.Path(args.init_from).is_file():
         saved = torch.load(args.init_from, map_location=device)
-        drafter.load_state_dict(saved["model"])
+        drafter.load_state_dict(_clean_state_dict(saved["model"]))
         print(f"[04_train_dflash2] Warm-started weights from {args.init_from} (fresh optimizer, step=0)")
+
+    # Optional torch.compile on batched multi-window forward with safe runtime fallback
+    eager_fn = drafter.forward_multi_window
+    drafter_fn = eager_fn
+    compile_active = False
+    if args.use_compile and hasattr(torch, "compile"):
+        try:
+            drafter_fn = torch.compile(eager_fn, dynamic=True)
+            compile_active = True
+            print("[04_train_dflash2] Enabled torch.compile(dynamic=True) on forward_multi_window.")
+        except Exception as exc:
+            print(f"[04_train_dflash2] WARN: torch.compile setup failed ({exc}); running eager.")
+            drafter_fn = eager_fn
+
+    def _run_drafter_multi(taps_full: Any, blk_embeds: Any, anchor_pos_t: Any) -> Any:
+        nonlocal drafter_fn, compile_active
+        try:
+            return drafter_fn(taps_full, blk_embeds, anchor_pos_t)
+        except Exception as exc:
+            if compile_active:
+                print(f"[04_train_dflash2] WARN: torch.compile runtime failed ({exc}); falling back to eager.")
+                compile_active = False
+                drafter_fn = eager_fn
+                return eager_fn(taps_full, blk_embeds, anchor_pos_t)
+            raise
 
     drafter.train()
     t0 = time.monotonic()
-    rng = random.Random(args.seed)
+    rng = random.Random(args.seed + start_step)
     windows_per_seq = max(1, args.windows_per_seq)
     kl_weight = max(0.0, min(1.0, args.kl_weight))
     kl_temp = max(0.1, args.kl_temp)
     kl_top_k = max(8, min(args.kl_top_k, vocab_size))
+    top_k = spec.selector_top_k
+    total_windows_done = 0
 
     for step in range(start_step + 1, args.steps + 1):
         # Cosine LR schedule
@@ -819,123 +1298,181 @@ def train_dflash2(args: argparse.Namespace) -> None:
         total_windows = 0
 
         for _ in range(args.grad_accum):
-            seq = rng.choice(sequences)
-            max_ctx = len(seq) - spec.block_size
-            # Choose up to `windows_per_seq` anchor positions in this sequence so ONE target
-            # forward pass supervises `windows_per_seq * (block_size - 1)` slots with exact KL!
-            n_win = min(windows_per_seq, max(1, (max_ctx - 16) // max(1, spec.block_size // 2) + 1))
-            if n_win == 1:
-                anchors = [rng.randint(16, max(16, max_ctx))]
+            if onpolicy_seqs and (not offpolicy_seqs or rng.random() < onpolicy_ratio):
+                seq, min_anchor = rng.choice(onpolicy_seqs)
             else:
-                span = max(1, max_ctx - 16)
-                anchors = []
-                for wi in range(n_win):
-                    lo = 16 + (wi * span) // n_win
-                    hi = 16 + ((wi + 1) * span) // n_win
-                    anchors.append(rng.randint(lo, max(lo, min(hi, max_ctx))))
+                seq, min_anchor = rng.choice(offpolicy_seqs)
 
-            need_len = max(anchors) + spec.block_size
+            anchors = sample_window_anchors(
+                len(seq),
+                spec.block_size,
+                windows_per_seq,
+                min_anchor=min_anchor,
+                rng=rng,
+                deterministic=False,
+            )
+            w_cnt = len(anchors)
+            max_n = anchors[-1]
+            need_len = max_n + spec.block_size
             full_ids = torch.tensor([seq[:need_len]], device=device, dtype=torch.long)
 
+            taps_full, t_slot_logits = _extract_target_taps_and_slot_logits(
+                target=target,
+                full_ids=full_ids,
+                max_n=max_n,
+                anchors=anchors,
+                spec=spec,
+                use_fast_sliced_head=use_fast_sliced_head,
+            )
+
             with torch.no_grad():
-                t_out = target(input_ids=full_ids, output_hidden_states=True, use_cache=False)
-                # hidden_states[l] is the residual stream entering layer `l` (exact match to dflash2_config.rs!)
-                taps_all = torch.cat([t_out.hidden_states[l] for l in spec.target_layers], dim=-1).to(torch.bfloat16)
-                t_logits_all = t_out.logits[0]  # [need_len, V]
+                t_top_vals, t_top_ids = torch.topk(t_slot_logits, k=kl_top_k, dim=-1)  # [W, K, kl_top_k]
+                t_top_probs = F.softmax(t_top_vals / kl_temp, dim=-1)  # [W, K, kl_top_k]
+                t_argmax = t_top_ids[:, :, 0]  # [W, K] exact target greedy token per slot
 
-            denom = args.grad_accum * len(anchors)
-            for ctx_len_now in anchors:
-                _, anchor_id, gt_tokens, ctx_pos_list, blk_pos_list = sample_dflash2_block_window(
-                    seq, ctx_len_now, spec.block_size
-                )
-                taps_cat = taps_all[:, :ctx_len_now, :]
-                blk_ids = torch.full((1, spec.block_size), spec.mask_token_id, device=device, dtype=torch.long)
-                blk_ids[0, 0] = anchor_id
-                blk_embeds = F.embedding(blk_ids, embed_weight).to(torch.bfloat16)
+            anchor_ids = torch.tensor([seq[n] for n in anchors], device=device, dtype=torch.long)  # [W]
+            gt_t = torch.tensor(
+                [seq[n + 1 : n + spec.block_size] for n in anchors], device=device, dtype=torch.long
+            )  # [W, K]
+            blk_ids = torch.full((w_cnt, spec.block_size), spec.mask_token_id, device=device, dtype=torch.long)
+            blk_ids[:, 0] = anchor_ids
+            blk_embeds = F.embedding(blk_ids, embed_weight).to(torch.bfloat16)  # [W, block_size, d]
+            anchor_pos_t = torch.tensor(anchors, device=device, dtype=torch.long)  # [W]
 
-                ctx_pos = torch.tensor(ctx_pos_list, device=device, dtype=torch.long)
-                blk_pos = torch.tensor(blk_pos_list, device=device, dtype=torch.long)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                h_out = _run_drafter_multi(taps_full, blk_embeds, anchor_pos_t)  # [W, block_size, d]
+                h_slots = h_out[:, 1:, :]  # [W, K, d]
+                logits = F.linear(h_slots.to(lm_head_weight.dtype), lm_head_weight).to(torch.float32)  # [W, K, V]
 
-                with torch.no_grad():
-                    # t_logits_all[ctx_len_now + s] predicts position (ctx_len_now + 1 + s)
-                    t_slot_logits = t_logits_all[ctx_len_now : ctx_len_now + spec.block_size - 1].to(torch.float32)
-                    t_top_vals, t_top_ids = torch.topk(t_slot_logits, k=kl_top_k, dim=-1)  # [K, kl_top_k]
-                    t_top_probs = F.softmax(t_top_vals / kl_temp, dim=-1)  # [K, kl_top_k]
-                    t_argmax = t_top_ids[:, 0]  # [K] exact target greedy token per slot
-
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                    h_out = drafter(taps_cat, blk_embeds, ctx_pos, blk_pos)  # [1, block_size, d]
-                    h_slots = h_out[0, 1:, :]  # [K, d]
-                    logits = F.linear(h_slots.to(lm_head_weight.dtype), lm_head_weight).to(torch.float32)  # [K, V]
-
-                    gt_t = torch.tensor(gt_tokens, device=device, dtype=torch.long)
-                    if kl_weight > 0.0:
-                        log_q = F.log_softmax(logits / kl_temp, dim=-1)  # [K, V]
-                        log_q_top = torch.gather(log_q, 1, t_top_ids)  # [K, kl_top_k]
-                        # Forward KL(p_target || q_drafter) over top-K target support
-                        log_p_top = torch.log(t_top_probs.clamp_min(1e-12))
-                        kl_per_slot = (t_top_probs * (log_p_top - log_q_top)).sum(dim=-1) * (kl_temp * kl_temp)
-                        loss_kl = (kl_per_slot * slot_weights).sum()
-                        if kl_weight < 1.0:
-                            ce_per_slot = F.cross_entropy(logits, gt_t, reduction="none")
-                            loss_unary = kl_weight * loss_kl + (1.0 - kl_weight) * (ce_per_slot * slot_weights).sum()
-                        else:
-                            loss_unary = loss_kl
+                if kl_weight > 0.0:
+                    log_q = F.log_softmax(logits / kl_temp, dim=-1)  # [W, K, V]
+                    log_q_top = torch.gather(log_q, -1, t_top_ids)  # [W, K, kl_top_k]
+                    log_p_top = torch.log(t_top_probs.clamp_min(1e-12))
+                    kl_per_slot = (t_top_probs * (log_p_top - log_q_top)).sum(dim=-1) * (kl_temp * kl_temp)  # [W, K]
+                    loss_kl = (kl_per_slot * slot_weights[None, :]).sum(dim=-1).mean()
+                    if kl_weight < 1.0:
+                        ce_per_slot = F.cross_entropy(
+                            logits.reshape(w_cnt * k_slots, vocab_size),
+                            gt_t.reshape(w_cnt * k_slots),
+                            reduction="none",
+                        ).view(w_cnt, k_slots)
+                        loss_ce = (ce_per_slot * slot_weights[None, :]).sum(dim=-1).mean()
+                        loss_unary = kl_weight * loss_kl + (1.0 - kl_weight) * loss_ce
                     else:
-                        ce_per_slot = F.cross_entropy(logits, gt_t, reduction="none")
-                        loss_unary = (ce_per_slot * slot_weights).sum()
+                        loss_unary = loss_kl
+                else:
+                    ce_per_slot = F.cross_entropy(
+                        logits.reshape(w_cnt * k_slots, vocab_size),
+                        gt_t.reshape(w_cnt * k_slots),
+                        reduction="none",
+                    ).view(w_cnt, k_slots)
+                    loss_unary = (ce_per_slot * slot_weights[None, :]).sum(dim=-1).mean()
 
-                    # Selector pairwise loss over top-k unary candidates targeting target's own greedy argmax
-                    sel_target = t_argmax if kl_weight > 0.0 else gt_t
-                    top_k = spec.selector_top_k
-                    _, cand_ids = torch.topk(logits.detach(), k=top_k, dim=-1)  # [K, top_k]
-                    tgt_col = sel_target.unsqueeze(1)
-                    in_topk = (cand_ids == tgt_col).any(dim=1)
-                    cand_ids = cand_ids.clone()
-                    cand_ids[~in_topk, -1] = sel_target[~in_topk]
-                    target_cand_idx = (cand_ids == tgt_col).long().argmax(dim=1)  # [K]
+                # Selector pairwise loss over top-k unary candidates targeting target's exact greedy argmax
+                sel_target = t_argmax if kl_weight > 0.0 else gt_t  # [W, K]
+                _, cand_ids = torch.topk(logits.detach(), k=top_k, dim=-1)  # [W, K, top_k]
+                tgt_col = sel_target.unsqueeze(-1)  # [W, K, 1]
+                in_topk = (cand_ids == tgt_col).any(dim=-1)  # [W, K]
+                cand_ids = cand_ids.clone()
+                cand_ids[~in_topk, -1] = sel_target[~in_topk]
+                target_cand_idx = (cand_ids == tgt_col).long().argmax(dim=-1)  # [W, K]
 
-                    prev_toks = torch.tensor([anchor_id] + gt_tokens[:-1], device=device, dtype=torch.long)
-                    gates = drafter.selector_hidden(h_slots).to(torch.float32)  # [K, rank]
-                    prev_emb = drafter.selector_predecessor(prev_toks).to(torch.float32)  # [K, rank]
-                    succ_emb = drafter.selector_successor(cand_ids).to(torch.float32)  # [K, top_k, rank]
-                    unary_cand = torch.gather(logits, 1, cand_ids)  # [K, top_k]
-                    pairwise = (succ_emb * (gates * prev_emb).unsqueeze(1)).sum(dim=-1)  # [K, top_k]
-                    sel_scores = unary_cand + pairwise
-                    loss_sel = (F.cross_entropy(sel_scores, target_cand_idx, reduction="none") * slot_weights).sum()
+                # Exact target greedy predecessor per slot: [anchor_id, sel_target[0], ..., sel_target[K-2]]
+                prev_toks = torch.cat([anchor_ids.unsqueeze(1), sel_target[:, :-1]], dim=1)  # [W, K]
+                gates = drafter.selector_hidden(h_slots).to(torch.float32)  # [W, K, rank]
+                prev_emb = drafter.selector_predecessor(prev_toks).to(torch.float32)  # [W, K, rank]
+                succ_emb = drafter.selector_successor(cand_ids).to(torch.float32)  # [W, K, top_k, rank]
+                unary_cand = torch.gather(logits, -1, cand_ids)  # [W, K, top_k]
+                pairwise = (succ_emb * (gates * prev_emb).unsqueeze(2)).sum(dim=-1)  # [W, K, top_k]
+                sel_scores = unary_cand + pairwise  # [W, K, top_k]
+                loss_sel_per_slot = F.cross_entropy(
+                    sel_scores.reshape(w_cnt * k_slots, top_k),
+                    target_cand_idx.reshape(w_cnt * k_slots),
+                    reduction="none",
+                ).view(w_cnt, k_slots)
+                loss_sel = (loss_sel_per_slot * slot_weights[None, :]).sum(dim=-1).mean()
 
-                    total_loss = (loss_unary + args.selector_loss_weight * loss_sel) / denom
+                total_loss = (loss_unary + args.selector_loss_weight * loss_sel) / args.grad_accum
 
-                total_loss.backward()
-                step_loss += float(total_loss.detach().cpu())
-                total_windows += 1
+            total_loss.backward()
+            step_loss += float(total_loss.detach().cpu())
+            total_windows += w_cnt
 
-                # Track simulated greedy prefix acceptance length against target's own argmax
-                with torch.no_grad():
-                    preds = cand_ids[torch.arange(spec.block_size - 1, device=device), sel_scores.argmax(dim=-1)]
-                    matches = (preds == sel_target).tolist()
-                    acc = 0
-                    for m in matches:
-                        if m:
-                            acc += 1
-                        else:
-                            break
-                    step_acc_len += acc
+            # Track teacher-forced training prefix acceptance across all W windows
+            with torch.no_grad():
+                best_cand = sel_scores.argmax(dim=-1)  # [W, K]
+                preds = torch.gather(cand_ids, -1, best_cand.unsqueeze(-1)).squeeze(-1)  # [W, K]
+                prefix_ok = torch.cumprod((preds == sel_target).to(torch.int64), dim=1)
+                step_acc_len += float(prefix_ok.sum().item())
 
         step_acc_len /= max(1, total_windows)
+        total_windows_done += total_windows
         torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
         optimizer.step()
 
         if step % args.log_every == 0 or step == 1:
             dt = max(1e-3, time.monotonic() - t0)
             steps_done = max(1, step - start_step)
+            win_s = total_windows_done / dt
             print(
                 f"[04_train_dflash2] step={step}/{args.steps} loss={step_loss:.4f} "
-                f"mean_acc_len={step_acc_len:.2f}/{spec.block_size - 1} lr={lr_now:.2e} ({steps_done / dt:.2f} step/s)"
+                f"train_tok/step={1.0 + step_acc_len:.2f} (acc={step_acc_len:.2f}/{k_slots}) "
+                f"lr={lr_now:.2e} ({steps_done / dt:.2f} step/s, {win_s:.1f} win/s)",
+                flush=True,
+            )
+
+        if eval_seqs and args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps):
+            ev = _evaluate_drafter_acceptance(
+                drafter=drafter,
+                drafter_fn=_run_drafter_multi,
+                target=target,
+                eval_sequences=eval_seqs,
+                spec=spec,
+                embed_weight=embed_weight,
+                lm_head_weight=lm_head_weight,
+                device=device,
+                eval_windows_per_seq=args.eval_windows_per_seq,
+                use_fast_sliced_head=use_fast_sliced_head,
+            )
+            p_str = " ".join(f"p@{s}={ev[f'p@{s}']:.2f}" for s in (1, 2, 4, 8) if f"p@{s}" in ev)
+            is_best = ev["tok_per_step"] > best_tok_per_step
+            if is_best:
+                best_tok_per_step = ev["tok_per_step"]
+                torch.save(
+                    {
+                        "step": step,
+                        "model": _clean_state_dict(drafter.state_dict()),
+                        "eval": ev,
+                        "best_tok_per_step": best_tok_per_step,
+                    },
+                    best_pt,
+                )
+            print(
+                f"[04_train_dflash2] [EVAL step={step}] tok/step={ev['tok_per_step']:.2f} "
+                f"(acc={ev['mean_acc_len']:.2f}/{k_slots}, unary={ev['unary_tok_per_step']:.2f}) "
+                f"{p_str} onpolicy_agree={100.0 * ev['onpolicy_agree']:.1f}% "
+                f"(n_win={int(ev['n_windows'])}{', NEW BEST' if is_best else ''})",
+                flush=True,
             )
 
         if step % args.save_every == 0 or step == args.steps:
-            torch.save({"step": step, "model": drafter.state_dict(), "optimizer": optimizer.state_dict()}, ckpt_pt)
+            torch.save(
+                {
+                    "step": step,
+                    "model": _clean_state_dict(drafter.state_dict()),
+                    "optimizer": optimizer.state_dict(),
+                    "best_tok_per_step": best_tok_per_step,
+                },
+                ckpt_pt,
+            )
+
+    if args.export_best and best_pt.is_file():
+        best_saved = torch.load(best_pt, map_location=device)
+        drafter.load_state_dict(_clean_state_dict(best_saved["model"]))
+        print(
+            f"[04_train_dflash2] Loaded best held-out checkpoint from step={best_saved.get('step')} "
+            f"(tok/step={best_saved.get('best_tok_per_step', 0.0):.2f}) for GGUF export."
+        )
 
     print(f"[04_train_dflash2] Exporting GGUF v3 -> {out_gguf} ...")
     n_bytes = write_dflash2_gguf(
@@ -946,17 +1483,31 @@ def train_dflash2(args: argparse.Namespace) -> None:
         selector_dtype="bf16",
     )
     (work_dir / "dflash2_spec.json").write_text(json.dumps(spec.__dict__, indent=2) + "\n")
-    print(f"[04_train_dflash2] Wrote {out_gguf} ({n_bytes / (1024**2):.1f} MiB, {len(expected_dflash2_tensors(spec))} tensors)")
+    print(
+        f"[04_train_dflash2] Wrote {out_gguf} ({n_bytes / (1024**2):.1f} MiB, "
+        f"{len(expected_dflash2_tensors(spec))} tensors, best_eval_tok/step={best_tok_per_step:.2f})"
+    )
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Train a 2L DFlash-2 drafter & export valid GGUF v3 for loopy.")
+    ap = argparse.ArgumentParser(description="Train a 2L/3L DFlash-2 drafter & export valid GGUF v3 for loopy.")
     ap.add_argument("--target-model", required=True, help="Frozen distilled+WSP BF16 HF student directory")
-    ap.add_argument("--dataset", required=True, help="Merged CoT JSONL path")
+    ap.add_argument("--dataset", default="", help="Off-policy CoT JSONL path (optional if --onpolicy-dataset is set)")
+    ap.add_argument(
+        "--onpolicy-dataset",
+        default="",
+        help="On-policy student greedy rollouts JSONL from 04a_gen_onpolicy_rollouts.py",
+    )
+    ap.add_argument(
+        "--onpolicy-ratio",
+        type=float,
+        default=0.85,
+        help="Sampling fraction from --onpolicy-dataset when both datasets are provided (default: 0.85)",
+    )
     ap.add_argument("--output-gguf", required=True, help="Output F16/BF16 DFlash-2 GGUF path")
     ap.add_argument("--work-dir", required=True, help="Checkpoint & spec directory")
     ap.add_argument("--model-name", default="", help="Optional general.name metadata value")
-    ap.add_argument("--n-layers", type=int, default=2)
+    ap.add_argument("--n-layers", type=int, default=2, help="Drafter layers (2 or 3)")
     ap.add_argument("--ff-dim", type=int, default=6144, help="Drafter SwiGLU width (divisible by 512 for Q4qIlv4Pair)")
     ap.add_argument("--n-heads", type=int, default=16)
     ap.add_argument("--n-kv-heads", type=int, default=4)
@@ -964,21 +1515,26 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--conv-kernel", type=int, default=4)
     ap.add_argument("--conv-group-size", type=int, default=128)
-    ap.add_argument("--selector-rank", type=int, default=64)
+    ap.add_argument("--selector-rank", type=int, default=64, help="Pairwise selector rank (64 or 128)")
     ap.add_argument("--selector-top-k", type=int, default=16)
     ap.add_argument("--target-layers", default="", help="Comma-separated 4 tap layer IDs (empty = auto)")
     ap.add_argument("--mask-token-id", type=int, default=-1, help="Mask token ID (-1 = 151669 for Qwen3)")
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--grad-accum", type=int, default=8)
-    ap.add_argument("--windows-per-seq", type=int, default=8, help="Block windows supervised per target forward pass")
+    ap.add_argument("--windows-per-seq", type=int, default=12, help="Batched block windows per target forward pass")
     ap.add_argument("--kl-weight", type=float, default=0.85, help="Weight on target top-K KL distillation (0=hard CE)")
-    ap.add_argument("--kl-top-k", type=int, default=64, help="Top-K target logits for soft KL distillation")
+    ap.add_argument("--kl-top-k", type=int, default=128, help="Top-K target logits for soft KL distillation")
     ap.add_argument("--kl-temp", type=float, default=1.0, help="Temperature for KL distillation")
     ap.add_argument("--init-from", default="", help="Warm-start drafter weights from a checkpoint .pt with fresh optimizer")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--slot-decay", type=float, default=0.92)
     ap.add_argument("--selector-loss-weight", type=float, default=0.5)
     ap.add_argument("--max-seq-len", type=int, default=1024)
+    ap.add_argument("--eval-every", type=int, default=250, help="Run held-out greedy-walk acceptance eval every N steps (0=off)")
+    ap.add_argument("--eval-samples", type=int, default=64, help="Held-out sequences reserved for acceptance eval")
+    ap.add_argument("--eval-windows-per-seq", type=int, default=4, help="Windows per held-out sequence during eval")
+    ap.add_argument("--export-best", action="store_true", help="Export best held-out tok/step checkpoint instead of final")
+    ap.add_argument("--use-compile", action="store_true", help="Optional torch.compile(dynamic=True) with safe fallback")
     ap.add_argument("--export-dtype", default="f16", choices=["f16", "bf16"])
     ap.add_argument("--log-every", type=int, default=25)
     ap.add_argument("--save-every", type=int, default=500)
