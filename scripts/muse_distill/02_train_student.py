@@ -218,7 +218,14 @@ def train_main(args: argparse.Namespace) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
         ckpt_root.mkdir(parents=True, exist_ok=True)
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
+    # Resolve warm-start checkpoint (--init-model-dir) vs base HF model (--model-id)
+    load_model_source = args.init_model_dir.strip() if getattr(args, "init_model_dir", "") else args.model_id
+    tok_source = load_model_source if (
+        pathlib.Path(load_model_source).is_dir()
+        and (pathlib.Path(load_model_source) / "tokenizer_config.json").is_file()
+    ) else args.model_id
+
+    tokenizer = AutoTokenizer.from_pretrained(tok_source, trust_remote_code=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     pad_id = int(tokenizer.pad_token_id)
@@ -255,7 +262,8 @@ def train_main(args: argparse.Namespace) -> None:
     eval_packed = pack_tokenized_examples(eval_ex, args.seq_len, pad_id)
     if is_main:
         print(
-            f"[02_train_student] model={args.model_id} mode={args.mode} "
+            f"[02_train_student] model={args.model_id} init={load_model_source} mode={args.mode} "
+            f"optim={args.optim} rslora={args.use_rslora} "
             f"train_raw={len(train_ex)} -> packed={len(train_packed)} (seq_len={args.seq_len}), "
             f"eval_packed={len(eval_packed)}"
         )
@@ -305,7 +313,7 @@ def train_main(args: argparse.Namespace) -> None:
             bnb_4bit_compute_dtype=torch.bfloat16,
         )
         model = AutoModelForCausalLM.from_pretrained(
-            args.model_id,
+            load_model_source,
             quantization_config=bnb_cfg,
             torch_dtype=torch.bfloat16,
             attn_implementation=attn_impl,
@@ -318,6 +326,7 @@ def train_main(args: argparse.Namespace) -> None:
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
             lora_dropout=args.lora_dropout,
+            use_rslora=bool(args.use_rslora),
             bias="none",
             task_type="CAUSAL_LM",
             target_modules=LORA_TARGET_MODULES,
@@ -327,7 +336,7 @@ def train_main(args: argparse.Namespace) -> None:
             model.print_trainable_parameters()
     else:
         model = AutoModelForCausalLM.from_pretrained(
-            args.model_id,
+            load_model_source,
             torch_dtype=torch.bfloat16,
             attn_implementation=attn_impl,
             trust_remote_code=True,
@@ -344,14 +353,21 @@ def train_main(args: argparse.Namespace) -> None:
         else:
             model.to(device)
 
-    # Optimizer (prefer 8-bit AdamW for full-bf16 single-GPU memory headroom)
+    # Optimizer selection (supports paged_adamw_8bit for 4B full-BF16 or r=128 rsLoRA on 32 GiB VRAM)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     lr = args.lr if args.lr > 0 else (2e-4 if args.mode == "qlora" else 2e-5)
+    opt_choice = args.optim
+    if opt_choice == "auto":
+        opt_choice = "adamw_8bit" if (args.mode == "full-bf16" and device.type == "cuda") else "adamw"
     try:
-        if args.mode == "full-bf16" and device.type == "cuda":
+        if opt_choice == "paged_adamw_8bit" and device.type == "cuda":
             import bitsandbytes as bnb  # type: ignore
 
-            optimizer: Any = bnb.optim.AdamW8bit(trainable_params, lr=lr, weight_decay=args.weight_decay)
+            optimizer: Any = bnb.optim.PagedAdamW8bit(trainable_params, lr=lr, weight_decay=args.weight_decay)
+        elif opt_choice == "adamw_8bit" and device.type == "cuda":
+            import bitsandbytes as bnb  # type: ignore
+
+            optimizer = bnb.optim.AdamW8bit(trainable_params, lr=lr, weight_decay=args.weight_decay)
         else:
             optimizer = torch.optim.AdamW(
                 trainable_params,
@@ -359,7 +375,9 @@ def train_main(args: argparse.Namespace) -> None:
                 weight_decay=args.weight_decay,
                 fused=(device.type == "cuda" and not is_fsdp2),
             )
-    except Exception:
+    except Exception as exc:
+        if is_main:
+            print(f"[02_train_student] Falling back to torch.optim.AdamW ({opt_choice} unavailable: {exc})", file=sys.stderr)
         optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=args.weight_decay)
 
     # Resume state if checkpoint exists (for qlora & full-bf16 where weights are checkpointed)
@@ -451,7 +469,7 @@ def train_main(args: argparse.Namespace) -> None:
             if not is_step_boundary:
                 continue
 
-            cur_lr = _cosine_lr(global_step, warmup_steps, total_steps, lr)
+            cur_lr = _cosine_lr(global_step, warmup_steps, total_steps, lr, min_lr_ratio=args.min_lr_ratio)
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
             torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
@@ -461,18 +479,25 @@ def train_main(args: argparse.Namespace) -> None:
 
             if is_main and (global_step % args.log_every == 0 or global_step == 1):
                 elapsed = max(1e-3, time.monotonic() - t_start)
+                steps_done = max(1, global_step - start_step)
+                sps = steps_done / elapsed
+                eta_min = max(0.0, (total_steps - global_step) / max(1e-6, sps) / 60.0)
                 print(
                     f"[02_train_student] step={global_step}/{total_steps} epoch={epoch + 1} "
-                    f"loss={accum_loss:.4f} lr={cur_lr:.2e} ({global_step / elapsed:.2f} step/s)"
+                    f"loss={accum_loss:.4f} lr={cur_lr:.2e} ({sps:.2f} step/s, eta={eta_min:.1f}m)"
                 )
             accum_loss = 0.0
 
             if args.eval_every > 0 and global_step % args.eval_every == 0:
                 ev_loss = run_eval()
+                ev_ppl = math.exp(min(20.0, ev_loss))
                 if ev_loss < best_eval_loss:
                     best_eval_loss = ev_loss
                 if is_main:
-                    print(f"[02_train_student] step={global_step} eval_loss={ev_loss:.4f} (best={best_eval_loss:.4f})")
+                    print(
+                        f"[02_train_student] step={global_step} eval_loss={ev_loss:.4f} "
+                        f"eval_ppl={ev_ppl:.2f} (best={best_eval_loss:.4f})"
+                    )
                     save_checkpoint(global_step, ev_loss)
 
             if args.max_steps > 0 and global_step >= args.max_steps:
@@ -494,11 +519,11 @@ def train_main(args: argparse.Namespace) -> None:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-            print(f"[02_train_student] Reloading base {args.model_id} in BF16 and merging LoRA r={args.lora_r} -> {out_dir}")
+            print(f"[02_train_student] Reloading base {load_model_source} in BF16 and merging LoRA r={args.lora_r} (rslora={args.use_rslora}) -> {out_dir}")
             from peft import PeftModel
 
             base_bf16 = AutoModelForCausalLM.from_pretrained(
-                args.model_id,
+                load_model_source,
                 torch_dtype=torch.bfloat16,
                 device_map="cpu",
                 trust_remote_code=True,
@@ -516,7 +541,7 @@ def train_main(args: argparse.Namespace) -> None:
         )
         if is_main:
             base_cpu = AutoModelForCausalLM.from_pretrained(
-                args.model_id, torch_dtype=torch.bfloat16, device_map="cpu", trust_remote_code=True
+                load_model_source, torch_dtype=torch.bfloat16, device_map="cpu", trust_remote_code=True
             )
             base_cpu.load_state_dict(full_sd, strict=True)
             base_cpu.save_pretrained(out_dir, safe_serialization=True)
@@ -532,11 +557,16 @@ def train_main(args: argparse.Namespace) -> None:
     if is_main:
         meta = {
             "base_model": args.model_id,
+            "init_model_dir": args.init_model_dir or None,
             "mode": args.mode,
+            "optim": opt_choice,
             "seq_len": args.seq_len,
             "lora_r": args.lora_r if args.mode == "qlora" else None,
+            "lora_alpha": args.lora_alpha if args.mode == "qlora" else None,
+            "use_rslora": bool(args.use_rslora) if args.mode == "qlora" else False,
             "global_steps": global_step,
             "final_eval_loss": final_eval,
+            "final_eval_ppl": round(math.exp(min(20.0, final_eval)), 4),
             "best_eval_loss": min(best_eval_loss, final_eval),
         }
         (out_dir / "distill_train_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -546,7 +576,9 @@ def train_main(args: argparse.Namespace) -> None:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Resumable QLoRA / BF16 / FSDP2 student trainer for Qwen3-4B & 1.7B.")
     ap.add_argument("--model-id", required=True, help="Base HF model (Qwen/Qwen3-4B or Qwen/Qwen3-1.7B)")
+    ap.add_argument("--init-model-dir", default="", help="Optional warm-start BF16 HF checkpoint dir (e.g. V1 student for V2 curriculum)")
     ap.add_argument("--mode", default="qlora", choices=["qlora", "full-bf16", "fsdp2"])
+    ap.add_argument("--optim", default="auto", choices=["auto", "adamw", "adamw_8bit", "paged_adamw_8bit"], help="Optimizer (paged_adamw_8bit recommended for 4B full-BF16 or r=128 rsLoRA)")
     ap.add_argument("--dataset", required=True, help="Merged CoT JSONL from 01_generate_cot.py")
     ap.add_argument("--output-dir", required=True, help="Final clean BF16 HF checkpoint directory")
     ap.add_argument("--checkpoint-dir", default="", help="Intermediate resumable checkpoint directory")
@@ -557,12 +589,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--micro-batch-size", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=16)
     ap.add_argument("--lr", type=float, default=0.0, help="0 = auto (2e-4 qlora, 2e-5 full-bf16/fsdp2)")
+    ap.add_argument("--min-lr-ratio", type=float, default=0.05, help="Cosine decay floor ratio")
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-ratio", type=float, default=0.05)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--lora-r", type=int, default=64)
     ap.add_argument("--lora-alpha", type=int, default=128)
     ap.add_argument("--lora-dropout", type=float, default=0.05)
+    ap.add_argument("--use-rslora", action="store_true", help="Enable Rank-Stabilized LoRA (recommended for r=128)")
     ap.add_argument("--eval-ratio", type=float, default=0.03)
     ap.add_argument("--max-eval-samples", type=int, default=256)
     ap.add_argument("--eval-every", type=int, default=200)

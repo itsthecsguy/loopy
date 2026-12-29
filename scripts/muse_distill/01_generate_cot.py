@@ -21,14 +21,19 @@ Key invariants:
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import hashlib
 import json
 import math
+import os
 import pathlib
 import random
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -73,6 +78,12 @@ class FilterConfig:
     max_char_run: int = 24
     numeric_rel_tol: float = 1e-4
     numeric_abs_tol: float = 1e-4
+    verify_code: bool = False
+    code_exec_timeout: float = 3.0
+    rustc_timeout: float = 8.0
+    max_phrase_sentence_repeats: int = 3
+    max_near_dup_sentence_pairs: int = 2
+    near_dup_jaccard_threshold: float = 0.72
 
 
 @dataclass
@@ -372,12 +383,203 @@ BUILTIN_SEED_SPECS: List[Tuple[str, str, Optional[str], bool]] = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# V2 Hard-Reasoning Seed Mix (competition math, Rust/Python algorithms, crisp non-repetitive prose)
+# ---------------------------------------------------------------------------
+HARD_SEED_SPECS: List[Tuple[str, str, Optional[str], bool]] = [
+    # --- Hard Math with exact verifiable numeric/fraction answers ---
+    (
+        "math",
+        "Compute the sum of the first 13 positive integers, then compute the sum of their squares. Return the sum of these two results in \\boxed{answer}.",
+        "910",
+        False,
+    ),
+    (
+        "math",
+        "Find the number of integer solutions (x, y, z) to x + y + z = 15 with x >= 1, y >= 2, and z >= 0. End with \\boxed{answer}.",
+        "91",
+        False,
+    ),
+    (
+        "math",
+        "Let S be the sum of all positive integers n <= 1000 that are multiples of 4 or 6, but not both. Compute S. End with \\boxed{answer}.",
+        "125500",
+        False,
+    ),
+    (
+        "math",
+        "Find the exact simplified fraction for the probability that two randomly chosen distinct vertices of a regular hexagon are adjacent. End with \\boxed{answer}.",
+        "2/5",
+        False,
+    ),
+    (
+        "math",
+        "Compute the remainder when 3^2025 is divided by 17. End with \\boxed{answer}.",
+        "3",
+        False,
+    ),
+    (
+        "math",
+        "Find the smallest positive integer n such that n = 2 (mod 3), n = 3 (mod 5), and n = 2 (mod 7). End with \\boxed{answer}.",
+        "23",
+        False,
+    ),
+    (
+        "math",
+        "A bag has 4 red balls and 6 blue balls. Three balls are drawn without replacement. What is the exact probability that at least 2 are red? Express as a simplified fraction in \\boxed{answer}.",
+        "1/3",
+        False,
+    ),
+    (
+        "math",
+        "How many 6-letter arrangements of the letters in MISSISSIPPI? Wait: use the word BANANA instead. How many distinct arrangements of the letters in BANANA exist? End with \\boxed{answer}.",
+        "60",
+        False,
+    ),
+    (
+        "math",
+        "If f(x) = 3x^3 - 5x^2 + 2x - 7, compute the exact sum of the reciprocals of the roots of f(x) = 0 as a simplified fraction. End with \\boxed{answer}.",
+        "2/7",
+        False,
+    ),
+    (
+        "math",
+        "Find the sum of all positive divisors of 360. End with \\boxed{answer}.",
+        "1170",
+        False,
+    ),
+    (
+        "math",
+        "How many paths from (0, 0) to (6, 4) moving only right (+1, 0) or up (0, +1) pass through the point (3, 2)? End with \\boxed{answer}.",
+        "100",
+        False,
+    ),
+    (
+        "math",
+        "Compute the exact value of sum_{k=1}^{20} k * (k + 1). End with \\boxed{answer}.",
+        "3080",
+        False,
+    ),
+    # --- Hard Algorithmic Code (Rust + Python, self-contained & compiler/exec verifiable) ---
+    (
+        "code",
+        "Write a self-contained Rust function `has_cycle(n: usize, edges: &[(usize, usize)]) -> bool` that detects whether a directed graph on vertices 0..n contains a cycle using 3-color DFS (White/Gray/Black), plus a `#[cfg(test)]` module testing a DAG, a self-loop, a 3-cycle, and a disconnected graph.",
+        None,
+        True,
+    ),
+    (
+        "code",
+        "Write a self-contained Rust function `topo_sort(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>>` implementing Kahn's algorithm returning the lexicographically smallest topological order (using `BinaryHeap<Reverse<usize>>`) or `None` if a cycle exists, with unit tests.",
+        None,
+        True,
+    ),
+    (
+        "code",
+        "Write a self-contained Rust `FenwickTree` supporting 0-indexed `add(&mut self, idx: usize, delta: i64)` and `range_sum(&self, l: usize, r: usize) -> i64` in O(log n) time, with a `#[cfg(test)]` module verifying updates and prefix/range queries.",
+        None,
+        True,
+    ),
+    (
+        "code",
+        "Write a self-contained Rust function `dijkstra(n: usize, adj: &[Vec<(usize, u64)>], src: usize) -> Vec<Option<u64>>` using `std::collections::BinaryHeap` and `std::cmp::Reverse`, handling unreachable nodes and stale heap entries cleanly, plus unit tests.",
+        None,
+        True,
+    ),
+    (
+        "code",
+        "Write a self-contained Python implementation of Levenshtein edit distance `edit_distance(a: str, b: str) -> int` in O(min(m, n)) space, along with inline `assert` tests covering empty strings, identical strings, and substitutions/insertions/deletions.",
+        None,
+        True,
+    ),
+    (
+        "code",
+        "Write a self-contained Python implementation of a Disjoint Set Union (Union-Find) class with path compression and union by rank, plus a function `kruskal_mst(n, edges)` returning the MST weight (or `None` if disconnected) and inline `assert` tests.",
+        None,
+        True,
+    ),
+    (
+        "code",
+        "Write a self-contained Python function `min_window_substring(s: str, t: str) -> str` in O(|s| + |t|) time using a sliding window, with inline `assert` tests for edge cases including duplicate characters in `t` and no valid window.",
+        None,
+        True,
+    ),
+    (
+        "code",
+        "Write a self-contained Python function `eval_rpn(tokens: list[str]) -> int` that evaluates Reverse Polish Notation with truncation toward zero on division, with inline `assert` tests covering negative division and nested expressions.",
+        None,
+        True,
+    ),
+    # --- Crisp Non-Repetitive Instruction Following & Systems Analysis ---
+    (
+        "analysis",
+        "Give exactly 4 distinct bullet points explaining why virtual memory page faults degrade tail latency in database engines. Each bullet must describe a completely different mechanism (no repeated phrases across bullets) and stay under 25 words.",
+        None,
+        False,
+    ),
+    (
+        "analysis",
+        "Explain 3 distinct bottlenecks in transformer autoregressive decoding on unified-memory Apple Silicon (memory bandwidth, KV-cache footprint, and kernel launch overhead) in exactly 3 numbered items with concrete numbers and zero repeated phrasing.",
+        None,
+        False,
+    ),
+    (
+        "creative_muse",
+        "Return a valid JSON object with keys `algorithm`, `time_complexity`, `space_complexity`, and `pitfalls` (an array of exactly 3 short unique strings) describing 3-color DFS cycle detection.",
+        None,
+        False,
+    ),
+    (
+        "creative_muse",
+        "Summarize the difference between SimPO and DPO preference optimization in exactly 4 concise sentences without reusing technical phrases across sentences.",
+        None,
+        False,
+    ),
+]
+
+
+def normalize_prompt_for_dedup(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+
+def prompt_text_hash(text: str) -> str:
+    return hashlib.sha256(normalize_prompt_for_dedup(text).encode("utf-8")).hexdigest()[:20]
+
+
+def load_excluded_prompt_hashes(paths: Sequence[pathlib.Path]) -> Set[str]:
+    excluded: Set[str] = set()
+    for p in paths:
+        if not p or not p.is_file():
+            continue
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                for key in ("prompt", "question", "problem", "instruction"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        excluded.add(prompt_text_hash(val))
+                        # Also strip standard math wrapper suffix if present
+                        stripped = re.sub(
+                            r"\n\n(?:Solve step by step|Show clear reasoning)[^\n]*$",
+                            "",
+                            val.strip(),
+                        )
+                        if stripped != val.strip():
+                            excluded.add(prompt_text_hash(stripped))
+    return excluded
+
+
 def make_prompt_id(category: str, prompt: str) -> str:
     h = hashlib.sha256(f"{category}\n{prompt.strip()}".encode("utf-8")).hexdigest()
     return h[:16]
 
 
-def build_seed_prompts() -> List[PromptItem]:
+def build_seed_prompts(include_hard: bool = False) -> List[PromptItem]:
     items: List[PromptItem] = []
     for cat, text, expected, req_code in BUILTIN_SEED_SPECS:
         items.append(
@@ -390,6 +592,18 @@ def build_seed_prompts() -> List[PromptItem]:
                 source="builtin_seed",
             )
         )
+    if include_hard:
+        for cat, text, expected, req_code in HARD_SEED_SPECS:
+            items.append(
+                PromptItem(
+                    id=make_prompt_id(cat, text),
+                    category=cat,
+                    prompt=text,
+                    expected_answer=expected,
+                    require_code=req_code,
+                    source="hard_seed",
+                )
+            )
     return items
 
 
@@ -436,13 +650,24 @@ def _classify_magpie_category(raw_cat: Any) -> str:
     return "creative_muse"
 
 
-def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
+def load_hf_prompt_mix(
+    num_prompts: int,
+    seed: int = 42,
+    hard_mix: bool = False,
+    exclude_hashes: Optional[Set[str]] = None,
+) -> List[PromptItem]:
     """Loads a balanced high-bar prompt mix from open HuggingFace datasets.
 
-    Target mix:
-      - 35% math (15% GSM8K + 20% competition math cascading MATH-500 -> competition_math -> NuminaMath-CoT)
+    Standard mix (`hard_mix=False`):
+      - 35% math (15% GSM8K train + 20% competition math)
       - 30% code (Magicoder-OSS-Instruct-75K -> Evol-Instruct-Code-80k)
-      - 35% analysis / general / Muse creative (`HuggingFaceTB/smoltalk` `smol-magpie-ultra` -> `oasst2`)
+      - 35% analysis / general / Muse creative (`smol-magpie-ultra` -> `oasst2`)
+
+    Hard-reasoning V2 mix (`hard_mix=True`):
+      - 45% hard math (40% competition_math/NuminaMath train + 5% GSM8K train;
+        STRICTLY excludes MATH-500 test & GSM8K test for zero eval contamination!)
+      - 35% algorithmic Python & Rust code (Magicoder -> Evol-Instruct-Code)
+      - 20% crisp non-repetitive instruction-following & analysis (`smol-magpie-ultra`)
     """
     try:
         from datasets import load_dataset  # type: ignore
@@ -453,18 +678,36 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
     rng = random.Random(seed)
     items: List[PromptItem] = []
     seen_ids: Set[str] = set()
+    excl = exclude_hashes or set()
 
-    def add_item(item: PromptItem) -> bool:
+    def is_excluded(raw_q: str, wrapped_q: str = "") -> bool:
+        if not excl:
+            return False
+        if prompt_text_hash(raw_q) in excl:
+            return True
+        if wrapped_q and prompt_text_hash(wrapped_q) in excl:
+            return True
+        return False
+
+    def add_item(item: PromptItem, raw_q: str = "") -> bool:
         if item.id in seen_ids:
+            return False
+        if is_excluded(raw_q or item.prompt, item.prompt):
             return False
         seen_ids.add(item.id)
         items.append(item)
         return True
 
-    target_gsm8k = int(num_prompts * 0.15)
-    target_math_comp = int(num_prompts * 0.20)
-    target_code = int(num_prompts * 0.30)
-    target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_code)
+    if hard_mix:
+        target_gsm8k = int(num_prompts * 0.05)
+        target_math_comp = int(num_prompts * 0.40)
+        target_code = int(num_prompts * 0.35)
+        target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_code)
+    else:
+        target_gsm8k = int(num_prompts * 0.15)
+        target_math_comp = int(num_prompts * 0.20)
+        target_code = int(num_prompts * 0.30)
+        target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_code)
 
     def try_load(name: str, config: Optional[str], split: str):
         try:
@@ -473,7 +716,7 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
             print(f"[01_generate_cot] Skipping HF dataset {name} ({config}/{split}): {exc}", file=sys.stderr)
             return None
 
-    # 1. GSM8K math with exact ground-truth numeric answers
+    # 1. GSM8K math (train split ONLY) with exact ground-truth numeric answers
     gsm_added = 0
     ds = try_load("openai/gsm8k", "main", "train")
     if ds is not None and target_gsm8k > 0:
@@ -485,7 +728,7 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
             row = ds[i]
             q = str(row.get("question", "")).strip()
             exp = _extract_gsm8k_answer(str(row.get("answer", "")))
-            if q:
+            if q and exp:
                 prompt = f"{q}\n\nSolve step by step and end with \\boxed{{answer}}."
                 if add_item(
                     PromptItem(
@@ -494,20 +737,27 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
                         prompt=prompt,
                         expected_answer=exp,
                         source="openai/gsm8k",
-                    )
+                    ),
+                    raw_q=q,
                 ):
                     gsm_added += 1
 
-    # Roll any unmet GSM8K quota (e.g. when 15% of num_prompts > 7473) into competition math
+    # Roll any unmet GSM8K quota into competition math
     target_math_comp += max(0, target_gsm8k - gsm_added)
 
-    # 2. Competition math: cascade MATH-500 -> qwedsacf/competition_math -> AI-MO/NuminaMath-CoT
+    # 2. Competition math: NEVER load MATH-500 test in hard_mix (zero test-set leakage!)
     math_comp_added = 0
-    math_sources = [
-        ("HuggingFaceH4/MATH-500", None, "test", "math_500"),
-        ("qwedsacf/competition_math", None, "train", "competition_math"),
-        ("AI-MO/NuminaMath-CoT", None, "train", "numina_math_cot"),
-    ]
+    if hard_mix:
+        math_sources = [
+            ("qwedsacf/competition_math", None, "train", "competition_math"),
+            ("AI-MO/NuminaMath-CoT", None, "train", "numina_math_cot"),
+            ("hendrycks/competition_math", None, "train", "hendrycks_math"),
+        ]
+    else:
+        math_sources = [
+            ("qwedsacf/competition_math", None, "train", "competition_math"),
+            ("AI-MO/NuminaMath-CoT", None, "train", "numina_math_cot"),
+        ]
     for ds_name, ds_cfg, ds_split, src_tag in math_sources:
         if math_comp_added >= target_math_comp:
             break
@@ -516,8 +766,7 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
             continue
         need = target_math_comp - math_comp_added
         n_rows = len(ds)
-        # Avoid allocating/shuffling an 860K index list unless needed; sample cleanly
-        sample_n = min(n_rows, max(need * 2, need + 256))
+        sample_n = min(n_rows, max(need * 3, need + 512))
         idxs = rng.sample(range(n_rows), sample_n) if sample_n < n_rows else rng.sample(range(n_rows), n_rows)
         for i in idxs:
             if math_comp_added >= target_math_comp:
@@ -527,6 +776,9 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
             if not (15 <= len(q) <= 3000):
                 continue
             exp = str(row.get("answer", "")).strip() or _extract_boxed_answer(str(row.get("solution", "")))
+            # In hard_mix, require an exact ground-truth answer so every math trace is verified!
+            if hard_mix and not exp:
+                continue
             prompt = f"{q}\n\nShow clear reasoning and put the final answer in \\boxed{{...}}."
             if add_item(
                 PromptItem(
@@ -535,16 +787,18 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
                     prompt=prompt,
                     expected_answer=exp or None,
                     source=src_tag,
-                )
+                ),
+                raw_q=q,
             ):
                 math_comp_added += 1
 
-    # 3. High-bar coding prompts (cascade Magicoder -> Evol-Instruct-Code)
+    # 3. High-bar coding prompts (cascade Magicoder -> Evol-Instruct-Code; prioritize Python/Rust in hard_mix)
     code_added = 0
     code_sources = [
         ("ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train", "magicoder"),
         ("nickrosh/Evol-Instruct-Code-80k-v1", None, "train", "evol_code"),
     ]
+    _HARD_CODE_RE = re.compile(r"\b(python|rust|algorithm|graph|tree|dynamic programming|binary search|dfs|bfs|heap|sort|matrix)\b", re.IGNORECASE)
     for ds_name, ds_cfg, ds_split, src_tag in code_sources:
         if code_added >= target_code:
             break
@@ -553,23 +807,38 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
             continue
         need = target_code - code_added
         n_rows = len(ds)
-        sample_n = min(n_rows, max(need * 2, need + 256))
+        sample_n = min(n_rows, max(need * (4 if hard_mix else 2), need + 512))
         idxs = rng.sample(range(n_rows), sample_n) if sample_n < n_rows else rng.sample(range(n_rows), n_rows)
+        fallback_buf: List[PromptItem] = []
         for i in idxs:
             if code_added >= target_code:
                 break
             row = ds[i]
             q = str(row.get("problem") or row.get("instruction") or "").strip()
-            if 20 <= len(q) <= 3000:
-                if add_item(
-                    PromptItem(
-                        id=make_prompt_id("code", q),
-                        category="code",
-                        prompt=q,
-                        require_code=True,
-                        source=src_tag,
-                    )
-                ):
+            if not (20 <= len(q) <= 3000):
+                continue
+            lang = str(row.get("lang", "")).strip().lower()
+            item = PromptItem(
+                id=make_prompt_id("code", q),
+                category="code",
+                prompt=q,
+                require_code=True,
+                source=src_tag,
+            )
+            if hard_mix:
+                if lang in ("python", "rust") or _HARD_CODE_RE.search(q):
+                    if add_item(item, raw_q=q):
+                        code_added += 1
+                elif len(fallback_buf) < need:
+                    fallback_buf.append(item)
+            else:
+                if add_item(item, raw_q=q):
+                    code_added += 1
+        if hard_mix and code_added < target_code:
+            for item in fallback_buf:
+                if code_added >= target_code:
+                    break
+                if add_item(item, raw_q=item.prompt):
                     code_added += 1
 
     # 4. Analysis / STEM / general / Muse creative prompts (`smol-magpie-ultra` -> `oasst2`)
@@ -604,7 +873,8 @@ def load_hf_prompt_mix(num_prompts: int, seed: int = 42) -> List[PromptItem]:
                         category=cat,
                         prompt=q,
                         source=src_tag,
-                    )
+                    ),
+                    raw_q=q,
                 ):
                     gen_added += 1
 
@@ -760,8 +1030,63 @@ def extract_thinking_and_answer(
     return "", "", "missing_thinking_block"
 
 
-def detect_repetition(text: str, cfg: FilterConfig) -> Tuple[bool, str, Dict[str, float]]:
-    """Checks for degenerate character runs, repeated lines, and sliding n-gram loops."""
+_STOPWORDS: Set[str] = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
+    "could", "do", "does", "for", "from", "had", "has", "have", "how", "if",
+    "in", "into", "is", "it", "its", "may", "might", "more", "most", "must",
+    "not", "of", "on", "only", "or", "other", "our", "out", "over", "should",
+    "so", "some", "such", "than", "that", "the", "their", "them", "then",
+    "there", "these", "they", "this", "those", "to", "too", "under", "up",
+    "use", "used", "using", "very", "was", "we", "were", "what", "when",
+    "where", "which", "while", "who", "will", "with", "without", "would",
+    "you", "your", "each", "also", "both", "between", "through", "because",
+    "since", "about", "after", "before", "during", "within", "across",
+}
+
+_FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\n(.*?)```", re.DOTALL)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]+|\d+[.)])\s+")
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    return _FENCED_BLOCK_RE.sub(" ", text)
+
+
+def _prose_segments(text: str) -> Tuple[List[str], List[str]]:
+    """Splits non-code prose into `(all_segments, bullet_segments)` for phrase/sentence checks."""
+    prose = _strip_fenced_code_blocks(text)
+    all_segs: List[str] = []
+    bullets: List[str] = []
+    for raw_line in prose.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _BULLET_LINE_RE.match(line):
+            cleaned = _BULLET_LINE_RE.sub("", line).strip()
+            if len(re.findall(r"[a-zA-Z]{2,}", cleaned)) >= 3:
+                bullets.append(cleaned)
+                all_segs.append(cleaned)
+        else:
+            parts = re.split(r"(?<=[.!?])\s+", line)
+            for p in parts:
+                p = p.strip()
+                if len(re.findall(r"[a-zA-Z]{2,}", p)) >= 4:
+                    all_segs.append(p)
+    return all_segs, bullets
+
+
+def _content_tokens(segment: str) -> List[str]:
+    # Strip markdown formatting & latex macros like \frac, \boxed
+    cleaned = re.sub(r"\\[a-zA-Z]+", " ", segment)
+    return re.findall(r"[a-z][a-z0-9_-]{1,}", cleaned.lower())
+
+
+def _is_content_ngram(ng: Tuple[str, ...]) -> bool:
+    content = [w for w in ng if len(w) >= 4 and w not in _STOPWORDS]
+    return len(content) >= 2
+
+
+def detect_repetition(text: str, cfg: FilterConfig, check_phrases: bool = True) -> Tuple[bool, str, Dict[str, float]]:
+    """Checks for char runs, repeated lines, n-gram loops, and cross-bullet/sentence phrase repetition."""
     metrics: Dict[str, float] = {}
     if not text:
         return False, "", metrics
@@ -802,41 +1127,408 @@ def detect_repetition(text: str, cfg: FilterConfig) -> Tuple[bool, str, Dict[str
         if dup5_ratio > cfg.max_dup_5gram_ratio:
             return True, f"ngram5_ratio({dup5_ratio:.2f})", metrics
 
+    # 4. Cross-bullet & cross-sentence content phrase + near-duplicate sentence detector
+    #    Catches V1's repeated phrases like "split / page faults" repeated 3x across bullets.
+    if check_phrases:
+        all_segs, bullets = _prose_segments(text)
+
+        # 4a. Repeated content 3-grams / 4-grams across distinct bullets
+        if len(bullets) >= cfg.max_phrase_sentence_repeats:
+            bullet_ng_counts: Dict[Tuple[str, ...], int] = {}
+            for b in bullets:
+                toks = _content_tokens(b)
+                seen_in_b: Set[Tuple[str, ...]] = set()
+                for n in (3, 4):
+                    for i in range(len(toks) - n + 1):
+                        ng = tuple(toks[i : i + n])
+                        if _is_content_ngram(ng):
+                            seen_in_b.add(ng)
+                for ng in seen_in_b:
+                    bullet_ng_counts[ng] = bullet_ng_counts.get(ng, 0) + 1
+            if bullet_ng_counts:
+                top_ng, top_cnt = max(bullet_ng_counts.items(), key=lambda kv: kv[1])
+                metrics["max_bullet_phrase_count"] = float(top_cnt)
+                thresh = cfg.max_phrase_sentence_repeats if len(bullets) <= 10 else max(cfg.max_phrase_sentence_repeats + 1, int(math.ceil(len(bullets) * 0.35)))
+                if top_cnt >= thresh:
+                    phrase = " ".join(top_ng)
+                    return True, f"repeated_bullet_phrase({phrase},count={top_cnt})", metrics
+
+        # 4b. Repeated content 4-grams (or 3-grams in short prose) across distinct sentences
+        if len(all_segs) >= cfg.max_phrase_sentence_repeats:
+            seg4_counts: Dict[Tuple[str, ...], int] = {}
+            seg3_counts: Dict[Tuple[str, ...], int] = {}
+            for seg in all_segs:
+                toks = _content_tokens(seg)
+                seen4: Set[Tuple[str, ...]] = set()
+                seen3: Set[Tuple[str, ...]] = set()
+                for i in range(len(toks) - 3):
+                    ng4 = tuple(toks[i : i + 4])
+                    if _is_content_ngram(ng4):
+                        seen4.add(ng4)
+                for i in range(len(toks) - 2):
+                    ng3 = tuple(toks[i : i + 3])
+                    if _is_content_ngram(ng3):
+                        seen3.add(ng3)
+                for ng in seen4:
+                    seg4_counts[ng] = seg4_counts.get(ng, 0) + 1
+                for ng in seen3:
+                    seg3_counts[ng] = seg3_counts.get(ng, 0) + 1
+            if seg4_counts:
+                top4, cnt4 = max(seg4_counts.items(), key=lambda kv: kv[1])
+                metrics["max_sent_4gram_count"] = float(cnt4)
+                thresh4 = cfg.max_phrase_sentence_repeats if len(all_segs) <= 12 else max(4, int(math.ceil(len(all_segs) * 0.30)))
+                if cnt4 >= thresh4:
+                    return True, f"repeated_phrase({' '.join(top4)},count={cnt4})", metrics
+            if seg3_counts and len(all_segs) <= 16:
+                top3, cnt3 = max(seg3_counts.items(), key=lambda kv: kv[1])
+                metrics["max_sent_3gram_count"] = float(cnt3)
+                if cnt3 >= max(4, cfg.max_phrase_sentence_repeats + 1):
+                    return True, f"repeated_3gram({' '.join(top3)},count={cnt3})", metrics
+
+        # 4c. Exact duplicate long sentences & near-duplicate sentence pairs (Jaccard)
+        if len(all_segs) >= 2:
+            norm_counts: Dict[str, int] = {}
+            seg_sets: List[Set[str]] = []
+            for seg in all_segs:
+                toks = _content_tokens(seg)
+                norm = " ".join(toks)
+                if len(norm) >= 28:
+                    norm_counts[norm] = norm_counts.get(norm, 0) + 1
+                cset = {w for w in toks if len(w) >= 3 and w not in _STOPWORDS}
+                if len(toks) >= 6 and len(cset) >= 4:
+                    seg_sets.append(cset)
+            if norm_counts:
+                max_dup_sent = max(norm_counts.values())
+                if max_dup_sent >= (2 if len(all_segs) <= 12 else 3):
+                    return True, f"duplicate_sentence(count={max_dup_sent})", metrics
+            if len(seg_sets) >= 2:
+                near_pairs = 0
+                cap = min(len(seg_sets), 40)
+                for i in range(cap):
+                    si = seg_sets[i]
+                    for j in range(i + 1, cap):
+                        sj = seg_sets[j]
+                        inter = len(si & sj)
+                        if inter < 4:
+                            continue
+                        jacc = inter / float(len(si | sj))
+                        if jacc >= cfg.near_dup_jaccard_threshold:
+                            near_pairs += 1
+                            if near_pairs >= cfg.max_near_dup_sentence_pairs:
+                                metrics["near_dup_sentence_pairs"] = float(near_pairs)
+                                return True, f"near_dup_sentences(pairs={near_pairs})", metrics
+
     return False, "", metrics
 
 
-def _parse_numeric(raw: str) -> Optional[float]:
-    s = raw.strip()
-    s = s.replace("$", "").replace(",", "").replace(" ", "")
-    s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
-    # Handle \frac{a}{b}
-    frac_m = re.fullmatch(r"\\d?frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s)
-    if frac_m:
-        num, den = float(frac_m.group(1)), float(frac_m.group(2))
-        return num / den if den != 0 else None
+# ---------------------------------------------------------------------------
+# Code Extraction & Execution / Compiler Verification (`--verify-code`)
+# ---------------------------------------------------------------------------
+_UNSAFE_PY_MODULES: Set[str] = {
+    "subprocess", "shutil", "socket", "urllib", "http", "requests", "httpx",
+    "aiohttp", "flask", "fastapi", "django", "tkinter", "multiprocessing",
+    "ctypes", "signal", "webbrowser", "ftplib", "smtplib", "telnetlib",
+    "paramiko", "pty", "fcntl", "resource", "torch", "triton", "numpy",
+    "scipy", "pandas", "matplotlib", "sklearn", "cv2", "PIL", "tensorflow",
+    "jax", "sympy", "transformers", "datasets", "peft", "bitsandbytes",
+    "sqlalchemy", "psycopg2", "pymongo", "redis", "grpc", "aiofiles",
+}
+_UNSAFE_PY_CALLS: Set[str] = {"input", "system", "popen", "remove", "unlink", "rmdir", "rmtree", "fork", "kill"}
+_RUST_STD_ROOTS: Set[str] = {"std", "core", "alloc", "crate", "self", "super"}
+_RUSTC_BIN_CACHE: Optional[str] = None
+_RUSTC_CHECKED: bool = False
+
+
+def _find_rustc() -> Optional[str]:
+    global _RUSTC_BIN_CACHE, _RUSTC_CHECKED
+    if _RUSTC_CHECKED:
+        return _RUSTC_BIN_CACHE
+    _RUSTC_CHECKED = True
+    found = shutil.which("rustc")
+    if not found:
+        cand = pathlib.Path.home() / ".cargo" / "bin" / "rustc"
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            found = str(cand)
+    _RUSTC_BIN_CACHE = found
+    return found
+
+
+def extract_fenced_code_blocks(text: str) -> List[Tuple[str, str]]:
+    """Extracts `(lang, code)` pairs from markdown triple-backtick blocks."""
+    blocks: List[Tuple[str, str]] = []
+    for m in _FENCED_BLOCK_RE.finditer(text or ""):
+        lang = (m.group(1) or "").strip().lower()
+        code = m.group(2).strip()
+        if code:
+            blocks.append((lang, code))
+    return blocks
+
+
+def _python_is_safe_to_exec(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _UNSAFE_PY_MODULES:
+                    return False
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                root = node.module.split(".", 1)[0]
+                if root in _UNSAFE_PY_MODULES:
+                    return False
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if name in _UNSAFE_PY_CALLS:
+                return False
+            if name == "open":
+                return False
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "os":
+                return False
+    return True
+
+
+def verify_python_code(code: str, timeout: float = 3.0) -> Tuple[bool, str]:
+    """Verifies Python code with `ast.parse` plus quick sandboxed execution when self-contained."""
     try:
-        if "/" in s and re.fullmatch(r"-?\d+/-?\d+", s):
-            return float(Fraction(s))
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        msg = (exc.msg or "syntax_error").replace("\n", " ")[:80]
+        return False, f"python_syntax_error:{msg}"
+
+    if not _python_is_safe_to_exec(tree):
+        return True, "python_ast_ok"
+
+    # Run isolated subprocess sanity check in an empty temp dir with strict timeout
+    with tempfile.TemporaryDirectory(prefix="muse_py_verify_") as td:
+        script_path = pathlib.Path(td) / "snippet.py"
+        script_path.write_text(code + "\n", encoding="utf-8")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
+        }
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", str(script_path)],
+                cwd=td,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "python_exec_timeout"
+        except Exception as exc:
+            return True, f"python_ast_ok_exec_skipped:{type(exc).__name__}"
+
+        if proc.returncode != 0:
+            err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+            tail = (err_lines[-1] if err_lines else f"rc={proc.returncode}")[:100]
+            return False, f"python_exec_error:{tail}"
+    return True, "python_exec_ok"
+
+
+def _rust_uses_external_crate(code: str) -> bool:
+    if re.search(r"^\s*extern\s+crate\s+(?!std\b|core\b|alloc\b)", code, re.MULTILINE):
+        return True
+    local_mods = set(re.findall(r"\bmod\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", code))
+    for m in re.finditer(r"^\s*(?:pub\s+)?use\s+(?:::)?([a-zA-Z_][a-zA-Z0-9_]*)\s*::", code, re.MULTILINE):
+        root = m.group(1)
+        if root not in _RUST_STD_ROOTS and root not in local_mods:
+            return True
+    return False
+
+
+def _rust_is_complete_item(code: str) -> bool:
+    return bool(re.search(r"\b(?:fn|struct|enum|trait|impl|type|const|static|mod)\s+[a-zA-Z_]", code))
+
+
+def verify_rust_code(code: str, timeout: float = 8.0) -> Tuple[bool, str]:
+    """Syntax + type + borrow-checks self-contained Rust via `rustc --emit=metadata`."""
+    rustc = _find_rustc()
+    if not rustc:
+        return True, "rust_skipped_no_rustc"
+    if not _rust_is_complete_item(code):
+        return True, "rust_skipped_fragment"
+    if _rust_uses_external_crate(code):
+        return True, "rust_skipped_external_crate"
+
+    has_tests = ("#[test]" in code) or ("#[cfg(test)]" in code)
+    with tempfile.TemporaryDirectory(prefix="muse_rs_verify_") as td:
+        src = pathlib.Path(td) / "snippet.rs"
+        out_meta = pathlib.Path(td) / "libsnippet.rmeta"
+        src.write_text(code + "\n", encoding="utf-8")
+        cmd = [
+            rustc,
+            "--test" if has_tests else "--crate-type",
+            *([] if has_tests else ["lib"]),
+            "--edition",
+            "2021",
+            "-A",
+            "warnings",
+            "--emit=metadata",
+            "-o",
+            str(out_meta),
+            str(src),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=td,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "rust_compile_timeout"
+        except Exception as exc:
+            return True, f"rust_skipped:{type(exc).__name__}"
+
+        if proc.returncode != 0:
+            err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip().startswith("error")]
+            tail = (err_lines[0] if err_lines else f"rc={proc.returncode}")[:120]
+            return False, f"rust_compile_error:{tail}"
+    return True, "rust_rustc_ok"
+
+
+def verify_code_blocks(answer_text: str, cfg: FilterConfig) -> Tuple[bool, str]:
+    """Verifies extracted Python and Rust fenced blocks in `answer_text`."""
+    blocks = extract_fenced_code_blocks(answer_text)
+    if not blocks:
+        return True, "no_code_blocks"
+
+    checked = 0
+    for lang, code in blocks:
+        if lang in ("python", "py", "python3"):
+            checked += 1
+            ok, reason = verify_python_code(code, timeout=cfg.code_exec_timeout)
+            if not ok:
+                return False, reason
+        elif lang in ("rust", "rs"):
+            checked += 1
+            ok, reason = verify_rust_code(code, timeout=cfg.rustc_timeout)
+            if not ok:
+                return False, reason
+    return True, f"code_verified({checked})"
+
+
+def _normalize_latex_expr(raw: str) -> str:
+    s = raw.strip()
+    s = s.replace("$", "").replace(",", "").replace("\\left", "").replace("\\right", "")
+    s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
+    s = re.sub(r"\\mathrm\{([^}]*)\}", r"\1", s)
+    s = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", s)
+    # Apply once more for one level of nested fractions
+    s = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", s)
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", s)
+    s = s.replace("\\pi", "pi").replace("\\cdot", "*").replace("\\times", "*")
+    s = re.sub(r"^[a-zA-Z]\s*=\s*", "", s)
+    s = s.rstrip(".")
+    return s.strip()
+
+
+def _parse_exact_fraction(raw: str) -> Optional[Fraction]:
+    s = _normalize_latex_expr(raw).replace(" ", "")
+    # Strip balanced outer parens
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(s) - 1:
+                    balanced = False
+                    break
+        if balanced and depth == 0:
+            s = s[1:-1]
+        else:
+            break
+    if s.endswith("%"):
+        try:
+            return Fraction(s[:-1]) / 100
+        except Exception:
+            return None
+    m = re.fullmatch(r"\(?(-?\d+)\)?/\(?(-?\d+)\)?", s)
+    if m:
+        den = int(m.group(2))
+        return Fraction(int(m.group(1)), den) if den != 0 else None
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        try:
+            return Fraction(s)
+        except Exception:
+            return None
+    return None
+
+
+def _parse_numeric(raw: str) -> Optional[float]:
+    frac = _parse_exact_fraction(raw)
+    if frac is not None:
+        return float(frac)
+    s = _normalize_latex_expr(raw).replace(" ", "")
+    # Safe pure-Python numeric evaluation for simple sqrt/pi arithmetic
+    if re.fullmatch(r"[0-9+\-*/().sqrtpi]+", s):
+        try:
+            val = eval(s, {"__builtins__": {}}, {"sqrt": math.sqrt, "pi": math.pi})
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                return float(val)
+        except Exception:
+            pass
+    try:
         return float(s)
     except Exception:
         return None
 
 
+def _sympy_equiv(cand: str, expected: str) -> Optional[bool]:
+    try:
+        import sympy  # type: ignore
+    except ImportError:
+        return None
+    try:
+        c_norm = _normalize_latex_expr(cand).replace("^", "**")
+        e_norm = _normalize_latex_expr(expected).replace("^", "**")
+        c_expr = sympy.sympify(c_norm, locals={"sqrt": sympy.sqrt, "pi": sympy.pi})
+        e_expr = sympy.sympify(e_norm, locals={"sqrt": sympy.sqrt, "pi": sympy.pi})
+        diff = sympy.simplify(c_expr - e_expr)
+        if diff == 0:
+            return True
+        if c_expr.is_number and e_expr.is_number:
+            return abs(complex(c_expr.evalf()) - complex(e_expr.evalf())) < 1e-6
+        return False
+    except Exception:
+        return None
+
+
 def verify_expected_answer(answer_text: str, expected: str, cfg: FilterConfig) -> Tuple[bool, str]:
-    """Verifies numeric or exact ground-truth answer match."""
+    """Verifies exact fraction, numeric, symbolic (SymPy if installed), or normalized string match."""
     cand = _extract_boxed_answer(answer_text)
     if cand is None:
         m = re.search(r"####\s*([^\n]+)", answer_text)
         if m:
             cand = m.group(1).strip()
     if cand is None:
-        # Fall back to last numeric token in final 200 chars of answer
         tail = answer_text[-200:]
         nums = re.findall(r"-?\d+(?:,\d{3})*(?:\.\d+)?(?:/\d+)?", tail)
         cand = nums[-1] if nums else None
     if cand is None:
         return False, "expected_answer_not_found"
 
+    # 1. Exact rational match first (avoids float rounding ambiguity on fractions)
+    exp_frac = _parse_exact_fraction(expected)
+    cand_frac = _parse_exact_fraction(cand)
+    if exp_frac is not None and cand_frac is not None:
+        if exp_frac == cand_frac:
+            return True, "exact_fraction_match"
+        if math.isclose(float(cand_frac), float(exp_frac), rel_tol=cfg.numeric_rel_tol, abs_tol=cfg.numeric_abs_tol):
+            return True, "numeric_match"
+        return False, f"numeric_mismatch(got={cand},want={expected})"
+
+    # 2. Float numeric match (handles sqrt/pi expressions too)
     exp_num = _parse_numeric(expected)
     cand_num = _parse_numeric(cand)
     if exp_num is not None and cand_num is not None:
@@ -844,8 +1536,15 @@ def verify_expected_answer(answer_text: str, expected: str, cfg: FilterConfig) -
             return True, "numeric_match"
         return False, f"numeric_mismatch(got={cand},want={expected})"
 
-    norm_exp = re.sub(r"\s+", "", expected).lower()
-    norm_cand = re.sub(r"\s+", "", cand).lower()
+    # 3. Optional SymPy symbolic equivalence
+    sym_ok = _sympy_equiv(cand, expected)
+    if sym_ok is True:
+        return True, "sympy_match"
+    if sym_ok is False:
+        return False, f"symbolic_mismatch(got={cand},want={expected})"
+
+    norm_exp = re.sub(r"\s+", "", _normalize_latex_expr(expected)).lower()
+    norm_cand = re.sub(r"\s+", "", _normalize_latex_expr(cand)).lower()
     if norm_cand == norm_exp:
         return True, "exact_match"
     return False, f"string_mismatch(got={cand},want={expected})"
@@ -889,11 +1588,11 @@ def filter_cot_sample(
     if len(thinking) + len(answer) < cfg.min_total_chars:
         return FilterResult(accepted=False, reason="total_too_short")
 
-    # Repetition / loop checks on thinking & answer
-    rep_t, rep_t_reason, m_t = detect_repetition(thinking, cfg)
+    # Repetition / loop checks on thinking & answer (stronger phrase checks applied on answer prose)
+    rep_t, rep_t_reason, m_t = detect_repetition(thinking, cfg, check_phrases=False)
     if rep_t:
         return FilterResult(accepted=False, reason=f"think_{rep_t_reason}", metrics=m_t)
-    rep_a, rep_a_reason, m_a = detect_repetition(answer, cfg)
+    rep_a, rep_a_reason, m_a = detect_repetition(answer, cfg, check_phrases=True)
     if rep_a:
         return FilterResult(accepted=False, reason=f"answer_{rep_a_reason}", metrics=m_a)
 
@@ -903,14 +1602,20 @@ def filter_cot_sample(
         if not ok:
             return FilterResult(accepted=False, reason=gt_reason)
 
-    # Code-block format check when required
+    # Code-block format & optional execution/rustc verification
     if item.require_code and "```" not in answer:
         return FilterResult(accepted=False, reason="missing_code_block")
+    code_status = ""
+    if cfg.verify_code and ("```" in answer):
+        code_ok, code_status = verify_code_blocks(answer, cfg)
+        if not code_ok:
+            return FilterResult(accepted=False, reason=code_status)
 
     assistant_text = f"<think>\n{thinking}\n</think>\n\n{answer}"
     metrics = {
         "think_chars": len(thinking),
         "answer_chars": len(answer),
+        **({"code_verify": code_status} if code_status else {}),
         **{f"think_{k}": v for k, v in m_t.items()},
         **{f"answer_{k}": v for k, v in m_a.items()},
     }
@@ -1010,12 +1715,43 @@ async def run_generation(args: argparse.Namespace) -> None:
     if rej_path is not None:
         rej_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Resolve --hard-mix smart defaults
+    reasoning_effort = args.reasoning_effort
+    max_tokens = args.max_tokens
+    verify_code = bool(args.verify_code)
+    if args.hard_mix:
+        if not reasoning_effort:
+            reasoning_effort = "medium"
+        if max_tokens <= 0:
+            max_tokens = 4096
+        if not args.no_verify_code:
+            verify_code = True
+    else:
+        if not reasoning_effort:
+            reasoning_effort = "high"
+        if max_tokens <= 0:
+            max_tokens = 2560
+
+    exclude_paths = [pathlib.Path(p) for p in (args.exclude_prompts_jsonl or []) if p]
+    exclude_hashes = load_excluded_prompt_hashes(exclude_paths)
+    if exclude_hashes:
+        print(f"[01_generate_cot] Loaded {len(exclude_hashes)} excluded eval/test prompt hashes.")
+
     # Assemble prompt pool
-    pool: List[PromptItem] = build_seed_prompts()
+    pool: List[PromptItem] = build_seed_prompts(include_hard=args.hard_mix)
     if args.extra_prompts_jsonl:
         pool.extend(load_extra_prompts_jsonl(pathlib.Path(args.extra_prompts_jsonl)))
     if not args.seed_only:
-        pool.extend(load_hf_prompt_mix(args.num_prompts, seed=args.seed))
+        pool.extend(
+            load_hf_prompt_mix(
+                args.num_prompts,
+                seed=args.seed,
+                hard_mix=args.hard_mix,
+                exclude_hashes=exclude_hashes,
+            )
+        )
+    if exclude_hashes:
+        pool = [it for it in pool if prompt_text_hash(it.prompt) not in exclude_hashes]
 
     shard_items = deduplicate_and_shard(
         pool,
@@ -1028,7 +1764,8 @@ async def run_generation(args: argparse.Namespace) -> None:
     pending = [item for item in shard_items if item.id not in seen]
 
     print(
-        f"[01_generate_cot] Shard {args.shard_id}/{args.num_shards}: "
+        f"[01_generate_cot] Shard {args.shard_id}/{args.num_shards} "
+        f"(hard_mix={args.hard_mix}, effort={reasoning_effort}, max_tokens={max_tokens}, verify_code={verify_code}): "
         f"total={len(shard_items)}, already_done={len(shard_items) - len(pending)}, pending={len(pending)}"
     )
     if not pending:
@@ -1046,6 +1783,9 @@ async def run_generation(args: argparse.Namespace) -> None:
         min_think_chars=args.min_think_chars,
         max_think_chars=args.max_think_chars,
         min_answer_chars=args.min_answer_chars,
+        verify_code=verify_code,
+        code_exec_timeout=args.code_exec_timeout,
+        rustc_timeout=args.rustc_timeout,
     )
     sem = asyncio.Semaphore(args.concurrency)
     write_lock = asyncio.Lock()
@@ -1089,8 +1829,8 @@ async def run_generation(args: argparse.Namespace) -> None:
         payload = build_chat_payload(
             item=item,
             model_id=model_id,
-            max_tokens=args.max_tokens,
-            reasoning_effort=args.reasoning_effort,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
             temperature=args.temperature,
         )
         async with sem:
@@ -1110,12 +1850,22 @@ async def run_generation(args: argparse.Namespace) -> None:
         msg = choice.get("message") or {}
         usage = resp.get("usage") or {}
         comp_toks = int(usage.get("completion_tokens") or 0)
-        res = filter_cot_sample(
-            item=item,
-            raw_content=str(msg.get("content") or ""),
-            reasoning_content=msg.get("reasoning_content"),
-            cfg=filter_cfg,
-        )
+        # Run filter_cot_sample in worker thread when code verification spawns subprocesses
+        if filter_cfg.verify_code and "```" in str(msg.get("content") or ""):
+            res = await asyncio.to_thread(
+                filter_cot_sample,
+                item,
+                str(msg.get("content") or ""),
+                msg.get("reasoning_content"),
+                filter_cfg,
+            )
+        else:
+            res = filter_cot_sample(
+                item=item,
+                raw_content=str(msg.get("content") or ""),
+                reasoning_content=msg.get("reasoning_content"),
+                cfg=filter_cfg,
+            )
 
         async with write_lock:
             stats["completion_tokens"] += comp_toks
@@ -1127,6 +1877,8 @@ async def run_generation(args: argparse.Namespace) -> None:
                     "source": item.source,
                     "system": item.system,
                     "prompt": item.prompt,
+                    "expected_answer": item.expected_answer,
+                    "require_code": item.require_code,
                     "thinking": res.thinking,
                     "answer": res.answer,
                     "assistant_text": res.assistant_text,
@@ -1137,7 +1889,8 @@ async def run_generation(args: argparse.Namespace) -> None:
                     ],
                     "meta": {
                         "teacher": model_id,
-                        "reasoning_effort": args.reasoning_effort,
+                        "reasoning_effort": reasoning_effort,
+                        "hard_mix": bool(args.hard_mix),
                         "completion_tokens": comp_toks,
                         "finish_reason": choice.get("finish_reason"),
                         **res.metrics,
@@ -1200,10 +1953,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--num-prompts", type=int, default=12000, help="Total prompt cap across all shards")
     ap.add_argument("--seed", type=int, default=42, help="Deterministic shuffle seed")
     ap.add_argument("--seed-only", action="store_true", help="Use only built-in high-bar seeds (no HF downloads)")
+    ap.add_argument("--hard-mix", action="store_true", help="V2 hard-reasoning mix (45% verified math, 35% Python/Rust code, 20% crisp analysis; defaults effort=medium, max_tokens=4096, verify_code=True)")
+    ap.add_argument("--verify-code", action="store_true", help="Verify extracted Python (ast+sandbox exec) and Rust (rustc --emit=metadata) code blocks")
+    ap.add_argument("--no-verify-code", action="store_true", help="Disable code verification even when --hard-mix is set")
+    ap.add_argument("--code-exec-timeout", type=float, default=3.0, help="Timeout (s) for Python code execution sanity check")
+    ap.add_argument("--rustc-timeout", type=float, default=8.0, help="Timeout (s) for rustc syntax/borrow check")
     ap.add_argument("--extra-prompts-jsonl", default="", help="Optional JSONL of custom prompts")
-    ap.add_argument("--reasoning-effort", default="high", choices=["off", "low", "high", "xhigh"])
+    ap.add_argument("--exclude-prompts-jsonl", action="append", default=[], help="Optional eval/test JSONL(s) whose prompts must be excluded (repeatable)")
+    ap.add_argument("--reasoning-effort", default="", choices=["", "off", "low", "medium", "high", "xhigh"], help="Reasoning effort (default: medium in --hard-mix, high otherwise)")
     ap.add_argument("--temperature", type=float, default=0.0, help="Must be 0.0 for Muse Glimmer greedy serve")
-    ap.add_argument("--max-tokens", type=int, default=2560, help="Max completion tokens per request")
+    ap.add_argument("--max-tokens", type=int, default=0, help="Max completion tokens (0 = auto: 4096 for --hard-mix, 2560 otherwise)")
     ap.add_argument("--min-think-chars", type=int, default=40)
     ap.add_argument("--max-think-chars", type=int, default=16000)
     ap.add_argument("--min-answer-chars", type=int, default=8)

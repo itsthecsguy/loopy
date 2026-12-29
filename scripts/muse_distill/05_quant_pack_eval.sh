@@ -3,10 +3,12 @@
 # quantization + 2L DFlash-2 mixed-precision quantization -> Q4qIlv4Pair .lpack -> E2E Eval.
 #
 # Target footprints:
-#   - ora-4b-1.6g   : Muse-Distill-4B  ~1.56-1.65 GiB (IQ3_XXS base + IQ3_S sensitive + Q4_K/Q6_K emb/out)
-#   - ora-4b-1.7g   : Muse-Distill-4B  ~1.68-1.72 GiB (IQ3_S base + Q4_K/Q6_K emb/out)
-#   - ora-1.7b-1.0g : Muse-Distill-1.7B ~0.99 GiB     (Q4_K base + Q5_K attn_v/out + Q4_K emb)
-#   - 2L DFlash-2   : IQ2_S base + Q3_K fc.weight + BF16 selector_hidden + Q5_0 selector_{predecessor,successor}
+#   - ora-4b-1.6g    : Muse-Distill-4B  ~1.56-1.65 GiB (IQ3_XXS base + IQ3_S sensitive + Q4_K/Q6_K emb/out)
+#   - ora-4b-1.7g    : Muse-Distill-4B  ~1.68-1.72 GiB (IQ3_S base + Q4_K/Q6_K emb/out)
+#   - ora-4b-1.8g    : Muse-Distill-4B  ~1.75-1.83 GiB total w/ drafter (IQ3_S base + IQ4_XS attn/down + Q5_K/Q6_K emb/v/down)
+#   - ora-1.7b-1.0g  : Muse-Distill-1.7B ~0.99 GiB     (Q4_K base + Q5_K attn_v/out + Q4_K emb)
+#   - ora-1.7b-1.15g : Muse-Distill-1.7B ~1.10-1.12 GiB total w/ drafter (Q4_K/Q5_K/Q6_K hybrid)
+#   - 2L/3L DFlash-2 : Q3_K_S base + Q3_K fc.weight + BF16 selector_hidden + Q5_0 selector_{predecessor,successor}
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,7 +35,7 @@ Usage: $(basename "$0") --model-dir <hf_bf16_dir> --out-dir <dir> [options]
   --model-dir <path>      Distilled+WSP BF16 HuggingFace checkpoint directory
   --dflash-f16 <path>     Optional 2L DFlash-2 F16/BF16 GGUF from 04_train_dflash2.py
   --name <str>            Output artifact stem (default: $NAME)
-  --profile <str>         Quant profile: ora-4b-1.6g | ora-4b-1.7g | ora-1.7b-1.0g
+  --profile <str>         Quant profile: ora-4b-1.6g | ora-4b-1.7g | ora-4b-1.8g | ora-1.7b-1.0g | ora-1.7b-1.15g
   --out-dir <path>        Directory for GGUF & .lpack artifacts
   --eval-dir <path>       Directory for PPL, parity, and bench reports
   --cot-jsonl <path>      Optional CoT JSONL to enrich imatrix calibration text
@@ -245,6 +247,20 @@ case "$PROFILE" in
             --tensor-type 'attn_v\.weight=q5_k'
         )
         ;;
+    ora-4b-1.8g)
+        # Target: ~1.76 GiB student (~1.82-1.84 GiB total incl. 2L/3L drafter, < 2.0 GiB!)
+        # IQ3_S base + IQ4_XS edge attn/ffn_down + Q5_K emb/attn_v/outer-down + Q6_K out
+        BASE_QUANT="IQ3_S"
+        OUT_GGUF="$OUT_DIR/${NAME}-Ora-IQ3_S-1.8g.gguf"
+        QUANT_ARGS+=(
+            --token-embedding-type Q5_K
+            --output-tensor-type Q6_K
+            --tensor-type 'attn_v\.weight=q5_k'
+            --tensor-type 'blk\.(0|1|2|33|34|35)\.attn_(q|k|output)\.weight=iq4_xs'
+            --tensor-type 'blk\.(0|35)\.ffn_down\.weight=q5_k'
+            --tensor-type 'blk\.(1|2|33|34)\.ffn_down\.weight=iq4_xs'
+        )
+        ;;
     ora-1.7b-1.0g)
         # Target: ~0.99 GiB for Qwen3-1.7B (Q4_K base + Q5_K attn_v/out + Q4_K emb)
         BASE_QUANT="Q4_K"
@@ -256,8 +272,22 @@ case "$PROFILE" in
             --tensor-type 'blk\.(0|27)\.ffn_down\.weight=q5_k'
         )
         ;;
+    ora-1.7b-1.15g)
+        # Target: ~1.04-1.06 GiB student (~1.10-1.12 GiB total incl. drafter)
+        # Q4_K base + Q5_K emb/all-attn/mid-down/edge-gate-up + Q6_K edge-down/out
+        BASE_QUANT="Q4_K"
+        OUT_GGUF="$OUT_DIR/${NAME}-Ora-Q4_K-1.15g.gguf"
+        QUANT_ARGS+=(
+            --token-embedding-type Q5_K
+            --output-tensor-type Q6_K
+            --tensor-type 'attn_(q|k|v|output)\.weight=q5_k'
+            --tensor-type 'blk\.(0|1|2|25|26|27)\.ffn_down\.weight=q6_k'
+            --tensor-type 'blk\.([3-9]|1[0-9]|2[0-4])\.ffn_down\.weight=q5_k'
+            --tensor-type 'blk\.(0|1|26|27)\.ffn_(gate|up)\.weight=q5_k'
+        )
+        ;;
     *)
-        echo "ERROR: unknown --profile '$PROFILE' (expected ora-4b-1.6g | ora-4b-1.7g | ora-1.7b-1.0g)" >&2
+        echo "ERROR: unknown --profile '$PROFILE' (expected ora-4b-1.6g | ora-4b-1.7g | ora-4b-1.8g | ora-1.7b-1.0g | ora-1.7b-1.15g)" >&2
         exit 1
         ;;
 esac
@@ -276,8 +306,12 @@ log "Student quantized GGUF: $OUT_GGUF ($STUDENT_GIB GiB)"
 # -----------------------------------------------------------------------------
 DFLASH_QUANT=""
 if [[ -n "$DFLASH_F16" && -f "$DFLASH_F16" ]]; then
-    DFLASH_QUANT="$OUT_DIR/dflash-${NAME}-2L-Q3_K-MIX.gguf"
-    log "Quantizing 2L DFlash-2 drafter -> $DFLASH_QUANT ..."
+    DFLASH_LAYERS_TAG="2L"
+    if [[ "$DFLASH_F16" == *3L* || "$DFLASH_F16" == *3l* ]]; then
+        DFLASH_LAYERS_TAG="3L"
+    fi
+    DFLASH_QUANT="$OUT_DIR/dflash-${NAME}-${DFLASH_LAYERS_TAG}-Q3_K-MIX.gguf"
+    log "Quantizing ${DFLASH_LAYERS_TAG} DFlash-2 drafter -> $DFLASH_QUANT ..."
     "$QUANTIZE_BIN" \
         --allow-requantize \
         --tensor-type 'fc\.weight=q3_k' \
@@ -381,6 +415,7 @@ PY
 import json, pathlib, sys
 out, name, profile, gguf_path, n_bytes, dfl_path, eval_dir = sys.argv[1:8]
 eval_p = pathlib.Path(eval_dir)
+dfl_bytes = pathlib.Path(dfl_path).stat().st_size if dfl_path and pathlib.Path(dfl_path).is_file() else 0
 summary = {
     "name": name,
     "profile": profile,
@@ -388,7 +423,8 @@ summary = {
     "student_bytes": int(n_bytes),
     "student_gib": round(int(n_bytes) / (1024**3), 4),
     "dflash_gguf": dfl_path or None,
-    "dflash_mib": round(pathlib.Path(dfl_path).stat().st_size / (1024**2), 2) if dfl_path and pathlib.Path(dfl_path).is_file() else None,
+    "dflash_mib": round(dfl_bytes / (1024**2), 2) if dfl_bytes else None,
+    "total_gib": round((int(n_bytes) + dfl_bytes) / (1024**3), 4),
 }
 parity_f = eval_p / "parity_report.json"
 if parity_f.is_file():
