@@ -286,7 +286,7 @@ def run_wsp_bake(args: argparse.Namespace) -> None:
     model = AutoModelForCausalLM.from_pretrained(
         str(model_dir),
         torch_dtype=torch.bfloat16,
-        device_map={"": device.index if device.type == "cuda" else "cpu"},
+        device_map={"": f"cuda:{device.index or 0}" if device.type == "cuda" else "cpu"},
         trust_remote_code=True,
     )
     n_layers = int(model.config.num_hidden_layers)

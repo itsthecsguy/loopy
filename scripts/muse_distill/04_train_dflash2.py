@@ -681,7 +681,7 @@ def train_dflash2(args: argparse.Namespace) -> None:
     target = AutoModelForCausalLM.from_pretrained(
         args.target_model,
         torch_dtype=torch.bfloat16,
-        device_map={"": device.index if device.type == "cuda" else "cpu"},
+        device_map={"": f"cuda:{device.index or 0}" if device.type == "cuda" else "cpu"},
         trust_remote_code=True,
     )
     target.eval()
