@@ -276,7 +276,7 @@ log "Student quantized GGUF: $OUT_GGUF ($STUDENT_GIB GiB)"
 # -----------------------------------------------------------------------------
 DFLASH_QUANT=""
 if [[ -n "$DFLASH_F16" && -f "$DFLASH_F16" ]]; then
-    DFLASH_QUANT="$OUT_DIR/dflash-${NAME}-2L-IQ2_S-MIX.gguf"
+    DFLASH_QUANT="$OUT_DIR/dflash-${NAME}-2L-Q3_K-MIX.gguf"
     log "Quantizing 2L DFlash-2 drafter -> $DFLASH_QUANT ..."
     "$QUANTIZE_BIN" \
         --allow-requantize \
@@ -284,9 +284,7 @@ if [[ -n "$DFLASH_F16" && -f "$DFLASH_F16" ]]; then
         --tensor-type 'selector_hidden\.weight=bf16' \
         --tensor-type 'selector_predecessor\.weight=q5_0' \
         --tensor-type 'selector_successor\.weight=q5_0' \
-        --tensor-type 'attn_conv_proj\.weight=bf16' \
-        --tensor-type 'ffn_conv_proj\.weight=bf16' \
-        "$DFLASH_F16" "$DFLASH_QUANT" IQ2_S
+        "$DFLASH_F16" "$DFLASH_QUANT" Q3_K_S
     DFL_BYTES="$(stat -c%s "$DFLASH_QUANT" 2>/dev/null || stat -f%z "$DFLASH_QUANT")"
     DFL_MIB="$(python3 -c "print(f'{$DFL_BYTES / (1024**2):.1f}')")"
     log "Drafter quantized GGUF: $DFLASH_QUANT ($DFL_MIB MiB)"
