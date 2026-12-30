@@ -1214,6 +1214,8 @@ def train_grpo(args: argparse.Namespace) -> None:
         ).to(device)
         model.config.use_cache = False
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
         lora_cfg = LoraConfig(
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
@@ -1323,6 +1325,7 @@ def train_grpo(args: argparse.Namespace) -> None:
             model.eval()
             model.config.use_cache = True
             tokenizer.padding_side = "left"
+            tokenizer.truncation_side = "left"
 
             rollout_records: List[Dict[str, Any]] = []
             step_rewards: List[float] = []
@@ -1341,13 +1344,6 @@ def train_grpo(args: argparse.Namespace) -> None:
                     expanded_prompts.append((p_idx, item, chat_prefix))
 
             prompt_ids_cache: Dict[int, List[int]] = {}
-            for p_idx, item in enumerate(batch_items):
-                chat_prefix = _EVAL_MOD.format_qwen3_prompt(item.system, item.prompt)
-                p_toks = tokenizer.encode(chat_prefix, add_special_tokens=False)
-                if len(p_toks) > args.max_prompt_tokens:
-                    p_toks = p_toks[-args.max_prompt_tokens :]
-                prompt_ids_cache[p_idx] = p_toks
-
             grouped_completions: Dict[int, List[Tuple[List[int], str, bool]]] = {i: [] for i in range(len(batch_items))}
 
             for start in range(0, len(expanded_prompts), gen_sub_bsz):
@@ -1375,7 +1371,12 @@ def train_grpo(args: argparse.Namespace) -> None:
                         use_cache=True,
                     )
 
+                enc_ids_cpu = enc["input_ids"].detach().cpu()
+                enc_am_cpu = enc["attention_mask"].detach().cpu()
                 for j, (p_idx, _item, _txt) in enumerate(sub):
+                    if p_idx not in prompt_ids_cache:
+                        # Slice exact non-pad prompt IDs seen by model.generate (zero truncation drift!)
+                        prompt_ids_cache[p_idx] = enc_ids_cpu[j][enc_am_cpu[j].bool()].tolist()
                     raw_gen = gen_out[j, in_len:].tolist()
                     comp_ids, trunc = _trim_rollout_tokens(raw_gen, eos_ids_set, pad_id, args.max_new_tokens)
                     comp_text = tokenizer.decode(comp_ids, skip_special_tokens=False)

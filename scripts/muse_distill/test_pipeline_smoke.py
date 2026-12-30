@@ -626,9 +626,10 @@ def test_02c_train_grpo() -> None:
 def test_06_quant_exl3_student() -> None:
     m = _load_module("muse_06_exl3", "06_quant_exl3_student.py")
 
-    # 1. Built-in smoke test (4B/8B/9B size caps, FWHT128, recipe YAML, synthetic EXL3 export)
+    # 1. Built-in smoke test (4B/8B/9B size caps, FWHT128, recipe YAML, synthetic EXL3 export, dead BF16 embed strip)
     rep = m.run_smoke_test()
     assert rep["status"] == "PASS" and rep["synthetic_ckpt_valid"] is True
+    assert rep["dead_bf16_embed_bytes_reclaimed"] >= 131072
 
     # 2. Verify EXL3 K4 embedding mode planning & strict negative verifier checks
     spec_4b = m.KNOWN_STUDENT_SPECS["Qwen/Qwen3-4B-Thinking-2507"]

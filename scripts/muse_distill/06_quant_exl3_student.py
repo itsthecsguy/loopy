@@ -818,6 +818,132 @@ def _read_tensor_bytes_from_file(path: pathlib.Path, info: Dict[str, Any]) -> by
         return f.read(info["byte_len"])
 
 
+def strip_tensors_from_safetensors_dir(
+    ckpt_dir: pathlib.Path,
+    drop_names: Sequence[str],
+    *,
+    register_shard: Optional[Tuple[str, Sequence[str]]] = None,
+) -> Dict[str, Any]:
+    """Removes dead tensors (e.g. unquantized BF16 `embed_tokens.weight`) from source shards on disk.
+
+    Streams surviving tensors to temporary shard files and atomically replaces each modified
+    shard (or unlinks shards that become empty), then refreshes `model.safetensors.index.json`
+    including `metadata.total_size`. Pure Python (zero torch/safetensors dependency).
+    """
+    drop_set = set(drop_names)
+    skip_shard = register_shard[0] if register_shard is not None else ""
+    shard_files = sorted(p for p in ckpt_dir.glob("*.safetensors") if p.name != skip_shard)
+
+    bytes_reclaimed = 0
+    rewritten_shards: List[str] = []
+    removed_shards: List[str] = []
+    new_weight_map: Dict[str, str] = {}
+    total_tensor_bytes = 0
+
+    for sf in shard_files:
+        with sf.open("rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+            data_base = 8 + hlen
+
+        meta = hdr.get("__metadata__")
+        entries = [(k, v) for k, v in hdr.items() if k != "__metadata__"]
+        has_drop = any(k in drop_set for k, _ in entries)
+        kept = [(k, v) for k, v in entries if k not in drop_set]
+
+        if not has_drop:
+            for k, v in kept:
+                new_weight_map[k] = sf.name
+                total_tensor_bytes += int(v["data_offsets"][1] - v["data_offsets"][0])
+            continue
+
+        old_size = sf.stat().st_size
+        if not kept:
+            sf.unlink()
+            bytes_reclaimed += old_size
+            removed_shards.append(sf.name)
+            continue
+
+        # Stream surviving tensors to temp file and atomically replace shard
+        new_hdr: Dict[str, Any] = {}
+        if isinstance(meta, dict):
+            new_hdr["__metadata__"] = meta
+        out_off = 0
+        copy_plan: List[Tuple[int, int]] = []
+        for k, v in kept:
+            lo, hi = int(v["data_offsets"][0]), int(v["data_offsets"][1])
+            blen = hi - lo
+            new_hdr[k] = {
+                "dtype": v["dtype"],
+                "shape": list(v["shape"]),
+                "data_offsets": [out_off, out_off + blen],
+            }
+            copy_plan.append((data_base + lo, blen))
+            new_weight_map[k] = sf.name
+            out_off += blen
+            total_tensor_bytes += blen
+
+        hdr_bytes = json.dumps(new_hdr, separators=(",", ":")).encode("utf-8")
+        pad = (-len(hdr_bytes)) % 8
+        if pad:
+            hdr_bytes += b" " * pad
+
+        tmp_sf = sf.with_suffix(".safetensors.tmp")
+        with sf.open("rb") as src_f, tmp_sf.open("wb") as dst_f:
+            dst_f.write(struct.pack("<Q", len(hdr_bytes)))
+            dst_f.write(hdr_bytes)
+            for src_off, blen in copy_plan:
+                src_f.seek(src_off)
+                rem = blen
+                while rem > 0:
+                    chunk = src_f.read(min(8 * MIB, rem))
+                    if not chunk:
+                        raise EOFError(f"Unexpected EOF while stripping {sf}")
+                    dst_f.write(chunk)
+                    rem -= len(chunk)
+
+        os.replace(tmp_sf, sf)
+        new_size = sf.stat().st_size
+        bytes_reclaimed += max(0, old_size - new_size)
+        rewritten_shards.append(sf.name)
+
+    # Register replacement shard (e.g. embed_had128_iq2_xxs.safetensors) and update index
+    if register_shard is not None:
+        reg_name, _reg_keys = register_shard
+        reg_path = ckpt_dir / reg_name
+        if reg_path.is_file():
+            with reg_path.open("rb") as f:
+                hlen = struct.unpack("<Q", f.read(8))[0]
+                hdr = json.loads(f.read(hlen).decode("utf-8"))
+            for k, v in hdr.items():
+                if k == "__metadata__":
+                    continue
+                new_weight_map[k] = reg_name
+                total_tensor_bytes += int(v["data_offsets"][1] - v["data_offsets"][0])
+
+    index_path = ckpt_dir / "model.safetensors.index.json"
+    active_shards = set(new_weight_map.values())
+    if index_path.is_file() or len(active_shards) > 1:
+        idx_obj: Dict[str, Any] = {}
+        if index_path.is_file():
+            try:
+                idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                idx_obj = {}
+        meta_obj = idx_obj.get("metadata") if isinstance(idx_obj.get("metadata"), dict) else {}
+        meta_obj["total_size"] = total_tensor_bytes
+        idx_obj["metadata"] = meta_obj
+        idx_obj["weight_map"] = dict(sorted(new_weight_map.items()))
+        index_path.write_text(json.dumps(idx_obj, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "bytes_reclaimed": bytes_reclaimed,
+        "rewritten_shards": rewritten_shards,
+        "removed_shards": removed_shards,
+        "total_tensor_bytes": total_tensor_bytes,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Strict Loopy Exl3Checkpoint Verifier (matches `crates/loopy-gguf/src/exl3.rs`)
 # ---------------------------------------------------------------------------
@@ -1136,7 +1262,8 @@ def _compress_embed_tokens_had128_iq2_xxs(
             "expected_bytes": vocab * row_bytes + hidden * 2,
         }
 
-    # Save rotated embedding shard and register in model.safetensors.index.json if sharded
+    # Save rotated embedding shard, strip dead unquantized BF16 embed_tokens from source shards
+    # (reclaiming ~780 MiB on 4B / ~1.25 GiB on 8B!), and refresh model.safetensors.index.json.
     emb_shard = out_dir / "embed_had128_iq2_xxs.safetensors"
     save_file(
         {
@@ -1145,20 +1272,17 @@ def _compress_embed_tokens_had128_iq2_xxs(
         },
         str(emb_shard),
     )
-    index_path = out_dir / "model.safetensors.index.json"
-    if index_path.is_file():
-        idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
-        wmap = idx_obj.setdefault("weight_map", {})
-        wmap["model.embed_tokens.weight"] = emb_shard.name
-        wmap["model.embed_tokens.had128_su"] = emb_shard.name
-        index_path.write_text(json.dumps(idx_obj, indent=2) + "\n", encoding="utf-8")
-    elif (out_dir / "model.safetensors").is_file():
-        # Convert single-file checkpoint to sharded index so ShardedSafetensors loads both files cleanly
-        single_tensors, _, _ = read_safetensors_headers(out_dir)
-        wmap = {k: "model.safetensors" for k in single_tensors if k != "model.embed_tokens.weight"}
-        wmap["model.embed_tokens.weight"] = emb_shard.name
-        wmap["model.embed_tokens.had128_su"] = emb_shard.name
-        index_path.write_text(json.dumps({"weight_map": wmap}, indent=2) + "\n", encoding="utf-8")
+    strip_info = strip_tensors_from_safetensors_dir(
+        out_dir,
+        drop_names=(
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+        ),
+        register_shard=(
+            emb_shard.name,
+            ("model.embed_tokens.weight", "model.embed_tokens.had128_su"),
+        ),
+    )
     return {
         "status": "compressed",
         "shard": emb_shard.name,
@@ -1166,6 +1290,7 @@ def _compress_embed_tokens_had128_iq2_xxs(
         "hidden_size": hidden,
         "row_bytes": row_bytes,
         "total_bytes": vocab * row_bytes + hidden * 2,
+        **strip_info,
     }
 
 
@@ -1507,12 +1632,53 @@ def run_smoke_test() -> Dict[str, Any]:
         )
         assert cal_p.is_file() and eval_p.is_file() and cal_meta["cal_samples"] >= 4
 
+        # 4. Verify stripping dead BF16 embed_tokens.weight reclaims disk space & refreshes index.json
+        strip_dir = td_p / "strip_bf16_emb"
+        strip_dir.mkdir(parents=True, exist_ok=True)
+        bf16_vocab, bf16_h = 256, 256
+        bf16_emb_bytes = b"\x00\x3f" * (bf16_vocab * bf16_h)  # 131,072 B dead BF16 embed
+        norm_bytes = b"\x80\x3f" * bf16_h
+        write_safetensors_pure(
+            strip_dir / "model.safetensors",
+            [
+                ("model.embed_tokens.weight", "BF16", [bf16_vocab, bf16_h], bf16_emb_bytes),
+                ("model.norm.weight", "BF16", [bf16_h], norm_bytes),
+            ],
+        )
+        before_bytes = (strip_dir / "model.safetensors").stat().st_size
+        _, rb = had128_iq2_xxs_bytes(bf16_vocab, bf16_h)
+        write_safetensors_pure(
+            strip_dir / "embed_had128_iq2_xxs.safetensors",
+            [
+                ("model.embed_tokens.weight", "U8", [bf16_vocab, rb], b"\x11" * (bf16_vocab * rb)),
+                ("model.embed_tokens.had128_su", "F16", [bf16_h], b"\x00\x3c" * bf16_h),
+            ],
+        )
+        s_info = strip_tensors_from_safetensors_dir(
+            strip_dir,
+            drop_names=("model.embed_tokens.weight", "model.language_model.embed_tokens.weight"),
+            register_shard=("embed_had128_iq2_xxs.safetensors", ("model.embed_tokens.weight", "model.embed_tokens.had128_su")),
+        )
+        after_bytes = sum(p.stat().st_size for p in strip_dir.glob("*.safetensors"))
+        assert s_info["bytes_reclaimed"] >= len(bf16_emb_bytes), f"Expected >= {len(bf16_emb_bytes)} reclaimed, got {s_info}"
+        assert after_bytes < before_bytes, f"Expected total safetensors bytes to drop ({after_bytes} < {before_bytes})"
+        idx = json.loads((strip_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        assert idx["weight_map"]["model.embed_tokens.weight"] == "embed_had128_iq2_xxs.safetensors"
+        assert idx["weight_map"]["model.norm.weight"] == "model.safetensors"
+        assert idx["metadata"]["total_size"] == (bf16_vocab * rb) + (bf16_h * 2) + len(norm_bytes)
+        # Ensure original model.safetensors no longer contains embed_tokens.weight
+        with (strip_dir / "model.safetensors").open("rb") as f:
+            hl = struct.unpack("<Q", f.read(8))[0]
+            rem_hdr = json.loads(f.read(hl).decode("utf-8"))
+        assert "model.embed_tokens.weight" not in rem_hdr and "model.norm.weight" in rem_hdr
+
     summary = {
         "status": "PASS",
         "fwht128_max_inv_err": round(max_fwht_err, 8),
         "plans": plan_summaries,
         "synthetic_ckpt_valid": ver_report["valid"],
         "synthetic_matrix_count": ver_report["matrix_count"],
+        "dead_bf16_embed_bytes_reclaimed": s_info["bytes_reclaimed"],
     }
     print(f"[06_quant_exl3] SMOKE TEST PASSED: {json.dumps(summary)}")
     return summary
