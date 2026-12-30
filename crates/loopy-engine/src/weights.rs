@@ -2240,7 +2240,9 @@ fn load_pack_quant_weight(
             | PackedLayout::Inkling2Bf16Mat { .. }
             | PackedLayout::Inkling2MoeGateUpPair { .. }
             | PackedLayout::Inkling2MoeDownNvfp4 { .. }
-            | PackedLayout::Inkling2MoeDownIq4Nl { .. } => {}
+            | PackedLayout::Inkling2MoeDownIq4Nl { .. }
+            | PackedLayout::Exl3 { .. }
+            | PackedLayout::Had128Iq2Xxs { .. } => {}
         }
     }
     load_gguf_raw_slice_weight(device, gguf, extra_backings, data_offset, name)

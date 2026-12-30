@@ -15,11 +15,14 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use half::f16;
 use loopy_core::{DFlash2Config, GlimmerConfig, ParamStats};
 use loopy_gguf::{
-    dequantize_row, dequantize_tensor_to_f32, GgmlType, GgufFile, LoopyPack, PackedLayout,
-    TensorInfo,
+    decode_exl3_wire_to_f16, dequantize_row, dequantize_row_had128_iq2_xxs,
+    dequantize_tensor_to_f32, fwht128_block_inplace, fwht128_inplace, Exl3Checkpoint,
+    Exl3Rate as GgufExl3Rate, GgmlType, GgufFile, LoopyPack, PackedLayout, TensorInfo, EXL3_ROWS,
 };
+use loopy_metal::exl3_trellis::{Exl3Mat, Exl3Rate};
 use loopy_metal::inkling2_quant::{Ink2Mat, Ink2ScaleView};
 use loopy_metal::qwen4_quant::{Q4Mat, Q4Weight, Qwen4QuantKernels};
 use loopy_metal::{
@@ -49,6 +52,18 @@ pub fn glimmer_use_pread() -> bool {
     })
 }
 
+/// EXL3 trellis metadata attached to a [`GlimmerMat`] when backed by strip-major `mul1` wire data.
+#[derive(Clone, Debug)]
+pub struct Exl3MatMeta {
+    pub rate: Exl3Rate,
+    /// Input Hadamard FP16 scale vector `[cols]`.
+    pub su: BufferView,
+    /// Output Hadamard FP16 scale vector `[padded_rows]`.
+    pub sv: BufferView,
+    /// Physical padded row count (multiple of 128; `>= rows`, e.g. `202112` for `lm_head`).
+    pub padded_rows: u32,
+}
+
 /// One 2D quantized or float weight matrix `[cols, rows]` backed by a Metal buffer view.
 #[derive(Clone, Debug)]
 pub struct GlimmerMat {
@@ -62,9 +77,32 @@ pub struct GlimmerMat {
     /// `true` when backed by 4-row interleaved `PackedLayout::Q4qIlv4` (`FC_ILV`) or zero-pad
     /// `PackedLayout::Q4qIlv4Pair` (`FC_ILV_PAIR`, auto-detected from exact `view.len`).
     pub ilv: bool,
+    /// Present when this matrix is EXL3 trellis quantized (`mul1` codebook + Hadamard-128).
+    pub exl3: Option<Exl3MatMeta>,
 }
 
 impl GlimmerMat {
+    #[inline]
+    pub fn is_exl3(&self) -> bool {
+        self.exl3.is_some()
+    }
+
+    #[inline]
+    pub fn to_exl3_mat(&self, out: BufferView, out_stride: u32) -> Option<Exl3Mat> {
+        let meta = self.exl3.as_ref()?;
+        Some(Exl3Mat {
+            wire: self.view.clone(),
+            su: meta.su.clone(),
+            sv: meta.sv.clone(),
+            rate: meta.rate,
+            rows: self.rows,
+            padded_rows: meta.padded_rows,
+            cols: self.cols,
+            out,
+            out_stride,
+        })
+    }
+
     #[inline]
     pub fn to_q4_mat(&self, out: BufferView, out_stride: u32) -> Q4Mat {
         Q4Mat {
@@ -175,24 +213,31 @@ pub struct GlimmerLayerWeights {
 impl GlimmerLayerWeights {
     /// The Metal buffer behind each tensor of the layer (with repeats).
     pub fn buffers(&self) -> Vec<&Arc<MetalBuffer>> {
-        let mut out = Vec::with_capacity(14);
+        fn push_mat<'a>(out: &mut Vec<&'a Arc<MetalBuffer>>, m: &'a GlimmerMat) {
+            out.push(&m.view.buffer);
+            if let Some(ref e) = m.exl3 {
+                out.push(&e.su.buffer);
+                out.push(&e.sv.buffer);
+            }
+        }
+        let mut out = Vec::with_capacity(28);
         out.push(&self.attn_norm.buffer);
-        out.push(&self.wq.view.buffer);
-        out.push(&self.wk.view.buffer);
-        out.push(&self.wv.view.buffer);
+        push_mat(&mut out, &self.wq);
+        push_mat(&mut out, &self.wk);
+        push_mat(&mut out, &self.wv);
         if let Some(ref wg) = self.w_gate {
-            out.push(&wg.view.buffer);
+            push_mat(&mut out, wg);
         }
         out.push(&self.q_norm.buffer);
         out.push(&self.k_norm.buffer);
-        out.push(&self.wo.view.buffer);
+        push_mat(&mut out, &self.wo);
         if let Some(ref pn) = self.post_attn_norm {
             out.push(&pn.buffer);
         }
         out.push(&self.ffn_norm.buffer);
-        out.push(&self.ffn_gate.view.buffer);
-        out.push(&self.ffn_up.view.buffer);
-        out.push(&self.ffn_down.view.buffer);
+        push_mat(&mut out, &self.ffn_gate);
+        push_mat(&mut out, &self.ffn_up);
+        push_mat(&mut out, &self.ffn_down);
         if let Some(ref pn) = self.post_ffw_norm {
             out.push(&pn.buffer);
         }
@@ -233,6 +278,7 @@ pub struct StreamedMatSpec {
     pub cols: u32,
     pub raw_byte_offset: usize,
     pub ilv: bool,
+    pub exl3: Option<Exl3MatMeta>,
 }
 
 impl StreamedMatSpec {
@@ -251,6 +297,7 @@ impl StreamedMatSpec {
             byte_offset: self.raw_byte_offset,
             byte_size: self.byte_size,
             ilv: self.ilv,
+            exl3: self.exl3.clone(),
         }
     }
 }
@@ -510,7 +557,7 @@ impl GlimmerLayerStreamer {
     /// `MTLIOCommandQueue` is unavailable (e.g., synthetic in-memory GGUFs or paravirtual GPUs).
     pub fn load_layer_cpu(
         &self,
-        gguf: &GgufFile,
+        gguf: Option<&GgufFile>,
         pack: Option<&LoopyPack>,
         streamed_idx: usize,
         slot: usize,
@@ -523,12 +570,12 @@ impl GlimmerLayerStreamer {
         let backing_file = if self.use_pack_file {
             pack.and_then(|p| p.backing_file())
         } else {
-            gguf.backing_file()
+            gguf.and_then(|g| g.backing_file())
         };
         let fallback_slice = if self.use_pack_file {
             pack.map(|p| p.data_slice()).unwrap_or(&[])
         } else {
-            gguf.gguf_data_slice()
+            gguf.map(|g| g.gguf_data_slice()).unwrap_or(&[])
         };
 
         for m in spec.all_mats() {
@@ -545,8 +592,152 @@ impl GlimmerLayerStreamer {
     }
 }
 
+/// Thread-safe (`Sync`) host-side backing for CPU token embedding lookup (GGUF row table or
+/// EXL3 `HAD128_IQ2_XXS` row table + `had128_su`).
+pub enum GlimmerEmbdBacking {
+    Gguf {
+        gguf: Arc<GgufFile>,
+        mat: GlimmerMat,
+    },
+    Exl3Had128Pack {
+        pack: Arc<LoopyPack>,
+        weight_offset: usize,
+        row_bytes: usize,
+        n_rows: usize,
+        n_cols: usize,
+        su_f16_bytes: Vec<u8>,
+    },
+    Exl3Had128Checkpoint {
+        ckpt: Arc<Exl3Checkpoint>,
+        weight_tensor: String,
+        row_bytes: usize,
+        n_rows: usize,
+        n_cols: usize,
+        su_f16_bytes: Vec<u8>,
+    },
+}
+
+impl GlimmerEmbdBacking {
+    #[inline]
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Self::Gguf { mat, .. } => mat.rows as usize,
+            Self::Exl3Had128Pack { n_rows, .. } | Self::Exl3Had128Checkpoint { n_rows, .. } => *n_rows,
+        }
+    }
+
+    #[inline]
+    pub fn hidden_size(&self) -> usize {
+        match self {
+            Self::Gguf { mat, .. } => mat.cols as usize,
+            Self::Exl3Had128Pack { n_cols, .. } | Self::Exl3Had128Checkpoint { n_cols, .. } => *n_cols,
+        }
+    }
+
+    #[inline]
+    pub fn row_bytes(&self) -> usize {
+        match self {
+            Self::Gguf { mat, .. } => mat.ggml_type.row_byte_size(mat.cols as u64).unwrap_or(0),
+            Self::Exl3Had128Pack { row_bytes, .. } | Self::Exl3Had128Checkpoint { row_bytes, .. } => {
+                *row_bytes
+            }
+        }
+    }
+
+    pub fn read_row_bytes(&self, r: usize, dst: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Gguf { gguf, mat } => mat.read_row_bytes(gguf, r, dst),
+            Self::Exl3Had128Pack {
+                pack,
+                weight_offset,
+                row_bytes,
+                n_rows,
+                ..
+            } => {
+                if r >= *n_rows {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "embed row {r} >= vocab {n_rows}"
+                    )));
+                }
+                if dst.len() < *row_bytes {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "read_row_bytes: dst len {} < row_bytes {row_bytes}",
+                        dst.len()
+                    )));
+                }
+                #[cfg(unix)]
+                if glimmer_use_pread() {
+                    if let Some(file) = pack.backing_file() {
+                        let file_off = (pack.data_offset() + *weight_offset + r * *row_bytes) as u64;
+                        file.read_exact_at(&mut dst[..*row_bytes], file_off)
+                            .map_err(|e| EngineError::Unsupported(format!("pread exl3 embed row {r} failed: {e}")))?;
+                        return Ok(());
+                    }
+                }
+                let base = *weight_offset + r * *row_bytes;
+                dst[..*row_bytes].copy_from_slice(&pack.data_slice()[base..base + *row_bytes]);
+                Ok(())
+            }
+            Self::Exl3Had128Checkpoint {
+                ckpt,
+                weight_tensor,
+                row_bytes,
+                n_rows,
+                ..
+            } => {
+                if r >= *n_rows {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "embed row {r} >= vocab {n_rows}"
+                    )));
+                }
+                if dst.len() < *row_bytes {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "read_row_bytes: dst len {} < row_bytes {row_bytes}",
+                        dst.len()
+                    )));
+                }
+                let table = ckpt.shards().tensor_bytes(weight_tensor)?;
+                let base = r * *row_bytes;
+                dst[..*row_bytes].copy_from_slice(&table[base..base + *row_bytes]);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn dequant_row_from_bytes(&self, raw: &[u8], dst: &mut [f32]) -> Result<()> {
+        match self {
+            Self::Gguf { mat, .. } => {
+                dequantize_row(mat.ggml_type, raw, dst)?;
+                Ok(())
+            }
+            Self::Exl3Had128Pack { su_f16_bytes, .. }
+            | Self::Exl3Had128Checkpoint { su_f16_bytes, .. } => {
+                dequantize_row_had128_iq2_xxs(raw, su_f16_bytes, dst)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn dequant_row_host(&self, r: usize, dst: &mut [f32]) -> Result<()> {
+        match self {
+            Self::Gguf { gguf, mat } => mat.dequant_row_host(gguf, r, dst),
+            Self::Exl3Had128Pack { row_bytes, .. }
+            | Self::Exl3Had128Checkpoint { row_bytes, .. } => {
+                let mut raw = vec![0u8; *row_bytes];
+                self.read_row_bytes(r, &mut raw)?;
+                self.dequant_row_from_bytes(&raw, dst)
+            }
+        }
+    }
+}
+
+enum GlimmerWeightSource {
+    Gguf(Arc<GgufFile>),
+    Exl3(Arc<Exl3Checkpoint>),
+}
+
 pub struct GlimmerWeights {
-    gguf: Arc<GgufFile>,
+    source: GlimmerWeightSource,
     _pack: Option<Arc<LoopyPack>>,
     config: GlimmerConfig,
     param_stats: ParamStats,
@@ -559,6 +750,7 @@ pub struct GlimmerWeights {
     gpu_bytes: usize,
     all_layers_bytes: usize,
     pub token_embd: GlimmerMat,
+    embd_backing: GlimmerEmbdBacking,
     pub output: GlimmerMat,
     pub output_1b: Option<Head1bWeights>,
     /// `true` when `output.weight` was skipped from GPU mapping and Stage-2 refine reads
@@ -1033,6 +1225,393 @@ fn resolve_glimmer_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
         }
     }
     None
+}
+
+#[inline]
+fn exl3_rate_to_metal(rate: GgufExl3Rate) -> Exl3Rate {
+    Exl3Rate::from_k2(rate.k2() as u32).expect("EXL3 k2 in 3..=8")
+}
+
+/// Builds a [`GlimmerConfig`] from a HuggingFace EXL3 Muse-Glimmer checkpoint (`config.json`).
+///
+/// Matches HuggingFace `MuseGlimmerForConditionalGeneration` conventions:
+/// - `rope_neox = true`, `rope_on_global = false` (SWA layers use split-half NeoX RoPE, global layers use NoPE).
+/// - `logit_scale = output_multiplier`, `final_logit_softcap = final_logit_softcapping`.
+/// - `has_embd_norm = true`, `has_attn_gate = true`, `has_post_norms = true`.
+pub fn glimmer_config_from_exl3(ckpt: &Exl3Checkpoint) -> Result<GlimmerConfig> {
+    let c = ckpt.config();
+    let model_name = ckpt
+        .dir()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+    let cfg = GlimmerConfig {
+        arch: GlimmerConfig::ARCH.to_string(),
+        model_name,
+        n_layers: c.n_layers,
+        context_length: c.max_position_embeddings,
+        vocab_size: c.lm_head_logical_vocab,
+        hidden_size: c.hidden_size,
+        ff_dim: c.intermediate_size,
+        n_heads: c.num_attention_heads,
+        n_kv_heads: c.num_key_value_heads,
+        head_dim: c.head_dim,
+        rms_norm_eps: c.rms_norm_eps,
+        post_norm_eps: c.post_norm_eps,
+        sliding_window: c.sliding_window,
+        layer_is_swa: c.layer_is_swa.clone(),
+        rope_theta: c.rope_theta,
+        rope_dim: c.head_dim,
+        final_logit_softcap: c.final_logit_softcapping,
+        logit_scale: c.output_multiplier,
+        has_embd_norm: true,
+        has_attn_gate: true,
+        has_post_norms: true,
+        rope_neox: true,
+        rope_on_global: false,
+        bos_token_id: c.bos_token_id,
+        eos_token_id: c.eos_token_id,
+        eot_token_id: None,
+        add_bos: false,
+    };
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn resolve_exl3_pack(ckpt: &Exl3Checkpoint) -> Option<Arc<LoopyPack>> {
+    if std::env::var("LOOPY_NO_PACK")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    {
+        return None;
+    }
+    let fp = ckpt.fingerprint();
+    let pack_path: PathBuf = match std::env::var_os("LOOPY_PACK_PATH").filter(|s| !s.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => LoopyPack::default_cache_path_for_fingerprint(&fp).ok()?,
+    };
+    if pack_path.exists() {
+        if let Ok(pack) = LoopyPack::open(&pack_path) {
+            if pack.source_fingerprint() == fp {
+                return Some(Arc::new(pack));
+            }
+        }
+    }
+    if LoopyPack::build_exl3_to_path(ckpt, &pack_path).is_ok() {
+        if let Ok(pack) = LoopyPack::open(&pack_path) {
+            return Some(Arc::new(pack));
+        }
+    }
+    None
+}
+
+fn exl3_mat_bytes(ckpt: &Exl3Checkpoint, pack: Option<&LoopyPack>, name: &str) -> usize {
+    if let Some(p) = pack {
+        if let Some(e) = p.entry(name) {
+            return align_up(e.layout.total_bytes(), 64);
+        }
+    }
+    ckpt.matrix_by_loopy_name(name).map_or(0, |d| {
+        align_up(d.rate.wire_bytes(d.n_rows, d.n_cols).unwrap_or(0), 64)
+            + align_up(d.n_cols * 2, 64)
+            + align_up(d.n_rows * 2, 64)
+    })
+}
+
+fn exl3_layer_mat_bytes(ckpt: &Exl3Checkpoint, pack: Option<&LoopyPack>, il: usize) -> usize {
+    let mut sum = 0usize;
+    for sfx in STREAMED_LAYER_MAT_SUFFIXES {
+        sum += exl3_mat_bytes(ckpt, pack, &format!("blk.{il}.{sfx}.weight"));
+    }
+    sum
+}
+
+/// Optional opt-in (`LOOPY_GLIMMER_HEAD_2STAGE=1`) 1-bit coarse `H1B2` sidecar for an EXL3 `lm_head`,
+/// enabling `head_coarse_1b` -> `Exl3Kernels::lm_head_shortlist` -> `Exl3Kernels::topk_candidates`.
+fn build_or_load_head_1b_exl3(
+    device: &MetalDevice,
+    ckpt: &Exl3Checkpoint,
+    pack: Option<&LoopyPack>,
+    output: &GlimmerMat,
+    extra: &mut Vec<Arc<MetalBuffer>>,
+) -> Result<Option<Head1bWeights>> {
+    let force_on = matches!(
+        std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok().as_deref().map(str::trim),
+        Some("1" | "true" | "on")
+    );
+    let vocab = output.rows as usize;
+    let cols = output.cols as usize;
+    if !force_on || !cols.is_multiple_of(256) || output.exl3.is_none() {
+        return Ok(None);
+    }
+
+    let n_steps = cols / 64;
+    let vocab_pad = align_up(vocab, 128);
+    let rnorm_bytes = align_up(vocab * 4, 64);
+    let bits_u32_len = n_steps * vocab_pad * 2;
+    let bits_bytes = align_up(bits_u32_len * 4, 64);
+    let total_file_bytes = HEAD1B_HDR + rnorm_bytes + bits_bytes;
+    let n_tg = (vocab.div_ceil(256) as u32).clamp(1, 128);
+    let k_tg = 8u32;
+
+    let fp = ckpt.fingerprint();
+    let cache_path = LoopyPack::default_cache_path_for_fingerprint(&fp)
+        .ok()
+        .map(|p| p.with_extension("head1b"));
+
+    if let Some(ref path) = cache_path {
+        if path.exists() {
+            if let Ok(file) = File::open(path) {
+                if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+                    let ok = mmap.len() == total_file_bytes
+                        && mmap[0..4] == HEAD1B_MAGIC
+                        && mmap[4..20] == fp
+                        && u32::from_le_bytes(mmap[36..40].try_into().unwrap()) as usize == vocab
+                        && u32::from_le_bytes(mmap[40..44].try_into().unwrap()) as usize == cols;
+                    if ok {
+                        let page = device.page_size().max(16384);
+                        if (mmap.as_ptr() as usize).is_multiple_of(page) {
+                            let arc_map = Arc::new(mmap);
+                            let owner: Arc<dyn Any + Send + Sync> = arc_map.clone();
+                            let len_aligned = align_up(arc_map.len(), page);
+                            let buf = unsafe {
+                                device.wrap_bytes_nocopy_raw(
+                                    arc_map.as_ptr(),
+                                    len_aligned,
+                                    Some(owner),
+                                    Some("glm_exl3_head_1b_mmap"),
+                                )?
+                            };
+                            extra.push(buf.clone());
+                            return Ok(Some(Head1bWeights {
+                                rnorm: BufferView {
+                                    buffer: buf.clone(),
+                                    offset: HEAD1B_HDR,
+                                    len: vocab * 4,
+                                },
+                                w_bits: BufferView {
+                                    buffer: buf,
+                                    offset: HEAD1B_HDR + rnorm_bytes,
+                                    len: bits_u32_len * 4,
+                                },
+                                n_tg,
+                                k_tg,
+                                bytes: rnorm_bytes + bits_bytes,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Read EXL3 wire + su + sv (prefer zero-copy pack slice if present, else pack from checkpoint).
+    let (wire_owned, su_raw, sv_raw, gguf_rate, padded_rows) = if let Some(p) = pack {
+        let Some(entry) = p.entry("output.weight") else {
+            return Ok(None);
+        };
+        let PackedLayout::Exl3 {
+            rate,
+            n_rows,
+            wire_offset,
+            wire_bytes,
+            su_offset,
+            su_bytes,
+            sv_offset,
+            sv_bytes,
+            ..
+        } = entry.layout
+        else {
+            return Ok(None);
+        };
+        let data = p.data_slice();
+        (
+            data[wire_offset..wire_offset + wire_bytes].to_vec(),
+            data[su_offset..su_offset + su_bytes].to_vec(),
+            data[sv_offset..sv_offset + sv_bytes].to_vec(),
+            rate,
+            n_rows,
+        )
+    } else {
+        let Some(desc) = ckpt.matrix_by_loopy_name("output.weight") else {
+            return Ok(None);
+        };
+        (
+            ckpt.pack_matrix_wire(desc)?,
+            ckpt.matrix_su_bytes(desc)?.to_vec(),
+            ckpt.matrix_sv_bytes(desc)?.to_vec(),
+            desc.rate,
+            desc.n_rows,
+        )
+    };
+
+    let su_f32: Vec<f32> = su_raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| f16::from_le_bytes(b).to_f32())
+        .collect();
+    let sv_f32: Vec<f32> = sv_raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| f16::from_le_bytes(b).to_f32())
+        .collect();
+
+    let n_rb = padded_rows / EXL3_ROWS;
+    let rb_wire_bytes = gguf_rate.wire_bytes(EXL3_ROWS, cols)?;
+    let words_per_row = cols / 32;
+    let mut rnorm = vec![0.0f32; vocab];
+    let mut row_bits = vec![0u32; vocab * words_per_row];
+    let inv_cols = 1.0f32 / (cols as f32);
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+    let rb_per_t = n_rb.div_ceil(n_threads);
+
+    std::thread::scope(|s| -> Result<()> {
+        let mut handles = Vec::with_capacity(n_threads);
+        let wire_ref = wire_owned.as_slice();
+        let su_ref = su_f32.as_slice();
+        let sv_ref = sv_f32.as_slice();
+        let mut rb0 = 0usize;
+        let mut rn_rest = rnorm.as_mut_slice();
+        let mut wb_rest = row_bits.as_mut_slice();
+        while rb0 < n_rb {
+            let cnt_rb = (n_rb - rb0).min(rb_per_t);
+            let row_start = rb0 * EXL3_ROWS;
+            let row_end = ((rb0 + cnt_rb) * EXL3_ROWS).min(vocab);
+            let cnt_rows = row_end.saturating_sub(row_start);
+            let (rn_chunk, rn_next) = rn_rest.split_at_mut(cnt_rows);
+            let (wb_chunk, wb_next) = wb_rest.split_at_mut(cnt_rows * words_per_row);
+            rn_rest = rn_next;
+            wb_rest = wb_next;
+            handles.push(s.spawn(move || -> Result<()> {
+                let mut col_buf = [0.0f32; EXL3_ROWS];
+                let mut f32_blk = vec![0.0f32; EXL3_ROWS * cols];
+                for lrb in 0..cnt_rb {
+                    let rb = rb0 + lrb;
+                    let w_slice = &wire_ref[rb * rb_wire_bytes..(rb + 1) * rb_wire_bytes];
+                    let f16_blk = decode_exl3_wire_to_f16(w_slice, EXL3_ROWS, cols, gguf_rate)?;
+                    for k in 0..cols {
+                        for r in 0..EXL3_ROWS {
+                            col_buf[r] = f16_blk[r * cols + k].to_f32();
+                        }
+                        fwht128_block_inplace(&mut col_buf);
+                        for r in 0..EXL3_ROWS {
+                            f32_blk[r * cols + k] = col_buf[r] * sv_ref[rb * EXL3_ROWS + r];
+                        }
+                    }
+                    let blk_row_base = rb * EXL3_ROWS;
+                    let valid_rows = (vocab.saturating_sub(blk_row_base)).min(EXL3_ROWS);
+                    for r in 0..valid_rows {
+                        let row = &mut f32_blk[r * cols..(r + 1) * cols];
+                        fwht128_inplace(row)?;
+                        let mut abs_sum = 0.0f32;
+                        let out_idx = blk_row_base + r - row_start;
+                        let dst_w =
+                            &mut wb_chunk[out_idx * words_per_row..(out_idx + 1) * words_per_row];
+                        for (w, dst) in dst_w.iter_mut().enumerate() {
+                            let base = w * 32;
+                            let mut bits = 0u32;
+                            for b in 0..32 {
+                                let v = row[base + b] * su_ref[base + b];
+                                abs_sum += v.abs();
+                                if v >= 0.0 {
+                                    bits |= 1u32 << b;
+                                }
+                            }
+                            *dst = bits;
+                        }
+                        rn_chunk[out_idx] = abs_sum * inv_cols;
+                    }
+                }
+                Ok(())
+            }));
+            rb0 += cnt_rb;
+        }
+        for h in handles {
+            h.join()
+                .map_err(|_| EngineError::Unsupported("exl3 head1b thread panicked".into()))??;
+        }
+        Ok(())
+    })?;
+
+    let mut w_bits = vec![0u32; bits_u32_len];
+    let steps_per_t = n_steps.div_ceil(n_threads);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        let mut dst_rest = w_bits.as_mut_slice();
+        let rb_ref = row_bits.as_slice();
+        let mut g0 = 0usize;
+        while g0 < n_steps {
+            let cnt = (n_steps - g0).min(steps_per_t);
+            let (dst_chunk, dst_next) = dst_rest.split_at_mut(cnt * vocab_pad * 2);
+            dst_rest = dst_next;
+            handles.push(s.spawn(move || {
+                for lg in 0..cnt {
+                    let g = g0 + lg;
+                    let dst_g = &mut dst_chunk[lg * vocab_pad * 2..(lg + 1) * vocab_pad * 2];
+                    for r in 0..vocab {
+                        let src_off = r * words_per_row + g * 2;
+                        dst_g[r * 2] = rb_ref[src_off];
+                        dst_g[r * 2 + 1] = rb_ref[src_off + 1];
+                    }
+                }
+            }));
+            g0 += cnt;
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+    drop(row_bits);
+
+    if let Some(ref path) = cache_path {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp_path = path.with_extension(format!("head1b.tmp.{}", std::process::id()));
+        if let Ok(mut f) = File::create(&tmp_path) {
+            let mut hdr = [0u8; HEAD1B_HDR];
+            hdr[0..4].copy_from_slice(&HEAD1B_MAGIC);
+            hdr[4..20].copy_from_slice(&fp);
+            hdr[36..40].copy_from_slice(&(vocab as u32).to_le_bytes());
+            hdr[40..44].copy_from_slice(&(cols as u32).to_le_bytes());
+            let rn_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(rnorm.as_ptr() as *const u8, rnorm.len() * 4)
+            };
+            let wb_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(w_bits.as_ptr() as *const u8, w_bits.len() * 4)
+            };
+            let pad_rn = vec![0u8; rnorm_bytes - rn_bytes.len()];
+            let pad_wb = vec![0u8; bits_bytes - wb_bytes.len()];
+            if f.write_all(&hdr).is_ok()
+                && f.write_all(rn_bytes).is_ok()
+                && f.write_all(&pad_rn).is_ok()
+                && f.write_all(wb_bytes).is_ok()
+                && f.write_all(&pad_wb).is_ok()
+                && f.sync_all().is_ok()
+            {
+                let _ = fs::rename(&tmp_path, path);
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+    }
+
+    let rn_buf = device.alloc_shared_init(&rnorm, Some("glm_exl3_head_1b_rnorm"))?;
+    let wb_buf = device.alloc_shared_init(&w_bits, Some("glm_exl3_head_1b_bits"))?;
+    let bytes = rn_buf.len() + wb_buf.len();
+    extra.push(rn_buf.clone());
+    extra.push(wb_buf.clone());
+    Ok(Some(Head1bWeights {
+        rnorm: BufferView { buffer: rn_buf, offset: 0, len: vocab * 4 },
+        w_bits: BufferView { buffer: wb_buf, offset: 0, len: bits_u32_len * 4 },
+        n_tg,
+        k_tg,
+        bytes,
+    }))
 }
 
 fn map_pack_chunks(
@@ -1641,6 +2220,7 @@ impl<'a> ChunkLookup<'a> {
                             byte_offset: raw_off,
                             byte_size,
                             ilv: true,
+                            exl3: None,
                         });
                     }
                     PackedLayout::Raw { ggml_type, dims, offset, byte_size, .. } => {
@@ -1666,6 +2246,7 @@ impl<'a> ChunkLookup<'a> {
                             byte_offset: raw_off,
                             byte_size,
                             ilv: false,
+                            exl3: None,
                         });
                     }
                     _ => {}
@@ -1697,6 +2278,7 @@ impl<'a> ChunkLookup<'a> {
             byte_offset: info.byte_offset as usize,
             byte_size: info.byte_size,
             ilv: false,
+            exl3: None,
         })
     }
 
@@ -1722,6 +2304,7 @@ impl<'a> ChunkLookup<'a> {
             byte_offset: info.byte_offset as usize,
             byte_size: info.byte_size,
             ilv: false,
+            exl3: None,
         })
     }
 
@@ -1808,6 +2391,7 @@ impl<'a> ChunkLookup<'a> {
                             cols: cols as u32,
                             raw_byte_offset: raw_off,
                             ilv: true,
+                            exl3: None,
                         });
                     }
                     PackedLayout::Raw { ggml_type, dims, offset, byte_size, .. } => {
@@ -1835,6 +2419,7 @@ impl<'a> ChunkLookup<'a> {
                             cols: cols as u32,
                             raw_byte_offset: raw_off,
                             ilv: false,
+                            exl3: None,
                         });
                     }
                     _ => {}
@@ -1866,6 +2451,7 @@ impl<'a> ChunkLookup<'a> {
             cols: cols as u32,
             raw_byte_offset: data_offset,
             ilv: false,
+            exl3: None,
         })
     }
 }
@@ -2305,8 +2891,13 @@ impl GlimmerWeights {
 
         let extra_buffers = l.extra;
 
+        let embd_backing = GlimmerEmbdBacking::Gguf {
+            gguf: gguf.clone(),
+            mat: token_embd.clone(),
+        };
+
         Ok(Self {
-            gguf,
+            source: GlimmerWeightSource::Gguf(gguf),
             _pack: pack,
             config,
             param_stats,
@@ -2319,6 +2910,7 @@ impl GlimmerWeights {
             gpu_bytes,
             all_layers_bytes: total_all,
             token_embd,
+            embd_backing,
             output,
             output_1b,
             output_disk_backed,
@@ -2328,11 +2920,730 @@ impl GlimmerWeights {
         })
     }
 
+    pub fn load_from_exl3_dir(
+        device: MetalDevice,
+        path: impl AsRef<Path>,
+        wopts: GlimmerWeightLoadOptions,
+    ) -> Result<Self> {
+        let ckpt = Arc::new(Exl3Checkpoint::open(path)?);
+        Self::load_from_exl3_with_options(device, ckpt, wopts)
+    }
+
+    pub fn load_from_exl3(device: MetalDevice, ckpt: Arc<Exl3Checkpoint>) -> Result<Self> {
+        Self::load_from_exl3_with_options(device, ckpt, GlimmerWeightLoadOptions::default())
+    }
+
+    /// Loads an EXL3 `Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR` checkpoint (from `.lpack` zero-copy mmap,
+    /// building the strip-major `.lpack` cache automatically on first load unless `LOOPY_NO_PACK=1`).
+    ///
+    /// Keeps `HAD128_IQ2_XXS` `embed_tokens` CPU/disk-only (~331 MiB GPU RAM saved) so all 52 layers
+    /// and the `EXL3 K2` `lm_head` (~5.82 GiB) fit 100% resident inside an 8 GiB GPU working set
+    /// alongside the DFlash-2 speculative drafter with zero layer streaming.
+    pub fn load_from_exl3_with_options(
+        device: MetalDevice,
+        ckpt: Arc<Exl3Checkpoint>,
+        wopts: GlimmerWeightLoadOptions,
+    ) -> Result<Self> {
+        let config = glimmer_config_from_exl3(&ckpt)?;
+        let pack = resolve_exl3_pack(&ckpt);
+        let c = ckpt.config();
+
+        let per_layer: Vec<usize> = (0..config.n_layers)
+            .map(|il| exl3_layer_mat_bytes(&ckpt, pack.as_deref(), il))
+            .collect();
+        let lm_head_bytes = exl3_mat_bytes(&ckpt, pack.as_deref(), "output.weight");
+        let norms_overhead = 8 << 20;
+        let head_1b_forced = matches!(
+            std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on")
+        );
+        let head_1b_est = if head_1b_forced && config.hidden_size.is_multiple_of(256) {
+            (config.vocab_size.next_multiple_of(128) * (config.hidden_size / 8))
+                + config.vocab_size * 4
+        } else {
+            0
+        };
+        let fixed_head_bytes = lm_head_bytes + head_1b_est + norms_overhead;
+        let total_all: usize = fixed_head_bytes + per_layer.iter().sum::<usize>();
+
+        let explicit_res = wopts.resident_layers_override.or_else(|| {
+            std::env::var("LOOPY_GLIMMER_RESIDENT_LAYERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        });
+        let fits_working_set = cfg!(target_os = "ios")
+            && std::env::var("LOOPY_MEM_BUDGET_MB").is_err()
+            && total_all <= device.recommended_max_working_set_size();
+        let budget_opt = wopts.max_resident_bytes.or_else(|| {
+            if fits_working_set {
+                None
+            } else if std::env::var("LOOPY_MEM_BUDGET_MB").is_ok() || cfg!(target_os = "ios") {
+                let avail = device.available_memory_bytes();
+                let reserve_mb = std::env::var("LOOPY_MEM_RESERVE_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(1400);
+                let reserve = reserve_mb << 20;
+                (avail > reserve).then_some(avail - reserve)
+            } else {
+                None
+            }
+        });
+
+        // Streaming EXL3 layers requires a packed file (since on-disk safetensors uses rotated layout).
+        let n_resident_layers = if pack.is_none() {
+            config.n_layers
+        } else if let Some(n_res) = explicit_res {
+            n_res.min(config.n_layers)
+        } else if let Some(budget) = budget_opt {
+            choose_resident_layers_for_budget(&per_layer, fixed_head_bytes, budget)
+        } else {
+            config.n_layers
+        };
+
+        let mut skip: HashSet<String> = HashSet::new();
+        // Always keep HAD128_IQ2_XXS embed_tokens CPU/disk-only (~347 MiB GPU RAM saved).
+        skip.insert("token_embd.weight".to_string());
+        for il in n_resident_layers..config.n_layers {
+            for sfx in STREAMED_LAYER_MAT_SUFFIXES {
+                skip.insert(format!("blk.{il}.{sfx}.weight"));
+            }
+        }
+
+        let limit = gpu_limit(&device);
+        let staging = if n_resident_layers < config.n_layers {
+            2 * per_layer[n_resident_layers..].iter().copied().max().unwrap_or(0)
+        } else {
+            0
+        };
+        let target_bytes =
+            fixed_head_bytes + staging + per_layer[..n_resident_layers].iter().sum::<usize>();
+        let mode = ResidencyMode::from_env()
+            .unwrap_or(wopts.residency)
+            .resolve(target_bytes, wopts.residency_reserve_bytes, limit);
+        let max_chunk = if mode == ResidencyMode::Pinned {
+            MAX_CHUNK.min(512 << 20)
+        } else {
+            MAX_CHUNK
+        };
+
+        let (chunks, mut gpu_bytes) = if let Some(ref p) = pack {
+            map_pack_chunks(&device, p, &skip, "glimmer_exl3_pack", max_chunk)?
+        } else {
+            (Vec::new(), 0usize)
+        };
+        let pipelines = Arc::new(PipelineCache::new(device.clone()));
+
+        let d = config.hidden_size;
+        let hd = config.head_dim;
+        let q_dim = config.q_dim();
+        let kv_dim = config.kv_dim();
+        let ff = config.ff_dim;
+        let vocab = config.vocab_size;
+
+        let mut extra: Vec<Arc<MetalBuffer>> = Vec::new();
+        let mut extra_gpu_bytes = 0usize;
+
+        let view_range = |name: &str, start: usize, byte_size: usize| -> Result<BufferView> {
+            let end = start + byte_size;
+            for ch in &chunks {
+                if start >= ch.start && end <= ch.end {
+                    return Ok(BufferView {
+                        buffer: ch.buffer.clone(),
+                        offset: start - ch.start,
+                        len: byte_size,
+                    });
+                }
+            }
+            Err(EngineError::TensorError {
+                name: name.to_string(),
+                reason: format!("EXL3 pack offset {start:#x}..{end:#x} outside mapped Metal chunks"),
+            })
+        };
+
+        // Helper: load one EXL3 matrix either zero-copy from `.lpack` or in-memory packed from `ckpt`.
+        let load_exl3_mat = |name: &str,
+                             cols: usize,
+                             logical_rows: usize,
+                             extra: &mut Vec<Arc<MetalBuffer>>,
+                             extra_gpu_bytes: &mut usize|
+         -> Result<GlimmerMat> {
+            if let Some(ref p) = pack {
+                if let Some(entry) = p.entry(name) {
+                    if let PackedLayout::Exl3 {
+                        rate,
+                        n_rows,
+                        n_cols,
+                        logical_rows: pack_logical,
+                        wire_offset,
+                        wire_bytes,
+                        su_offset,
+                        su_bytes,
+                        sv_offset,
+                        sv_bytes,
+                    } = entry.layout
+                    {
+                        if n_cols != cols || pack_logical != logical_rows {
+                            return Err(EngineError::TensorError {
+                                name: name.to_string(),
+                                reason: format!(
+                                    "expected [{cols}, {logical_rows}], got [{n_cols}, {pack_logical}] in EXL3 pack"
+                                ),
+                            });
+                        }
+                        let wire = view_range(name, wire_offset, wire_bytes)?;
+                        let su = view_range(name, su_offset, su_bytes)?;
+                        let sv = view_range(name, sv_offset, sv_bytes)?;
+                        let mrate = exl3_rate_to_metal(rate);
+                        return Ok(GlimmerMat {
+                            view: wire,
+                            ty: QuantType::IQ2XXS,
+                            ggml_type: GgmlType::IQ2_XXS,
+                            rows: logical_rows as u32,
+                            cols: cols as u32,
+                            byte_offset: wire_offset,
+                            byte_size: wire_bytes,
+                            ilv: false,
+                            exl3: Some(Exl3MatMeta {
+                                rate: mrate,
+                                su,
+                                sv,
+                                padded_rows: n_rows as u32,
+                            }),
+                        });
+                    }
+                }
+            }
+            let desc = ckpt.matrix_by_loopy_name(name).ok_or_else(|| {
+                EngineError::TensorError {
+                    name: name.to_string(),
+                    reason: "missing EXL3 matrix in checkpoint".into(),
+                }
+            })?;
+            if desc.n_cols != cols || desc.logical_rows != logical_rows {
+                return Err(EngineError::TensorError {
+                    name: name.to_string(),
+                    reason: format!(
+                        "expected [{cols}, {logical_rows}], got [{}, {}] in EXL3 checkpoint",
+                        desc.n_cols, desc.logical_rows
+                    ),
+                });
+            }
+            let wire_bytes_vec = ckpt.pack_matrix_wire(desc)?;
+            let su_raw = ckpt.matrix_su_bytes(desc)?;
+            let sv_raw = ckpt.matrix_sv_bytes(desc)?;
+            let wire_buf = device.alloc_shared_init(&wire_bytes_vec, Some(&format!("{name}.wire")))?;
+            let su_buf = device.alloc_shared_init(su_raw, Some(&format!("{name}.su")))?;
+            let sv_buf = device.alloc_shared_init(sv_raw, Some(&format!("{name}.sv")))?;
+            let wire_len = wire_bytes_vec.len();
+            let su_len = su_raw.len();
+            let sv_len = sv_raw.len();
+            *extra_gpu_bytes += wire_buf.len() + su_buf.len() + sv_buf.len();
+            extra.push(wire_buf.clone());
+            extra.push(su_buf.clone());
+            extra.push(sv_buf.clone());
+            Ok(GlimmerMat {
+                view: BufferView { buffer: wire_buf, offset: 0, len: wire_len },
+                ty: QuantType::IQ2XXS,
+                ggml_type: GgmlType::IQ2_XXS,
+                rows: logical_rows as u32,
+                cols: cols as u32,
+                byte_offset: 0,
+                byte_size: wire_len,
+                ilv: false,
+                exl3: Some(Exl3MatMeta {
+                    rate: exl3_rate_to_metal(desc.rate),
+                    su: BufferView { buffer: su_buf, offset: 0, len: su_len },
+                    sv: BufferView { buffer: sv_buf, offset: 0, len: sv_len },
+                    padded_rows: desc.n_rows as u32,
+                }),
+            })
+        };
+
+        // Helper: load a 1D norm as F32, optionally adding `+1.0` for HF zero-centered sandwich norms.
+        // Verified against `ora-vllm/ora_vllm/plugin/gguf_pack/arch/muse_glimmer.py` and real bytes:
+        // per-layer sandwich norms (`attn_norm`, `post_attention_norm`, `ffn_norm`, `post_ffw_norm`)
+        // are zero-centered (`+1.0`), whereas final `output_norm.weight` has offset `0.0`.
+        let load_exl3_norm = |name: &str,
+                              len: usize,
+                              add_one: bool,
+                              extra: &mut Vec<Arc<MetalBuffer>>,
+                              extra_gpu_bytes: &mut usize|
+         -> Result<BufferView> {
+            let mut vals = if let Some(ref p) = pack {
+                if let Some(entry) = p.entry(name) {
+                    if let PackedLayout::Raw { ggml_type, dims, offset, byte_size, .. } = entry.layout {
+                        let n_elems = (dims[0] * dims[1] * dims[2] * dims[3]) as usize;
+                        if n_elems != len {
+                            return Err(EngineError::TensorError {
+                                name: name.to_string(),
+                                reason: format!("expected [{len}], got {dims:?} in EXL3 pack"),
+                            });
+                        }
+                        dequantize_tensor_to_f32(
+                            ggml_type,
+                            &p.data_slice()[offset..offset + byte_size],
+                            len,
+                        )?
+                    } else {
+                        let desc = ckpt.norm_by_loopy_name(name).ok_or_else(|| EngineError::TensorError {
+                            name: name.to_string(),
+                            reason: "missing norm in EXL3 checkpoint".into(),
+                        })?;
+                        ckpt.read_norm_f32(desc)?
+                    }
+                } else {
+                    let desc = ckpt.norm_by_loopy_name(name).ok_or_else(|| EngineError::TensorError {
+                        name: name.to_string(),
+                        reason: "missing norm in EXL3 checkpoint".into(),
+                    })?;
+                    ckpt.read_norm_f32(desc)?
+                }
+            } else {
+                let desc = ckpt.norm_by_loopy_name(name).ok_or_else(|| EngineError::TensorError {
+                    name: name.to_string(),
+                    reason: "missing norm in EXL3 checkpoint".into(),
+                })?;
+                ckpt.read_norm_f32(desc)?
+            };
+            if vals.len() != len {
+                return Err(EngineError::TensorError {
+                    name: name.to_string(),
+                    reason: format!("expected norm len {len}, got {}", vals.len()),
+                });
+            }
+            if add_one {
+                for v in &mut vals {
+                    *v += 1.0;
+                }
+            }
+            let buf = device.alloc_shared_init(&vals, Some(name))?;
+            let bytes = buf.len();
+            *extra_gpu_bytes += bytes;
+            extra.push(buf.clone());
+            Ok(BufferView { buffer: buf, offset: 0, len: bytes })
+        };
+
+        // Constant per-head Q/K RMSNorm weights (`q_norm = [qk_scale_factor; hd]`, `k_norm = [1.0; hd]`).
+        let q_norm_buf = device.alloc_shared_init(&vec![c.qk_scale_factor; hd], Some("exl3_q_norm"))?;
+        let k_norm_buf = device.alloc_shared_init(&vec![1.0f32; hd], Some("exl3_k_norm"))?;
+        extra_gpu_bytes += q_norm_buf.len() + k_norm_buf.len();
+        let q_norm_shared = BufferView { buffer: q_norm_buf.clone(), offset: 0, len: hd * 4 };
+        let k_norm_shared = BufferView { buffer: k_norm_buf.clone(), offset: 0, len: hd * 4 };
+        extra.push(q_norm_buf);
+        extra.push(k_norm_buf);
+
+        // Build CPU/disk-only `HAD128_IQ2_XXS` embedding backing.
+        let (token_embd, embd_backing) = {
+            let dummy = device.alloc_shared_zeroed(16, Some("glm_exl3_embd_dummy"))?;
+            extra.push(dummy.clone());
+            if let Some(ref p) = pack {
+                if let Some(entry) = p.entry("token_embd.weight") {
+                    if let PackedLayout::Had128Iq2Xxs {
+                        n_rows,
+                        n_cols,
+                        row_bytes,
+                        weight_offset,
+                        weight_bytes,
+                        su_offset,
+                        su_bytes,
+                    } = entry.layout
+                    {
+                        let su_f16_bytes = p.data_slice()[su_offset..su_offset + su_bytes].to_vec();
+                        let mat = GlimmerMat {
+                            view: BufferView { buffer: dummy, offset: 0, len: 16 },
+                            ty: QuantType::IQ2XXS,
+                            ggml_type: GgmlType::IQ2_XXS,
+                            rows: n_rows as u32,
+                            cols: n_cols as u32,
+                            byte_offset: weight_offset,
+                            byte_size: weight_bytes,
+                            ilv: false,
+                            exl3: None,
+                        };
+                        let backing = GlimmerEmbdBacking::Exl3Had128Pack {
+                            pack: p.clone(),
+                            weight_offset,
+                            row_bytes,
+                            n_rows,
+                            n_cols,
+                            su_f16_bytes,
+                        };
+                        (mat, backing)
+                    } else {
+                        return Err(EngineError::TensorError {
+                            name: "token_embd.weight".into(),
+                            reason: "unexpected pack layout for EXL3 token_embd.weight".into(),
+                        });
+                    }
+                } else {
+                    return Err(EngineError::TensorError {
+                        name: "token_embd.weight".into(),
+                        reason: "missing token_embd.weight in EXL3 pack".into(),
+                    });
+                }
+            } else {
+                let emb = ckpt.embed_had128().ok_or_else(|| EngineError::TensorError {
+                    name: "token_embd.weight".into(),
+                    reason: "EXL3 checkpoint missing HAD128_IQ2_XXS embed_tokens".into(),
+                })?;
+                let su_f16_bytes = ckpt
+                    .shards()
+                    .require_f16(&emb.su_tensor, &[emb.hidden_size])?
+                    .to_vec();
+                let mat = GlimmerMat {
+                    view: BufferView { buffer: dummy, offset: 0, len: 16 },
+                    ty: QuantType::IQ2XXS,
+                    ggml_type: GgmlType::IQ2_XXS,
+                    rows: emb.vocab_size as u32,
+                    cols: emb.hidden_size as u32,
+                    byte_offset: 0,
+                    byte_size: emb.vocab_size * emb.row_bytes,
+                    ilv: false,
+                    exl3: None,
+                };
+                let backing = GlimmerEmbdBacking::Exl3Had128Checkpoint {
+                    ckpt: ckpt.clone(),
+                    weight_tensor: emb.weight_tensor.clone(),
+                    row_bytes: emb.row_bytes,
+                    n_rows: emb.vocab_size,
+                    n_cols: emb.hidden_size,
+                    su_f16_bytes,
+                };
+                (mat, backing)
+            }
+        };
+
+        let output = load_exl3_mat("output.weight", d, vocab, &mut extra, &mut extra_gpu_bytes)?;
+        let output_1b =
+            build_or_load_head_1b_exl3(&device, &ckpt, pack.as_deref(), &output, &mut extra)?;
+        if let Some(ref h1b) = output_1b {
+            gpu_bytes += h1b.bytes;
+        }
+        // Final norm is NOT zero-centered (`+0.0`).
+        let output_norm =
+            load_exl3_norm("output_norm.weight", d, false, &mut extra, &mut extra_gpu_bytes)?;
+
+        let mut layers = Vec::with_capacity(n_resident_layers);
+        for il in 0..n_resident_layers {
+            let n = |s: &str| format!("blk.{il}.{s}.weight");
+            layers.push(GlimmerLayerWeights {
+                attn_norm: load_exl3_norm(&n("attn_norm"), d, true, &mut extra, &mut extra_gpu_bytes)?,
+                wq: load_exl3_mat(&n("attn_q"), d, q_dim, &mut extra, &mut extra_gpu_bytes)?,
+                wk: load_exl3_mat(&n("attn_k"), d, kv_dim, &mut extra, &mut extra_gpu_bytes)?,
+                wv: load_exl3_mat(&n("attn_v"), d, kv_dim, &mut extra, &mut extra_gpu_bytes)?,
+                w_gate: Some(load_exl3_mat(&n("attn_gate"), d, q_dim, &mut extra, &mut extra_gpu_bytes)?),
+                q_norm: q_norm_shared.clone(),
+                k_norm: k_norm_shared.clone(),
+                wo: load_exl3_mat(&n("attn_output"), q_dim, d, &mut extra, &mut extra_gpu_bytes)?,
+                post_attn_norm: Some(load_exl3_norm(
+                    &n("post_attention_norm"),
+                    d,
+                    true,
+                    &mut extra,
+                    &mut extra_gpu_bytes,
+                )?),
+                ffn_norm: load_exl3_norm(&n("ffn_norm"), d, true, &mut extra, &mut extra_gpu_bytes)?,
+                ffn_gate: load_exl3_mat(&n("ffn_gate"), d, ff, &mut extra, &mut extra_gpu_bytes)?,
+                ffn_up: load_exl3_mat(&n("ffn_up"), d, ff, &mut extra, &mut extra_gpu_bytes)?,
+                ffn_down: load_exl3_mat(&n("ffn_down"), ff, d, &mut extra, &mut extra_gpu_bytes)?,
+                post_ffw_norm: Some(load_exl3_norm(
+                    &n("post_ffw_norm"),
+                    d,
+                    true,
+                    &mut extra,
+                    &mut extra_gpu_bytes,
+                )?),
+            });
+        }
+
+        // Optional streaming tail (if explicitly forced below n_layers on a tiny-memory device).
+        let streamer = if n_resident_layers < config.n_layers {
+            let p = pack.as_ref().expect("EXL3 streaming requires pack");
+            let mut streamed = Vec::with_capacity(config.n_layers - n_resident_layers);
+            let mut max_stage = 0usize;
+            let make_stream_spec =
+                |name: &str,
+                 cols: usize,
+                 rows: usize,
+                 cursor: &mut usize,
+                 extra: &mut Vec<Arc<MetalBuffer>>,
+                 extra_gpu_bytes: &mut usize|
+                 -> Result<StreamedMatSpec> {
+                    let staging_offset = align_up(*cursor, 64);
+                    let entry = p.entry(name).ok_or_else(|| EngineError::TensorError {
+                        name: name.to_string(),
+                        reason: "missing EXL3 tensor in pack for streaming".into(),
+                    })?;
+                    let PackedLayout::Exl3 {
+                        rate,
+                        n_rows,
+                        n_cols,
+                        logical_rows,
+                        wire_offset,
+                        wire_bytes,
+                        su_offset,
+                        su_bytes,
+                        sv_offset,
+                        sv_bytes,
+                    } = entry.layout
+                    else {
+                        return Err(EngineError::TensorError {
+                            name: name.to_string(),
+                            reason: "expected Exl3 pack entry".into(),
+                        });
+                    };
+                    if n_cols != cols || logical_rows != rows {
+                        return Err(EngineError::TensorError {
+                            name: name.to_string(),
+                            reason: format!("expected [{cols}, {rows}], got [{n_cols}, {logical_rows}]"),
+                        });
+                    }
+                    // Keep tiny su/sv resident in GPU RAM; stream only the bulk trellis wire bytes.
+                    let su_buf = device.alloc_shared_init(
+                        &p.data_slice()[su_offset..su_offset + su_bytes],
+                        Some(&format!("{name}.su")),
+                    )?;
+                    let sv_buf = device.alloc_shared_init(
+                        &p.data_slice()[sv_offset..sv_offset + sv_bytes],
+                        Some(&format!("{name}.sv")),
+                    )?;
+                    *extra_gpu_bytes += su_buf.len() + sv_buf.len();
+                    extra.push(su_buf.clone());
+                    extra.push(sv_buf.clone());
+                    *cursor = staging_offset + wire_bytes;
+                    Ok(StreamedMatSpec {
+                        file_offset: p.data_offset() + wire_offset,
+                        data_offset: wire_offset,
+                        byte_size: wire_bytes,
+                        staging_offset,
+                        ty: QuantType::IQ2XXS,
+                        ggml_type: GgmlType::IQ2_XXS,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        raw_byte_offset: wire_offset,
+                        ilv: false,
+                        exl3: Some(Exl3MatMeta {
+                            rate: exl3_rate_to_metal(rate),
+                            su: BufferView { buffer: su_buf, offset: 0, len: su_bytes },
+                            sv: BufferView { buffer: sv_buf, offset: 0, len: sv_bytes },
+                            padded_rows: n_rows as u32,
+                        }),
+                    })
+                };
+
+            for il in n_resident_layers..config.n_layers {
+                let n = |s: &str| format!("blk.{il}.{s}.weight");
+                let mut cursor = 0usize;
+                let wq = make_stream_spec(&n("attn_q"), d, q_dim, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
+                let wk = make_stream_spec(&n("attn_k"), d, kv_dim, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
+                let wv = make_stream_spec(&n("attn_v"), d, kv_dim, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
+                let w_gate = Some(make_stream_spec(
+                    &n("attn_gate"),
+                    d,
+                    q_dim,
+                    &mut cursor,
+                    &mut extra,
+                    &mut extra_gpu_bytes,
+                )?);
+                let wo = make_stream_spec(&n("attn_output"), q_dim, d, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
+                let ffn_gate = make_stream_spec(&n("ffn_gate"), d, ff, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
+                let ffn_up = make_stream_spec(&n("ffn_up"), d, ff, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
+                let ffn_down = make_stream_spec(&n("ffn_down"), ff, d, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
+                let total_staging_bytes = align_up(cursor, 16384);
+                max_stage = max_stage.max(total_staging_bytes);
+                streamed.push(StreamedLayerSpec {
+                    attn_norm: load_exl3_norm(&n("attn_norm"), d, true, &mut extra, &mut extra_gpu_bytes)?,
+                    q_norm: q_norm_shared.clone(),
+                    k_norm: k_norm_shared.clone(),
+                    post_attn_norm: Some(load_exl3_norm(
+                        &n("post_attention_norm"),
+                        d,
+                        true,
+                        &mut extra,
+                        &mut extra_gpu_bytes,
+                    )?),
+                    ffn_norm: load_exl3_norm(&n("ffn_norm"), d, true, &mut extra, &mut extra_gpu_bytes)?,
+                    post_ffw_norm: Some(load_exl3_norm(
+                        &n("post_ffw_norm"),
+                        d,
+                        true,
+                        &mut extra,
+                        &mut extra_gpu_bytes,
+                    )?),
+                    wq,
+                    wk,
+                    wv,
+                    w_gate,
+                    wo,
+                    ffn_gate,
+                    ffn_up,
+                    ffn_down,
+                    total_staging_bytes,
+                });
+            }
+            let s0 = device.alloc_shared(max_stage.max(16384), Some("glm_exl3_stream_slot0"))?;
+            let s1 = device.alloc_shared(max_stage.max(16384), Some("glm_exl3_stream_slot1"))?;
+            let staging_bytes = s0.len() + s1.len();
+            gpu_bytes += staging_bytes;
+            let force_cpu_io = cfg!(all(target_os = "ios", target_abi = "sim"))
+                || std::env::var("LOOPY_GLIMMER_STREAM_CPU").as_deref() == Ok("1");
+            let (io_queue, io_file, io_done_ev, slot_free_ev) = if !force_cpu_io {
+                if let Some(path) = p.path() {
+                    match (
+                        MetalIoQueue::shared(&device),
+                        MetalIoFileHandle::open(&device, path),
+                        MetalSharedEvent::new(&device, Some("glm_exl3_io_done")),
+                        MetalSharedEvent::new(&device, Some("glm_exl3_slot_free")),
+                    ) {
+                        (Ok(q), Ok(f), Ok(ev1), Ok(ev2)) => (Some(q), Some(f), Some(ev1), Some(ev2)),
+                        _ => (None, None, None, None),
+                    }
+                } else {
+                    (None, None, None, None)
+                }
+            } else {
+                (None, None, None, None)
+            };
+            Some(GlimmerLayerStreamer {
+                n_resident_layers,
+                staging: [s0, s1],
+                layers: streamed,
+                io_queue,
+                io_file,
+                io_done_ev,
+                slot_free_ev,
+                ev_counter: Cell::new(0),
+                io_chain: EventChain::default(),
+                gpu_chain: EventChain::default(),
+                last_io: Cell::new(0),
+                last_free: Cell::new(0),
+                test_faults: StreamTestFaults::default(),
+                use_pack_file: true,
+                staging_bytes,
+            })
+        } else {
+            None
+        };
+
+        gpu_bytes += extra_gpu_bytes;
+
+        let mut res_extra: Vec<&MetalBuffer> = Vec::new();
+        if let Some(ref h1b) = output_1b {
+            res_extra.push(h1b.w_bits.buffer.as_ref());
+            res_extra.push(h1b.rnorm.buffer.as_ref());
+        }
+        res_extra.push(output.view.buffer.as_ref());
+        if let Some(ref meta) = output.exl3 {
+            res_extra.push(meta.su.buffer.as_ref());
+            res_extra.push(meta.sv.buffer.as_ref());
+        }
+        if let Some(ref st) = streamer {
+            res_extra.push(st.staging[0].as_ref());
+            res_extra.push(st.staging[1].as_ref());
+        }
+        for b in &extra {
+            res_extra.push(b.as_ref());
+        }
+        let layer_residency = if mode == ResidencyMode::Pinned {
+            let mut head = vec![&output_norm.buffer, &output.view.buffer];
+            if let Some(ref meta) = output.exl3 {
+                head.extend([&meta.su.buffer, &meta.sv.buffer]);
+            }
+            if let Some(ref h1b) = output_1b {
+                head.extend([&h1b.w_bits.buffer, &h1b.rnorm.buffer]);
+            }
+            let mut per_layer: Vec<_> = layers.iter().map(|l| l.buffers()).collect();
+            if let Some(ref st) = streamer {
+                head.extend(&st.staging);
+                per_layer.extend(st.layers.iter().map(|l| l.norm_buffers()));
+            }
+            let budget = pin_budget(limit, wopts.residency_reserve_bytes);
+            LayerResidency::new(&device, &head, &per_layer, budget)
+        } else {
+            None
+        };
+        let residency = if layer_residency.is_none() && mode != ResidencyMode::Off {
+            make_residency(
+                &device,
+                &chunks,
+                &res_extra,
+                "glimmer_exl3_weights",
+                wopts.residency_reserve_bytes,
+            )
+        } else {
+            None
+        };
+
+        let mut total_params = 0u64;
+        let mut active_params = 0u64;
+        for m in ckpt.matrices() {
+            let n = (m.logical_rows as u64) * (m.n_cols as u64);
+            total_params += n;
+            active_params += n;
+        }
+        if let Some(emb) = ckpt.embed_had128() {
+            total_params += (emb.vocab_size as u64) * (emb.hidden_size as u64);
+            active_params += emb.hidden_size as u64;
+        }
+        let param_stats = ParamStats {
+            total_params,
+            active_params,
+            total_tensor_bytes: total_all + token_embd.byte_size,
+            active_bytes_per_token: total_all,
+        };
+
+        Ok(Self {
+            source: GlimmerWeightSource::Exl3(ckpt),
+            _pack: pack,
+            config,
+            param_stats,
+            device,
+            pipelines,
+            _residency: residency,
+            layer_residency,
+            _chunks: chunks,
+            _extra_buffers: extra,
+            gpu_bytes,
+            all_layers_bytes: total_all,
+            token_embd,
+            embd_backing,
+            output,
+            output_1b,
+            output_disk_backed: false,
+            output_norm,
+            layers,
+            streamer,
+        })
+    }
+
+    /// Estimates total GPU weight bytes for an EXL3 checkpoint (all layers + EXL3 K2 `lm_head`,
+    /// excluding CPU-only `HAD128_IQ2_XXS` `embed_tokens`).
+    pub fn estimate_all_resident_exl3_gpu_bytes(ckpt: &Exl3Checkpoint) -> usize {
+        let n_layers = ckpt.config().n_layers;
+        let layers_sum: usize = (0..n_layers)
+            .map(|il| exl3_layer_mat_bytes(ckpt, None, il))
+            .sum();
+        let lm_head_bytes = exl3_mat_bytes(ckpt, None, "output.weight");
+        layers_sum + lm_head_bytes + (8 << 20)
+    }
+
+    pub fn is_exl3(&self) -> bool {
+        matches!(self.source, GlimmerWeightSource::Exl3(_))
+    }
+
+    pub fn exl3_checkpoint(&self) -> Option<&Arc<Exl3Checkpoint>> {
+        match &self.source {
+            GlimmerWeightSource::Exl3(c) => Some(c),
+            GlimmerWeightSource::Gguf(_) => None,
+        }
+    }
+
     pub fn pack(&self) -> Option<&LoopyPack> {
         self._pack.as_deref()
     }
 
-    /// `(type, interleaved)` of the layer matrices, resident and streamed.
+    /// `(type, interleaved)` of the non-EXL3 layer matrices, resident and streamed.
     pub(crate) fn layer_mat_types(&self) -> Vec<(QuantType, bool)> {
         let resident = self.layers.iter().flat_map(|l| {
             [
@@ -2347,13 +3658,14 @@ impl GlimmerWeights {
             ]
             .into_iter()
             .flatten()
+            .filter(|m| !m.is_exl3())
             .map(|m| (m.ty, m.ilv))
         });
         let streamed = self
             .streamer
             .iter()
             .flat_map(|s| &s.layers)
-            .flat_map(|l| l.all_mats().into_iter().map(|m| (m.ty, m.ilv)));
+            .flat_map(|l| l.all_mats().into_iter().filter(|m| m.exl3.is_none()).map(|m| (m.ty, m.ilv)));
         distinct(resident.chain(streamed))
     }
 
@@ -2386,8 +3698,42 @@ impl GlimmerWeights {
         &self.config
     }
 
-    pub fn gguf(&self) -> &Arc<GgufFile> {
-        &self.gguf
+    pub fn gguf(&self) -> Option<&Arc<GgufFile>> {
+        match &self.source {
+            GlimmerWeightSource::Gguf(g) => Some(g),
+            GlimmerWeightSource::Exl3(_) => None,
+        }
+    }
+
+    /// Stable 16-byte content fingerprint for context cache and memory choice keys.
+    pub fn fingerprint(&self) -> [u8; 16] {
+        match &self.source {
+            GlimmerWeightSource::Gguf(g) => LoopyPack::effective_fingerprint(g),
+            GlimmerWeightSource::Exl3(c) => c.fingerprint(),
+        }
+    }
+
+    /// Thread-safe (`Sync`) token embedding reader/dequantizer for parallel CPU cache fills.
+    pub fn embd_backing(&self) -> &GlimmerEmbdBacking {
+        &self.embd_backing
+    }
+
+    /// Raw weight data slice for diagnostic page-residency probing of streamed layers.
+    pub fn raw_data_slice(&self) -> &[u8] {
+        match (self.pack(), &self.source) {
+            (Some(pack), _) => pack.data_slice(),
+            (None, GlimmerWeightSource::Gguf(g)) => g.gguf_data_slice(),
+            (None, GlimmerWeightSource::Exl3(_)) => &[],
+        }
+    }
+
+    /// Synchronous CPU fallback loader for streamed layer `streamed_idx` into `staging[slot]`.
+    pub fn load_streamed_layer_cpu(&self, streamed_idx: usize, slot: usize) -> Result<()> {
+        let st = self
+            .streamer
+            .as_ref()
+            .ok_or_else(|| EngineError::Unsupported("load_streamed_layer_cpu without streamer".into()))?;
+        st.load_layer_cpu(self.gguf().map(Arc::as_ref), self._pack.as_deref(), streamed_idx, slot)
     }
 
     pub fn param_stats(&self) -> &ParamStats {
@@ -2684,6 +4030,7 @@ impl DFlash2Weights {
                 byte_offset: s,
                 byte_size: info.byte_size,
                 ilv: false,
+                exl3: None,
             })
         } else {
             None

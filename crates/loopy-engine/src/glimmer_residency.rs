@@ -227,4 +227,20 @@ mod tests {
         assert_eq!(ResidencyMode::parse(" pinned "), Some(ResidencyMode::Pinned));
         assert_eq!(ResidencyMode::parse("bogus"), None);
     }
+
+    #[test]
+    fn ora19_exl3_fits_whole_resident_in_8gib_with_drafter() {
+        // Ora 1.9bpw EXL3: 6.61 GB total minus ~347 MB CPU-only HAD128_IQ2_XXS embed_tokens
+        // = ~6.26 GB (~5970 MiB) GPU weights (all 52 layers + EXL3 K2 lm_head).
+        const ORA19_GPU: usize = 5970 << 20;
+        const DFL_FULL: usize = 788 << 20;
+        const DFL_STREAMED_2SLOT: usize = 280 << 20;
+        const { assert!(ORA19_GPU + DFL_FULL + GPU_MARGIN_BYTES <= 8 * GIB) };
+        assert_eq!(ResidencyMode::Auto.resolve(ORA19_GPU, DFL_FULL, 8 * GIB), ResidencyMode::Whole);
+        assert_eq!(
+            ResidencyMode::Auto.resolve(ORA19_GPU, DFL_STREAMED_2SLOT, 8 * GIB),
+            ResidencyMode::Whole
+        );
+        assert_eq!(ResidencyMode::Auto.resolve(ORA19_GPU, 0, 8 * GIB), ResidencyMode::Whole);
+    }
 }

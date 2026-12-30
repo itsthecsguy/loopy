@@ -634,6 +634,11 @@ mod tests {
         assert!(worth_trying(weights, 8 << 30));
         assert!(!worth_trying(weights, (16 << 30) / 3), "8 GB phone");
         assert!(!worth_trying(weights, 0), "unknown limit");
+
+        // Ora 1.9bpw EXL3 (~5970 MiB GPU target + 788 MiB drafter) fits cleanly under 8 GiB with zero overcommit.
+        let ora19_weights = (5970 + 788) << 20;
+        assert!(ora19_weights + GPU_MARGIN_BYTES <= (8 << 30));
+        assert!(worth_trying(ora19_weights, 8 << 30));
     }
 
     /// Draft and verify steps in ms recorded on an M6 Mac, 8 after 2 for warming up as in `measure_step`.

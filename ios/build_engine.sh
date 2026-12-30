@@ -52,6 +52,7 @@ if [ -n "${TARGET_BUILD_DIR:-}" ] && [ -n "${UNLOCALIZED_RESOURCES_FOLDER_PATH:-
 
     compile_suite qwen4_quant     -fno-fast-math common.metal qwen4_quant.metal
     compile_suite inkling2_quant  -fno-fast-math common.metal inkling2_quant.metal
+    compile_suite exl3_trellis    -fno-fast-math common.metal exl3_trellis.metal
     compile_suite glimmer_ops     -ffast-math    common.metal glimmer_ops.metal
     compile_suite glimmer_dflash2 -ffast-math    common.metal glimmer_dflash2.metal
     compile_suite quant           -ffast-math    common.metal quant.metal

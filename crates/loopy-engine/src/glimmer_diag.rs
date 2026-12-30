@@ -450,10 +450,7 @@ impl MetalGlimmerEngine {
 
     /// Bytes of streamed layer `s` in the mapped weight file, one slice per matrix.
     fn streamed_slices(&self, s: usize) -> Vec<&[u8]> {
-        let data = match self.weights.pack() {
-            Some(pack) => pack.data_slice(),
-            None => self.weights.gguf().gguf_data_slice(),
-        };
+        let data = self.weights.raw_data_slice();
         let layers = self.weights.streamer().map_or(&[][..], |st| &st.layers);
         let mats = layers.get(s).into_iter().flat_map(|l| l.all_mats());
         mats.filter_map(|m| data.get(m.data_offset..m.data_offset + m.byte_size)).collect()
@@ -553,11 +550,14 @@ impl MetalGlimmerEngine {
         let h_v = full_view(&self.scratch.h);
         let out_v = full_view(&self.scratch.x);
         let attn_part_v = full_view(&self.scratch.attn_part);
+        let exl3_x_rot_v = full_view(&self.scratch.exl3_x_rot);
         let cmd = CommandBatch::begin(self.weights.device(), self.weights.residency(), Some("glm_autotune"))?;
         Self::encode_ffn(
             &self.ops,
             q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             &cmd,
             &lm.ffn_gate,
             &lm.ffn_up,

@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use loopy_core::{DFlash2Config, GlimmerActQuant, GlimmerConfig};
-use loopy_gguf::{dequantize_row, GgufFile};
+use loopy_gguf::{Exl3Checkpoint, GgufFile};
+use loopy_metal::exl3_trellis::{Exl3Kernels, Exl3Mat, Exl3Nax};
 use loopy_metal::glimmer_dflash2::{
     DflBlockAttnParams, DflConvParams, DflQkRopeParams, DflTopkParams, GlimmerDFlash2Ops,
     DFL_METAL_MAX_SPLITS, DFL_METAL_TOPK_TGS,
@@ -40,8 +41,9 @@ use crate::glimmer_memory_choice::{worth_trying, StepTime};
 use crate::glimmer_residency::{gpu_limit, ResidencyMode};
 use crate::glimmer_spec::*;
 use crate::glimmer_weights::{
-    guess_mat_types, DFlash2LayerWeights, DFlash2WeightLoadOptions, DFlash2Weights, DflStreamItem,
-    GlimmerLayerWeights, GlimmerMat, GlimmerWeightLoadOptions, GlimmerWeights,
+    glimmer_config_from_exl3, guess_mat_types, DFlash2LayerWeights, DFlash2WeightLoadOptions,
+    DFlash2Weights, DflStreamItem, GlimmerEmbdBacking, GlimmerLayerWeights, GlimmerMat,
+    GlimmerWeightLoadOptions, GlimmerWeights,
 };
 
 #[path = "glimmer_diag.rs"]
@@ -319,6 +321,14 @@ fn estimate_engine_scratch_kv_bytes(
     let Ok(cfg) = GlimmerConfig::from_gguf(gguf) else {
         return 64 << 20;
     };
+    estimate_engine_scratch_kv_bytes_cfg(&cfg, drafter_gguf, opts)
+}
+
+fn estimate_engine_scratch_kv_bytes_cfg(
+    cfg: &GlimmerConfig,
+    drafter_gguf: Option<&GgufFile>,
+    opts: &GlimmerMetalOptions,
+) -> usize {
     let mt = if std::env::var("LOOPY_GLIMMER_MAX_TOK").is_err()
         && opts.max_tok == 512
         && (cfg!(target_os = "ios") || opts.head_disk_refine || opts.kv_q8)
@@ -646,6 +656,8 @@ struct TargetScratch {
     ff_mid: BufferView,             // [max_tok][ff] f32 (in-place alias of ff_gate; SwiGLU is elementwise)
     _ff_backing: Vec<Arc<MetalBuffer>>, // fallback owned buffers when attn_part < 2 * ff_bytes
     xh: Arc<MetalBuffer>,           // f16 staged activations for q4q_mmh
+    exl3_x_rot: Arc<MetalBuffer>,   // Hadamard-128 rotated input scratch for EXL3 kernels
+    exl3_head_argmax: Arc<MetalBuffer>, // Stage-1 argmax partials for fused EXL3 lm_head_argmax
     logits: Arc<MetalBuffer>,       // [1 or max_head_tok][vocab] f32 (full only when score_window is used)
     cand_ids: Arc<MetalBuffer>,     // [max_head_tok][1024] u32 (shared when disk-backed head refine)
     cand_logits: Arc<MetalBuffer>,  // [max_head_tok][1024] f32 (shared when disk-backed head refine: holds coarse vals)
@@ -870,6 +882,8 @@ pub struct MetalGlimmerEngine {
     /// Ms their check took, and ms of that after the weights were loaded.
     nax_check_ms: (f64, f64),
     ink2q: Inkling2QuantKernels,
+    exl3: Exl3Kernels,
+    exl3_nax: Option<Arc<Exl3Nax>>,
     ops: GlimmerOps,
     scratch: TargetScratch,
     drafter: Option<MetalDFlash2State>,
@@ -929,6 +943,7 @@ pub struct KernelChoice {
     profile: String,
     /// The neural accelerator kernels, with the decision for short windows.
     nax: Option<Arc<NaxQuant>>,
+    exl3_nax: Option<Arc<Exl3Nax>>,
     nax_off: String,
     nax_check_ms: (f64, f64),
     load_ffn: Option<(CommandTiming, CommandTiming)>,
@@ -954,6 +969,11 @@ impl<T> Drop for NaxCheck<T> {
     }
 }
 
+enum GlimmerTargetSource {
+    Gguf(Arc<GgufFile>),
+    Exl3(Arc<Exl3Checkpoint>),
+}
+
 impl MetalGlimmerEngine {
     pub fn load(
         device: MetalDevice,
@@ -961,7 +981,7 @@ impl MetalGlimmerEngine {
         opts: GlimmerMetalOptions,
         tap_layers: &[usize],
     ) -> Result<Self> {
-        Self::load_inner(device, gguf, None, opts, tap_layers, 1)
+        Self::load_inner(device, GlimmerTargetSource::Gguf(gguf), None, opts, tap_layers, 1)
     }
 
     pub fn load_with_drafter(
@@ -972,7 +992,7 @@ impl MetalGlimmerEngine {
     ) -> Result<Self> {
         let dcfg = DFlash2Config::from_gguf(&drafter_gguf)?;
         let taps = dcfg.target_layers.clone();
-        Self::load_inner(device, gguf, Some(drafter_gguf), opts, &taps, 1)
+        Self::load_inner(device, GlimmerTargetSource::Gguf(gguf), Some(drafter_gguf), opts, &taps, 1)
     }
 
     pub fn load_batch(
@@ -986,12 +1006,46 @@ impl MetalGlimmerEngine {
                 "glimmer metal max_batch {max_batch} outside 1..={GLM_MAX_BATCH}"
             )));
         }
-        Self::load_inner(device, gguf, None, opts, &[], max_batch)
+        Self::load_inner(device, GlimmerTargetSource::Gguf(gguf), None, opts, &[], max_batch)
+    }
+
+    pub fn load_exl3(
+        device: MetalDevice,
+        ckpt: Arc<Exl3Checkpoint>,
+        opts: GlimmerMetalOptions,
+        tap_layers: &[usize],
+    ) -> Result<Self> {
+        Self::load_inner(device, GlimmerTargetSource::Exl3(ckpt), None, opts, tap_layers, 1)
+    }
+
+    pub fn load_exl3_with_drafter(
+        device: MetalDevice,
+        ckpt: Arc<Exl3Checkpoint>,
+        drafter_gguf: Arc<GgufFile>,
+        opts: GlimmerMetalOptions,
+    ) -> Result<Self> {
+        let dcfg = DFlash2Config::from_gguf(&drafter_gguf)?;
+        let taps = dcfg.target_layers.clone();
+        Self::load_inner(device, GlimmerTargetSource::Exl3(ckpt), Some(drafter_gguf), opts, &taps, 1)
+    }
+
+    pub fn load_exl3_batch(
+        device: MetalDevice,
+        ckpt: Arc<Exl3Checkpoint>,
+        opts: GlimmerMetalOptions,
+        max_batch: usize,
+    ) -> Result<Self> {
+        if max_batch == 0 || max_batch > GLM_MAX_BATCH {
+            return Err(EngineError::InvalidArgument(format!(
+                "glimmer metal max_batch {max_batch} outside 1..={GLM_MAX_BATCH}"
+            )));
+        }
+        Self::load_inner(device, GlimmerTargetSource::Exl3(ckpt), None, opts, &[], max_batch)
     }
 
     fn load_inner(
         device: MetalDevice,
-        gguf: Arc<GgufFile>,
+        target: GlimmerTargetSource,
         drafter_gguf: Option<Arc<GgufFile>>,
         mut opts: GlimmerMetalOptions,
         tap_layers: &[usize],
@@ -1003,40 +1057,68 @@ impl MetalGlimmerEngine {
         let pipelines = Arc::new(PipelineCache::new(device.clone()));
         let mut q4q = Qwen4QuantKernels::try_new(pipelines.clone())?;
         let ink2q = Inkling2QuantKernels::new(pipelines.clone())?;
+        let mut exl3 = Exl3Kernels::new(pipelines.clone());
         let ops = GlimmerOps::new(pipelines.clone());
+        let is_exl3_target = matches!(target, GlimmerTargetSource::Exl3(_));
         // Checks the neural accelerator kernels while the weights load. The first launch after an
         // install or OS update also compiles their pipelines, which takes a few seconds.
         let mut nax_check = NaxCheck((opts.nax != GlimmerNax::Off && opts.kernels.is_none()).then(|| {
-            let (gguf, dgguf) = (gguf.clone(), drafter_gguf.clone());
+            let gguf_opt = match &target {
+                GlimmerTargetSource::Gguf(g) => Some(g.clone()),
+                GlimmerTargetSource::Exl3(_) => None,
+            };
+            let dgguf = drafter_gguf.clone();
             let (cache, tile_only) = (pipelines.clone(), opts.nax == GlimmerNax::TileOnly);
             std::thread::spawn(move || {
                 let t0 = Instant::now();
-                let mut nax = NaxQuant::new(cache, tile_only)?;
-                let files: Vec<&GgufFile> = std::iter::once(&gguf).chain(&dgguf).map(|g| &**g).collect();
-                nax.check_weights(&guess_mat_types(&files));
-                Ok::<_, String>((nax, t0.elapsed().as_secs_f64() * 1e3))
+                let files: Vec<&GgufFile> = gguf_opt.iter().chain(&dgguf).map(|g| &**g).collect();
+                let q4_nax = if !files.is_empty() {
+                    let mut nax = NaxQuant::new(cache.clone(), tile_only)?;
+                    nax.check_weights(&guess_mat_types(&files));
+                    Some(nax)
+                } else {
+                    None
+                };
+                let exl3_nax = if is_exl3_target {
+                    Exl3Nax::detect(cache, tile_only).ok().map(Arc::new)
+                } else {
+                    None
+                };
+                Ok::<_, String>((q4_nax, exl3_nax, t0.elapsed().as_secs_f64() * 1e3))
             })
         }));
 
-        // For small models (`< 4 GiB`, e.g. Qwen3-1.7B/4B or small untied models), auto-disable
+        let target_cfg_pre = match &target {
+            GlimmerTargetSource::Gguf(g) => GlimmerConfig::from_gguf(g).ok(),
+            GlimmerTargetSource::Exl3(c) => glimmer_config_from_exl3(c).ok(),
+        };
+
+        // For EXL3 checkpoints (`lm_head` is only ~320 MiB and GPU-resident), disk head refine is never needed.
+        if is_exl3_target {
+            opts.head_disk_refine = false;
+        }
+
+        // For small GGUF models (`< 4 GiB`, e.g. Qwen3-1.7B/4B or small untied models), auto-disable
         // `head_disk_refine` when the full resident working set has plenty of GPU headroom and
         // `LOOPY_GLIMMER_HEAD_DISK_REFINE` was not explicitly set.
-        if opts.head_disk_refine
-            && opts.resident_layers_override.is_none()
-            && std::env::var("LOOPY_GLIMMER_HEAD_DISK_REFINE").is_err()
-        {
-            let full_target = GlimmerWeights::estimate_all_resident_gpu_bytes(&gguf, false);
-            let full_dfl = drafter_gguf
-                .as_deref()
-                .map_or(0, DFlash2Weights::estimate_gpu_bytes);
-            let scratch_kv_est =
-                estimate_engine_scratch_kv_bytes(&gguf, drafter_gguf.as_deref(), &opts);
-            if should_auto_disable_head_disk_refine(
-                full_target.saturating_add(full_dfl),
-                scratch_kv_est,
-                gpu_limit(&device),
-            ) {
-                opts.head_disk_refine = false;
+        if let GlimmerTargetSource::Gguf(ref gguf) = target {
+            if opts.head_disk_refine
+                && opts.resident_layers_override.is_none()
+                && std::env::var("LOOPY_GLIMMER_HEAD_DISK_REFINE").is_err()
+            {
+                let full_target = GlimmerWeights::estimate_all_resident_gpu_bytes(gguf, false);
+                let full_dfl = drafter_gguf
+                    .as_deref()
+                    .map_or(0, DFlash2Weights::estimate_gpu_bytes);
+                let scratch_kv_est =
+                    estimate_engine_scratch_kv_bytes(gguf, drafter_gguf.as_deref(), &opts);
+                if should_auto_disable_head_disk_refine(
+                    full_target.saturating_add(full_dfl),
+                    scratch_kv_est,
+                    gpu_limit(&device),
+                ) {
+                    opts.head_disk_refine = false;
+                }
             }
         }
 
@@ -1047,12 +1129,19 @@ impl MetalGlimmerEngine {
         let mut target_max_res = opts.max_resident_bytes;
         let dfl_reserve = if let Some(ref dg) = drafter_gguf {
             let full_dfl = DFlash2Weights::estimate_gpu_bytes(dg);
-            let target_all = GlimmerWeights::estimate_all_resident_gpu_bytes(&gguf, opts.head_disk_refine);
+            let target_all = match &target {
+                GlimmerTargetSource::Gguf(gguf) => {
+                    GlimmerWeights::estimate_all_resident_gpu_bytes(gguf, opts.head_disk_refine)
+                }
+                GlimmerTargetSource::Exl3(ckpt) => {
+                    GlimmerWeights::estimate_all_resident_exl3_gpu_bytes(ckpt)
+                }
+            };
             let ws = gpu_limit(&device);
             let explicit_stream = opts.stream_drafter == Some(true) || opts.drafter_resident_layers.is_some();
             let wants_all_target = target_res_override.is_none()
-                || GlimmerConfig::from_gguf(&gguf)
-                    .ok()
+                || target_cfg_pre
+                    .as_ref()
                     .is_some_and(|c| target_res_override.unwrap() >= c.n_layers);
             let limit_active = cfg!(target_os = "ios")
                 || std::env::var("LOOPY_GPU_LIMIT_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|mb| mb > 0);
@@ -1067,7 +1156,9 @@ impl MetalGlimmerEngine {
             // runtime slack) so existing legacy `Q4qIlv4` packs (~8.03 GiB in 2-slot) auto-select
             // 1-slot (~7.91 GiB <= 8.00 GiB) while zero-pad `Q4qIlv4Pair` packs (~7.84 GiB) keep
             // 2-slot double-buffered streaming cleanly under the 8.00 GiB working set.
-            let scratch_kv_est = estimate_engine_scratch_kv_bytes(&gguf, Some(dg), &opts);
+            let scratch_kv_est = target_cfg_pre
+                .as_ref()
+                .map_or(64 << 20, |c| estimate_engine_scratch_kv_bytes_cfg(c, Some(dg), &opts));
             let runtime_slack = if target_all > (1 << 30) { 64 << 20 } else { 0 };
             let overhead_2slot = scratch_kv_est.saturating_add(runtime_slack);
             if explicit_stream {
@@ -1141,7 +1232,7 @@ impl MetalGlimmerEngine {
                     // Keep all target layers resident (we just freed GPU RAM from the drafter).
                     if target_max_res.is_some() {
                         target_max_res = Some(target_all.max(budget));
-                    } else if let Ok(tcfg) = GlimmerConfig::from_gguf(&gguf) {
+                    } else if let Some(ref tcfg) = target_cfg_pre {
                         target_res_override = Some(tcfg.n_layers);
                     }
                     est.saturating_add(64 << 20)
@@ -1154,17 +1245,21 @@ impl MetalGlimmerEngine {
         } else {
             0
         };
-        let weights = GlimmerWeights::load_from_gguf_file_with_options(
-            device.clone(),
-            gguf,
-            GlimmerWeightLoadOptions {
-                head_disk_refine: opts.head_disk_refine,
-                max_resident_bytes: target_max_res,
-                resident_layers_override: target_res_override,
-                residency_reserve_bytes: dfl_reserve,
-                residency: opts.residency,
-            },
-        )?;
+        let weight_opts = GlimmerWeightLoadOptions {
+            head_disk_refine: opts.head_disk_refine,
+            max_resident_bytes: target_max_res,
+            resident_layers_override: target_res_override,
+            residency_reserve_bytes: dfl_reserve,
+            residency: opts.residency,
+        };
+        let weights = match target {
+            GlimmerTargetSource::Gguf(gguf) => {
+                GlimmerWeights::load_from_gguf_file_with_options(device.clone(), gguf, weight_opts)?
+            }
+            GlimmerTargetSource::Exl3(ckpt) => {
+                GlimmerWeights::load_from_exl3_with_options(device.clone(), ckpt, weight_opts)?
+            }
+        };
         // When layers are streamed from NVMe on desktop Macs, widen DFlash-2 verify trees (T up to
         // 32) by default so each NVMe streaming pass amortizes across maximum accepted tokens.
         // On iOS, default `tree_nodes` is settled after `nax_check` joins below (15 when `q4q_nax_reg`
@@ -1266,6 +1361,18 @@ impl MetalGlimmerEngine {
         let ff_mid = ff_gate.clone();
         let xh_stride = d.max(q_dim).max(ff) as u32;
         let xh = alloc_priv(Qwen4QuantKernels::mmh_halves(xh_stride, mt as u32), 2, "glm_xh")?;
+        let exl3_x_rot_bytes = if weights.is_exl3() {
+            Exl3Kernels::x_rot_scratch_bytes(xh_stride, mt.max(max_head_tok) as u32)
+        } else {
+            16
+        };
+        let exl3_x_rot = alloc_priv(exl3_x_rot_bytes, 1, "glm_exl3_xrot")?;
+        let exl3_argmax_bytes = if let Some(ref meta) = weights.output.exl3 {
+            Exl3Kernels::lm_head_argmax_scratch_bytes(meta.padded_rows, max_head_tok as u32)
+        } else {
+            16
+        };
+        let exl3_head_argmax = alloc_priv(exl3_argmax_bytes, 1, "glm_exl3_argmax")?;
         let logits_elems = if use_2stage { 4 } else { max_head_tok * vocab };
         let logits = alloc_shared(logits_elems, 4, "glm_logits")?;
         let cand_ids = if disk_head {
@@ -1288,7 +1395,7 @@ impl MetalGlimmerEngine {
             0
         };
         let head_row_cache = RefCell::new(DiskHeadRowCache::new(head_row_bytes, head_cache_cap));
-        let embd_row_bytes = weights.token_embd.ggml_type.row_byte_size(d as u64).unwrap_or(0);
+        let embd_row_bytes = weights.embd_backing().row_bytes();
         let embd_cache_cap = if embd_row_bytes > 0 {
             if cfg!(target_os = "ios") { 2048 } else { 4096 }
         } else {
@@ -1395,6 +1502,8 @@ impl MetalGlimmerEngine {
             ff_mid,
             _ff_backing,
             xh,
+            exl3_x_rot,
+            exl3_head_argmax,
             logits,
             cand_ids,
             cand_logits,
@@ -1507,9 +1616,7 @@ impl MetalGlimmerEngine {
                 }
 
                 let mut mask_embd = vec![0.0f32; d];
-                weights
-                    .token_embd
-                    .dequant_row_host(weights.gguf(), dcfg.mask_token_id as usize, &mut mask_embd)?;
+                weights.embd_backing().dequant_row_host(dcfg.mask_token_id as usize, &mut mask_embd)?;
 
                 // Target and drafter never execute simultaneously (even inside the fused
                 // `commit_inject_and_draft` CB, `tree_commit` -> `dfl_inject` -> `draft_lattice`
@@ -1749,20 +1856,29 @@ impl MetalGlimmerEngine {
             None => "LOOPY_GLIMMER_NAX=0".to_string(),
             Some(Err(_)) => "check panicked".to_string(),
             Some(Ok(checked)) => {
-                let checked = checked.and_then(|(mut nax, ms)| {
+                let checked = checked.and_then(|(q4_opt, exl3_opt, ms)| {
                     nax_check_ms.0 = ms;
-                    // Nothing left to do here unless the guess above missed a type.
-                    nax.check_weights(&weights.layer_mat_types());
-                    if let Some(d) = &drafter {
-                        nax.check_weights(&d.weights.mat_types());
+                    if let Some(en) = exl3_opt {
+                        exl3.nax = Some(en);
                     }
-                    nax.ready()
+                    if let Some(mut nax) = q4_opt {
+                        // Nothing left to do here unless the guess above missed a type.
+                        nax.check_weights(&weights.layer_mat_types());
+                        if let Some(d) = &drafter {
+                            nax.check_weights(&d.weights.mat_types());
+                        }
+                        if let Ok(k) = nax.ready() {
+                            q4q.nax = Some(Arc::new(k));
+                        }
+                    }
+                    if q4q.nax.is_some() || exl3.nax.is_some() {
+                        Ok(())
+                    } else {
+                        Err("no NAX kernels passed".to_string())
+                    }
                 });
                 match checked {
-                    Ok(k) => {
-                        q4q.nax = Some(Arc::new(k));
-                        String::new()
-                    }
+                    Ok(()) => String::new(),
                     Err(why) => why,
                 }
             }
@@ -1777,6 +1893,8 @@ impl MetalGlimmerEngine {
             nax_off,
             nax_check_ms,
             ink2q,
+            exl3_nax: exl3.nax.clone(),
+            exl3,
             ops,
             scratch,
             drafter,
@@ -1825,11 +1943,15 @@ impl MetalGlimmerEngine {
         Ok(engine)
     }
 
-    /// True when the Metal 4 Neural Accelerator register kernel (`q4q_nax_reg`, `NAX_M = 16`)
-    /// passed its numeric & speed checks and is active for decode verification.
+    /// True when the Metal 4 Neural Accelerator register kernel (`q4q_nax_reg` or `exl3_nax_reg`,
+    /// `NAX_M = 16`) passed its numeric & speed checks and is active for decode verification.
     #[inline]
     pub fn nax_reg_active(&self) -> bool {
-        self.q4q.nax.as_ref().is_some_and(|n| n.n_types().1 > 0)
+        if self.weights.is_exl3() {
+            self.exl3.nax.as_ref().is_some_and(|n| n.n_rates().1 > 0)
+        } else {
+            self.q4q.nax.as_ref().is_some_and(|n| n.n_types().1 > 0)
+        }
     }
 
     /// Recommended speculative draft length for the current device and active kernels.
@@ -1871,12 +1993,17 @@ impl MetalGlimmerEngine {
     /// Weight types on the neural accelerators, for windows from 17 and from 9 tokens, or why the
     /// engine does not use them.
     pub fn nax_status(&self) -> std::result::Result<(usize, usize), &str> {
-        self.nax.as_ref().map(|n| n.n_types()).ok_or(&self.nax_off)
+        if self.weights.is_exl3() {
+            self.exl3_nax.as_ref().map(|n| n.n_rates()).ok_or(&self.nax_off)
+        } else {
+            self.nax.as_ref().map(|n| n.n_types()).ok_or(&self.nax_off)
+        }
     }
 
     /// Switches the neural accelerators off, or on again if the engine has them.
     pub fn set_nax(&mut self, on: bool) {
         self.q4q.nax = self.nax.clone().filter(|_| on);
+        self.exl3.nax = self.exl3_nax.clone().filter(|_| on);
     }
 
     pub fn kernel_profile(&self) -> &str {
@@ -1937,6 +2064,29 @@ impl MetalGlimmerEngine {
             || !lm.ffn_down.cols.is_multiple_of(256)
         {
             return Ok(String::new());
+        }
+
+        if self.weights.is_exl3() {
+            let t1 = self.ffn_probe(&self.q4q, "auto", 1, self.mma_nsg)?;
+            self.diag.load_ffn.set(Some((t1, t1)));
+            let t8 = self.ffn_probe(&self.q4q, "auto", 8, self.mma_nsg)?.wall_ms;
+            let t16 = if self.opts.max_tok >= 16 {
+                let ms = self.ffn_probe(&self.q4q, "auto", 16, self.mma_nsg)?.wall_ms;
+                self.t16_ffn_ms = Some(ms);
+                Some(ms)
+            } else {
+                None
+            };
+            let nax_desc = match self.exl3.nax.as_ref().map(|n| n.n_rates()) {
+                Some((t, r)) => format!("exl3_nax {t}/{r}"),
+                None => format!("exl3_nax off: {:.40}", self.nax_off),
+            };
+            self.kernel_profile = format!(
+                "EXL3(L{l_idx} FFN): T1 {:.2} ms, T8 {t8:.2} ms{} | {nax_desc}",
+                t1.wall_ms,
+                t16.map_or_else(String::new, |v| format!(", T16 {v:.2} ms"))
+            );
+            return Ok(self.kernel_profile.clone());
         }
 
         let mut usual = self.q4q.clone();
@@ -2349,6 +2499,7 @@ impl MetalGlimmerEngine {
             mma_nsg: self.mma_nsg,
             profile: self.kernel_profile.clone(),
             nax: self.q4q.nax.clone(),
+            exl3_nax: self.exl3.nax.clone(),
             nax_off: self.nax_off.clone(),
             nax_check_ms: self.nax_check_ms,
             load_ffn: self.diag.load_ffn.get(),
@@ -2364,6 +2515,8 @@ impl MetalGlimmerEngine {
         self.kernel_profile = k.profile;
         self.nax = k.nax.clone();
         self.q4q.nax = k.nax;
+        self.exl3_nax = k.exl3_nax.clone();
+        self.exl3.nax = k.exl3_nax;
         self.nax_off = k.nax_off;
         self.nax_check_ms = k.nax_check_ms;
         self.diag.load_ffn.set(k.load_ffn);
@@ -2628,11 +2781,14 @@ impl MetalGlimmerEngine {
     /// Windows of 9 tokens and more run on the neural accelerators instead ([`NaxQuant`]) when the
     /// device has them and the weight type passed its check.
     ///
-    /// Falls back cleanly to `Inkling2Quant` (`IQ2_XXS`, `Q8_0`, `F16`, `NVFP4`).
+    /// Routes EXL3 matrices to `Exl3Kernels`, Q4/IQ matrices to `Qwen4Quant` (and `NaxQuant`),
+    /// and falls back cleanly to `Inkling2Quant` (`IQ2_XXS`, `Q8_0`, `F16`, `NVFP4`).
     #[allow(clippy::too_many_arguments)]
     fn dispatch_mats(
         q4q: &Qwen4QuantKernels,
         ink2q: &Inkling2QuantKernels,
+        exl3: &Exl3Kernels,
+        exl3_x_rot: &BufferView,
         cmd: &CommandBatch<'_>,
         mats: &[(&GlimmerMat, BufferView, u32)],
         x: &BufferView,
@@ -2642,7 +2798,10 @@ impl MetalGlimmerEngine {
         mat_mode: &str,
         mma_nsg: u32,
     ) -> Result<()> {
-        Self::dispatch_mats_ex(q4q, ink2q, cmd, mats, x, xh, x_stride, n_tok, mat_mode, mma_nsg, false)
+        Self::dispatch_mats_ex(
+            q4q, ink2q, exl3, exl3_x_rot, cmd, mats, x, xh, x_stride, n_tok, mat_mode, mma_nsg,
+            false,
+        )
     }
 
     /// Same as [`Self::dispatch_mats`], with `xh_staged = true` when a preceding fused norm/SwiGLU
@@ -2651,6 +2810,8 @@ impl MetalGlimmerEngine {
     fn dispatch_mats_ex(
         q4q: &Qwen4QuantKernels,
         ink2q: &Inkling2QuantKernels,
+        exl3: &Exl3Kernels,
+        exl3_x_rot: &BufferView,
         cmd: &CommandBatch<'_>,
         mats: &[(&GlimmerMat, BufferView, u32)],
         x: &BufferView,
@@ -2661,14 +2822,20 @@ impl MetalGlimmerEngine {
         mma_nsg: u32,
         xh_staged: bool,
     ) -> Result<()> {
+        let mut exl3_list: Vec<Exl3Mat> = Vec::new();
         let mut q4_list: Vec<Q4Mat> = Vec::with_capacity(mats.len());
         let mut ink_list: Vec<(&GlimmerMat, BufferView, u32)> = Vec::new();
         for &(m, ref out, stride) in mats {
-            if Qwen4QuantKernels::supports(m.ty) && m.cols.is_multiple_of(m.ty.block_elems() as u32) {
+            if let Some(em) = m.to_exl3_mat(out.clone(), stride) {
+                exl3_list.push(em);
+            } else if Qwen4QuantKernels::supports(m.ty) && m.cols.is_multiple_of(m.ty.block_elems() as u32) {
                 q4_list.push(m.to_q4_mat(out.clone(), stride));
             } else {
                 ink_list.push((m, out.clone(), stride));
             }
+        }
+        if !exl3_list.is_empty() {
+            exl3.linear_multi(cmd, &exl3_list, x, exl3_x_rot, x_stride, n_tok)?;
         }
 
         // Long windows (and NAX-eligible matrices) go to the neural accelerators for types that
@@ -2869,19 +3036,18 @@ impl MetalGlimmerEngine {
     }
 
     fn write_embeddings_to_buf(
-        gguf: &GgufFile,
-        embd: &GlimmerMat,
+        embd: &GlimmerEmbdBacking,
         embd_cache: &RefCell<DiskHeadRowCache>,
         tokens: &[u32],
         apply_embd_norm: bool,
         eps: f32,
         dst: &Arc<MetalBuffer>,
     ) -> Result<()> {
+        let vocab = embd.vocab_size();
         for &tok in tokens {
-            if tok as usize >= embd.rows as usize {
+            if tok as usize >= vocab {
                 return Err(EngineError::InvalidArgument(format!(
-                    "token {tok} out of vocab {}",
-                    embd.rows
+                    "token {tok} out of vocab {vocab}"
                 )));
             }
         }
@@ -2889,9 +3055,9 @@ impl MetalGlimmerEngine {
         needed.sort_unstable();
         needed.dedup();
         let mut cache = embd_cache.borrow_mut();
-        let (staged, _misses) = cache.load_parallel(&needed, &|r, buf| embd.read_row_bytes(gguf, r as usize, buf))?;
+        let (staged, _misses) = cache.load_parallel(&needed, &|r, buf| embd.read_row_bytes(r as usize, buf))?;
 
-        let d = embd.cols as usize;
+        let d = embd.hidden_size();
         let cache_ref = &*cache;
         let staged_ref = &staged;
         let dst_ptr = dst.contents_ptr() as usize;
@@ -2907,7 +3073,7 @@ impl MetalGlimmerEngine {
                 };
                 let res = cache_ref
                     .row(staged_ref, tok)
-                    .and_then(|row_bytes| dequantize_row(embd.ggml_type, row_bytes, &mut raw).map_err(EngineError::from));
+                    .and_then(|row_bytes| embd.dequant_row_from_bytes(row_bytes, &mut raw));
                 match res {
                     Ok(()) => {
                         if apply_embd_norm {
@@ -2935,7 +3101,7 @@ impl MetalGlimmerEngine {
             let mut raw = vec![0.0f32; d];
             for (t, &tok) in tokens.iter().enumerate() {
                 let row_bytes = cache_ref.row(staged_ref, tok)?;
-                dequantize_row(embd.ggml_type, row_bytes, &mut raw)?;
+                embd.dequant_row_from_bytes(row_bytes, &mut raw)?;
                 let out_slice = unsafe {
                     std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(t * d), d)
                 };
@@ -3020,6 +3186,8 @@ impl MetalGlimmerEngine {
         ops: &GlimmerOps,
         q4q: &Qwen4QuantKernels,
         ink2q: &Inkling2QuantKernels,
+        exl3: &Exl3Kernels,
+        exl3_x_rot: &BufferView,
         cmd: &CommandBatch<'_>,
         w_gate: &GlimmerMat,
         w_up: &GlimmerMat,
@@ -3039,13 +3207,40 @@ impl MetalGlimmerEngine {
         mat_mode: &str,
         mma_nsg: u32,
     ) -> Result<()> {
+        if act_q == 0 {
+            if let (Some(gate_e), Some(up_e)) = (
+                w_gate.to_exl3_mat(ff_gate_v.clone(), ff),
+                w_up.to_exl3_mat(ff_up_v.clone(), ff),
+            ) {
+                exl3.gate_up_swiglu(cmd, &gate_e, &up_e, x_in, exl3_x_rot, d, ff_mid_v, ff, n_tok)?;
+                cmd.memory_barrier_buffers();
+                Self::dispatch_mats(
+                    q4q,
+                    ink2q,
+                    exl3,
+                    exl3_x_rot,
+                    cmd,
+                    &[(w_down, out.clone(), d)],
+                    ff_mid_v,
+                    Some(xh_v),
+                    ff,
+                    n_tok,
+                    mat_mode,
+                    mma_nsg,
+                )?;
+                cmd.memory_barrier_buffers();
+                return Ok(());
+            }
+        }
         let nax_ok = q4q.nax.as_ref().filter(|_| Self::nax_mode_allowed(mat_mode));
         let gate_qm = w_gate.to_q4_mat(ff_gate_v.clone(), ff);
         let up_qm = w_up.to_q4_mat(ff_up_v.clone(), ff);
         let down_qm = w_down.to_q4_mat(out.clone(), d);
-        let down_on_nax = nax_ok.is_some_and(|nax| nax.takes(&down_qm, n_tok));
+        let down_on_nax = !w_down.is_exl3() && nax_ok.is_some_and(|nax| nax.takes(&down_qm, n_tok));
 
         if act_q == 0
+            && !w_gate.is_exl3()
+            && !w_up.is_exl3()
             && nax_ok.is_some_and(|nax| {
                 nax.can_gate_up_swiglu(&gate_qm, &up_qm, n_tok)
                     && NaxQuant::can_stage(x_in, xh_v, d, n_tok)
@@ -3076,6 +3271,8 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 q4q,
                 ink2q,
+                exl3,
+                exl3_x_rot,
                 cmd,
                 &[(w_down, out.clone(), d)],
                 ff_mid_v,
@@ -3092,6 +3289,8 @@ impl MetalGlimmerEngine {
         Self::dispatch_mats_ex(
             q4q,
             ink2q,
+            exl3,
+            exl3_x_rot,
             cmd,
             &[
                 (w_gate, ff_gate_v.clone(), ff),
@@ -3156,6 +3355,8 @@ impl MetalGlimmerEngine {
         Self::dispatch_mats(
             q4q,
             ink2q,
+            exl3,
+            exl3_x_rot,
             cmd,
             &[(w_down, out.clone(), d)],
             ff_mid_v,
@@ -3208,6 +3409,7 @@ impl MetalGlimmerEngine {
         let ff_up_v = self.scratch.ff_up.clone();
         let ff_mid_v = self.scratch.ff_mid.clone();
         let xh_v = full_view(&self.scratch.xh);
+        let exl3_x_rot_v = full_view(&self.scratch.exl3_x_rot);
         let meta_v = full_view(&self.scratch.meta);
         let rope_v = full_view(&self.scratch.rope_freq);
         let taps_v = full_view(&self.scratch.taps);
@@ -3262,6 +3464,8 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
+                &self.exl3,
+                &exl3_x_rot_v,
                 cmd,
                 &[
                     (&layer.wq, q_v.clone(), q_dim),
@@ -3280,6 +3484,8 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
+                &self.exl3,
+                &exl3_x_rot_v,
                 cmd,
                 &[
                     (&layer.wq, q_v.clone(), q_dim),
@@ -3443,6 +3649,8 @@ impl MetalGlimmerEngine {
         Self::dispatch_mats(
             &self.q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             cmd,
             &[(&layer.wo, y_o_v.clone(), d)],
             &attn_out_v,
@@ -3485,6 +3693,8 @@ impl MetalGlimmerEngine {
             &self.ops,
             &self.q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             cmd,
             &layer.ffn_gate,
             &layer.ffn_up,
@@ -3606,8 +3816,7 @@ impl MetalGlimmerEngine {
         }
 
         Self::write_embeddings_to_buf(
-            self.weights.gguf(),
-            &self.weights.token_embd,
+            self.weights.embd_backing(),
             &self.scratch.embd_row_cache,
             tokens,
             cfg.has_embd_norm,
@@ -3826,7 +4035,7 @@ impl MetalGlimmerEngine {
                     }
                     let il = n_res + s;
                     let buf_slot = s & 1;
-                    st.load_layer_cpu(self.weights.gguf(), self.weights.pack(), s, buf_slot)?;
+                    self.weights.load_streamed_layer_cpu(s, buf_slot)?;
                     let layer_views = st.layer_views(s, buf_slot);
                     let next_norm =
                         (il + 1 < cfg.n_layers).then(|| self.weights.layer_attn_norm(il + 1));
@@ -3896,6 +4105,7 @@ impl MetalGlimmerEngine {
             };
             let full_logits_path = force_full_logits || self.weights.output_1b.is_none();
             let stage_head_nax = full_logits_path
+                && !self.weights.output.is_exl3()
                 && act_q == 0
                 && d.is_multiple_of(64)
                 && self.q4q.nax.as_ref().is_some_and(|nax| {
@@ -3920,7 +4130,89 @@ impl MetalGlimmerEngine {
             cmd.memory_barrier_buffers();
 
             let mut pending_disk_head = false;
-            if let (false, Some(h1b)) = (force_full_logits, &self.weights.output_1b) {
+            let exl3_x_rot_v = full_view(&self.scratch.exl3_x_rot);
+            if let Some(head_exl3) = self.weights.output.to_exl3_mat(full_view(&self.scratch.logits), vocab) {
+                if let (false, Some(h1b)) = (force_full_logits, &self.weights.output_1b) {
+                    let cand_ids_v = full_view(&self.scratch.cand_ids);
+                    let cand_logits_v = full_view(&self.scratch.cand_logits);
+                    let m_cand = h1b.n_tg * h1b.k_tg;
+                    self.q4q.head_coarse_1b(
+                        &cmd,
+                        vocab,
+                        d,
+                        &h1b.w_bits,
+                        &h1b.rnorm,
+                        &h_v,
+                        &cand_ids_v,
+                        &cand_logits_v,
+                        hn as u32,
+                        d,
+                        h1b.n_tg,
+                        h1b.k_tg,
+                    )?;
+                    cmd.memory_barrier_buffers();
+                    self.exl3.lm_head_shortlist(
+                        &cmd,
+                        &head_exl3,
+                        &h_v,
+                        &exl3_x_rot_v,
+                        d,
+                        &cand_ids_v,
+                        &cand_logits_v,
+                        m_cand,
+                        hn as u32,
+                    )?;
+                    cmd.memory_barrier_buffers();
+                    self.exl3.topk_candidates(
+                        &cmd,
+                        &cand_ids_v,
+                        &cand_logits_v,
+                        &full_view(&self.scratch.out_tok),
+                        &full_view(&self.scratch.out_val),
+                        vocab,
+                        hn as u32,
+                        m_cand,
+                        1,
+                        cfg.logit_scale,
+                        cfg.final_logit_softcap,
+                    )?;
+                } else if !force_full_logits && hn <= 2 {
+                    self.exl3.lm_head_argmax(
+                        &cmd,
+                        &head_exl3,
+                        &h_v,
+                        &exl3_x_rot_v,
+                        &full_view(&self.scratch.exl3_head_argmax),
+                        &full_view(&self.scratch.out_tok),
+                        &full_view(&self.scratch.out_val),
+                        d,
+                        hn as u32,
+                        cfg.logit_scale,
+                        cfg.final_logit_softcap,
+                    )?;
+                } else {
+                    let logits_v = full_view(&self.scratch.logits);
+                    self.exl3.lm_head_full(&cmd, &head_exl3, &h_v, &exl3_x_rot_v, d, hn as u32)?;
+                    cmd.memory_barrier_buffers();
+                    self.ops.argmax(
+                        &cmd,
+                        &logits_v,
+                        &full_view(&self.scratch.part_tok),
+                        &full_view(&self.scratch.part_val),
+                        &full_view(&self.scratch.out_tok),
+                        &full_view(&self.scratch.out_val),
+                        GlmArgmaxParams {
+                            n_tok: hn as u32,
+                            vocab,
+                            stride: vocab,
+                            n_tg: GLM_METAL_ARGMAX_TGS,
+                            logit_scale: cfg.logit_scale,
+                            softcap: cfg.final_logit_softcap,
+                            ..Default::default()
+                        },
+                    )?;
+                }
+            } else if let (false, Some(h1b)) = (force_full_logits, &self.weights.output_1b) {
                 if self.weights.output_disk_backed {
                     self.q4q.head_coarse_1b(
                         &cmd,
@@ -3964,6 +4256,8 @@ impl MetalGlimmerEngine {
                 Self::dispatch_mats_ex(
                     &self.q4q,
                     &self.ink2q,
+                    &self.exl3,
+                    &exl3_x_rot_v,
                     &cmd,
                     &[(&self.weights.output, logits_v.clone(), vocab)],
                     &h_v,
@@ -4145,7 +4439,10 @@ impl MetalGlimmerEngine {
         let mut needed: Vec<u32> = per_tok_rows.iter().flat_map(|v| v.iter().copied()).collect();
         needed.sort_unstable();
         needed.dedup();
-        let gguf = self.weights.gguf();
+        let gguf = self
+            .weights
+            .gguf()
+            .ok_or_else(|| EngineError::Unsupported("refine_head_from_disk requires GGUF".into()))?;
         let (staged, misses) = cache.load_parallel(&needed, &|r, dst| {
             out_mat.read_row_bytes(gguf, r as usize, dst)
         })?;
@@ -4406,11 +4703,12 @@ impl MetalGlimmerEngine {
         needed.dedup();
         let mut cache = self.scratch.head_row_cache.borrow_mut();
         if needed.len() <= cache.cap {
-            let gguf = self.weights.gguf();
-            let (_staged, misses) = cache.load_parallel(&needed, &|r, dst| {
-                out_mat.read_row_bytes(gguf, r as usize, dst)
-            })?;
-            self.diag_head_misses.set(self.diag_head_misses.get() + misses);
+            if let Some(gguf) = self.weights.gguf() {
+                let (_staged, misses) = cache.load_parallel(&needed, &|r, dst| {
+                    out_mat.read_row_bytes(gguf, r as usize, dst)
+                })?;
+                self.diag_head_misses.set(self.diag_head_misses.get() + misses);
+            }
         }
         self.diag_target_head_secs
             .set(self.diag_target_head_secs.get() + t_head.elapsed().as_secs_f64());
@@ -4457,7 +4755,10 @@ impl MetalGlimmerEngine {
         rows.dedup();
 
         let mut cache = self.scratch.head_row_cache.borrow_mut();
-        let gguf = self.weights.gguf();
+        let gguf = self
+            .weights
+            .gguf()
+            .ok_or_else(|| EngineError::Unsupported("refine_target_node_from_disk requires GGUF".into()))?;
         let (staged, misses) = cache.load_parallel(&rows, &|r, dst| {
             out_mat.read_row_bytes(gguf, r as usize, dst)
         })?;
@@ -5171,6 +5472,7 @@ impl MetalGlimmerEngine {
             None
         };
         let fc_mat = fc_mat_owned.as_ref().unwrap_or(&dfl.weights.fc);
+        let exl3_x_rot_v = full_view(&self.scratch.exl3_x_rot);
         while off < n {
             let cnt = (n - off).min(64);
             let cnt_u32 = cnt as u32;
@@ -5183,6 +5485,8 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
+                &self.exl3,
+                &exl3_x_rot_v,
                 cmd,
                 &[(fc_mat, h_v.clone(), d)],
                 &src_chunk,
@@ -5274,6 +5578,8 @@ impl MetalGlimmerEngine {
                     Self::dispatch_mats(
                         &self.q4q,
                         &self.ink2q,
+                        &self.exl3,
+                        &exl3_x_rot_v,
                         cmd,
                         &[(wk, k_v.clone(), kv_dim), (wv, v_v.clone(), kv_dim)],
                         &fused_v,
@@ -5481,9 +5787,12 @@ impl MetalGlimmerEngine {
         }
         cmd.memory_barrier_buffers();
 
+        let exl3_x_rot_v = full_view(&self.scratch.exl3_x_rot);
         Self::dispatch_mats_ex(
             &self.q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             cmd,
             &[(&dl.attn_conv_proj, dyn_v.clone(), conv_proj_dim)],
             &h_v,
@@ -5535,6 +5844,8 @@ impl MetalGlimmerEngine {
         Self::dispatch_mats(
             &self.q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             cmd,
             &[
                 (&dl.wq, q_v.clone(), q_dim),
@@ -5658,6 +5969,8 @@ impl MetalGlimmerEngine {
         Self::dispatch_mats(
             &self.q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             cmd,
             &[(&dl.wo, y_o_v.clone(), d)],
             &attn_out_v,
@@ -5713,6 +6026,8 @@ impl MetalGlimmerEngine {
         Self::dispatch_mats_ex(
             &self.q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             cmd,
             &[(&dl.ffn_conv_proj, dyn_v.clone(), conv_proj_dim)],
             &h_v,
@@ -5779,6 +6094,8 @@ impl MetalGlimmerEngine {
             &self.ops,
             &self.q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             cmd,
             &dl.gate,
             &dl.up,
@@ -6053,9 +6370,12 @@ impl MetalGlimmerEngine {
         cmd.memory_barrier_buffers();
 
         // Selector hidden projection: gate[n_slots][rank]
+        let exl3_x_rot_v = full_view(&self.scratch.exl3_x_rot);
         Self::dispatch_mats_ex(
             &self.q4q,
             &self.ink2q,
+            &self.exl3,
+            &exl3_x_rot_v,
             &cmd,
             &[(&dfl.weights.selector_hidden, full_view(&dfl.sel_gate), rank as u32)],
             &hidden_v,
@@ -6100,7 +6420,74 @@ impl MetalGlimmerEngine {
             0.0
         };
 
-        if let Some(ref h1b) = self.weights.output_1b {
+        if let Some(head_exl3) = self.weights.output.to_exl3_mat(full_view(&dfl.logits), vocab) {
+            if let Some(ref h1b) = self.weights.output_1b {
+                let cand_ids_v = full_view(&dfl.cand_ids);
+                let cand_logits_v = full_view(&dfl.cand_logits);
+                let m_cand = h1b.n_tg * h1b.k_tg;
+                self.q4q.head_coarse_1b(
+                    &cmd,
+                    vocab,
+                    d,
+                    &h1b.w_bits,
+                    &h1b.rnorm,
+                    head_in,
+                    &cand_ids_v,
+                    &cand_logits_v,
+                    n_slots as u32,
+                    d,
+                    h1b.n_tg,
+                    h1b.k_tg,
+                )?;
+                cmd.memory_barrier_buffers();
+                self.exl3.lm_head_shortlist(
+                    &cmd,
+                    &head_exl3,
+                    head_in,
+                    &exl3_x_rot_v,
+                    d,
+                    &cand_ids_v,
+                    &cand_logits_v,
+                    m_cand,
+                    n_slots as u32,
+                )?;
+                cmd.memory_barrier_buffers();
+                self.exl3.topk_candidates(
+                    &cmd,
+                    &cand_ids_v,
+                    &cand_logits_v,
+                    &full_view(&dfl.out_cand),
+                    &full_view(&dfl.out_unary),
+                    vocab,
+                    n_slots as u32,
+                    m_cand,
+                    top_k as u32,
+                    dcfg.logit_scale,
+                    softcap_pre,
+                )?;
+            } else {
+                let logits_v = full_view(&dfl.logits);
+                self.exl3.lm_head_full(&cmd, &head_exl3, head_in, &exl3_x_rot_v, d, n_slots as u32)?;
+                cmd.memory_barrier_buffers();
+                dfl.dfl_ops.topk(
+                    &cmd,
+                    &logits_v,
+                    &dfl.part_tok,
+                    &dfl.part_val,
+                    &full_view(&dfl.out_cand),
+                    &full_view(&dfl.out_unary),
+                    DflTopkParams {
+                        n_slots: n_slots as u32,
+                        vocab,
+                        top_k: top_k as u32,
+                        n_tg: DFL_METAL_TOPK_TGS,
+                        logit_scale: dcfg.logit_scale,
+                        softcap: softcap_pre,
+                        ..Default::default()
+                    },
+                )?;
+            }
+        } else if let Some(ref h1b) = self.weights.output_1b {
             if self.weights.output_disk_backed {
                 self.q4q.head_coarse_1b(
                     &cmd,
@@ -6143,6 +6530,8 @@ impl MetalGlimmerEngine {
             Self::dispatch_mats(
                 &self.q4q,
                 &self.ink2q,
+                &self.exl3,
+                &exl3_x_rot_v,
                 &cmd,
                 &[(&self.weights.output, logits_v.clone(), vocab)],
                 head_in,
@@ -6364,16 +6753,15 @@ impl MetalGlimmerEngine {
         let mut needed: Vec<u32> = prefix.to_vec();
         needed.sort_unstable();
         needed.dedup();
-        let embd = &self.weights.token_embd;
-        let gguf = self.weights.gguf();
+        let embd = self.weights.embd_backing();
         let mut embd_cache = self.scratch.embd_row_cache.borrow_mut();
         let (staged, _) = embd_cache.load_parallel(&needed, &|r, dst| {
-            embd.read_row_bytes(gguf, r as usize, dst)
+            embd.read_row_bytes(r as usize, dst)
         })?;
         let mut row = vec![0.0f32; du];
         for (i, &tok) in prefix.iter().enumerate() {
             let raw = embd_cache.row(&staged, tok)?;
-            dequantize_row(self.weights.token_embd.ggml_type, raw, &mut row)?;
+            embd.dequant_row_from_bytes(raw, &mut row)?;
             dfl.x.buffer.write_slice(dfl.x.offset + i * du * 4, &row);
         }
         for s in prefix.len()..n_block {

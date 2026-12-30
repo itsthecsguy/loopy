@@ -66,7 +66,9 @@ pub use glimmer::{
     MetalGlimmerEngine, SavedContext,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use glimmer_weights::{prebuild_glimmer_head_1b, DFlash2Weights, GlimmerWeights};
+pub use glimmer_weights::{
+    glimmer_config_from_exl3, prebuild_glimmer_head_1b, DFlash2Weights, GlimmerWeights,
+};
 pub use glimmer_spec::{GlimmerBatchRunStats, GlimmerRunStats, GLM_MAX_BATCH};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use inkling2::MetalInkling2Engine;

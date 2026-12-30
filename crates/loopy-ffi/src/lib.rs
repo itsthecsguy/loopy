@@ -14,12 +14,14 @@ use loopy_engine::glimmer::KernelChoice;
 use loopy_engine::glimmer_memory_choice::{load_best, MemoryChoice, Setup, Setups, StepTime, MIN_AVAILABLE_BYTES};
 use loopy_engine::glimmer_residency::gpu_limit;
 use loopy_engine::{
-    prebuild_glimmer_head_1b, remove_saved_context, remove_unfinished_context, GlimmerHeadMode, GlimmerMetalOptions,
-    GlimmerRunStats, MetalGlimmerEngine,
+    glimmer_config_from_exl3, prebuild_glimmer_head_1b, remove_saved_context,
+    remove_unfinished_context, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats,
+    MetalGlimmerEngine,
 };
 use loopy_gguf::{
-    glimmer_reasoning_strength, ChatMessage, ChatRole, DFlash2CompactPreset, GgmlType, GgufFile,
-    LoopyPack, TokenStreamDecoder, Tokenizer, GLIMMER_DEFAULT_REASONING_STRENGTH,
+    glimmer_reasoning_strength, ChatMessage, ChatRole, DFlash2CompactPreset, Exl3Checkpoint,
+    GgmlType, GgufFile, LoopyPack, TokenStreamDecoder, Tokenizer,
+    GLIMMER_DEFAULT_REASONING_STRENGTH,
 };
 use loopy_metal::{sysmem::MemSnapshot, MetalDevice};
 
@@ -673,6 +675,14 @@ pub unsafe extern "C" fn loopy_glimmer_pack_fingerprint(
     if out_hex.is_null() || out_len < 33 {
         return -2;
     }
+    if Exl3Checkpoint::is_exl3_dir(path) {
+        let Ok(ckpt) = Exl3Checkpoint::open(path) else {
+            return -3;
+        };
+        let hex = LoopyPack::fingerprint_hex(&ckpt.fingerprint());
+        write_err(out_hex, out_len, &hex);
+        return 0;
+    }
     let Ok(gguf) = GgufFile::open(path) else {
         return -3;
     };
@@ -892,6 +902,18 @@ pub unsafe extern "C" fn loopy_glimmer_prepare(
         return -1;
     };
     let build = || -> Result<(), loopy_gguf::GgufError> {
+        let user_data = user_data as usize;
+        if Exl3Checkpoint::is_exl3_dir(mpath) {
+            let ckpt = Exl3Checkpoint::open(mpath)?;
+            let fp = ckpt.fingerprint();
+            let out = std::path::Path::new(dir).join(format!("{}.lpack", LoopyPack::fingerprint_hex(&fp)));
+            if LoopyPack::open(&out).is_ok_and(|p| p.source_fingerprint() == fp) {
+                return Ok(());
+            }
+            return LoopyPack::build_exl3_to_path_low_memory(&ckpt, &out, &|done, total| {
+                on_progress.is_none_or(|cb| cb(done, total, user_data as *mut c_void))
+            });
+        }
         let gguf = GgufFile::open(mpath)?;
         let fp = LoopyPack::fingerprint_gguf(&gguf);
         let out = std::path::Path::new(dir).join(format!("{}.lpack", LoopyPack::fingerprint_hex(&fp)));
@@ -899,7 +921,6 @@ pub unsafe extern "C" fn loopy_glimmer_prepare(
             return Ok(());
         }
         // The address is only handed back to the caller's callback.
-        let user_data = user_data as usize;
         LoopyPack::build_to_path_low_memory(&gguf, &out, &|done, total| {
             on_progress.is_none_or(|cb| cb(done, total, user_data as *mut c_void))
         })
@@ -913,10 +934,31 @@ pub unsafe extern "C" fn loopy_glimmer_prepare(
     }
 }
 
+enum GlimmerTargetFile {
+    Gguf(Arc<GgufFile>),
+    Exl3(Arc<Exl3Checkpoint>),
+}
+
+impl GlimmerTargetFile {
+    fn fingerprint(&self) -> [u8; 16] {
+        match self {
+            Self::Gguf(g) => LoopyPack::effective_fingerprint(g),
+            Self::Exl3(c) => c.fingerprint(),
+        }
+    }
+
+    fn glimmer_config(&self) -> loopy_engine::Result<GlimmerConfig> {
+        match self {
+            Self::Gguf(g) => Ok(GlimmerConfig::from_gguf(g)?),
+            Self::Exl3(c) => glimmer_config_from_exl3(c),
+        }
+    }
+}
+
 /// The opened files, from which engines with different layer counts can be made.
 struct GlimmerFiles {
     device: MetalDevice,
-    target: Arc<GgufFile>,
+    target: GlimmerTargetFile,
     drafter: Option<Arc<GgufFile>>,
     tokenizer: Arc<Tokenizer>,
     opts: GlimmerMetalOptions,
@@ -947,8 +989,19 @@ impl GlimmerFiles {
         }
 
         let device = MetalDevice::system_default().map_err(|e| format!("Metal init failed: {e}"))?;
-        let target = GgufFile::open(mpath).map_err(|e| format!("failed to open model GGUF: {e}"))?;
-        let tokenizer = Tokenizer::from_gguf(&target).map_err(|e| format!("failed to load tokenizer: {e}"))?;
+        let (target, tokenizer) = if Exl3Checkpoint::is_exl3_dir(mpath) {
+            let ckpt = Exl3Checkpoint::open(mpath)
+                .map_err(|e| format!("failed to open EXL3 checkpoint: {e}"))?;
+            let tok = Tokenizer::from_hf_dir(ckpt.dir())
+                .map_err(|e| format!("failed to load HF tokenizer: {e}"))?;
+            (GlimmerTargetFile::Exl3(Arc::new(ckpt)), tok)
+        } else {
+            let gguf =
+                GgufFile::open(mpath).map_err(|e| format!("failed to open model GGUF: {e}"))?;
+            let tok = Tokenizer::from_gguf(&gguf)
+                .map_err(|e| format!("failed to load tokenizer: {e}"))?;
+            (GlimmerTargetFile::Gguf(Arc::new(gguf)), tok)
+        };
 
         // `max_tok == 0` keeps the engine default, which drops to 128 in the memory-saving modes.
         let mut opts = GlimmerMetalOptions::from_env(if c.ctx_len > 0 { c.ctx_len as usize } else { 4096 });
@@ -980,14 +1033,22 @@ impl GlimmerFiles {
             }
             None => None,
         };
-        Ok(Self { device, target: Arc::new(target), drafter, tokenizer: Arc::new(tokenizer), opts, cfg: c, before_load })
+        Ok(Self { device, target, drafter, tokenizer: Arc::new(tokenizer), opts, cfg: c, before_load })
     }
 
     fn load(&self, opts: GlimmerMetalOptions, drafter: bool) -> loopy_engine::Result<LoopyGlimmerHandle> {
-        let (device, target) = (self.device.clone(), self.target.clone());
-        let mut engine = match self.drafter.as_ref().filter(|_| drafter) {
-            Some(d) => MetalGlimmerEngine::load_with_drafter(device, target, d.clone(), opts)?,
-            None => MetalGlimmerEngine::load(device, target, opts, &[])?,
+        let device = self.device.clone();
+        let mut engine = match (&self.target, self.drafter.as_ref().filter(|_| drafter)) {
+            (GlimmerTargetFile::Gguf(t), Some(d)) => {
+                MetalGlimmerEngine::load_with_drafter(device, t.clone(), d.clone(), opts)?
+            }
+            (GlimmerTargetFile::Gguf(t), None) => MetalGlimmerEngine::load(device, t.clone(), opts, &[])?,
+            (GlimmerTargetFile::Exl3(c), Some(d)) => {
+                MetalGlimmerEngine::load_exl3_with_drafter(device, c.clone(), d.clone(), opts)?
+            }
+            (GlimmerTargetFile::Exl3(c), None) => {
+                MetalGlimmerEngine::load_exl3(device, c.clone(), opts, &[])?
+            }
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         engine.set_cancel_flag(Some(cancel.clone()));
@@ -1032,7 +1093,7 @@ impl GlimmerFiles {
             "3/{}/{}/{}/{}",
             self.device.name(),
             gpu_limit(&self.device) >> 20,
-            fp(&self.target),
+            LoopyPack::fingerprint_hex(&self.target.fingerprint()),
             self.drafter.as_ref().map_or_else(String::new, |d| fp(d)),
         )
     }
@@ -1044,7 +1105,7 @@ impl GlimmerFiles {
         on_trial: &mut dyn FnMut(),
     ) -> Result<LoopyGlimmerHandle, String> {
         let failed = |e| format!("failed to initialize Glimmer engine: {e}");
-        let all = GlimmerConfig::from_gguf(&self.target).map_err(|e| failed(e.into()))?.n_layers;
+        let all = self.target.glimmer_config().map_err(failed)?.n_layers;
         // Without a drafter there is nothing to choose.
         let base = if self.drafter.is_some() { self.opts.resident_layers_override } else { None };
         let base = base.unwrap_or(all).min(all);
@@ -3193,5 +3254,206 @@ mod tests {
         put(stream.finish());
         assert_eq!(reasoning, "step1");
         assert_eq!(answer, "final");
+    }
+
+    #[test]
+    fn exl3_ffi_prepare_fingerprint_and_generate() {
+        use std::ffi::{CStr, CString};
+        use loopy_gguf::{had128_iq2_xxs_row_bytes, quantize_row_iq2_xxs, Exl3Rate};
+
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_exl3_{}", std::process::id()));
+        let model_dir = dir.join("model");
+        let pack_dir = dir.join("packs");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        let d = 256usize;
+        let ff = 512usize;
+        let vocab_logical = 128usize;
+        let vocab_padded = 128usize;
+        let row_bytes = had128_iq2_xxs_row_bytes(d).unwrap();
+
+        let mut emb_table = Vec::with_capacity(vocab_logical * row_bytes);
+        for r in 0..vocab_logical {
+            let row: Vec<f32> = (0..d)
+                .map(|c| (((r * 131 + c * 17) % 19) as f32 - 9.0) * 0.02)
+                .collect();
+            emb_table.extend_from_slice(&quantize_row_iq2_xxs(&row).unwrap());
+        }
+        let ones_f16 = |n: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                v.extend_from_slice(&0x3c00u16.to_le_bytes()); // 1.0f16
+            }
+            v
+        };
+        let scale_f16 = |n: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                v.extend_from_slice(&0x2e66u16.to_le_bytes()); // ~0.1f16
+            }
+            v
+        };
+        let zeros_bf16 = vec![0u8; d * 2];
+        let ones_bf16 = {
+            let mut v = Vec::with_capacity(d * 2);
+            for _ in 0..d {
+                v.extend_from_slice(&0x3f80u16.to_le_bytes()); // 1.0bf16
+            }
+            v
+        };
+
+        let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = vec![
+            ("model.language_model.embed_tokens.weight".into(), "U8", vec![vocab_logical, row_bytes], emb_table),
+            ("model.language_model.embed_tokens.had128_su".into(), "F16", vec![d], ones_f16(d)),
+            ("model.language_model.layers.0.input_layernorm.weight".into(), "BF16", vec![d], zeros_bf16.clone()),
+            ("model.language_model.layers.0.post_attention_layernorm.weight".into(), "BF16", vec![d], zeros_bf16.clone()),
+            ("model.language_model.layers.0.pre_feedforward_layernorm.weight".into(), "BF16", vec![d], zeros_bf16.clone()),
+            ("model.language_model.layers.0.post_feedforward_layernorm.weight".into(), "BF16", vec![d], zeros_bf16),
+            ("model.language_model.norm.weight".into(), "BF16", vec![d], ones_bf16),
+        ];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut add_k2 = |prefix: &str, rows: usize, cols: usize| {
+            let n_u32 = (cols / 16) * (rows * Exl3Rate::K2.k2() / 4);
+            let mut ora = Vec::with_capacity(n_u32 * 4);
+            for _ in 0..n_u32 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                ora.extend_from_slice(&((seed >> 32) as u32).to_le_bytes());
+            }
+            tensors.push((format!("{prefix}.weight"), "I32", vec![cols / 16, (rows * Exl3Rate::K2.k2()) / 4], ora));
+            tensors.push((format!("{prefix}.qtip_su"), "F16", vec![cols], ones_f16(cols)));
+            tensors.push((format!("{prefix}.qtip_sv"), "F16", vec![rows], scale_f16(rows)));
+            tensors.push((format!("{prefix}.weight_scale"), "F16", vec![rows, 1], ones_f16(rows)));
+        };
+        add_k2("model.language_model.layers.0.self_attn.q_proj", d, d);
+        add_k2("model.language_model.layers.0.self_attn.k_proj", d, d);
+        add_k2("model.language_model.layers.0.self_attn.v_proj", d, d);
+        add_k2("model.language_model.layers.0.self_attn.gate_proj", d, d);
+        add_k2("model.language_model.layers.0.self_attn.o_proj", d, d);
+        add_k2("model.language_model.layers.0.mlp.gate_proj", ff, d);
+        add_k2("model.language_model.layers.0.mlp.up_proj", ff, d);
+        add_k2("model.language_model.layers.0.mlp.down_proj", d, ff);
+        add_k2("lm_head", vocab_padded, d);
+
+        // Write safetensors header manually (no serde_json dependency in loopy-ffi).
+        let mut hdr = String::from("{");
+        let mut off = 0usize;
+        for (i, (name, dt, shape, data)) in tensors.iter().enumerate() {
+            if i > 0 {
+                hdr.push(',');
+            }
+            let end = off + data.len();
+            let sh: Vec<String> = shape.iter().map(|s| s.to_string()).collect();
+            hdr.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"{dt}\",\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+                sh.join(",")
+            ));
+            off = end;
+        }
+        hdr.push('}');
+        let hdr_bytes = hdr.as_bytes();
+        let mut st = Vec::with_capacity(8 + hdr_bytes.len() + off);
+        st.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        st.extend_from_slice(hdr_bytes);
+        for (_, _, _, data) in &tensors {
+            st.extend_from_slice(data);
+        }
+        std::fs::write(model_dir.join("model.safetensors"), st).unwrap();
+
+        let cfg_json = format!(
+            "{{\"model_type\":\"muse_glimmer\",\"text_config\":{{\"model_type\":\"muse_glimmer_text\",\"num_hidden_layers\":1,\"hidden_size\":{d},\"intermediate_size\":{ff},\"num_attention_heads\":2,\"num_key_value_heads\":2,\"head_dim\":128,\"vocab_size\":{vocab_logical},\"max_position_embeddings\":128,\"sliding_window\":16,\"rms_norm_eps\":1e-5,\"post_norm_eps\":1e-8,\"qk_scale_factor\":3.87,\"output_multiplier\":0.2,\"final_logit_softcapping\":20.0,\"layer_types\":[\"sliding_attention\"],\"layer_rope_theta\":[500000.0]}},\"quantization_config\":{{\"quant_method\":\"ora\",\"use_qtip_trellis\":true,\"qtip_codebook\":\"mul1\",\"qtip_hadamard_block\":128,\"dynamic\":{{}},\"gguf_embeddings\":{{\"model.embed_tokens\":{{\"ggml_type\":16,\"ggml_type_name\":\"HAD128_IQ2_XXS\",\"had128\":true,\"su_tensor\":\"model.language_model.embed_tokens.had128_su\",\"vocab_size\":{vocab_logical},\"hidden_size\":{d},\"row_bytes\":{row_bytes}}}}},\"lm_head_trellis\":{{\"logical_vocab_size\":{vocab_logical},\"padded_vocab_size\":{vocab_padded},\"padding_rows\":0,\"hidden_size\":{d},\"rate\":2,\"codebook\":\"mul1\"}}}}}}"
+        );
+        std::fs::write(model_dir.join("config.json"), cfg_json).unwrap();
+
+        // Minimal valid HF BPE tokenizer.json with 128 ASCII tokens so `Tokenizer::from_hf_dir` loads.
+        let mut vocab_entries = Vec::with_capacity(vocab_logical);
+        for i in 0..vocab_logical {
+            let ch = if (32..127).contains(&i) {
+                match i as u8 as char {
+                    '"' => "\\\"".to_string(),
+                    '\\' => "\\\\".to_string(),
+                    c => c.to_string(),
+                }
+            } else {
+                format!("<tok_{i}>")
+            };
+            vocab_entries.push(format!("\"{ch}\":{i}"));
+        }
+        let tok_json = format!(
+            "{{\"version\":\"1.0\",\"added_tokens\":[],\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[]}}}}",
+            vocab_entries.join(",")
+        );
+        std::fs::write(model_dir.join("tokenizer.json"), tok_json).unwrap();
+        std::fs::write(model_dir.join("tokenizer_config.json"), "{}").unwrap();
+
+        let m_c = CString::new(model_dir.to_str().unwrap()).unwrap();
+        let p_c = CString::new(pack_dir.to_str().unwrap()).unwrap();
+        let mut err = [0i8; 512];
+        let mut fp_hex = [0i8; 64];
+
+        unsafe extern "C" fn collect_tok(
+            text: *const c_char,
+            _is_reasoning: bool,
+            ud: *mut c_void,
+        ) -> bool {
+            let out = &mut *ud.cast::<String>();
+            if !text.is_null() {
+                out.push_str(&CStr::from_ptr(text).to_string_lossy());
+            }
+            true
+        }
+
+        unsafe {
+            assert_eq!(loopy_glimmer_pack_fingerprint(m_c.as_ptr(), fp_hex.as_mut_ptr(), fp_hex.len()), 0);
+            let fp_str = CStr::from_ptr(fp_hex.as_ptr()).to_str().unwrap();
+            assert_eq!(fp_str.len(), 32);
+
+            assert!(!loopy_glimmer_needs_migration(m_c.as_ptr(), p_c.as_ptr(), false));
+            assert_eq!(
+                loopy_glimmer_prepare(
+                    m_c.as_ptr(),
+                    p_c.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "prepare failed: {}",
+                CStr::from_ptr(err.as_ptr()).to_string_lossy()
+            );
+            assert!(pack_dir.join(format!("{fp_str}.lpack")).exists());
+
+            let mut cfg = loopy_glimmer_default_config();
+            cfg.ctx_len = 64;
+            cfg.max_tok = 32;
+            cfg.raw_prompt = 1;
+            cfg.pack_dir = p_c.as_ptr();
+            let h = loopy_glimmer_create(m_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h.is_null(), "create failed: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            let prompt = CString::new("hello").unwrap();
+            let mut out = String::new();
+            let mut stats = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h,
+                    prompt.as_ptr(),
+                    4,
+                    Some(collect_tok),
+                    (&mut out as *mut String).cast::<c_void>(),
+                    &mut stats,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "generate failed: {}",
+                CStr::from_ptr(err.as_ptr()).to_string_lossy()
+            );
+            assert_eq!(stats.generated_tokens, 4);
+            loopy_glimmer_destroy(h);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -77,7 +77,7 @@ pub(crate) mod backend {
     use loopy_engine::{Device, GlimmerMetalOptions as GlimmerOptions, MetalGlimmerEngine as GlimmerEngine};
     use loopy_gguf::{
         format_glimmer_chat_with, format_qwen4_chat_with_options, ChatFormatOptions, ChatMessage,
-        GgufFile, Tokenizer,
+        Exl3Checkpoint, GgufFile, Tokenizer,
     };
     use serde::Serialize;
 
@@ -115,8 +115,6 @@ pub(crate) mod backend {
 
     pub(crate) fn load(model: &Path, drafter: Option<&Path>, ctx_size: Option<usize>) -> anyhow::Result<Loaded> {
         let t0 = Instant::now();
-        let gguf = std::sync::Arc::new(GgufFile::open(model)?);
-        let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let ctx = ctx_size
             .or_else(|| {
                 std::env::var("LOOPY_GLIMMER_CTX")
@@ -125,25 +123,53 @@ pub(crate) mod backend {
             })
             .unwrap_or(DEFAULT_CTX);
         let opts = GlimmerOptions::from_env(ctx);
+
+        let is_exl3 = Exl3Checkpoint::is_exl3_dir(model);
         #[cfg(not(target_os = "macos"))]
-        let engine = match drafter {
-            Some(p) => {
-                anyhow::ensure!(p.exists(), "DFlash-2 drafter GGUF not found: {}", p.display());
-                let dg = GgufFile::open(p)?;
-                GlimmerEngine::load_with_drafter(&gguf, &dg, opts)?
-            }
-            None => GlimmerEngine::load(&gguf, opts, &[])?,
-        };
-        #[cfg(target_os = "macos")]
-        let engine = {
-            let dev = Device::system_default()?;
-            match drafter {
+        let (engine, tokenizer) = {
+            anyhow::ensure!(
+                !is_exl3,
+                "EXL3 Muse-Glimmer checkpoints are currently supported on Apple Silicon Metal"
+            );
+            let gguf = std::sync::Arc::new(GgufFile::open(model)?);
+            let tokenizer = Tokenizer::from_gguf(&gguf)?;
+            let engine = match drafter {
                 Some(p) => {
                     anyhow::ensure!(p.exists(), "DFlash-2 drafter GGUF not found: {}", p.display());
-                    let dg = std::sync::Arc::new(GgufFile::open(p)?);
-                    GlimmerEngine::load_with_drafter(dev, gguf, dg, opts)?
+                    let dg = GgufFile::open(p)?;
+                    GlimmerEngine::load_with_drafter(&gguf, &dg, opts)?
                 }
-                None => GlimmerEngine::load(dev, gguf, opts, &[])?,
+                None => GlimmerEngine::load(&gguf, opts, &[])?,
+            };
+            (engine, tokenizer)
+        };
+        #[cfg(target_os = "macos")]
+        let (engine, tokenizer) = {
+            let dev = Device::system_default()?;
+            if is_exl3 {
+                let ckpt = std::sync::Arc::new(Exl3Checkpoint::open(model)?);
+                let tokenizer = Tokenizer::from_hf_dir(ckpt.dir())?;
+                let engine = match drafter {
+                    Some(p) => {
+                        anyhow::ensure!(p.exists(), "DFlash-2 drafter GGUF not found: {}", p.display());
+                        let dg = std::sync::Arc::new(GgufFile::open(p)?);
+                        GlimmerEngine::load_exl3_with_drafter(dev, ckpt, dg, opts)?
+                    }
+                    None => GlimmerEngine::load_exl3(dev, ckpt, opts, &[])?,
+                };
+                (engine, tokenizer)
+            } else {
+                let gguf = std::sync::Arc::new(GgufFile::open(model)?);
+                let tokenizer = Tokenizer::from_gguf(&gguf)?;
+                let engine = match drafter {
+                    Some(p) => {
+                        anyhow::ensure!(p.exists(), "DFlash-2 drafter GGUF not found: {}", p.display());
+                        let dg = std::sync::Arc::new(GgufFile::open(p)?);
+                        GlimmerEngine::load_with_drafter(dev, gguf, dg, opts)?
+                    }
+                    None => GlimmerEngine::load(dev, gguf, opts, &[])?,
+                };
+                (engine, tokenizer)
             }
         };
         let stop_ids = stop_ids(engine.config(), &tokenizer);
@@ -195,8 +221,6 @@ pub(crate) mod backend {
 
     pub(crate) fn load_batch(model: &Path, ctx_size: Option<usize>, max_batch: usize) -> anyhow::Result<Loaded> {
         let t0 = Instant::now();
-        let gguf = std::sync::Arc::new(GgufFile::open(model)?);
-        let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let ctx = ctx_size
             .or_else(|| {
                 std::env::var("LOOPY_GLIMMER_CTX")
@@ -205,10 +229,30 @@ pub(crate) mod backend {
             })
             .unwrap_or(DEFAULT_CTX);
         let opts = GlimmerOptions::from_env(ctx);
+        let is_exl3 = Exl3Checkpoint::is_exl3_dir(model);
         #[cfg(not(target_os = "macos"))]
-        let engine = GlimmerEngine::load_batch(&gguf, opts, max_batch)?;
+        let (engine, tokenizer) = {
+            anyhow::ensure!(
+                !is_exl3,
+                "EXL3 Muse-Glimmer checkpoints are currently supported on Apple Silicon Metal"
+            );
+            let gguf = std::sync::Arc::new(GgufFile::open(model)?);
+            let tokenizer = Tokenizer::from_gguf(&gguf)?;
+            let engine = GlimmerEngine::load_batch(&gguf, opts, max_batch)?;
+            (engine, tokenizer)
+        };
         #[cfg(target_os = "macos")]
-        let engine = GlimmerEngine::load_batch(Device::system_default()?, gguf, opts, max_batch)?;
+        let (engine, tokenizer) = if is_exl3 {
+            let ckpt = std::sync::Arc::new(Exl3Checkpoint::open(model)?);
+            let tokenizer = Tokenizer::from_hf_dir(ckpt.dir())?;
+            let engine = GlimmerEngine::load_exl3_batch(Device::system_default()?, ckpt, opts, max_batch)?;
+            (engine, tokenizer)
+        } else {
+            let gguf = std::sync::Arc::new(GgufFile::open(model)?);
+            let tokenizer = Tokenizer::from_gguf(&gguf)?;
+            let engine = GlimmerEngine::load_batch(Device::system_default()?, gguf, opts, max_batch)?;
+            (engine, tokenizer)
+        };
         let stop_ids = stop_ids(engine.config(), &tokenizer);
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         eprintln!(

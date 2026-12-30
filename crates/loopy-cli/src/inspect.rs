@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use loopy_core::{detect_architecture, GemmaConfig, Inkling2Config, ModelArch, Qwen4Config};
-use loopy_gguf::{GgmlType, GgufFile};
+use loopy_gguf::{Exl3Checkpoint, GgmlType, GgufFile};
 use serde::Serialize;
 
 use crate::sys::{
@@ -631,10 +631,99 @@ pub fn print_report(report: &InspectReport) {
     }
 }
 
+fn build_exl3_report(path: String, ckpt: &Exl3Checkpoint, ctx_len: usize) -> anyhow::Result<InspectReport> {
+    let c = ckpt.config();
+    let swa_layers = c.layer_is_swa.iter().filter(|&&b| b).count();
+    let kv_dim = c.num_key_value_heads * c.head_dim;
+    let kv_cache_bytes = (c.n_layers * ctx_len * kv_dim * 2 * 2) as u64;
+    let mut by_rate: HashMap<String, (usize, u64, u64)> = HashMap::new();
+    let mut total_params = 0u64;
+    let mut active_params = 0u64;
+    let mut active_weight_bytes = 0u64;
+    let mut total_weight_bytes = 0u64;
+    for m in ckpt.matrices() {
+        let elems = (m.logical_rows as u64) * (m.n_cols as u64);
+        let bytes = (m.rate.wire_bytes(m.n_rows, m.n_cols).unwrap_or(0) + m.n_cols * 2 + m.n_rows * 2) as u64;
+        total_params += elems;
+        active_params += elems;
+        total_weight_bytes += bytes;
+        active_weight_bytes += bytes;
+        let entry = by_rate.entry(format!("EXL3_{}", m.rate.label())).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 += elems;
+        entry.2 += bytes;
+    }
+    if let Some(emb) = ckpt.embed_had128() {
+        let elems = (emb.vocab_size as u64) * (emb.hidden_size as u64);
+        let bytes = (emb.vocab_size * emb.row_bytes + emb.hidden_size * 2) as u64;
+        total_params += elems;
+        active_params += emb.hidden_size as u64;
+        total_weight_bytes += bytes;
+        active_weight_bytes += emb.row_bytes as u64;
+        by_rate.insert("HAD128_IQ2_XXS".to_string(), (1, elems, bytes));
+    }
+    let mut quant_counts: Vec<QuantStat> = by_rate
+        .into_iter()
+        .map(|(quant_type, (tensor_count, elements, bytes))| QuantStat {
+            quant_type,
+            tensor_count,
+            elements,
+            bytes,
+        })
+        .collect();
+    quant_counts.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.quant_type.cmp(&b.quant_type)));
+    let ceiling = |gb_s: f64| {
+        if active_weight_bytes > 0 {
+            (gb_s * 1e9) / (active_weight_bytes as f64)
+        } else {
+            0.0
+        }
+    };
+    Ok(InspectReport {
+        path,
+        model_name: ckpt.dir().file_name().and_then(|s| s.to_str()).map(str::to_string),
+        architecture: "muse-glimmer".to_string(),
+        gemma_variant: "MuseGlimmerEXL3".to_string(),
+        file_size_bytes: total_weight_bytes,
+        n_layers: c.n_layers,
+        swa_layers,
+        full_layers: c.n_layers - swa_layers,
+        hidden_size: c.hidden_size,
+        vocab_size: c.lm_head_logical_vocab,
+        context_length: c.max_position_embeddings,
+        n_heads: c.num_attention_heads,
+        n_kv_heads_swa: c.num_key_value_heads,
+        n_kv_heads_full: c.num_key_value_heads,
+        head_dim_swa: c.head_dim,
+        head_dim_full: c.head_dim,
+        sliding_window: c.sliding_window,
+        n_experts: 0,
+        active_experts: 0,
+        quant_counts,
+        total_params,
+        active_params,
+        total_weight_bytes,
+        active_weight_bytes,
+        m1_max_bandwidth_gb_s: M1_MAX_BANDWIDTH_GB_S,
+        theoretical_m1_max_tok_s: ceiling(M1_MAX_BANDWIDTH_GB_S),
+        rtx_5090_bandwidth_gb_s: RTX_5090_BANDWIDTH_GB_S,
+        theoretical_rtx_5090_tok_s: ceiling(RTX_5090_BANDWIDTH_GB_S),
+        kv_cache_ctx_len: ctx_len,
+        kv_cache_bytes,
+        estimated_ram_bytes: active_weight_bytes + kv_cache_bytes + 256 * 1024 * 1024,
+        inkling2: None,
+    })
+}
+
 pub fn execute(mut args: InspectArgs) -> anyhow::Result<()> {
     args.model = crate::models::resolve_model_arg(&args.model)?;
-    let gguf = GgufFile::open(&args.model)?;
-    let report = build_report(args.model.display().to_string(), &gguf, args.ctx_len)?;
+    let report = if Exl3Checkpoint::is_exl3_dir(&args.model) {
+        let ckpt = Exl3Checkpoint::open(&args.model)?;
+        build_exl3_report(args.model.display().to_string(), &ckpt, args.ctx_len)?
+    } else {
+        let gguf = GgufFile::open(&args.model)?;
+        build_report(args.model.display().to_string(), &gguf, args.ctx_len)?
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

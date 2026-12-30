@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Args;
-use loopy_gguf::{GgufFile, LoopyPack, PackedLayout};
+use loopy_gguf::{Exl3Checkpoint, GgufFile, LoopyPack, PackedLayout};
 use serde::Serialize;
 
 use crate::sys::format_bytes;
@@ -68,6 +68,8 @@ fn layout_kind_name(layout: &PackedLayout) -> &'static str {
         PackedLayout::Inkling2MoeDownIq4Nl { .. } => "Inkling2MoeDownIq4Nl",
         PackedLayout::Q4qIlv4 { .. } => "Q4qIlv4",
         PackedLayout::Q4qIlv4Pair { .. } => "Q4qIlv4Pair",
+        PackedLayout::Exl3 { .. } => "Exl3",
+        PackedLayout::Had128Iq2Xxs { .. } => "Had128Iq2Xxs",
         PackedLayout::Raw { .. } => "Raw",
     }
 }
@@ -153,6 +155,43 @@ pub fn execute(mut args: PackArgs) -> anyhow::Result<()> {
             path_str,
             &pack,
             false,
+            t0.elapsed().as_secs_f64() * 1000.0,
+        )
+    } else if Exl3Checkpoint::is_exl3_dir(&args.model) {
+        let ckpt = Exl3Checkpoint::open(&args.model)?;
+        let expected_fp = ckpt.fingerprint();
+        let target_path = match args.output.clone() {
+            Some(path) => path,
+            None => LoopyPack::default_cache_path_for_fingerprint(&expected_fp)?,
+        };
+        let (pack, rebuilt) = if args.inspect {
+            if !target_path.exists() {
+                anyhow::bail!(
+                    "No .loopy-pack file found at {} (run without --inspect to build it)",
+                    target_path.display()
+                );
+            }
+            let pack = LoopyPack::open(&target_path)?;
+            if pack.source_fingerprint() != expected_fp {
+                anyhow::bail!(
+                    "Pack fingerprint mismatch at {} (run with --force to rebuild)",
+                    target_path.display()
+                );
+            }
+            (pack, false)
+        } else if args.force {
+            LoopyPack::build_exl3_to_path(&ckpt, &target_path)?;
+            let pack = LoopyPack::open(&target_path)?;
+            (pack, true)
+        } else {
+            let (pack, _path, built) = LoopyPack::open_or_build_exl3(&ckpt, Some(&target_path))?;
+            (pack, built)
+        };
+        summarize_pack(
+            args.model.display().to_string(),
+            target_path.display().to_string(),
+            &pack,
+            rebuilt,
             t0.elapsed().as_secs_f64() * 1000.0,
         )
     } else {

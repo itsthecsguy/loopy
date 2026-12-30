@@ -250,7 +250,7 @@ impl MetalGlimmerEngine {
         let mut id = Vec::new();
         put(&mut id, app_version.as_bytes());
         put(&mut id, env!("CARGO_PKG_VERSION").as_bytes());
-        put(&mut id, &LoopyPack::effective_fingerprint(self.weights.gguf()));
+        put(&mut id, &self.weights.fingerprint());
         for n in [self.opts.ctx_len, cfg.n_layers, cfg.kv_dim(), cfg.n_kv_heads, cfg.sliding_window] {
             id.extend((n as u64).to_le_bytes());
         }
