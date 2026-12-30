@@ -9,6 +9,9 @@ use memmap2::{Mmap, MmapMut};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GgufError, Result};
+use crate::exl3::{
+    dequantize_exl3_matrix_f32, dequantize_row_had128_iq2_xxs, Exl3Checkpoint, Exl3Rate,
+};
 use crate::gguf::GgufFile;
 use crate::quant::{dequantize_row, dequantize_row_q4_0, dequantize_row_q6_k, quantize_row, GgmlType};
 
@@ -236,6 +239,33 @@ pub enum PackedLayout {
         expert_stride: usize,
         base_offset: usize,
     },
+    /// Strip-major unrotated EXL3 `mul1` trellis projection (`wire`, `su`, `sv` all 64B-aligned).
+    /// - `wire`: `u32[n_rows/128][n_cols/256][8][16][4 * rate.k2()]` (`n_rows * n_cols * k2 / 16` B).
+    /// - `su`: `F16[n_cols]` input Hadamard scale vector (`2 * n_cols` B).
+    /// - `sv`: `F16[n_rows]` output Hadamard scale vector (`2 * n_rows` B).
+    /// - `logical_rows`: `<= n_rows` (e.g. `202048` vs `202112` for padded `lm_head`).
+    Exl3 {
+        rate: Exl3Rate,
+        n_rows: usize,
+        n_cols: usize,
+        logical_rows: usize,
+        wire_offset: usize,
+        wire_bytes: usize,
+        su_offset: usize,
+        su_bytes: usize,
+        sv_offset: usize,
+        sv_bytes: usize,
+    },
+    /// `HAD128_IQ2_XXS` embedding table (`weight` U8 `[n_rows, row_bytes]` + `had128_su` F16 `[n_cols]`).
+    Had128Iq2Xxs {
+        n_rows: usize,
+        n_cols: usize,
+        row_bytes: usize,
+        weight_offset: usize,
+        weight_bytes: usize,
+        su_offset: usize,
+        su_bytes: usize,
+    },
 }
 
 impl PackedLayout {
@@ -290,6 +320,18 @@ impl PackedLayout {
             | Self::Q4qIlv4 { byte_size, .. }
             | Self::Q4qIlv4Pair { byte_size, .. }
             | Self::Raw { byte_size, .. } => byte_size,
+            Self::Exl3 {
+                wire_offset,
+                sv_offset,
+                sv_bytes,
+                ..
+            } => (sv_offset - wire_offset) + sv_bytes,
+            Self::Had128Iq2Xxs {
+                weight_offset,
+                su_offset,
+                su_bytes,
+                ..
+            } => (su_offset - weight_offset) + su_bytes,
         }
     }
 
@@ -310,6 +352,8 @@ impl PackedLayout {
             | Self::Q4qIlv4 { offset, .. }
             | Self::Q4qIlv4Pair { offset, .. }
             | Self::Raw { offset, .. } => offset,
+            Self::Exl3 { wire_offset, .. } => wire_offset,
+            Self::Had128Iq2Xxs { weight_offset, .. } => weight_offset,
         }
     }
 }
@@ -658,7 +702,11 @@ impl LoopyPack {
 
     pub fn default_cache_path(gguf: &GgufFile) -> Result<PathBuf> {
         let fp = Self::effective_fingerprint(gguf);
-        let hex = Self::fingerprint_hex(&fp);
+        Self::default_cache_path_for_fingerprint(&fp)
+    }
+
+    pub fn default_cache_path_for_fingerprint(fp: &[u8; 16]) -> Result<PathBuf> {
+        let hex = Self::fingerprint_hex(fp);
         Ok(Self::default_cache_dir()?.join(format!("{hex}.lpack")))
     }
 
@@ -862,6 +910,158 @@ impl LoopyPack {
         write_header_and_manifest(&mut buf[..plan.data_offset], &plan)?;
         execute_pack_jobs(gguf, &plan, &mut buf[plan.data_offset..]);
         Ok(buf)
+    }
+
+    /// Opens an existing EXL3 `.lpack` matching `ckpt.fingerprint()`, or builds it atomically
+    /// if absent or stale. Returns `(pack, path, was_built)`.
+    pub fn open_or_build_exl3(
+        ckpt: &Exl3Checkpoint,
+        custom_path: Option<&Path>,
+    ) -> Result<(Self, PathBuf, bool)> {
+        let fp = ckpt.fingerprint();
+        let path = match custom_path {
+            Some(p) => p.to_path_buf(),
+            None => Self::default_cache_path_for_fingerprint(&fp)?,
+        };
+        if path.exists() {
+            if let Ok(pack) = Self::open(&path) {
+                if pack.source_fingerprint == fp {
+                    return Ok((pack, path, false));
+                }
+            }
+        }
+        Self::build_exl3_to_path(ckpt, &path)?;
+        let pack = Self::open(&path)?;
+        Ok((pack, path, true))
+    }
+
+    /// Builds an EXL3 `.lpack` (strip-major exact-wire + `HAD128_IQ2_XXS` embed + norms) in memory.
+    pub fn build_exl3_to_bytes(ckpt: &Exl3Checkpoint) -> Result<Vec<u8>> {
+        let plan = build_exl3_plan(ckpt)?;
+        let total = plan.data_offset + plan.data_len;
+        let mut buf = vec![0u8; total];
+        write_exl3_header_and_manifest(&mut buf[..plan.data_offset], &plan)?;
+        execute_exl3_jobs(ckpt, &plan, &mut buf[plan.data_offset..])?;
+        Ok(buf)
+    }
+
+    /// Builds an EXL3 `.lpack` atomically on disk using parallel threads.
+    pub fn build_exl3_to_path(ckpt: &Exl3Checkpoint, out_path: impl AsRef<Path>) -> Result<()> {
+        let out_path = out_path.as_ref();
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let plan = build_exl3_plan(ckpt)?;
+        let total = plan.data_offset + plan.data_len;
+        let (file, tmp_path) = create_temp_file(out_path)?;
+
+        let written = (|| -> Result<()> {
+            file.set_len(total as u64)?;
+            // Safety: `create_temp_file` created a brand new file; no other process maps it.
+            let mut mmap = unsafe { MmapMut::map_mut(&file)? };
+            write_exl3_header_and_manifest(&mut mmap[..plan.data_offset], &plan)?;
+            execute_exl3_jobs(ckpt, &plan, &mut mmap[plan.data_offset..])?;
+            mmap.flush()?;
+            Ok(())
+        })();
+        drop(file);
+
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, out_path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed
+    }
+
+    /// Low-memory EXL3 `.lpack` builder (streams one tensor per worker thread via `write_all_at`
+    /// without mapping the whole output file). Suitable for mobile devices.
+    #[cfg(unix)]
+    pub fn build_exl3_to_path_low_memory(
+        ckpt: &Exl3Checkpoint,
+        out_path: impl AsRef<Path>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicBool;
+        const COPY_CHUNK: usize = 8 << 20;
+
+        let out_path = out_path.as_ref();
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let plan = build_exl3_plan(ckpt)?;
+        let total = (plan.data_offset + plan.data_len) as u64;
+        let (file, tmp_path) = create_temp_file(out_path)?;
+
+        let done = AtomicU64::new(plan.data_offset as u64);
+        let next = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let report = |n: usize| -> Result<()> {
+            let now = done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if !progress(now.min(total), total) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::other("cancelled").into());
+            }
+            Ok(())
+        };
+
+        let worker = || -> Result<()> {
+            let mut buf = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                let Some(job) = plan.jobs.get(i) else { break };
+                let base = (plan.data_offset + job.range_start) as u64;
+                match &job.kind {
+                    Exl3JobKind::CopyTensor { tensor_name } => {
+                        let bytes = ckpt.shards().tensor_bytes(tensor_name)?;
+                        for (c, piece) in bytes.chunks(COPY_CHUNK).enumerate() {
+                            if stop.load(Ordering::Relaxed) {
+                                return Err(std::io::Error::other("cancelled").into());
+                            }
+                            file.write_all_at(piece, base + (c * COPY_CHUNK) as u64)?;
+                            report(piece.len())?;
+                        }
+                    }
+                    Exl3JobKind::PackExl3 { .. } => {
+                        let len = job.range_end - job.range_start;
+                        buf.resize(len, 0);
+                        run_exl3_job(ckpt, &job.kind, &mut buf)?;
+                        file.write_all_at(&buf, base)?;
+                        report(len)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let written = (|| -> Result<()> {
+            file.set_len(total)?;
+            let mut header = vec![0u8; plan.data_offset];
+            write_exl3_header_and_manifest(&mut header, &plan)?;
+            file.write_all_at(&header, 0)?;
+            let n_threads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(1, 4);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..n_threads)
+                    .map(|_| {
+                        s.spawn(|| worker().inspect_err(|_| stop.store(true, Ordering::Relaxed)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .try_for_each(|h| h.join().expect("exl3 pack worker panicked"))
+            })?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, out_path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed
     }
 
     /// Exact byte savings from upgrading every eligible legacy `Q4qIlv4` entry in this pack to
@@ -1538,6 +1738,46 @@ impl LoopyPack {
             | PackedLayout::Inkling2MoeDownIq4Nl { .. } => Err(GgufError::BufferSizeMismatch(
                 "use dequantize_inkling2_moe_* for packed Inkling 2 MoE entries".into(),
             )),
+            PackedLayout::Exl3 {
+                rate,
+                n_rows,
+                n_cols,
+                wire_offset,
+                wire_bytes,
+                su_offset,
+                su_bytes,
+                sv_offset,
+                sv_bytes,
+                ..
+            } => dequantize_exl3_matrix_f32(
+                &data[wire_offset..wire_offset + wire_bytes],
+                &data[su_offset..su_offset + su_bytes],
+                &data[sv_offset..sv_offset + sv_bytes],
+                n_rows,
+                n_cols,
+                rate,
+            ),
+            PackedLayout::Had128Iq2Xxs {
+                n_rows,
+                n_cols,
+                row_bytes,
+                weight_offset,
+                weight_bytes,
+                su_offset,
+                su_bytes,
+            } => {
+                let table = &data[weight_offset..weight_offset + weight_bytes];
+                let su = &data[su_offset..su_offset + su_bytes];
+                let mut out = vec![0.0f32; n_rows * n_cols];
+                for r in 0..n_rows {
+                    dequantize_row_had128_iq2_xxs(
+                        &table[r * row_bytes..(r + 1) * row_bytes],
+                        su,
+                        &mut out[r * n_cols..(r + 1) * n_cols],
+                    )?;
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -3668,7 +3908,315 @@ fn relocate_layout(layout: &PackedLayout, new_base: usize) -> PackedLayout {
             expert_stride,
             base_offset: new_base,
         },
+        PackedLayout::Exl3 {
+            rate,
+            n_rows,
+            n_cols,
+            logical_rows,
+            wire_offset,
+            wire_bytes,
+            su_offset,
+            su_bytes,
+            sv_offset,
+            sv_bytes,
+        } => PackedLayout::Exl3 {
+            rate,
+            n_rows,
+            n_cols,
+            logical_rows,
+            wire_offset: new_base,
+            wire_bytes,
+            su_offset: new_base + (su_offset - wire_offset),
+            su_bytes,
+            sv_offset: new_base + (sv_offset - wire_offset),
+            sv_bytes,
+        },
+        PackedLayout::Had128Iq2Xxs {
+            n_rows,
+            n_cols,
+            row_bytes,
+            weight_offset,
+            weight_bytes,
+            su_offset,
+            su_bytes,
+        } => PackedLayout::Had128Iq2Xxs {
+            n_rows,
+            n_cols,
+            row_bytes,
+            weight_offset: new_base,
+            weight_bytes,
+            su_offset: new_base + (su_offset - weight_offset),
+            su_bytes,
+        },
     }
+}
+
+// ============================================================================
+// EXL3 `.lpack` planner & executor
+// ============================================================================
+
+struct Exl3PackPlan {
+    source_file_len: usize,
+    source_fingerprint: [u8; 16],
+    n_entries: usize,
+    manifest_bytes: Vec<u8>,
+    data_offset: usize,
+    data_len: usize,
+    jobs: Vec<Exl3PlannedJob>,
+}
+
+struct Exl3PlannedJob {
+    range_start: usize,
+    range_end: usize,
+    kind: Exl3JobKind,
+}
+
+enum Exl3JobKind {
+    PackExl3 { matrix_idx: usize },
+    CopyTensor { tensor_name: String },
+}
+
+fn build_exl3_plan(ckpt: &Exl3Checkpoint) -> Result<Exl3PackPlan> {
+    let mut entries = Vec::new();
+    let mut jobs = Vec::new();
+    let mut cur_off = 0usize;
+
+    // 1. HAD128_IQ2_XXS embeddings (if present)
+    if let Some(emb) = ckpt.embed_had128() {
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+        let weight_offset = cur_off;
+        let weight_bytes = emb.vocab_size * emb.row_bytes;
+        jobs.push(Exl3PlannedJob {
+            range_start: weight_offset,
+            range_end: weight_offset + weight_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: emb.weight_tensor.clone(),
+            },
+        });
+        cur_off = align_up(weight_offset + weight_bytes, LOOPY_PACK_TENSOR_ALIGN);
+        let su_offset = cur_off;
+        let su_bytes = emb.hidden_size * 2;
+        jobs.push(Exl3PlannedJob {
+            range_start: su_offset,
+            range_end: su_offset + su_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: emb.su_tensor.clone(),
+            },
+        });
+        cur_off = su_offset + su_bytes;
+        entries.push(PackedEntry {
+            name: emb.loopy_name.clone(),
+            layout: PackedLayout::Had128Iq2Xxs {
+                n_rows: emb.vocab_size,
+                n_cols: emb.hidden_size,
+                row_bytes: emb.row_bytes,
+                weight_offset,
+                weight_bytes,
+                su_offset,
+                su_bytes,
+            },
+        });
+    }
+
+    // 2. Norms (verbatim Raw BF16/F16/F32)
+    for norm in ckpt.norms() {
+        let info = ckpt.shards().tensor_info(&norm.hf_tensor)?;
+        let ggml_type = match info.dtype.as_str() {
+            "BF16" => GgmlType::BF16,
+            "F16" => GgmlType::F16,
+            "F32" => GgmlType::F32,
+            other => {
+                return Err(GgufError::InvalidTensorShape {
+                    name: norm.hf_tensor.clone(),
+                    reason: format!("unsupported norm dtype {other} for EXL3 lpack"),
+                });
+            }
+        };
+        let byte_size = ckpt.shards().tensor_bytes(&norm.hf_tensor)?.len();
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+        let offset = cur_off;
+        jobs.push(Exl3PlannedJob {
+            range_start: offset,
+            range_end: offset + byte_size,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: norm.hf_tensor.clone(),
+            },
+        });
+        cur_off = offset + byte_size;
+        entries.push(PackedEntry {
+            name: norm.loopy_name.clone(),
+            layout: PackedLayout::Raw {
+                ggml_type,
+                dims: [norm.len as u64, 1, 1, 1],
+                ndims: 1,
+                offset,
+                byte_size,
+            },
+        });
+    }
+
+    // 3. EXL3 matrices (strip-major exact-wire + su + sv, all 64B-aligned)
+    for (idx, mat) in ckpt.matrices().iter().enumerate() {
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+        let wire_offset = cur_off;
+        let wire_bytes = mat.rate.wire_bytes(mat.n_rows, mat.n_cols)?;
+        jobs.push(Exl3PlannedJob {
+            range_start: wire_offset,
+            range_end: wire_offset + wire_bytes,
+            kind: Exl3JobKind::PackExl3 { matrix_idx: idx },
+        });
+        cur_off = align_up(wire_offset + wire_bytes, LOOPY_PACK_TENSOR_ALIGN);
+        let su_offset = cur_off;
+        let su_bytes = mat.n_cols * 2;
+        jobs.push(Exl3PlannedJob {
+            range_start: su_offset,
+            range_end: su_offset + su_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: mat.su_tensor.clone(),
+            },
+        });
+        cur_off = align_up(su_offset + su_bytes, LOOPY_PACK_TENSOR_ALIGN);
+        let sv_offset = cur_off;
+        let sv_bytes = mat.n_rows * 2;
+        jobs.push(Exl3PlannedJob {
+            range_start: sv_offset,
+            range_end: sv_offset + sv_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: mat.sv_tensor.clone(),
+            },
+        });
+        cur_off = sv_offset + sv_bytes;
+        entries.push(PackedEntry {
+            name: mat.loopy_name.clone(),
+            layout: PackedLayout::Exl3 {
+                rate: mat.rate,
+                n_rows: mat.n_rows,
+                n_cols: mat.n_cols,
+                logical_rows: mat.logical_rows,
+                wire_offset,
+                wire_bytes,
+                su_offset,
+                su_bytes,
+                sv_offset,
+                sv_bytes,
+            },
+        });
+    }
+
+    let source_fingerprint = ckpt.fingerprint();
+    let source_file_len = ckpt.shards().total_bytes() as usize;
+    let n_entries = entries.len();
+    let manifest = PackManifest {
+        version: LOOPY_PACK_VERSION,
+        source_file_len,
+        source_fingerprint: LoopyPack::fingerprint_hex(&source_fingerprint),
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| GgufError::BufferSizeMismatch(format!("failed to serialize EXL3 manifest: {e}")))?;
+    let data_offset = align_up(HEADER_FIXED_BYTES + manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+    let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+
+    Ok(Exl3PackPlan {
+        source_file_len,
+        source_fingerprint,
+        n_entries,
+        manifest_bytes,
+        data_offset,
+        data_len,
+        jobs,
+    })
+}
+
+fn write_exl3_header_and_manifest(header_area: &mut [u8], plan: &Exl3PackPlan) -> Result<()> {
+    header_area.fill(0);
+    header_area[0..4].copy_from_slice(&LOOPY_PACK_MAGIC);
+    header_area[4..8].copy_from_slice(&LOOPY_PACK_VERSION.to_le_bytes());
+    header_area[8..12].copy_from_slice(&(LOOPY_PACK_PAGE_ALIGN as u32).to_le_bytes());
+    header_area[12..16].copy_from_slice(&(plan.n_entries as u32).to_le_bytes());
+    header_area[16..32].copy_from_slice(&plan.source_fingerprint);
+    header_area[32..40].copy_from_slice(&(plan.manifest_bytes.len() as u64).to_le_bytes());
+    header_area[40..48].copy_from_slice(&(plan.data_offset as u64).to_le_bytes());
+    header_area[48..56].copy_from_slice(&(plan.data_len as u64).to_le_bytes());
+    header_area[56..64].copy_from_slice(&(plan.source_file_len as u64).to_le_bytes());
+    header_area[HEADER_FIXED_BYTES..HEADER_FIXED_BYTES + plan.manifest_bytes.len()]
+        .copy_from_slice(&plan.manifest_bytes);
+    Ok(())
+}
+
+fn run_exl3_job(ckpt: &Exl3Checkpoint, kind: &Exl3JobKind, dst: &mut [u8]) -> Result<()> {
+    match kind {
+        Exl3JobKind::PackExl3 { matrix_idx } => {
+            let desc = &ckpt.matrices()[*matrix_idx];
+            ckpt.pack_matrix_wire_into(desc, dst)
+        }
+        Exl3JobKind::CopyTensor { tensor_name } => {
+            let src = ckpt.shards().tensor_bytes(tensor_name)?;
+            if src.len() != dst.len() {
+                return Err(GgufError::BufferSizeMismatch(format!(
+                    "EXL3 copy tensor '{tensor_name}': src len {} != dst len {}",
+                    src.len(),
+                    dst.len()
+                )));
+            }
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+    }
+}
+
+fn execute_exl3_jobs(
+    ckpt: &Exl3Checkpoint,
+    plan: &Exl3PackPlan,
+    data_out: &mut [u8],
+) -> Result<()> {
+    let mut slices: Vec<(&Exl3JobKind, &mut [u8])> = Vec::with_capacity(plan.jobs.len());
+    let mut rem = data_out;
+    let mut cursor = 0usize;
+    for job in &plan.jobs {
+        let skip = job.range_start - cursor;
+        let (_, after_skip) = rem.split_at_mut(skip);
+        let len = job.range_end - job.range_start;
+        let (job_slice, rest) = after_skip.split_at_mut(len);
+        slices.push((&job.kind, job_slice));
+        rem = rest;
+        cursor = job.range_end;
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    if n_threads <= 1 || slices.len() <= 2 {
+        for (kind, dst) in slices {
+            run_exl3_job(ckpt, kind, dst)?;
+        }
+        return Ok(());
+    }
+
+    let queue = Mutex::new(slices.into_iter());
+    let first_err: Mutex<Option<GgufError>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..n_threads {
+            s.spawn(|| loop {
+                if first_err.lock().unwrap().is_some() {
+                    break;
+                }
+                let next = queue.lock().unwrap().next();
+                let Some((kind, dst)) = next else { break };
+                if let Err(e) = run_exl3_job(ckpt, kind, dst) {
+                    let mut guard = first_err.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[derive(Copy, Clone)]
@@ -5956,5 +6504,208 @@ mod cache_tests {
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn exl3_lpack_build_open_and_dequant_roundtrip() {
+        use crate::exl3::{
+            dequantize_exl3_matrix_f32, had128_iq2_xxs_row_bytes, Exl3Checkpoint, Exl3Rate,
+        };
+        use crate::quant::quantize_row_iq2_xxs;
+        use std::io::Write;
+
+        let dir = unique_dir("exl3_lpack");
+        fs::create_dir_all(&dir).unwrap();
+
+        let d = 256usize;
+        let vocab_logical = 192usize;
+        let vocab_padded = 256usize;
+        let row_bytes = had128_iq2_xxs_row_bytes(d).unwrap();
+
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+
+        let mut gen_ora_mat = |rows: usize, cols: usize, rate: Exl3Rate| {
+            let n_bytes = rate.wire_bytes(rows, cols).unwrap();
+            let mut w = vec![0u8; n_bytes];
+            for ch in w.as_chunks_mut::<4>().0 {
+                *ch = next_u32().to_le_bytes();
+            }
+            let mut su = Vec::with_capacity(cols * 2);
+            for _ in 0..cols {
+                let v = ((next_u32() as f64 / u32::MAX as f64) * 0.2 - 0.1) as f32;
+                su.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+            }
+            let mut sv = Vec::with_capacity(rows * 2);
+            for _ in 0..rows {
+                let v = ((next_u32() as f64 / u32::MAX as f64) * 4.0 - 2.0) as f32;
+                sv.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+            }
+            let mut ws = Vec::with_capacity(rows * 2);
+            for _ in 0..rows {
+                ws.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+            }
+            (w, su, sv, ws)
+        };
+
+        let (q_w, q_su, q_sv, q_ws) = gen_ora_mat(d, d, Exl3Rate::K2_5);
+        let (h_w, h_su, h_sv, h_ws) = gen_ora_mat(vocab_padded, d, Exl3Rate::K2);
+        let mut emb_table = Vec::with_capacity(vocab_logical * row_bytes);
+        for _ in 0..vocab_logical {
+            let row: Vec<f32> = (0..d)
+                .map(|_| ((next_u32() as f64 / u32::MAX as f64) - 0.5) as f32)
+                .collect();
+            emb_table.extend_from_slice(&quantize_row_iq2_xxs(&row).unwrap());
+        }
+        let mut emb_su = Vec::with_capacity(d * 2);
+        for _ in 0..d {
+            let s = if (next_u32() & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            emb_su.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+        }
+        let mut norm_bf16 = Vec::with_capacity(d * 2);
+        for _ in 0..d {
+            norm_bf16.extend_from_slice(&((1.0f32.to_bits() >> 16) as u16).to_le_bytes());
+        }
+
+        let tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+            ("model.language_model.embed_tokens.weight", "U8", vec![vocab_logical, row_bytes], emb_table),
+            ("model.language_model.embed_tokens.had128_su", "F16", vec![d], emb_su),
+            ("model.language_model.layers.0.input_layernorm.weight", "BF16", vec![d], norm_bf16.clone()),
+            ("model.language_model.norm.weight", "BF16", vec![d], norm_bf16),
+            ("model.language_model.layers.0.self_attn.q_proj.weight", "I32", vec![d / 16, (d * Exl3Rate::K2_5.k2()) / 4], q_w),
+            ("model.language_model.layers.0.self_attn.q_proj.qtip_su", "F16", vec![d], q_su),
+            ("model.language_model.layers.0.self_attn.q_proj.qtip_sv", "F16", vec![d], q_sv),
+            ("model.language_model.layers.0.self_attn.q_proj.weight_scale", "F16", vec![d, 1], q_ws),
+            ("lm_head.weight", "I32", vec![d / 16, (vocab_padded * Exl3Rate::K2.k2()) / 4], h_w),
+            ("lm_head.qtip_su", "F16", vec![d], h_su),
+            ("lm_head.qtip_sv", "F16", vec![vocab_padded], h_sv),
+            ("lm_head.weight_scale", "F16", vec![vocab_padded, 1], h_ws),
+        ];
+        let mut hmap = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, data) in &tensors {
+            let lo = payload.len();
+            payload.extend_from_slice(data);
+            hmap.insert(
+                (*name).to_string(),
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [lo, payload.len()]}),
+            );
+        }
+        let header = serde_json::Value::Object(hmap).to_string();
+        {
+            let mut f = File::create(dir.join("model.safetensors")).unwrap();
+            f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(header.as_bytes()).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "muse_glimmer",
+                "text_config": {
+                    "num_hidden_layers": 1,
+                    "hidden_size": d,
+                    "intermediate_size": d,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 128,
+                    "vocab_size": vocab_logical
+                },
+                "quantization_config": {
+                    "quant_method": "ora",
+                    "use_qtip_trellis": true,
+                    "qtip_codebook": "mul1",
+                    "qtip_hadamard_block": 128,
+                    "lm_head_trellis": {
+                        "logical_vocab_size": vocab_logical,
+                        "padded_vocab_size": vocab_padded,
+                        "padding_rows": vocab_padded - vocab_logical,
+                        "hidden_size": d,
+                        "rate": 2,
+                        "codebook": "mul1"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ckpt = Exl3Checkpoint::open(&dir).unwrap();
+        let mem_bytes = LoopyPack::build_exl3_to_bytes(&ckpt).unwrap();
+        let pack = LoopyPack::from_bytes(mem_bytes.clone()).unwrap();
+        assert_eq!(pack.source_fingerprint(), ckpt.fingerprint());
+
+        // Check 64B alignment and exact dequant parity on EXL3 matrices and HAD128_IQ2_XXS embed.
+        let q_entry = pack.entry("blk.0.attn_q.weight").unwrap();
+        match q_entry.layout {
+            PackedLayout::Exl3 {
+                rate,
+                n_rows,
+                n_cols,
+                logical_rows,
+                wire_offset,
+                su_offset,
+                sv_offset,
+                ..
+            } => {
+                assert_eq!(rate, Exl3Rate::K2_5);
+                assert_eq!((n_rows, n_cols, logical_rows), (d, d, d));
+                assert_eq!(wire_offset % LOOPY_PACK_TENSOR_ALIGN, 0);
+                assert_eq!(su_offset % LOOPY_PACK_TENSOR_ALIGN, 0);
+                assert_eq!(sv_offset % LOOPY_PACK_TENSOR_ALIGN, 0);
+            }
+            ref other => panic!("expected PackedLayout::Exl3, got {other:?}"),
+        }
+        let q_desc = ckpt.matrix_by_loopy_name("blk.0.attn_q.weight").unwrap();
+        let q_wire = ckpt.pack_matrix_wire(q_desc).unwrap();
+        let q_ref = dequantize_exl3_matrix_f32(
+            &q_wire,
+            ckpt.matrix_su_bytes(q_desc).unwrap(),
+            ckpt.matrix_sv_bytes(q_desc).unwrap(),
+            d,
+            d,
+            Exl3Rate::K2_5,
+        )
+        .unwrap();
+        assert_eq!(pack.dequantize_entry_to_f32("blk.0.attn_q.weight").unwrap(), q_ref);
+
+        let h_entry = pack.entry("output.weight").unwrap();
+        assert!(matches!(
+            h_entry.layout,
+            PackedLayout::Exl3 {
+                rate: Exl3Rate::K2,
+                n_rows: 256,
+                logical_rows: 192,
+                ..
+            }
+        ));
+
+        let emb_all = pack.dequantize_entry_to_f32("token_embd.weight").unwrap();
+        let mut row7 = vec![0.0f32; d];
+        ckpt.read_embed_row_f32(7, &mut row7).unwrap();
+        assert_eq!(&emb_all[7 * d..8 * d], row7.as_slice());
+
+        // Disk build + open_or_build_exl3 cache hit + low_memory parity.
+        let lpack_path = dir.join("model.lpack");
+        let (p1, _, built1) = LoopyPack::open_or_build_exl3(&ckpt, Some(&lpack_path)).unwrap();
+        assert!(built1);
+        assert_eq!(p1.raw_bytes(), mem_bytes.as_slice());
+        let (_, _, built2) = LoopyPack::open_or_build_exl3(&ckpt, Some(&lpack_path)).unwrap();
+        assert!(!built2);
+
+        #[cfg(unix)]
+        {
+            let lm_path = dir.join("model_lowmem.lpack");
+            LoopyPack::build_exl3_to_path_low_memory(&ckpt, &lm_path, &|_, _| true).unwrap();
+            let lm_pack = LoopyPack::open(&lm_path).unwrap();
+            assert_eq!(lm_pack.raw_bytes(), mem_bytes.as_slice());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

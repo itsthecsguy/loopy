@@ -1,5 +1,6 @@
 pub mod chat_template;
 pub mod error;
+pub mod exl3;
 pub mod gguf;
 pub mod iq_grids;
 pub mod pack;
@@ -14,6 +15,17 @@ pub use chat_template::{
     ChatFormatOptions, ChatMessage, ChatRole, ChatToolCall, ChatToolDef, INKLING2_DEFAULT_REASONING_EFFORT, INKLING2_MAX_REASONING_EFFORT, OpenAiChatFormatOptions, ReasoningEffort, RichChatMessage, format_gemma4_chat, format_gemma4_openai_chat, format_glimmer_chat, format_glimmer_chat_with, format_glimmer_message, glimmer_reasoning_strength, split_glimmer_response, utc_date_today, GLIMMER_DEFAULT_REASONING_STRENGTH, format_inkling2_chat, format_inkling2_chat_with_effort, format_qwen4_chat, format_qwen4_chat_with_options, format_qwen4_openai_chat, inkling2_effort_from_name, split_inkling2_response, strip_inkling2_thinking, strip_qwen4_thinking, strip_thinking,
 };
 pub use error::{GgufError, Result};
+pub use exl3::{
+    decode_exl3_tile_f16, decode_exl3_wire_to_f16, dequantize_exl3_matrix_f32,
+    dequantize_row_had128_iq2_xxs, exl3_matvec_f32, exl3_mul1_decode_f16, exl3_mul1_decode_f32,
+    exl3_mul1_lut_f16, fwht128_block_inplace, fwht128_inplace, had128_iq2_xxs_row_bytes,
+    pack_exl3_from_native_trellis, pack_exl3_from_native_trellis_into, pack_exl3_from_ora_humming,
+    pack_exl3_from_ora_humming_into, pack_exl3_tile_from_states,
+    unpack_exl3_wire_to_native_trellis, unrotate_ora_humming_tile, Exl3Checkpoint,
+    Exl3CheckpointFormat, Exl3EmbedDesc, Exl3MatrixDesc, Exl3MuseConfig, Exl3NormDesc, Exl3Rate,
+    EXL3_CHUNK_K, EXL3_HADAMARD_BLOCK, EXL3_INV_SQRT_128_F32, EXL3_MUL1_BYTESUM_BIAS,
+    EXL3_MUL1_K_BIAS_F16_BITS, EXL3_MUL1_K_INV_F16_BITS, EXL3_MUL1_MULT, EXL3_ROWS, EXL3_TILE,
+};
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};
 pub use pack::{
     convert_q4q_ilv4_to_pair_groups, dflash2_preset_target_type, dflash2_requant_map,
@@ -29,7 +41,7 @@ pub use pack::{
     LOOPY_PACK_MAGIC, LOOPY_PACK_PAGE_ALIGN, LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
 };
 pub use safetensors::{
-    DFlash2Config, DFlash2InnerConfig, SafetensorsFile, SafetensorsTensorInfo,
+    DFlash2Config, DFlash2InnerConfig, SafetensorsFile, SafetensorsTensorInfo, ShardedSafetensors,
 };
 pub use quant::{
     dequantize_row, dequantize_row_bf16, dequantize_row_f16, dequantize_row_f32,

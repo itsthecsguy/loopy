@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::path::Path;
 
 use crate::error::{GgufError, Result};
 use crate::gguf::GgufFile;
@@ -326,6 +327,278 @@ impl Tokenizer {
             eog_token_ids,
             add_bos_token,
             add_space_prefix,
+            ignore_merges,
+            has_chat_template,
+            pre_type,
+            bpe_pre,
+        })
+    }
+
+    /// Loads a HuggingFace `tokenizers` BPE tokenizer from a model directory containing
+    /// `tokenizer.json` (and optionally `tokenizer_config.json` and `chat_template.jinja`).
+    pub fn from_hf_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        let tok_json = dir.join("tokenizer.json");
+        let cfg_json = dir.join("tokenizer_config.json");
+        let jinja = dir.join("chat_template.jinja");
+        Self::from_hf_files(
+            &tok_json,
+            cfg_json.is_file().then_some(cfg_json.as_path()),
+            jinja.is_file().then_some(jinja.as_path()),
+        )
+    }
+
+    /// Loads a HuggingFace `tokenizers` BPE tokenizer from explicit file paths.
+    pub fn from_hf_files(
+        tokenizer_json: &Path,
+        tokenizer_config_json: Option<&Path>,
+        chat_template_jinja: Option<&Path>,
+    ) -> Result<Self> {
+        let raw_tok = std::fs::read_to_string(tokenizer_json)?;
+        let tok_val: serde_json::Value = serde_json::from_str(&raw_tok).map_err(|e| {
+            GgufError::TokenizerError(format!("invalid {}: {e}", tokenizer_json.display()))
+        })?;
+        let cfg_val: Option<serde_json::Value> = match tokenizer_config_json {
+            Some(p) => {
+                let s = std::fs::read_to_string(p)?;
+                Some(serde_json::from_str(&s).map_err(|e| {
+                    GgufError::TokenizerError(format!("invalid {}: {e}", p.display()))
+                })?)
+            }
+            None => None,
+        };
+
+        let model = tok_val
+            .get("model")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| GgufError::TokenizerError("missing 'model' object in tokenizer.json".into()))?;
+        let vocab_obj = model
+            .get("vocab")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| GgufError::TokenizerError("missing 'model.vocab' in tokenizer.json".into()))?;
+
+        let mut max_id = 0usize;
+        for v in vocab_obj.values() {
+            if let Some(id) = v.as_u64() {
+                max_id = max_id.max(id as usize);
+            }
+        }
+        let added = tok_val
+            .get("added_tokens")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for entry in &added {
+            if let Some(id) = entry.get("id").and_then(|v| v.as_u64()) {
+                max_id = max_id.max(id as usize);
+            }
+        }
+        let n_vocab = max_id + 1;
+        if vocab_obj.is_empty() && added.is_empty() {
+            return Err(GgufError::TokenizerError("empty HF vocabulary".into()));
+        }
+
+        let mut tokens = vec![String::new(); n_vocab];
+        let mut token_types = vec![1i32; n_vocab];
+        for (tok, id_val) in vocab_obj {
+            if let Some(id) = id_val.as_u64() {
+                let idx = id as usize;
+                if idx < n_vocab {
+                    tokens[idx] = tok.clone();
+                }
+            }
+        }
+        for entry in &added {
+            let Some(id) = entry.get("id").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let Some(content) = entry.get("content").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let idx = id as usize;
+            if idx < n_vocab {
+                tokens[idx] = content.to_string();
+                let is_special = entry
+                    .get("special")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                token_types[idx] = if is_special { 3 } else { 4 };
+            }
+        }
+
+        let mut token_to_id = HashMap::with_capacity(n_vocab);
+        let mut char_to_id = HashMap::new();
+        let mut byte_tokens = [None; 256];
+        let mut special_tokens = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            let id = idx as u32;
+            let ty = token_types[idx];
+            if !tok.is_empty() {
+                token_to_id.insert(tok.clone(), id);
+            }
+            if ty == 3 || ty == 4 {
+                if !tok.is_empty() {
+                    special_tokens.push((tok.clone(), id));
+                }
+            } else if !tok.is_empty() {
+                let mut chars = tok.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    char_to_id.insert(ch, id);
+                }
+                if let Some(b) = parse_byte_token(tok) {
+                    byte_tokens[b as usize] = Some(id);
+                }
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        let special_trie = SpecialTrie::build(&special_tokens);
+
+        let merges_arr = model
+            .get("merges")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut merge_ranks = HashMap::with_capacity(merges_arr.len());
+        for (rank, m) in merges_arr.iter().enumerate() {
+            let pair: Option<(&str, &str)> = if let Some(arr) = m.as_array() {
+                if arr.len() == 2 {
+                    arr[0].as_str().zip(arr[1].as_str())
+                } else {
+                    None
+                }
+            } else if let Some(s) = m.as_str() {
+                s.split_once(' ')
+            } else {
+                None
+            };
+            if let Some((left, right)) = pair {
+                if let (Some(&lid), Some(&rid)) = (token_to_id.get(left), token_to_id.get(right)) {
+                    let mut combined = String::with_capacity(left.len() + right.len());
+                    combined.push_str(left);
+                    combined.push_str(right);
+                    if let Some(&mid) = token_to_id.get(&combined) {
+                        let key = ((lid as u64) << 32) | (rid as u64);
+                        merge_ranks.entry(key).or_insert((rank as u32, mid));
+                    }
+                }
+            }
+        }
+
+        fn extract_tok_str(val: Option<&serde_json::Value>) -> Option<&str> {
+            let v = val?;
+            if let Some(s) = v.as_str() {
+                Some(s)
+            } else {
+                v.get("content").and_then(|c| c.as_str())
+            }
+        }
+        let cfg_token_id = |key: &str| -> Option<u32> {
+            let s = extract_tok_str(cfg_val.as_ref().and_then(|c| c.get(key)))?;
+            token_to_id.get(s).copied()
+        };
+
+        let pad_token_id_opt = cfg_token_id("pad_token")
+            .or_else(|| token_to_id.get("<|finetune_right_pad|>").copied());
+        let pad_token_id = pad_token_id_opt.unwrap_or(0);
+        let eos_token_id = cfg_token_id("eos_token")
+            .or_else(|| token_to_id.get("<|end_of_text|>").copied())
+            .or_else(|| token_to_id.get("<|endoftext|>").copied())
+            .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .unwrap_or(1);
+        let bos_token_id = cfg_token_id("bos_token")
+            .or_else(|| token_to_id.get("<|begin_of_text|>").copied())
+            .unwrap_or(pad_token_id);
+        let unk_token_id = cfg_token_id("unk_token").unwrap_or(pad_token_id);
+
+        // Detect GPT-4o / Llama-4 pre-tokenizer pattern from tokenizer.json.
+        let pre_str = tok_val
+            .get("pre_tokenizer")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let is_gpt4o = pre_str.contains(r"\p{N}{1,3}") || pre_str.contains(r"\p{Lu}");
+        let bpe_pre = if is_gpt4o {
+            BpePreTokenizer::Gpt4o
+        } else {
+            BpePreTokenizer::Qwen4
+        };
+        let pre_type = Some(if is_gpt4o { "gpt-4o" } else { "qwen4" }.to_string());
+
+        let ignore_merges = model
+            .get("ignore_merges")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let post_adds_bos = tok_val
+            .get("post_processor")
+            .and_then(|p| p.get("single"))
+            .and_then(|s| s.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|first| first.get("SpecialToken"))
+            .is_some();
+        let add_bos_token = cfg_val
+            .as_ref()
+            .and_then(|c| c.get("add_bos_token"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(post_adds_bos);
+
+        let has_cfg_template = cfg_val
+            .as_ref()
+            .and_then(|c| c.get("chat_template"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_jinja = chat_template_jinja
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_chat_template = has_cfg_template || has_jinja;
+
+        let turn_start_id = token_to_id.get("<|turn>").copied();
+        let turn_end_id = token_to_id.get("<turn|>").copied();
+        let tool_resp_id = token_to_id.get("<|tool_response>").copied();
+
+        let mut stop_token_ids = vec![eos_token_id];
+        let push_unique = |vec: &mut Vec<u32>, tid: u32| {
+            if !vec.contains(&tid) {
+                vec.push(tid);
+            }
+        };
+        if let Some(tid) = turn_end_id {
+            push_unique(&mut stop_token_ids, tid);
+        }
+        if let Some(pid) = pad_token_id_opt {
+            push_unique(&mut stop_token_ids, pid);
+        }
+        for tok_name in ["<|eot|>", "<|im_end|>", "<|endoftext|>"] {
+            if let Some(&tid) = token_to_id.get(tok_name) {
+                push_unique(&mut stop_token_ids, tid);
+            }
+        }
+
+        let mut eog_token_ids = stop_token_ids.clone();
+        if let Some(tid) = tool_resp_id {
+            push_unique(&mut eog_token_ids, tid);
+        }
+
+        Ok(Self {
+            kind: TokenizerKind::Gpt2Bpe,
+            tokens,
+            scores: vec![0.0; n_vocab],
+            token_types,
+            token_to_id,
+            char_to_id,
+            byte_tokens,
+            merge_ranks,
+            special_tokens,
+            special_trie,
+            bos_token_id,
+            eos_token_id,
+            unk_token_id,
+            pad_token_id,
+            turn_start_id,
+            turn_end_id,
+            stop_token_ids,
+            eog_token_ids,
+            add_bos_token,
+            add_space_prefix: false,
             ignore_merges,
             has_chat_template,
             pre_type,
@@ -2037,5 +2310,81 @@ mod special_split_tests {
             elapsed < std::time::Duration::from_secs(5),
             "1 MiB adversarial input took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn from_hf_dir_parses_gpt4o_bpe_and_added_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "loopy_hf_tok_test_{}_{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut vocab = serde_json::Map::new();
+        for b in 0u8..=255 {
+            vocab.insert(gpt2_byte_to_char(b).to_string(), serde_json::json!(b as u32));
+        }
+        vocab.insert("hi".to_string(), serde_json::json!(256));
+
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 257, "content": "<|begin_of_text|>", "special": true},
+                {"id": 258, "content": "<|end_of_text|>", "special": true},
+                {"id": 259, "content": "<|eot|>", "special": true},
+                {"id": 260, "content": "<|finetune_right_pad|>", "special": true}
+            ],
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|\p{N}{1,3}"}},
+                    {"type": "ByteLevel", "add_prefix_space": false}
+                ]
+            },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ]
+            },
+            "model": {
+                "type": "BPE",
+                "ignore_merges": false,
+                "vocab": vocab,
+                "merges": [["h", "i"]]
+            }
+        });
+        std::fs::write(dir.join("tokenizer.json"), tok_json.to_string()).unwrap();
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::json!({
+                "bos_token": "<|begin_of_text|>",
+                "eos_token": "<|end_of_text|>",
+                "pad_token": "<|finetune_right_pad|>"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("chat_template.jinja"), "{{ messages }}").unwrap();
+
+        let tok = Tokenizer::from_hf_dir(&dir).unwrap();
+        assert_eq!(tok.kind(), TokenizerKind::Gpt2Bpe);
+        assert_eq!(tok.vocab_size(), 261);
+        assert_eq!(tok.bos_token_id(), 257);
+        assert_eq!(tok.eos_token_id(), 258);
+        assert_eq!(tok.pad_token_id(), 260);
+        assert!(tok.has_chat_template());
+        assert!(tok.stop_token_ids().contains(&258));
+        assert!(tok.stop_token_ids().contains(&259));
+
+        let ids = tok.encode("hi<|eot|>", true).unwrap();
+        assert_eq!(ids, vec![257, 256, 259]);
+        let decoded = tok.decode(&[256], true).unwrap();
+        assert_eq!(decoded, "hi");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
