@@ -15,6 +15,15 @@ Verifies without needing a GPU or PyTorch:
       audit against `dflash2_config.rs` & `glimmer_weights.rs`, AND live Rust `loopy-gguf`
       + `DFlash2Config::from_gguf` + `CpuDFlash2Drafter::from_gguf` + `inject`/`draft`
       execution (when `cargo` is available).
+  (e) `02c_train_grpo.py`: strict MATH-500/GSM8K/HumanEval/MBPP contamination guards,
+      composite verifiable reward scoring (math, isolated Python sandbox, Rust `rustc --test`,
+      `<think>...</think>` cleanliness, cross-bullet anti-repetition), Dr.GRPO unbiased
+      group-relative advantage & zero-variance skip, DAPO clip-higher (`0.20/0.28`), and
+      2-step synthetic tiny model GRPO training pass.
+  (f) `06_quant_exl3_student.py`: Ora-calibrated mixed-rate EXL3 allocation (`K1.5..K4`)
+      enforcing `<= 1.10 GiB` (4B) and `<= 1.95 GiB` (8B/9B), FWHT-128 self-inverse parity,
+      `exllamav3` YAML recipe export, Muse-30B CoT calibration splitting, and Loopy Native
+      EXL3 + `HAD128_IQ2_XXS` checkpoint emission & strict negative/positive verification.
 """
 
 from __future__ import annotations
@@ -567,6 +576,88 @@ def test_04_dflash2_gguf(verify_rust: bool = True) -> None:
     print("[PASS] (d) 04_train_dflash2.py GGUF v3 export & loopy-gguf / DFlash2Config / CpuDFlash2Drafter parity")
 
 
+# ---------------------------------------------------------------------------
+# (e) 02c_train_grpo.py: RLVR/Dr.GRPO/DAPO math, sandboxes, contamination guard
+# ---------------------------------------------------------------------------
+def test_02c_train_grpo() -> None:
+    m = _load_module("muse_02c_grpo", "02c_train_grpo.py")
+
+    # 1. Built-in end-to-end smoke test (rewards, sandboxes, Dr.GRPO, DAPO, 2-step pass)
+    rep = m.run_smoke_test()
+    assert rep["status"] == "PASS"
+    assert rep["python_sandbox_checked"] is True
+    assert rep["train_smoke"]["weight_delta"] > 0.0
+    assert all(math.isfinite(x) for x in rep["train_smoke"]["losses"])
+
+    # 2. Custom JSONL exclusion & verifiable prompt pool contamination blocking
+    with tempfile.TemporaryDirectory(prefix="muse_grpo_smoke_") as td:
+        td_p = pathlib.Path(td)
+        excl_p = td_p / "eval_holdout.jsonl"
+        excl_prompt = "Compute the exact remainder when 19^42 is divided by 23."
+        excl_p.write_text(json.dumps({"prompt": excl_prompt, "expected_answer": "1"}) + "\n", encoding="utf-8")
+
+        train_p = td_p / "train_mix.jsonl"
+        train_rows = [
+            {"id": "leak_1", "task_type": "math", "prompt": excl_prompt, "expected_answer": "1", "split": "train"},
+            {"id": "leak_2", "task_type": "math", "prompt": "Fresh question with test split", "expected_answer": "5", "split": "test"},
+            {"id": "clean_1", "task_type": "math", "prompt": "Compute 13 * 17 + 19. End with \\boxed{answer}.", "expected_answer": "240", "split": "train"},
+        ]
+        train_p.write_text("\n".join(json.dumps(r) for r in train_rows) + "\n", encoding="utf-8")
+
+        guard = m.ContaminationGuard()
+        guard.load_builtin_eval_fallbacks()
+        guard.load_jsonl_exclusions([excl_p])
+        prompts, stats = m.load_verifiable_prompts(
+            guard=guard,
+            prompts_jsonl=[train_p],
+            use_hf_datasets=False,
+            offline=True,
+        )
+        ids = {p.id for p in prompts}
+        assert "leak_1" not in ids and "leak_2" not in ids, "Contaminated prompts leaked into GRPO pool"
+        assert "clean_1" in ids and stats["blocked_contaminated"] >= 2
+
+    print("[PASS] (e) 02c_train_grpo.py Dr.GRPO/DAPO, verifiable rewards, sandboxes & contamination guard")
+
+
+# ---------------------------------------------------------------------------
+# (f) 06_quant_exl3_student.py: mixed-rate EXL3 planner, recipe & Loopy verifier
+# ---------------------------------------------------------------------------
+def test_06_quant_exl3_student() -> None:
+    m = _load_module("muse_06_exl3", "06_quant_exl3_student.py")
+
+    # 1. Built-in smoke test (4B/8B/9B size caps, FWHT128, recipe YAML, synthetic EXL3 export)
+    rep = m.run_smoke_test()
+    assert rep["status"] == "PASS" and rep["synthetic_ckpt_valid"] is True
+
+    # 2. Verify EXL3 K4 embedding mode planning & strict negative verifier checks
+    spec_4b = m.KNOWN_STUDENT_SPECS["Qwen/Qwen3-4B-Thinking-2507"]
+    plan_k4_emb = m.plan_mixed_rate_exl3(spec_4b, profile="qwen3-4b-1.85g", size_cap_gib=1.95, embed_mode="exl3-k4")
+    assert plan_k4_emb.total_disk_bytes <= int(1.95 * m.GIB)
+
+    with tempfile.TemporaryDirectory(prefix="muse_exl3_neg_") as td:
+        ckpt_dir = pathlib.Path(td) / "bad_exl3"
+        _, ok_rep = m.build_synthetic_qwen3_exl3_checkpoint(ckpt_dir)
+        assert ok_rep["valid"] is True
+
+        # Cap enforcement must fail when size_cap_gib is set below actual checkpoint size
+        tiny_cap_rep = m.verify_loopy_exl3_checkpoint(ckpt_dir, size_cap_gib=1e-6)
+        assert not tiny_cap_rep["valid"] and any("exceeds cap" in e for e in tiny_cap_rep["errors"])
+
+        # Corrupting mul1 magic bytes must be caught by strict verifier
+        sf_path = ckpt_dir / "model.safetensors"
+        raw = bytearray(sf_path.read_bytes())
+        magic = struct.pack("<I", m.EXL3_MUL1_MULT)
+        pos = raw.find(magic)
+        assert pos != -1
+        raw[pos : pos + 4] = b"\x00\x00\x00\x00"
+        sf_path.write_bytes(bytes(raw))
+        bad_mul1_rep = m.verify_loopy_exl3_checkpoint(ckpt_dir)
+        assert not bad_mul1_rep["valid"] and any("mul1 magic" in e for e in bad_mul1_rep["errors"])
+
+    print("[PASS] (f) 06_quant_exl3_student.py mixed-rate budget solver, recipe & Loopy EXL3 verifier")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="CPU smoke test suite for scripts/muse_distill/")
     ap.add_argument("--skip-rust", action="store_true", help="Skip live Rust loopy-gguf/DFlash2Config verification")
@@ -576,6 +667,8 @@ def main() -> None:
     test_02_train_student()
     test_03_wsp_bake()
     test_04_dflash2_gguf(verify_rust=not args.skip_rust)
+    test_02c_train_grpo()
+    test_06_quant_exl3_student()
     print("\nALL MUSE-DISTILL PIPELINE SMOKE TESTS PASSED!")
 
 

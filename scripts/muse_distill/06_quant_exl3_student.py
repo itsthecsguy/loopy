@@ -1,0 +1,1571 @@
+#!/usr/bin/env python3
+"""Stage 6: Mixed-Rate EXL3 Trellis Quantization Pipeline for 1-2 GB Loopy Students.
+
+Wraps `exllamav3` (`convert.py`) with:
+  1. Muse-30B CoT calibration corpus preparation (256-512 held-out verified CoT/math/code
+     sequences instead of generic WikiText-2, plus disjoint held-out perplexity eval split).
+  2. Ora-calibrated mixed-rate EXL3 trellis allocation (`K1.5..K4`, `mul1` codebook,
+     128-point Walsh-Hadamard) targeting strict Loopy size caps:
+       - `qwen3-4b-1.1g`       : Qwen3-4B-Thinking-2507 <= 1.10 GiB (Ora mixed K1.5..K4)
+       - `qwen3-4b-1.1g-nok15` : Qwen3-4B-Thinking-2507 <= 1.10 GiB (min K2.0 floor)
+       - `qwen3-4b-1.85g`      : Qwen3-4B-Thinking-2507 <= 1.95 GiB (near-lossless K3.5/K4)
+       - `qwen3-8b-1.95g`      : DeepSeek-R1-0528-Qwen3-8B / Qwen3-8B <= 1.95 GiB
+       - `qwen3-9b-1.95g`      : Qwen3.5-9B <= 1.95 GiB (future Phase-2 engine)
+     Higher bits go to sensitive outer layers & `v_proj`/`o_proj`/`down_proj`/`lm_head`;
+     lower bits go to middle `gate_proj`/`up_proj`/`q_proj`, with automatic budget solver.
+  3. Embedding compression matching `crates/loopy-gguf/src/exl3.rs`:
+       - `had128-iq2-xxs` (default): unties tied embeddings and stores `embed_tokens` as
+         CPU/disk-only `HAD128_IQ2_XXS` (`(H/256)*66` bytes/row + F16 `had128_su`, 0 GPU VRAM!)
+         while `lm_head` uses GPU EXL3 (`K2.5..K4`).
+       - `exl3-k4`: stores `embed_tokens` as EXL3 `K4` trellis (when budget permits).
+  4. Loopy-ready checkpoint normalization + strict verifier + optional PPL & `loopy pack`
+     verification emitting `exl3_verification_report.json`.
+  5. Self-contained `--smoke-test` verifying budget math across all 4B/8B/9B models,
+     recipe generation, synthetic Native EXL3 + `HAD128_IQ2_XXS` safetensors export, and
+     strict verification against `crates/loopy-gguf/src/exl3.rs`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import json
+import math
+import os
+import pathlib
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Exact EXL3 / HAD128_IQ2_XXS constants matching `crates/loopy-gguf/src/exl3.rs`
+# ---------------------------------------------------------------------------
+EXL3_TILE = 16
+EXL3_ROWS = 128
+EXL3_CHUNK_K = 256
+EXL3_HADAMARD_BLOCK = 128
+EXL3_MUL1_MULT = 0x83DC_D12D  # 2212286765u32
+EXL3_INV_SQRT_128_F32 = struct.unpack("<f", struct.pack("<I", 0x3DB5_04F3))[0]
+IQ2_XXS_BLOCK_ELEMS = 256
+IQ2_XXS_BLOCK_BYTES = 66  # 2.0625 bpw
+
+VALID_EXL3_K2: Tuple[int, ...] = (3, 4, 5, 6, 7, 8)  # K1.5, K2, K2.5, K3, K3.5, K4
+INTEGER_EXL3_K2: Tuple[int, ...] = (4, 6, 8)         # K2, K3, K4 (upstream exllamav3 convert.py)
+
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+
+# Default per-profile caps (strictly <= 1.10 GiB for 4B tier, <= 1.95 GiB for 8B/9B tier)
+PROFILE_DEFAULT_CAPS_GIB: Dict[str, float] = {
+    "qwen3-4b-1.1g": 1.10,
+    "qwen3-4b-1.1g-nok15": 1.10,
+    "qwen3-4b-1.85g": 1.95,
+    "qwen3-8b-1.95g": 1.95,
+    "qwen3-9b-1.95g": 1.95,
+}
+
+
+def k2_to_label(k2: int) -> str:
+    if k2 not in VALID_EXL3_K2:
+        raise ValueError(f"Unsupported EXL3 k2={k2} (expected 3..8)")
+    if (k2 & 1) == 0:
+        return f"K{k2 // 2}"
+    return f"K{k2 / 2.0:.1f}"
+
+
+def k2_to_rate(k2: int) -> float:
+    return k2 * 0.5
+
+
+def rate_to_k2(rate: float) -> int:
+    k2 = int(round(rate * 2.0))
+    if k2 not in VALID_EXL3_K2:
+        raise ValueError(f"Unsupported EXL3 rate={rate} (expected 1.5..4.0 in 0.5 steps)")
+    return k2
+
+
+def align_up(n: int, align: int) -> int:
+    return ((n + align - 1) // align) * align
+
+
+def exl3_matrix_bytes(n_rows: int, n_cols: int, k2: int) -> Tuple[int, int, int]:
+    """Returns `(wire_bytes, padded_rows, padded_cols)` matching `Exl3Rate::wire_bytes`."""
+    pr = align_up(n_rows, EXL3_ROWS)
+    pc = align_up(n_cols, EXL3_CHUNK_K)
+    wire = (pr * pc * k2) // 16
+    return wire, pr, pc
+
+
+def exl3_matrix_total_bytes(n_rows: int, n_cols: int, k2: int) -> int:
+    """Exact on-disk bytes for one Native EXL3 linear (trellis + F16 suh/svh + I32 mul1)."""
+    wire, pr, pc = exl3_matrix_bytes(n_rows, n_cols, k2)
+    return wire + (pc * 2) + (pr * 2) + 4
+
+
+def had128_iq2_xxs_bytes(vocab_size: int, hidden_size: int) -> Tuple[int, int]:
+    """Returns `(total_bytes, row_bytes)` for `HAD128_IQ2_XXS` embed_tokens + F16 `had128_su`."""
+    if hidden_size <= 0 or (hidden_size % IQ2_XXS_BLOCK_ELEMS) != 0:
+        raise ValueError(f"HAD128_IQ2_XXS requires hidden_size % 256 == 0, got {hidden_size}")
+    row_bytes = (hidden_size // IQ2_XXS_BLOCK_ELEMS) * IQ2_XXS_BLOCK_BYTES
+    total = vocab_size * row_bytes + hidden_size * 2
+    return total, row_bytes
+
+
+# ---------------------------------------------------------------------------
+# Reference Model Architectures (from scout report #233 + arbitrary HF config)
+# ---------------------------------------------------------------------------
+@dataclass
+class StudentArchSpec:
+    name: str
+    model_type: str
+    n_layers: int
+    hidden_size: int
+    intermediate_size: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    vocab_size: int
+    tie_word_embeddings: bool
+    has_qk_norm: bool = True
+    rms_norm_eps: float = 1e-6
+    rope_theta: float = 1_000_000.0
+    max_position_embeddings: int = 40960
+
+    @classmethod
+    def from_hf_config(cls, cfg: Dict[str, Any], name: str = "custom") -> "StudentArchSpec":
+        tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        h = int(tc["hidden_size"])
+        n_heads = int(tc["num_attention_heads"])
+        n_kv = int(tc.get("num_key_value_heads", n_heads))
+        hd = int(tc.get("head_dim", h // max(1, n_heads)))
+        mtype = str(tc.get("model_type") or cfg.get("model_type") or "qwen3")
+        rope = tc.get("rope_theta")
+        if rope is None and isinstance(tc.get("rope_parameters"), dict):
+            rope = tc["rope_parameters"].get("rope_theta")
+        return cls(
+            name=name,
+            model_type=mtype,
+            n_layers=int(tc["num_hidden_layers"]),
+            hidden_size=h,
+            intermediate_size=int(tc["intermediate_size"]),
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_kv,
+            head_dim=hd,
+            vocab_size=int(tc["vocab_size"]),
+            tie_word_embeddings=bool(tc.get("tie_word_embeddings", False)),
+            has_qk_norm=(mtype in ("qwen3", "qwen3_5", "qwen3_5_text")),
+            rms_norm_eps=float(tc.get("rms_norm_eps", 1e-6)),
+            rope_theta=float(rope if rope is not None else 1_000_000.0),
+            max_position_embeddings=int(tc.get("max_position_embeddings", 40960)),
+        )
+
+
+# Verified candidate specs from scout report #233
+KNOWN_STUDENT_SPECS: Dict[str, StudentArchSpec] = {
+    "Qwen/Qwen3-4B-Thinking-2507": StudentArchSpec(
+        name="Qwen3-4B-Thinking-2507",
+        model_type="qwen3",
+        n_layers=36,
+        hidden_size=2560,
+        intermediate_size=9728,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        vocab_size=151936,
+        tie_word_embeddings=True,
+    ),
+    "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B": StudentArchSpec(
+        name="DeepSeek-R1-0528-Qwen3-8B",
+        model_type="qwen3",
+        n_layers=36,
+        hidden_size=4096,
+        intermediate_size=12288,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        vocab_size=151936,
+        tie_word_embeddings=False,
+    ),
+    "Qwen/Qwen3-8B": StudentArchSpec(
+        name="Qwen3-8B",
+        model_type="qwen3",
+        n_layers=36,
+        hidden_size=4096,
+        intermediate_size=12288,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        vocab_size=151936,
+        tie_word_embeddings=False,
+    ),
+    "Qwen/Qwen3-1.7B": StudentArchSpec(
+        name="Qwen3-1.7B",
+        model_type="qwen3",
+        n_layers=28,
+        hidden_size=2048,
+        intermediate_size=6144,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        vocab_size=151936,
+        tie_word_embeddings=True,
+    ),
+    "Qwen/Qwen3.5-9B": StudentArchSpec(
+        name="Qwen3.5-9B",
+        model_type="qwen3_5",
+        n_layers=32,
+        hidden_size=4096,
+        intermediate_size=12288,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        head_dim=256,
+        vocab_size=248320,
+        tie_word_embeddings=False,
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Ora-Calibrated Mixed-Rate EXL3 Allocation Planner & Exact Budget Solver
+# ---------------------------------------------------------------------------
+@dataclass
+class TensorAllocation:
+    hf_prefix: str
+    loopy_name: str
+    layer_idx: Optional[int]
+    proj_type: str  # q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, lm_head
+    n_rows: int
+    n_cols: int
+    padded_rows: int
+    padded_cols: int
+    k2: int
+    sensitivity: float
+    min_k2: int
+    max_k2: int
+
+    @property
+    def rate(self) -> float:
+        return k2_to_rate(self.k2)
+
+    @property
+    def label(self) -> str:
+        return k2_to_label(self.k2)
+
+    @property
+    def total_bytes(self) -> int:
+        return exl3_matrix_total_bytes(self.n_rows, self.n_cols, self.k2)
+
+    @property
+    def num_params(self) -> int:
+        return self.n_rows * self.n_cols
+
+
+@dataclass
+class QuantPlan:
+    profile: str
+    spec: StudentArchSpec
+    embed_mode: str  # "had128-iq2-xxs" | "exl3-k4"
+    size_cap_gib: float
+    integer_rates_only: bool
+    allocations: List[TensorAllocation]
+    embed_bytes: int
+    norms_bytes: int
+    metadata_overhead_bytes: int
+    layer_bytes: int
+    lm_head_bytes: int
+    total_disk_bytes: int
+    gpu_resident_bytes: int
+    avg_layer_bpw: float
+    rate_histogram: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def total_disk_gib(self) -> float:
+        return self.total_disk_bytes / float(GIB)
+
+    @property
+    def gpu_resident_gib(self) -> float:
+        return self.gpu_resident_bytes / float(GIB)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "profile": self.profile,
+            "model_name": self.spec.name,
+            "model_type": self.spec.model_type,
+            "embed_mode": self.embed_mode,
+            "size_cap_gib": self.size_cap_gib,
+            "integer_rates_only": self.integer_rates_only,
+            "layer_bytes": self.layer_bytes,
+            "layer_gib": round(self.layer_bytes / float(GIB), 4),
+            "embed_bytes": self.embed_bytes,
+            "embed_gib": round(self.embed_bytes / float(GIB), 4),
+            "lm_head_bytes": self.lm_head_bytes,
+            "lm_head_gib": round(self.lm_head_bytes / float(GIB), 4),
+            "norms_bytes": self.norms_bytes,
+            "total_disk_bytes": self.total_disk_bytes,
+            "total_disk_gib": round(self.total_disk_gib, 4),
+            "gpu_resident_bytes": self.gpu_resident_bytes,
+            "gpu_resident_gib": round(self.gpu_resident_gib, 4),
+            "within_cap": self.total_disk_bytes <= int(self.size_cap_gib * GIB),
+            "avg_layer_bpw": round(self.avg_layer_bpw, 4),
+            "rate_histogram": self.rate_histogram,
+            "num_matrices": len(self.allocations),
+        }
+
+
+# Sensitivity ranking calibrated directly from Ora-1.9bpw (scout report #233):
+#   v_proj (highest!) > lm_head > o_proj > k_proj > down_proj > q_proj > up_proj > gate_proj
+_PROJ_BASE_SENSITIVITY: Dict[str, float] = {
+    "v_proj": 10.0,
+    "lm_head": 8.8,
+    "o_proj": 7.5,
+    "k_proj": 6.6,
+    "down_proj": 5.8,
+    "q_proj": 3.8,
+    "up_proj": 3.0,
+    "gate_proj": 2.0,
+}
+
+
+def _layer_position_boost(layer_idx: int, n_layers: int) -> float:
+    """Outer layers (first 3 and last 3) carry higher quantization sensitivity than mid layers."""
+    if layer_idx == 0 or layer_idx == n_layers - 1:
+        return 2.2
+    if layer_idx in (1, 2, n_layers - 2, n_layers - 3):
+        return 1.3
+    if layer_idx == 3 or layer_idx == n_layers - 4:
+        return 0.6
+    # Late-middle layers are slightly more sensitive than early-middle for reasoning
+    if layer_idx >= int(n_layers * 0.75):
+        return 0.25
+    return 0.0
+
+
+def _snap_k2(k2: int, allowed: Sequence[int]) -> int:
+    return min(allowed, key=lambda a: (abs(a - k2), -a))
+
+
+def resolve_profile_name(spec: StudentArchSpec, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    non_emb_params = spec.n_layers * (
+        2 * spec.hidden_size * (spec.num_attention_heads * spec.head_dim)
+        + 2 * spec.hidden_size * (spec.num_key_value_heads * spec.head_dim)
+        + 3 * spec.hidden_size * spec.intermediate_size
+    )
+    if non_emb_params <= 4_500_000_000:
+        return "qwen3-4b-1.1g"
+    if spec.vocab_size >= 200_000:
+        return "qwen3-9b-1.95g"
+    return "qwen3-8b-1.95g"
+
+
+def plan_mixed_rate_exl3(
+    spec: StudentArchSpec,
+    *,
+    profile: str = "auto",
+    size_cap_gib: Optional[float] = None,
+    embed_mode: str = "had128-iq2-xxs",
+    integer_rates_only: bool = False,
+    metadata_margin_bytes: int = 4 * MIB,
+) -> QuantPlan:
+    """Builds an Ora-calibrated mixed-rate EXL3 plan strictly guaranteed to fit `size_cap_gib`."""
+    prof = resolve_profile_name(spec, profile)
+    cap_gib = size_cap_gib if (size_cap_gib is not None and size_cap_gib > 0.0) else PROFILE_DEFAULT_CAPS_GIB.get(prof, 1.95)
+    cap_bytes = int(cap_gib * GIB)
+    allowed_k2 = list(INTEGER_EXL3_K2 if integer_rates_only else VALID_EXL3_K2)
+
+    q_dim = spec.num_attention_heads * spec.head_dim
+    kv_dim = spec.num_key_value_heads * spec.head_dim
+    h = spec.hidden_size
+    ff = spec.intermediate_size
+
+    # Embedding footprint (untied HAD128_IQ2_XXS by default -> 0 GPU VRAM!)
+    if embed_mode == "had128-iq2-xxs":
+        embed_bytes, _ = had128_iq2_xxs_bytes(spec.vocab_size, h)
+        embed_on_gpu = False
+    elif embed_mode == "exl3-k4":
+        embed_bytes = exl3_matrix_total_bytes(spec.vocab_size, h, 8)
+        embed_on_gpu = True
+    else:
+        raise ValueError(f"Unsupported embed_mode={embed_mode!r} (expected 'had128-iq2-xxs' or 'exl3-k4')")
+
+    # Norm tensors (BF16 = 2B per element)
+    per_layer_norms = 2 * h + (2 * spec.head_dim if spec.has_qk_norm else 0)
+    norms_bytes = (spec.n_layers * per_layer_norms + h) * 2
+
+    # Base profile rate policy (initial target k2 + floor/ceiling per projection)
+    is_no_k15 = (prof == "qwen3-4b-1.1g-nok15") or integer_rates_only
+    is_high_4b = prof == "qwen3-4b-1.85g"
+    min_global_k2 = 4 if is_no_k15 else 3
+
+    def initial_k2_and_bounds(proj: str, lidx: Optional[int]) -> Tuple[int, int, int]:
+        outer = (lidx is not None) and (lidx <= 2 or lidx >= spec.n_layers - 3)
+        edge = (lidx is not None) and (lidx == 0 or lidx == spec.n_layers - 1)
+        if is_high_4b:
+            if proj in ("v_proj", "o_proj", "down_proj", "lm_head"):
+                return _snap_k2(8, allowed_k2), _snap_k2(6, allowed_k2), 8
+            return _snap_k2(7, allowed_k2), _snap_k2(6, allowed_k2), 8
+        if prof == "qwen3-4b-1.1g-nok15":
+            if proj == "v_proj":
+                return _snap_k2(6 if outer else 5, allowed_k2), 4, 8
+            if proj in ("k_proj", "o_proj"):
+                return _snap_k2(5 if outer else 4, allowed_k2), 4, 8
+            if proj == "lm_head":
+                return _snap_k2(5, allowed_k2), 4, 8
+            if proj == "down_proj":
+                return _snap_k2(5 if edge else 4, allowed_k2), 4, 8
+            return 4, 4, 8
+        if prof == "qwen3-4b-1.1g":
+            if proj == "v_proj":
+                return _snap_k2(8 if outer else 7, allowed_k2), 6, 8
+            if proj in ("k_proj", "o_proj"):
+                return _snap_k2(6 if outer else 5, allowed_k2), 4, 8
+            if proj == "lm_head":
+                return _snap_k2(5, allowed_k2), 4, 8
+            if proj == "down_proj":
+                return _snap_k2(5 if edge else 4, allowed_k2), 4, 8
+            if proj == "q_proj":
+                return _snap_k2(5 if edge else 4, allowed_k2), min_global_k2, 8
+            if proj == "up_proj":
+                return _snap_k2(4 if outer else 3, allowed_k2), min_global_k2, 8
+            # gate_proj
+            return _snap_k2(4 if edge else 3, allowed_k2), min_global_k2, 8
+        # 8B / 9B <= 1.95 GiB tier (Ora-calibrated!)
+        if proj == "v_proj":
+            return _snap_k2(8 if (lidx is not None and lidx >= 4) else 6, allowed_k2), 6, 8
+        if proj in ("k_proj", "o_proj"):
+            return _snap_k2(5 if outer else 4, allowed_k2), 4, 8
+        if proj == "lm_head":
+            return _snap_k2(5, allowed_k2), 4, 8
+        if proj == "down_proj":
+            return _snap_k2(4, allowed_k2), 4, 8
+        if proj == "q_proj":
+            return _snap_k2(4 if outer else 3, allowed_k2), min_global_k2, 8
+        if proj == "up_proj":
+            return _snap_k2(4 if outer else 3, allowed_k2), min_global_k2, 8
+        # gate_proj
+        return _snap_k2(4 if edge else 3, allowed_k2), min_global_k2, 8
+
+    layer_defs: List[Tuple[str, str, str, int, int]] = [
+        ("self_attn.q_proj", "attn_q", "q_proj", q_dim, h),
+        ("self_attn.k_proj", "attn_k", "k_proj", kv_dim, h),
+        ("self_attn.v_proj", "attn_v", "v_proj", kv_dim, h),
+        ("self_attn.o_proj", "attn_output", "o_proj", h, q_dim),
+        ("mlp.gate_proj", "ffn_gate", "gate_proj", ff, h),
+        ("mlp.up_proj", "ffn_up", "up_proj", ff, h),
+        ("mlp.down_proj", "ffn_down", "down_proj", h, ff),
+    ]
+
+    allocs: List[TensorAllocation] = []
+    for lidx in range(spec.n_layers):
+        pos_boost = _layer_position_boost(lidx, spec.n_layers)
+        for hf_sub, loopy_sub, proj, nr, nc in layer_defs:
+            k2, lo_k2, hi_k2 = initial_k2_and_bounds(proj, lidx)
+            _, pr, pc = exl3_matrix_bytes(nr, nc, k2)
+            allocs.append(
+                TensorAllocation(
+                    hf_prefix=f"model.layers.{lidx}.{hf_sub}",
+                    loopy_name=f"blk.{lidx}.{loopy_sub}.weight",
+                    layer_idx=lidx,
+                    proj_type=proj,
+                    n_rows=nr,
+                    n_cols=nc,
+                    padded_rows=pr,
+                    padded_cols=pc,
+                    k2=k2,
+                    sensitivity=_PROJ_BASE_SENSITIVITY[proj] + pos_boost,
+                    min_k2=max(min_global_k2, lo_k2),
+                    max_k2=hi_k2,
+                )
+            )
+
+    # lm_head (always EXL3 on GPU)
+    lm_k2, lm_lo, lm_hi = initial_k2_and_bounds("lm_head", None)
+    _, lm_pr, lm_pc = exl3_matrix_bytes(spec.vocab_size, h, lm_k2)
+    allocs.append(
+        TensorAllocation(
+            hf_prefix="lm_head",
+            loopy_name="output.weight",
+            layer_idx=None,
+            proj_type="lm_head",
+            n_rows=spec.vocab_size,
+            n_cols=h,
+            padded_rows=lm_pr,
+            padded_cols=lm_pc,
+            k2=lm_k2,
+            sensitivity=_PROJ_BASE_SENSITIVITY["lm_head"],
+            min_k2=max(min_global_k2, lm_lo),
+            max_k2=lm_hi,
+        )
+    )
+
+    fixed_bytes = embed_bytes + norms_bytes + metadata_margin_bytes
+
+    def current_total_bytes() -> int:
+        return fixed_bytes + sum(a.total_bytes for a in allocs)
+
+    # Step 1: If over budget, greedily step down least-sensitive tensors (respecting min_k2 first,
+    # then relaxing to global min_global_k2 if needed so size_cap_gib is NEVER violated!).
+    def step_down_pass(respect_tensor_floor: bool) -> None:
+        while current_total_bytes() > cap_bytes:
+            candidates = []
+            for a in allocs:
+                floor = a.min_k2 if respect_tensor_floor else min_global_k2
+                lower_opts = [x for x in allowed_k2 if floor <= x < a.k2]
+                if lower_opts:
+                    nxt = max(lower_opts)
+                    saved = a.total_bytes - exl3_matrix_total_bytes(a.n_rows, a.n_cols, nxt)
+                    # Minimize sensitivity cost per byte saved
+                    candidates.append((a.sensitivity, -saved, a, nxt))
+            if not candidates:
+                break
+            candidates.sort(key=lambda t: (t[0], t[1]))
+            _, _, best_a, best_nxt = candidates[0]
+            best_a.k2 = best_nxt
+
+    step_down_pass(respect_tensor_floor=True)
+    if current_total_bytes() > cap_bytes:
+        step_down_pass(respect_tensor_floor=False)
+
+    # Step 2: If comfortably under budget, greedily upgrade by marginal rate-distortion per byte
+    # (diminishing returns `2^(-0.5 * (k2 - 3))` ensures tiny high-sensitivity projections like
+    # v_proj/k_proj/outer o_proj upgrade before huge lm_head jumps from K3 -> K4!).
+    target_fill_bytes = int(cap_bytes * 0.992)
+    while current_total_bytes() < target_fill_bytes:
+        rem = target_fill_bytes - current_total_bytes()
+        candidates = []
+        for a in allocs:
+            higher_opts = [x for x in allowed_k2 if a.k2 < x <= a.max_k2]
+            if not higher_opts:
+                continue
+            nxt = min(higher_opts)
+            cost = exl3_matrix_total_bytes(a.n_rows, a.n_cols, nxt) - a.total_bytes
+            if cost <= rem:
+                cost_mib = max(0.5, cost / float(MIB))
+                diminishing = 2.0 ** (-0.55 * (a.k2 - 3))
+                score = (a.sensitivity * diminishing) / (cost_mib ** 0.35)
+                candidates.append((score, -cost, a, nxt))
+        if not candidates:
+            break
+        candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        _, _, best_a, best_nxt = candidates[0]
+        best_a.k2 = best_nxt
+
+    layer_allocs = [a for a in allocs if a.layer_idx is not None]
+    lm_alloc = next(a for a in allocs if a.proj_type == "lm_head")
+    layer_bytes = sum(a.total_bytes for a in layer_allocs)
+    lm_head_bytes = lm_alloc.total_bytes
+    total_disk_bytes = fixed_bytes + layer_bytes + lm_head_bytes
+    gpu_resident_bytes = layer_bytes + lm_head_bytes + norms_bytes + (embed_bytes if embed_on_gpu else 0)
+
+    total_layer_params = sum(a.num_params for a in layer_allocs)
+    weighted_bits = sum(a.num_params * a.rate for a in layer_allocs)
+    avg_layer_bpw = weighted_bits / float(max(1, total_layer_params))
+
+    hist: Dict[str, int] = {}
+    for a in allocs:
+        hist[a.label] = hist.get(a.label, 0) + 1
+
+    return QuantPlan(
+        profile=prof,
+        spec=spec,
+        embed_mode=embed_mode,
+        size_cap_gib=cap_gib,
+        integer_rates_only=integer_rates_only,
+        allocations=allocs,
+        embed_bytes=embed_bytes,
+        norms_bytes=norms_bytes,
+        metadata_overhead_bytes=metadata_margin_bytes,
+        layer_bytes=layer_bytes,
+        lm_head_bytes=lm_head_bytes,
+        total_disk_bytes=total_disk_bytes,
+        gpu_resident_bytes=gpu_resident_bytes,
+        avg_layer_bpw=avg_layer_bpw,
+        rate_histogram=dict(sorted(hist.items())),
+    )
+
+
+def render_exllamav3_recipe_yaml(plan: QuantPlan) -> str:
+    """Emits an `exllamav3` `convert.py -rcp <recipe.yaml>` mixed-rate recipe."""
+    lines = [
+        f"# Auto-generated by 06_quant_exl3_student.py for {plan.spec.name} ({plan.profile})",
+        f"# Target disk cap: <= {plan.size_cap_gib:.2f} GiB | Planned total: {plan.total_disk_gib:.4f} GiB",
+        f"# Embed mode: {plan.embed_mode} | Codebook: mul1",
+        f"target_bpw: {plan.avg_layer_bpw:.4f}",
+        "tensors:",
+    ]
+    for a in plan.allocations:
+        if a.proj_type == "lm_head":
+            continue
+        val = str(int(a.rate)) if (a.k2 & 1) == 0 else f"{a.rate:.1f}"
+        lines.append(f'  "{a.hf_prefix}": {val}')
+    lm = next(a for a in plan.allocations if a.proj_type == "lm_head")
+    lm_val = str(int(lm.rate)) if (lm.k2 & 1) == 0 else f"{lm.rate:.1f}"
+    lines.append(f'  "lm_head": {lm_val}')
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Held-Out Muse-30B CoT Calibration & Perplexity Eval Corpus Builder
+# ---------------------------------------------------------------------------
+BUILTIN_CALIB_PASSAGES: List[str] = [
+    (
+        "<|im_start|>user\nFind the sum of all positive integers n <= 200 divisible by 3 or 5 but not 15.\n"
+        "<|im_end|>\n<|im_start|>assistant\n<think>\nMultiples of 3: 3*(66*67/2)=6633. Multiples of 5: "
+        "5*(40*41/2)=4100. Multiples of 15 counted twice: 2*15*(13*14/2)=2730. Total=6633+4100-2730=8003.\n"
+        "</think>\n\nThe required sum is \\boxed{8003}.<|im_end|>"
+    ),
+    (
+        "<|im_start|>user\nWrite an O(n log n) Rust merge_intervals function with unit tests.\n"
+        "<|im_end|>\n<|im_start|>assistant\n<think>\nSort intervals by start coordinate, then sweep linearly "
+        "merging whenever next.0 <= cur.1.\n</think>\n\n```rust\npub fn merge_intervals(mut ivs: Vec<(i64, i64)>) -> Vec<(i64, i64)> {\n"
+        "    ivs.sort_unstable();\n    let mut out: Vec<(i64, i64)> = Vec::new();\n    for (s, e) in ivs {\n"
+        "        if let Some(last) = out.last_mut() { if s <= last.1 { last.1 = last.1.max(e); continue; } }\n"
+        "        out.push((s, e));\n    }\n    out\n}\n```<|im_end|>"
+    ),
+    (
+        "<|im_start|>user\nExplain how 128-point Walsh-Hadamard pre-rotation improves low-bit trellis quantization.\n"
+        "<|im_end|>\n<|im_start|>assistant\n<think>\nOutlier weights and activation channels concentrate variance "
+        "along coordinate axes. Multiplying by random Rademacher signs su and orthonormal H_128 spreads energy "
+        "uniformly across 128 channels (incoherence processing), reducing worst-case trellis distortion.\n</think>\n\n"
+        "Walsh-Hadamard rotation spreads coordinate outliers isotropically across 128-element blocks so low-rate "
+        "codebooks (`K1.5..K4`) operate on near-Gaussian distributions.<|im_end|>"
+    ),
+    (
+        "<|im_start|>user\nImplement Dijkstra's shortest path in Python with a min-heap.\n"
+        "<|im_end|>\n<|im_start|>assistant\n<think>\nMaintain a dist dict and heapq of (d, u), skipping stale entries.\n"
+        "</think>\n\n```python\nimport heapq\ndef dijkstra(adj, src):\n    dist = {src: 0}\n    pq = [(0, src)]\n"
+        "    while pq:\n        d, u = heapq.heappop(pq)\n        if d > dist.get(u, 10**18): continue\n"
+        "        for v, w in adj.get(u, ()):\n            nd = d + w\n            if nd < dist.get(v, 10**18):\n"
+        "                dist[v] = nd; heapq.heappush(pq, (nd, v))\n    return dist\n```<|im_end|>"
+    ),
+]
+
+
+def build_cot_calibration_splits(
+    *,
+    cot_jsonl: Optional[pathlib.Path],
+    out_dir: pathlib.Path,
+    cal_rows: int = 256,
+    eval_rows: int = 48,
+    seed: int = 42,
+) -> Tuple[pathlib.Path, pathlib.Path, Dict[str, int]]:
+    """Builds disjoint Muse-30B CoT calibration & held-out perplexity text files."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cal_path = out_dir / "calib_muse_cot.txt"
+    eval_path = out_dir / "eval_heldout_cot.txt"
+
+    samples: List[str] = []
+    if cot_jsonl is not None and cot_jsonl.is_file():
+        with cot_jsonl.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                prompt = str(obj.get("prompt") or "").strip()
+                asst = str(obj.get("assistant_text") or "").strip()
+                if not asst and obj.get("thinking") and obj.get("answer"):
+                    asst = f"<think>\n{obj['thinking']}\n</think>\n\n{obj['answer']}"
+                if prompt and asst:
+                    samples.append(
+                        f"<|im_start|>user\n{prompt}<|im_end|>\n"
+                        f"<|im_start|>assistant\n{asst}<|im_end|>"
+                    )
+
+    rng = random.Random(seed)
+    rng.shuffle(samples)
+
+    if len(samples) >= eval_rows + 32:
+        eval_texts = samples[:eval_rows]
+        cal_texts = samples[eval_rows : eval_rows + cal_rows]
+    elif samples:
+        n_ev = max(1, min(eval_rows, len(samples) // 5))
+        eval_texts = samples[:n_ev]
+        cal_texts = samples[n_ev:] + BUILTIN_CALIB_PASSAGES * 8
+    else:
+        cal_texts = BUILTIN_CALIB_PASSAGES * max(1, cal_rows // len(BUILTIN_CALIB_PASSAGES))
+        eval_texts = BUILTIN_CALIB_PASSAGES * max(1, eval_rows // len(BUILTIN_CALIB_PASSAGES))
+
+    cal_path.write_text("\n\n".join(cal_texts) + "\n", encoding="utf-8")
+    eval_path.write_text("\n\n".join(eval_texts) + "\n", encoding="utf-8")
+    return cal_path, eval_path, {
+        "source_rows": len(samples),
+        "cal_samples": len(cal_texts),
+        "eval_samples": len(eval_texts),
+        "cal_bytes": cal_path.stat().st_size,
+        "eval_bytes": eval_path.stat().st_size,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Orthonormal FWHT-128 & Safetensors I/O (Zero External Deps)
+# ---------------------------------------------------------------------------
+def fwht128_block_pure(x: Sequence[float]) -> List[float]:
+    """Exact 128-point Sylvester Walsh-Hadamard transform matching `exl3.rs::fwht128_block_inplace`."""
+    if len(x) != EXL3_HADAMARD_BLOCK:
+        raise ValueError(f"Expected 128 elements, got {len(x)}")
+    buf = [float(v) for v in x]
+    h = 1
+    while h < EXL3_HADAMARD_BLOCK:
+        step = h * 2
+        i = 0
+        while i < EXL3_HADAMARD_BLOCK:
+            for j in range(h):
+                a = buf[i + j]
+                b = buf[i + j + h]
+                buf[i + j] = a + b
+                buf[i + j + h] = a - b
+            i += step
+        h = step
+    inv = EXL3_INV_SQRT_128_F32
+    return [v * inv for v in buf]
+
+
+def write_safetensors_pure(
+    path: pathlib.Path,
+    tensors: Sequence[Tuple[str, str, Sequence[int], bytes]],
+    metadata: Optional[Dict[str, str]] = None,
+) -> int:
+    """Writes a valid HuggingFace safetensors file in pure Python (no numpy/torch required)."""
+    header: Dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = dict(metadata)
+    payload_parts: List[bytes] = []
+    offset = 0
+    for name, dtype, shape, raw in tensors:
+        lo = offset
+        hi = lo + len(raw)
+        header[name] = {
+            "dtype": dtype,
+            "shape": list(shape),
+            "data_offsets": [lo, hi],
+        }
+        payload_parts.append(raw)
+        offset = hi
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    # Pad header to 8-byte alignment for mmap friendliness
+    pad = (-len(header_bytes)) % 8
+    if pad:
+        header_bytes += b" " * pad
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for part in payload_parts:
+            f.write(part)
+    return path.stat().st_size
+
+
+def read_safetensors_headers(ckpt_dir: pathlib.Path) -> Tuple[Dict[str, Dict[str, Any]], int, Dict[str, pathlib.Path]]:
+    """Reads tensor descriptors across single or sharded safetensors in `ckpt_dir` (zero-copy header read)."""
+    index_path = ckpt_dir / "model.safetensors.index.json"
+    shard_files: List[pathlib.Path] = []
+    if index_path.is_file():
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        seen: List[str] = []
+        for sf in idx.get("weight_map", {}).values():
+            if sf not in seen:
+                seen.append(sf)
+        shard_files = [ckpt_dir / sf for sf in seen]
+    elif (ckpt_dir / "model.safetensors").is_file():
+        shard_files = [ckpt_dir / "model.safetensors"]
+    else:
+        shard_files = sorted(ckpt_dir.glob("*.safetensors"))
+
+    if not shard_files:
+        raise FileNotFoundError(f"No .safetensors files found in {ckpt_dir}")
+
+    tensors: Dict[str, Dict[str, Any]] = {}
+    tensor_to_file: Dict[str, pathlib.Path] = {}
+    total_file_bytes = 0
+
+    for sf in shard_files:
+        if not sf.is_file():
+            raise FileNotFoundError(f"Missing safetensors shard referenced by index: {sf}")
+        total_file_bytes += sf.stat().st_size
+        with sf.open("rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+            data_base = 8 + hlen
+        for name, info in hdr.items():
+            if name == "__metadata__":
+                continue
+            lo, hi = info["data_offsets"]
+            tensors[name] = {
+                "dtype": info["dtype"],
+                "shape": list(info["shape"]),
+                "byte_len": hi - lo,
+                "file_offset": data_base + lo,
+            }
+            tensor_to_file[name] = sf
+
+    return tensors, total_file_bytes, tensor_to_file
+
+
+def _read_tensor_bytes_from_file(path: pathlib.Path, info: Dict[str, Any]) -> bytes:
+    with path.open("rb") as f:
+        f.seek(info["file_offset"])
+        return f.read(info["byte_len"])
+
+
+# ---------------------------------------------------------------------------
+# Strict Loopy Exl3Checkpoint Verifier (matches `crates/loopy-gguf/src/exl3.rs`)
+# ---------------------------------------------------------------------------
+def verify_loopy_exl3_checkpoint(
+    ckpt_dir: pathlib.Path,
+    *,
+    size_cap_gib: Optional[float] = None,
+    require_qwen3_qk_norms: bool = False,
+) -> Dict[str, Any]:
+    """Validates an EXL3 checkpoint directory strictly against `crates/loopy-gguf/src/exl3.rs`."""
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    cfg_path = ckpt_dir / "config.json"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing config.json in {ckpt_dir}")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    spec = StudentArchSpec.from_hf_config(cfg, name=ckpt_dir.name)
+
+    qcfg = cfg.get("quantization_config")
+    qcfg_file = ckpt_dir / "quantization_config.json"
+    if qcfg is None and qcfg_file.is_file():
+        qcfg = json.loads(qcfg_file.read_text(encoding="utf-8"))
+
+    tensors, total_sf_bytes, t2f = read_safetensors_headers(ckpt_dir)
+
+    # Identify format (NativeExl3 vs OraHumming)
+    qmethod = (qcfg or {}).get("quant_method") if isinstance(qcfg, dict) else None
+    if qmethod == "exl3" or any(k.endswith(".trellis") for k in tensors):
+        fmt = "native_exl3"
+    elif qmethod == "ora" or any(k.endswith(".qtip_su") for k in tensors):
+        fmt = "ora_humming"
+    else:
+        fmt = "unknown"
+        errors.append("Cannot determine EXL3 checkpoint format (no quant_method=='exl3'/'ora' or .trellis/.qtip_su tensors)")
+
+    lm_prefix = "model.language_model." if any(k.startswith("model.language_model.") for k in tensors) else "model."
+
+    # Check every expected EXL3 projection
+    proj_suffixes = [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+    ]
+    prefixes = [f"{lm_prefix}layers.{l}.{s}" for l in range(spec.n_layers) for s in proj_suffixes] + ["lm_head"]
+
+    rate_hist: Dict[str, int] = {}
+    matrix_count = 0
+    total_matrix_bytes = 0
+    weighted_bits = 0.0
+    layer_params = 0
+
+    for pref in prefixes:
+        if fmt == "native_exl3":
+            w_key, su_key, sv_key, m1_key = f"{pref}.trellis", f"{pref}.suh", f"{pref}.svh", f"{pref}.mul1"
+            if w_key not in tensors:
+                errors.append(f"Missing EXL3 tensor {w_key}")
+                continue
+            wi = tensors[w_key]
+            if wi["dtype"] != "I16" or len(wi["shape"]) != 3:
+                errors.append(f"{w_key}: expected 3D I16, got {wi['dtype']} {wi['shape']}")
+                continue
+            k16, n16, w16 = wi["shape"]
+            n_cols, n_rows = k16 * EXL3_TILE, n16 * EXL3_TILE
+            if (n_rows % EXL3_ROWS) != 0 or (n_cols % EXL3_CHUNK_K) != 0:
+                errors.append(f"{w_key}: invalid EXL3 alignment n_rows={n_rows} (mod 128), n_cols={n_cols} (mod 256)")
+            if (w16 % 8) != 0 or (w16 // 8) not in VALID_EXL3_K2:
+                errors.append(f"{w_key}: invalid trellis dim2={w16} (expected 8*k2 with k2 in 3..8)")
+                continue
+            k2 = w16 // 8
+            if su_key not in tensors or tensors[su_key]["dtype"] != "F16" or tensors[su_key]["shape"] != [n_cols]:
+                errors.append(f"{su_key}: missing or invalid F16 [{n_cols}]")
+            if sv_key not in tensors or tensors[sv_key]["dtype"] != "F16" or tensors[sv_key]["shape"] != [n_rows]:
+                errors.append(f"{sv_key}: missing or invalid F16 [{n_rows}]")
+            if m1_key not in tensors:
+                errors.append(f"{m1_key}: missing required mul1 codebook marker")
+            else:
+                m_bytes = _read_tensor_bytes_from_file(t2f[m1_key], tensors[m1_key])
+                if len(m_bytes) != 4 or struct.unpack("<I", m_bytes)[0] != EXL3_MUL1_MULT:
+                    errors.append(f"{m1_key}: invalid mul1 magic bytes (expected {EXL3_MUL1_MULT:#010x})")
+            lbl = k2_to_label(k2)
+            rate_hist[lbl] = rate_hist.get(lbl, 0) + 1
+            matrix_count += 1
+            total_matrix_bytes += wi["byte_len"] + tensors.get(su_key, {}).get("byte_len", 0) + tensors.get(sv_key, {}).get("byte_len", 0)
+            if pref != "lm_head":
+                p_n = n_rows * n_cols
+                layer_params += p_n
+                weighted_bits += p_n * k2_to_rate(k2)
+        elif fmt == "ora_humming":
+            w_key, su_key, sv_key = f"{pref}.weight", f"{pref}.qtip_su", f"{pref}.qtip_sv"
+            if w_key not in tensors:
+                errors.append(f"Missing Ora EXL3 tensor {w_key}")
+                continue
+            wi = tensors[w_key]
+            if wi["dtype"] != "I32" or len(wi["shape"]) != 2:
+                errors.append(f"{w_key}: expected 2D I32, got {wi['dtype']} {wi['shape']}")
+                continue
+            if su_key not in tensors or sv_key not in tensors:
+                errors.append(f"{pref}: missing qtip_su or qtip_sv")
+                continue
+            n_cols = tensors[su_key]["shape"][0]
+            n_rows = tensors[sv_key]["shape"][0]
+            if (n_rows % EXL3_ROWS) != 0 or (n_cols % EXL3_CHUNK_K) != 0:
+                errors.append(f"{w_key}: invalid EXL3 alignment n_rows={n_rows}, n_cols={n_cols}")
+            k2 = (wi["shape"][1] * 4) // max(1, n_rows)
+            if k2 not in VALID_EXL3_K2:
+                errors.append(f"{w_key}: invalid k2={k2}")
+                continue
+            lbl = k2_to_label(k2)
+            rate_hist[lbl] = rate_hist.get(lbl, 0) + 1
+            matrix_count += 1
+            total_matrix_bytes += wi["byte_len"] + tensors[su_key]["byte_len"] + tensors[sv_key]["byte_len"]
+            if pref != "lm_head":
+                p_n = n_rows * n_cols
+                layer_params += p_n
+                weighted_bits += p_n * k2_to_rate(k2)
+
+    # Check embeddings (HAD128_IQ2_XXS or EXL3 or dense)
+    emb_w_key = f"{lm_prefix}embed_tokens.weight"
+    emb_su_key = f"{lm_prefix}embed_tokens.had128_su"
+    emb_trellis_key = f"{lm_prefix}embed_tokens.trellis"
+    embed_kind = "missing"
+    if emb_w_key in tensors and emb_su_key in tensors and tensors[emb_w_key]["dtype"] == "U8":
+        embed_kind = "had128_iq2_xxs"
+        exp_rb = (spec.hidden_size // IQ2_XXS_BLOCK_ELEMS) * IQ2_XXS_BLOCK_BYTES
+        if tensors[emb_w_key]["shape"] != [spec.vocab_size, exp_rb]:
+            errors.append(
+                f"{emb_w_key}: expected HAD128_IQ2_XXS shape [{spec.vocab_size}, {exp_rb}], got {tensors[emb_w_key]['shape']}"
+            )
+        if tensors[emb_su_key]["dtype"] != "F16" or tensors[emb_su_key]["shape"] != [spec.hidden_size]:
+            errors.append(f"{emb_su_key}: expected F16 [{spec.hidden_size}], got {tensors[emb_su_key]}")
+    elif emb_trellis_key in tensors:
+        embed_kind = "exl3_trellis"
+    elif emb_w_key in tensors:
+        embed_kind = f"dense_{tensors[emb_w_key]['dtype']}"
+        warnings.append(f"embed_tokens is unquantized {embed_kind} (use HAD128_IQ2_XXS to save ~450-900 MiB!)")
+    else:
+        errors.append(f"Missing embed_tokens tensor ({emb_w_key} or {emb_trellis_key})")
+
+    # Check norms (input_layernorm, post_attention_layernorm, output norm, optional Qwen3 q_norm/k_norm)
+    for lidx in range(spec.n_layers):
+        for nsub in ("input_layernorm.weight", "post_attention_layernorm.weight"):
+            nk = f"{lm_prefix}layers.{lidx}.{nsub}"
+            if nk not in tensors:
+                errors.append(f"Missing norm tensor {nk}")
+        if require_qwen3_qk_norms or spec.model_type == "qwen3":
+            for qk in ("self_attn.q_norm.weight", "self_attn.k_norm.weight"):
+                nk = f"{lm_prefix}layers.{lidx}.{qk}"
+                if nk not in tensors:
+                    errors.append(f"Missing Qwen3 QK-norm tensor {nk}")
+    if f"{lm_prefix}norm.weight" not in tensors:
+        errors.append(f"Missing final norm tensor {lm_prefix}norm.weight")
+
+    # Total directory size check
+    total_dir_bytes = sum(p.stat().st_size for p in ckpt_dir.iterdir() if p.is_file())
+    total_dir_gib = total_dir_bytes / float(GIB)
+    if size_cap_gib is not None and total_dir_bytes > int(size_cap_gib * GIB):
+        errors.append(f"Checkpoint size {total_dir_gib:.4f} GiB exceeds cap {size_cap_gib:.4f} GiB")
+
+    report = {
+        "valid": len(errors) == 0,
+        "checkpoint_dir": str(ckpt_dir),
+        "format": fmt,
+        "model_type": spec.model_type,
+        "n_layers": spec.n_layers,
+        "hidden_size": spec.hidden_size,
+        "vocab_size": spec.vocab_size,
+        "embed_kind": embed_kind,
+        "matrix_count": matrix_count,
+        "avg_layer_bpw": round(weighted_bits / float(max(1, layer_params)), 4),
+        "rate_histogram": dict(sorted(rate_hist.items())),
+        "safetensors_bytes": total_sf_bytes,
+        "total_dir_bytes": total_dir_bytes,
+        "total_dir_gib": round(total_dir_gib, 4),
+        "size_cap_gib": size_cap_gib,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Embedding Compression Helper (HAD128_IQ2_XXS) & ExLlamaV3 Conversion Runner
+# ---------------------------------------------------------------------------
+def _find_exllamav3_convert(explicit_path: str = "") -> Optional[pathlib.Path]:
+    if explicit_path:
+        p = pathlib.Path(explicit_path)
+        return p if p.is_file() else None
+    candidates = [
+        pathlib.Path.home() / "exllamav3" / "convert.py",
+        pathlib.Path.home() / "src" / "exllamav3" / "convert.py",
+        pathlib.Path("/opt/exllamav3/convert.py"),
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    try:
+        import exllamav3  # type: ignore
+
+        pkg_root = pathlib.Path(exllamav3.__file__).resolve().parent.parent
+        cand = pkg_root / "convert.py"
+        if cand.is_file():
+            return cand
+    except Exception:
+        pass
+    return None
+
+
+def _compute_heldout_ppl_hf(model_dir: pathlib.Path, eval_text_path: pathlib.Path, max_tokens: int = 2048) -> Optional[float]:
+    """Optional BF16/HF baseline perplexity reference on held-out Muse-30B CoT text."""
+    try:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError:
+        return None
+    if not eval_text_path.is_file():
+        return None
+    text = eval_text_path.read_text(encoding="utf-8")[:32000]
+    if not text.strip():
+        return None
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    enc = tok(text, return_tensors="pt", truncation=True, max_length=max_tokens)
+    input_ids = enc["input_ids"].to(device)
+    if input_ids.shape[1] < 8:
+        return None
+    model = AutoModelForCausalLM.from_pretrained(
+        str(model_dir), torch_dtype=torch.bfloat16, trust_remote_code=True
+    ).to(device)
+    model.eval()
+    with torch.inference_mode():
+        out = model(input_ids=input_ids, labels=input_ids)
+        ppl = float(math.exp(min(20.0, float(out.loss.detach().cpu()))))
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return round(ppl, 4)
+
+
+def _compress_embed_tokens_had128_iq2_xxs(
+    model_dir: pathlib.Path,
+    out_dir: pathlib.Path,
+    spec: StudentArchSpec,
+    *,
+    loopy_bin: Optional[pathlib.Path] = None,
+    seed: int = 42,
+) -> Optional[Dict[str, Any]]:
+    """Prepares `HAD128_IQ2_XXS` embedding metadata & converts dense `embed_tokens` when torch/gguf are available.
+
+    Applies exact `H_128(row * su)` pre-rotation using deterministic Rademacher signs `su ∈ {-1, +1}`
+    and quantizes to GGML `IQ2_XXS` (`66 B / 256` weights), saving `model.embed_tokens.weight` (U8)
+    and `model.embed_tokens.had128_su` (F16) into `out_dir` so `Exl3Checkpoint::open` decodes them
+    with zero GPU VRAM!
+    """
+    try:
+        import numpy as np  # type: ignore
+        import torch  # type: ignore
+        from safetensors.torch import load_file, save_file  # type: ignore
+    except ImportError:
+        return None
+
+    # Locate embed_tokens.weight in source BF16 checkpoint
+    src_shards = sorted(model_dir.glob("*.safetensors"))
+    emb_w = None
+    for sf in src_shards:
+        sd = load_file(str(sf))
+        for k in ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight"):
+            if k in sd:
+                emb_w = sd[k].float()
+                break
+        if emb_w is not None:
+            break
+    if emb_w is None:
+        return None
+
+    vocab, hidden = int(emb_w.shape[0]), int(emb_w.shape[1])
+    if (hidden % IQ2_XXS_BLOCK_ELEMS) != 0:
+        raise ValueError(f"embed_tokens hidden_size={hidden} must be divisible by 256 for HAD128_IQ2_XXS")
+
+    # Deterministic Rademacher sign vector su ∈ {-1, +1}
+    g = torch.Generator()
+    g.manual_seed(seed)
+    su = torch.where(torch.randint(0, 2, (hidden,), generator=g) == 0, 1.0, -1.0).to(torch.float32)
+
+    # Vectorized 128-point Sylvester Walsh-Hadamard transform: pre = H_128(W * su)
+    x = (emb_w * su.unsqueeze(0)).reshape(vocab, hidden // EXL3_HADAMARD_BLOCK, EXL3_HADAMARD_BLOCK)
+    h = 1
+    while h < EXL3_HADAMARD_BLOCK:
+        x = x.reshape(vocab, hidden // EXL3_HADAMARD_BLOCK, EXL3_HADAMARD_BLOCK // (2 * h), 2, h)
+        a = x[..., 0, :]
+        b = x[..., 1, :]
+        x = torch.stack([a + b, a - b], dim=-2).reshape(vocab, hidden // EXL3_HADAMARD_BLOCK, EXL3_HADAMARD_BLOCK)
+        h *= 2
+    pre_rot = (x * EXL3_INV_SQRT_128_F32).reshape(vocab, hidden).contiguous()
+
+    # Use `gguf` or `llama-quantize` if present to emit exact GGML IQ2_XXS bytes
+    row_bytes = (hidden // IQ2_XXS_BLOCK_ELEMS) * IQ2_XXS_BLOCK_BYTES
+    iq2_u8: Optional[Any] = None
+    try:
+        import gguf  # type: ignore
+
+        if hasattr(gguf, "quants") and hasattr(gguf.quants, "quantize"):
+            q_np = gguf.quants.quantize(pre_rot.numpy(), gguf.GGMLQuantizationType.IQ2_XXS)
+            iq2_u8 = torch.from_numpy(np.ascontiguousarray(q_np.view(np.uint8).reshape(vocab, row_bytes)))
+    except Exception:
+        iq2_u8 = None
+
+    if iq2_u8 is None:
+        return {
+            "status": "deferred_no_iq2_quantizer",
+            "note": "Install `gguf>=0.14` with IQ2_XXS support or run on 5090 venv to emit HAD128_IQ2_XXS bytes",
+            "expected_bytes": vocab * row_bytes + hidden * 2,
+        }
+
+    # Save rotated embedding shard and register in model.safetensors.index.json if sharded
+    emb_shard = out_dir / "embed_had128_iq2_xxs.safetensors"
+    save_file(
+        {
+            "model.embed_tokens.weight": iq2_u8,
+            "model.embed_tokens.had128_su": su.to(torch.float16),
+        },
+        str(emb_shard),
+    )
+    index_path = out_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
+        wmap = idx_obj.setdefault("weight_map", {})
+        wmap["model.embed_tokens.weight"] = emb_shard.name
+        wmap["model.embed_tokens.had128_su"] = emb_shard.name
+        index_path.write_text(json.dumps(idx_obj, indent=2) + "\n", encoding="utf-8")
+    elif (out_dir / "model.safetensors").is_file():
+        # Convert single-file checkpoint to sharded index so ShardedSafetensors loads both files cleanly
+        single_tensors, _, _ = read_safetensors_headers(out_dir)
+        wmap = {k: "model.safetensors" for k in single_tensors if k != "model.embed_tokens.weight"}
+        wmap["model.embed_tokens.weight"] = emb_shard.name
+        wmap["model.embed_tokens.had128_su"] = emb_shard.name
+        index_path.write_text(json.dumps({"weight_map": wmap}, indent=2) + "\n", encoding="utf-8")
+    return {
+        "status": "compressed",
+        "shard": emb_shard.name,
+        "vocab_size": vocab,
+        "hidden_size": hidden,
+        "row_bytes": row_bytes,
+        "total_bytes": vocab * row_bytes + hidden * 2,
+    }
+
+
+def normalize_loopy_exl3_metadata(
+    out_dir: pathlib.Path,
+    src_model_dir: pathlib.Path,
+    plan: QuantPlan,
+) -> None:
+    """Ensures `config.json`, `quantization_config.json`, and tokenizer files match Loopy `Exl3Checkpoint`."""
+    # Copy tokenizer & generation metadata files from source BF16 checkpoint
+    for fname in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "generation_config.json",
+    ):
+        src = src_model_dir / fname
+        dst = out_dir / fname
+        if src.is_file() and not dst.is_file():
+            shutil.copy2(src, dst)
+
+    cfg_path = out_dir / "config.json"
+    if not cfg_path.is_file() and (src_model_dir / "config.json").is_file():
+        shutil.copy2(src_model_dir / "config.json", cfg_path)
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    # Untie embeddings when exporting HAD128_IQ2_XXS embed + EXL3 lm_head
+    if plan.embed_mode == "had128-iq2-xxs":
+        cfg["tie_word_embeddings"] = False
+
+    lm_alloc = next(a for a in plan.allocations if a.proj_type == "lm_head")
+    qcfg: Dict[str, Any] = {
+        "quant_method": "exl3",
+        "codebook": "mul1",
+        "hadamard_block": EXL3_HADAMARD_BLOCK,
+        "profile": plan.profile,
+        "avg_layer_bpw": round(plan.avg_layer_bpw, 4),
+        "lm_head_trellis": {
+            "logical_vocab_size": plan.spec.vocab_size,
+            "padded_vocab_size": lm_alloc.padded_rows,
+            "padding_rows": lm_alloc.padded_rows - plan.spec.vocab_size,
+            "hidden_size": plan.spec.hidden_size,
+            "rate": lm_alloc.rate,
+            "codebook": "mul1",
+        },
+    }
+    if plan.embed_mode == "had128-iq2-xxs":
+        _, row_bytes = had128_iq2_xxs_bytes(plan.spec.vocab_size, plan.spec.hidden_size)
+        qcfg["gguf_embeddings"] = {
+            "model.embed_tokens": {
+                "ggml_type": 16,
+                "ggml_type_name": "HAD128_IQ2_XXS",
+                "had128": True,
+                "su_tensor": "model.embed_tokens.had128_su",
+                "vocab_size": plan.spec.vocab_size,
+                "hidden_size": plan.spec.hidden_size,
+                "row_bytes": row_bytes,
+            }
+        }
+
+    cfg["quantization_config"] = qcfg
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "quantization_config.json").write_text(json.dumps(qcfg, indent=2) + "\n", encoding="utf-8")
+
+
+def run_quant_pipeline(args: argparse.Namespace) -> None:
+    model_dir = pathlib.Path(args.model_dir)
+    out_dir = pathlib.Path(args.output_dir)
+    work_dir = pathlib.Path(args.work_dir) if args.work_dir else (out_dir.parent / f"{out_dir.name}_exl3_work")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing config.json in --model-dir {model_dir}")
+    spec = StudentArchSpec.from_hf_config(json.loads(cfg_path.read_text(encoding="utf-8")), name=model_dir.name)
+
+    plan = plan_mixed_rate_exl3(
+        spec,
+        profile=args.profile,
+        size_cap_gib=args.size_cap_gib if args.size_cap_gib > 0.0 else None,
+        embed_mode=args.embed_mode,
+        integer_rates_only=bool(args.integer_rates_only),
+    )
+    print(f"[06_quant_exl3] Plan: {json.dumps(plan.to_dict(), indent=2)}")
+    if plan.total_disk_bytes > int(plan.size_cap_gib * GIB):
+        raise RuntimeError(
+            f"Planned size {plan.total_disk_gib:.4f} GiB exceeds cap {plan.size_cap_gib:.4f} GiB even at minimum rate!"
+        )
+
+    # 1. Write ExLlamaV3 recipe YAML + plan JSON + calibration splits
+    recipe_path = work_dir / "exl3_recipe.yaml"
+    recipe_path.write_text(render_exllamav3_recipe_yaml(plan), encoding="utf-8")
+    (work_dir / "exl3_plan.json").write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    cal_path, eval_path, cal_meta = build_cot_calibration_splits(
+        cot_jsonl=pathlib.Path(args.cot_jsonl) if args.cot_jsonl else None,
+        out_dir=work_dir / "calibration",
+        cal_rows=args.cal_rows,
+        eval_rows=args.eval_rows,
+        seed=args.seed,
+    )
+    print(f"[06_quant_exl3] Calibration ready: {cal_meta}")
+
+    if args.plan_only:
+        print(f"[06_quant_exl3] --plan-only complete: recipe={recipe_path}")
+        return
+
+    # 2. Invoke ExLlamaV3 convert.py
+    convert_py = _find_exllamav3_convert(args.exllamav3_convert or "")
+    if convert_py is None:
+        raise RuntimeError(
+            "Could not locate `exllamav3/convert.py`. Install ExLlamaV3 in `~/muse_distill_venv` "
+            "or pass `--exllamav3-convert /path/to/exllamav3/convert.py`."
+        )
+
+    lm_alloc = next(a for a in plan.allocations if a.proj_type == "lm_head")
+    head_bits = max(1, min(8, int(round(lm_alloc.rate))))
+    cmd = [
+        sys.executable,
+        str(convert_py),
+        "-i", str(model_dir),
+        "-o", str(out_dir),
+        "-w", str(work_dir / "exl3_state"),
+        "-b", f"{plan.avg_layer_bpw:.4f}",
+        "-hb", str(head_bits),
+        "-cb", "mul1",
+        "-cr", str(args.cal_rows),
+        "-rcp", str(recipe_path),
+    ]
+    if args.cal_dataset_flag:
+        cmd.extend([args.cal_dataset_flag, str(cal_path)])
+    if args.resume:
+        cmd.append("-r")
+
+    print(f"[06_quant_exl3] Running ExLlamaV3 conversion: {' '.join(cmd)}")
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd)
+    if proc.returncode != 0:
+        raise RuntimeError(f"exllamav3 convert.py exited with code {proc.returncode}")
+    conv_sec = round(time.monotonic() - t0, 2)
+
+    # 3. Compress embeddings to HAD128_IQ2_XXS if requested & normalize Loopy metadata
+    emb_info = None
+    if plan.embed_mode == "had128-iq2-xxs":
+        emb_info = _compress_embed_tokens_had128_iq2_xxs(model_dir, out_dir, spec, seed=args.seed)
+    normalize_loopy_exl3_metadata(out_dir, model_dir, plan)
+
+    # 4. Verify Loopy EXL3 checkpoint + optional held-out PPL + optional loopy pack check
+    ver_report = verify_loopy_exl3_checkpoint(out_dir, size_cap_gib=plan.size_cap_gib)
+    ver_report["conversion_seconds"] = conv_sec
+    ver_report["calibration"] = cal_meta
+    ver_report["embed_compression"] = emb_info
+
+    if not args.skip_ppl:
+        ver_report["source_bf16_eval_ppl"] = _compute_heldout_ppl_hf(model_dir, eval_path)
+
+    if args.loopy_bin and pathlib.Path(args.loopy_bin).is_file():
+        lpack_out = out_dir / f"{out_dir.name}.lpack"
+        p_pack = subprocess.run(
+            [args.loopy_bin, "pack", str(out_dir), "-o", str(lpack_out), "--force", "--json"],
+            capture_output=True,
+            text=True,
+        )
+        ver_report["loopy_pack_rc"] = p_pack.returncode
+        if p_pack.returncode == 0 and lpack_out.is_file():
+            ver_report["lpack_bytes"] = lpack_out.stat().st_size
+            ver_report["lpack_gib"] = round(lpack_out.stat().st_size / float(GIB), 4)
+        else:
+            ver_report["loopy_pack_stderr"] = (p_pack.stderr or "")[-600:]
+
+    report_path = out_dir / "exl3_verification_report.json"
+    report_path.write_text(json.dumps(ver_report, indent=2) + "\n", encoding="utf-8")
+    print(f"[06_quant_exl3] Verification report -> {report_path}")
+    print(json.dumps(ver_report, indent=2))
+    if not ver_report["valid"]:
+        raise RuntimeError(f"EXL3 verification FAILED: {ver_report['errors']}")
+
+
+# ---------------------------------------------------------------------------
+# Built-in Self-Contained `--smoke-test` (CPU, Zero Heavy Deps Required)
+# ---------------------------------------------------------------------------
+def build_synthetic_qwen3_exl3_checkpoint(
+    out_dir: pathlib.Path,
+    *,
+    n_layers: int = 2,
+    hidden_size: int = 256,
+    intermediate_size: int = 512,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    head_dim: int = 64,
+    vocab_size: int = 256,
+    seed: int = 1337,
+) -> Tuple[QuantPlan, Dict[str, Any]]:
+    """Emits a complete, bit-valid tiny Qwen3 Native EXL3 + HAD128_IQ2_XXS checkpoint for testing."""
+    rng = random.Random(seed)
+    spec = StudentArchSpec(
+        name="Qwen3-Synthetic-EXL3-Smoke",
+        model_type="qwen3",
+        n_layers=n_layers,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        vocab_size=vocab_size,
+        tie_word_embeddings=True,
+    )
+    plan = plan_mixed_rate_exl3(spec, profile="qwen3-4b-1.1g", size_cap_gib=0.05, embed_mode="had128-iq2-xxs")
+
+    def rand_f16_bytes(n: int) -> bytes:
+        # Pack small non-zero FP16 values using standard IEEE 754 float16 encoding (0x3C00 = 1.0, 0xBC00 = -1.0)
+        return b"".join(struct.pack("<H", 0x3C00 if rng.random() > 0.5 else 0xBC00) for _ in range(n))
+
+    def ones_bf16_bytes(n: int) -> bytes:
+        # BF16 1.0 = 0x3F80
+        return struct.pack("<H", 0x3F80) * n
+
+    mul1_bytes = struct.pack("<I", EXL3_MUL1_MULT)
+    tensors: List[Tuple[str, str, Sequence[int], bytes]] = []
+
+    # 1. HAD128_IQ2_XXS embeddings
+    _, row_bytes = had128_iq2_xxs_bytes(vocab_size, hidden_size)
+    emb_bytes = bytes(rng.getrandbits(8) for _ in range(vocab_size * row_bytes))
+    tensors.append(("model.embed_tokens.weight", "U8", [vocab_size, row_bytes], emb_bytes))
+    tensors.append(("model.embed_tokens.had128_su", "F16", [hidden_size], rand_f16_bytes(hidden_size)))
+
+    # 2. Qwen3 norms (input, post_attention, q_norm, k_norm, final norm)
+    for lidx in range(n_layers):
+        tensors.append((f"model.layers.{lidx}.input_layernorm.weight", "BF16", [hidden_size], ones_bf16_bytes(hidden_size)))
+        tensors.append((f"model.layers.{lidx}.post_attention_layernorm.weight", "BF16", [hidden_size], ones_bf16_bytes(hidden_size)))
+        tensors.append((f"model.layers.{lidx}.self_attn.q_norm.weight", "BF16", [head_dim], ones_bf16_bytes(head_dim)))
+        tensors.append((f"model.layers.{lidx}.self_attn.k_norm.weight", "BF16", [head_dim], ones_bf16_bytes(head_dim)))
+    tensors.append(("model.norm.weight", "BF16", [hidden_size], ones_bf16_bytes(hidden_size)))
+
+    # 3. EXL3 trellis matrices (exercising all mixed rates)
+    for a in plan.allocations:
+        wire_len, pr, pc = exl3_matrix_bytes(a.n_rows, a.n_cols, a.k2)
+        k16, n16, w16 = pc // EXL3_TILE, pr // EXL3_TILE, 8 * a.k2
+        assert wire_len == k16 * n16 * w16 * 2
+        trellis_raw = bytes(rng.getrandbits(8) for _ in range(wire_len))
+        tensors.append((f"{a.hf_prefix}.trellis", "I16", [k16, n16, w16], trellis_raw))
+        tensors.append((f"{a.hf_prefix}.suh", "F16", [pc], rand_f16_bytes(pc)))
+        tensors.append((f"{a.hf_prefix}.svh", "F16", [pr], rand_f16_bytes(pr)))
+        tensors.append((f"{a.hf_prefix}.mul1", "I32", [], mul1_bytes))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_safetensors_pure(out_dir / "model.safetensors", tensors, metadata={"format": "pt"})
+
+    # Write config.json & quantization_config.json matching Loopy Exl3Checkpoint
+    src_cfg = {
+        "model_type": "qwen3",
+        "num_hidden_layers": n_layers,
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "vocab_size": vocab_size,
+        "tie_word_embeddings": True,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+    }
+    (out_dir / "config.json").write_text(json.dumps(src_cfg, indent=2) + "\n", encoding="utf-8")
+    normalize_loopy_exl3_metadata(out_dir, out_dir, plan)
+    report = verify_loopy_exl3_checkpoint(out_dir, size_cap_gib=plan.size_cap_gib, require_qwen3_qk_norms=True)
+    return plan, report
+
+
+def run_smoke_test() -> Dict[str, Any]:
+    """Verifies exact 4B/8B/9B mixed-rate size caps, FWHT128 self-inverse, recipe YAML, and synthetic EXL3 export."""
+    # 1. Verify exact 4B/8B/9B student budget math against scout report #233 caps
+    checks = [
+        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.1g", 1.10, False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.1g-nok15", 1.10, False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.85g", 1.95, False),
+        ("deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", "qwen3-8b-1.95g", 1.95, False),
+        ("Qwen/Qwen3-8B", "qwen3-8b-1.95g", 1.95, True),
+        ("Qwen/Qwen3.5-9B", "qwen3-9b-1.95g", 1.95, False),
+    ]
+    plan_summaries: Dict[str, Any] = {}
+    for model_id, prof, cap, int_only in checks:
+        spec = KNOWN_STUDENT_SPECS[model_id]
+        plan = plan_mixed_rate_exl3(
+            spec,
+            profile=prof,
+            size_cap_gib=cap,
+            embed_mode="had128-iq2-xxs",
+            integer_rates_only=int_only,
+        )
+        assert plan.total_disk_bytes <= int(cap * GIB), (
+            f"{model_id} ({prof}) exceeded cap: {plan.total_disk_gib:.4f} > {cap:.2f} GiB"
+        )
+        # Verify Ora sensitivity ordering: avg v_proj rate >= avg gate_proj rate
+        v_rates = [a.rate for a in plan.allocations if a.proj_type == "v_proj"]
+        g_rates = [a.rate for a in plan.allocations if a.proj_type == "gate_proj"]
+        assert sum(v_rates) / len(v_rates) >= sum(g_rates) / len(g_rates), (
+            f"{prof}: expected v_proj rate >= gate_proj rate"
+        )
+        # Verify zero padding on all Qwen3-4B & Qwen3-8B matrices
+        if spec.model_type == "qwen3":
+            for a in plan.allocations:
+                assert a.n_rows == a.padded_rows and a.n_cols == a.padded_cols, (
+                    f"{model_id} {a.hf_prefix}: unexpected padding ({a.n_rows}x{a.n_cols} -> {a.padded_rows}x{a.padded_cols})"
+                )
+        key = f"{spec.name}:{prof}{':int' if int_only else ''}"
+        plan_summaries[key] = {
+            "total_disk_gib": round(plan.total_disk_gib, 4),
+            "gpu_resident_gib": round(plan.gpu_resident_gib, 4),
+            "avg_layer_bpw": round(plan.avg_layer_bpw, 3),
+            "rates": plan.rate_histogram,
+        }
+
+    # 2. Verify FWHT-128 orthonormality & self-inverse
+    rng = random.Random(42)
+    vec = [rng.uniform(-2.0, 2.0) for _ in range(128)]
+    rot = fwht128_block_pure(vec)
+    inv = fwht128_block_pure(rot)
+    max_fwht_err = max(abs(a - b) for a, b in zip(vec, inv))
+    assert max_fwht_err < 1e-5, f"FWHT128 self-inverse error too high: {max_fwht_err}"
+
+    # 3. Emit synthetic Qwen3 Native EXL3 + HAD128_IQ2_XXS checkpoint + recipe + calibration & verify
+    with tempfile.TemporaryDirectory(prefix="muse_exl3_smoke_") as td:
+        td_p = pathlib.Path(td)
+        ckpt_dir = td_p / "synth_qwen3_exl3"
+        plan, ver_report = build_synthetic_qwen3_exl3_checkpoint(ckpt_dir)
+        assert ver_report["valid"], f"Synthetic EXL3 checkpoint verification failed: {ver_report['errors']}"
+        assert ver_report["embed_kind"] == "had128_iq2_xxs"
+        assert ver_report["matrix_count"] == 2 * 7 + 1
+
+        recipe = render_exllamav3_recipe_yaml(plan)
+        assert "target_bpw:" in recipe and '"lm_head":' in recipe and '"model.layers.0.self_attn.v_proj":' in recipe
+
+        cal_p, eval_p, cal_meta = build_cot_calibration_splits(
+            cot_jsonl=None, out_dir=td_p / "calib", cal_rows=16, eval_rows=4
+        )
+        assert cal_p.is_file() and eval_p.is_file() and cal_meta["cal_samples"] >= 4
+
+    summary = {
+        "status": "PASS",
+        "fwht128_max_inv_err": round(max_fwht_err, 8),
+        "plans": plan_summaries,
+        "synthetic_ckpt_valid": ver_report["valid"],
+        "synthetic_matrix_count": ver_report["matrix_count"],
+    }
+    print(f"[06_quant_exl3] SMOKE TEST PASSED: {json.dumps(summary)}")
+    return summary
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Stage 6: Mixed-rate EXL3 trellis quantization pipeline for 1-2 GB Loopy students."
+    )
+    ap.add_argument("--smoke-test", action="store_true", help="Run offline budget, FWHT128, recipe, and synthetic EXL3 smoke test")
+    ap.add_argument("--verify-only", default="", help="Verify an existing EXL3 checkpoint directory against Loopy's contract")
+
+    ap.add_argument("--model-dir", default="", help="Input BF16 HuggingFace student checkpoint directory")
+    ap.add_argument("--output-dir", default="", help="Output Loopy-ready EXL3 checkpoint directory")
+    ap.add_argument("--work-dir", default="", help="Working directory for ExLlamaV3 state, recipe, and calibration")
+    ap.add_argument(
+        "--profile",
+        default="auto",
+        choices=["auto", "qwen3-4b-1.1g", "qwen3-4b-1.1g-nok15", "qwen3-4b-1.85g", "qwen3-8b-1.95g", "qwen3-9b-1.95g"],
+        help="Ora-calibrated mixed-rate EXL3 profile",
+    )
+    ap.add_argument("--size-cap-gib", type=float, default=0.0, help="Explicit total disk cap in GiB (0 = profile default)")
+    ap.add_argument("--embed-mode", default="had128-iq2-xxs", choices=["had128-iq2-xxs", "exl3-k4"])
+    ap.add_argument("--integer-rates-only", action="store_true", help="Restrict per-tensor rates to K2/K3/K4 (for stock exllamav3 convert.py)")
+    ap.add_argument("--cot-jsonl", default="", help="Held-out Muse-30B CoT JSONL for calibration & PPL eval")
+    ap.add_argument("--cal-rows", type=int, default=256, help="Calibration rows for ExLlamaV3 Hessian estimation")
+    ap.add_argument("--eval-rows", type=int, default=48, help="Held-out rows reserved for perplexity verification")
+    ap.add_argument("--exllamav3-convert", default="", help="Path to exllamav3/convert.py")
+    ap.add_argument("--cal-dataset-flag", default="", help="Optional exllamav3 calibration dataset CLI flag (if supported)")
+    ap.add_argument("--loopy-bin", default="", help="Optional path to `loopy` CLI binary for `.lpack` verification")
+    ap.add_argument("--resume", action="store_true", help="Pass -r to exllamav3 convert.py to resume interrupted run")
+    ap.add_argument("--plan-only", action="store_true", help="Emit mixed-rate recipe YAML, budget JSON, and calibration without converting")
+    ap.add_argument("--skip-ppl", action="store_true", help="Skip held-out perplexity computation")
+    ap.add_argument("--seed", type=int, default=42)
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = parse_args(argv)
+    if args.smoke_test:
+        run_smoke_test()
+        return
+    if args.verify_only:
+        cap = args.size_cap_gib if args.size_cap_gib > 0.0 else None
+        rep = verify_loopy_exl3_checkpoint(pathlib.Path(args.verify_only), size_cap_gib=cap)
+        print(json.dumps(rep, indent=2))
+        if not rep["valid"]:
+            sys.exit(2)
+        return
+    if not args.model_dir or not args.output_dir:
+        raise SystemExit("Specify --model-dir and --output-dir (or --smoke-test / --verify-only).")
+    run_quant_pipeline(args)
+
+
+if __name__ == "__main__":
+    main()
