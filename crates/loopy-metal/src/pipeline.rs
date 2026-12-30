@@ -152,6 +152,15 @@ pub enum ShaderSuite {
     Q4qNaxTile,
     /// The register-decode kernel of the same file, iOS / macOS 26.2.
     Q4qNaxReg,
+    /// EXL3 procedural trellis (`mul1`, K1.5..K4) + HAD128_IQ2_XXS embeddings:
+    /// `shaders/exl3_trellis.metal`, `src/exl3_trellis.rs`.
+    Exl3Trellis,
+    /// EXL3 trellis matmul2d on GPU neural accelerators (tile-staged, iOS / macOS 26.0):
+    /// `shaders/exl3_nax.metal`, `src/exl3_trellis.rs`.
+    Exl3NaxTile,
+    /// EXL3 trellis matmul2d on GPU neural accelerators (register-decoded, iOS / macOS 26.2):
+    /// `shaders/exl3_nax.metal`, `src/exl3_trellis.rs`.
+    Exl3NaxReg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -171,6 +180,10 @@ pub struct PipelineKey {
     pub ilv: bool,
     /// Function constant 10 (`FC_ILV_PAIR`): zero-pad 2-block paired 4-row interleaved layout.
     pub ilv_pair: bool,
+    /// Optional raw override for function constant 0 (`FC_QUANT_TYPE`), used e.g. for EXL3 `k2`.
+    pub fc0_override: Option<u32>,
+    /// Optional raw override for function constant 5 (`FC_QUANT_TYPE_2`), used e.g. for EXL3 `k2`.
+    pub fc5_override: Option<u32>,
 }
 
 impl Default for PipelineKey {
@@ -189,6 +202,8 @@ impl Default for PipelineKey {
             indirect_pos: false,
             ilv: false,
             ilv_pair: false,
+            fc0_override: None,
+            fc5_override: None,
         }
     }
 }
@@ -230,8 +245,10 @@ static SRC_GLIMMER_OPS: &str = include_str!("../shaders/glimmer_ops.metal");
 static SRC_GLIMMER_DFLASH2: &str = include_str!("../shaders/glimmer_dflash2.metal");
 
 static SRC_Q4Q_NAX: &str = include_str!("../shaders/q4q_nax.metal");
+static SRC_EXL3_TRELLIS: &str = include_str!("../shaders/exl3_trellis.metal");
+static SRC_EXL3_NAX: &str = include_str!("../shaders/exl3_nax.metal");
 
-const N_SUITES: usize = 17;
+const N_SUITES: usize = 20;
 
 pub struct PipelineCache {
     device: MetalDevice,
@@ -292,6 +309,9 @@ impl PipelineCache {
             ShaderSuite::GlimmerDFlash2 => 14,
             ShaderSuite::Q4qNaxTile => 15,
             ShaderSuite::Q4qNaxReg => 16,
+            ShaderSuite::Exl3Trellis => 17,
+            ShaderSuite::Exl3NaxTile => 18,
+            ShaderSuite::Exl3NaxReg => 19,
         }
     }
 
@@ -314,6 +334,9 @@ impl PipelineCache {
             ShaderSuite::GlimmerDFlash2 => "glimmer_dflash2.metal",
             ShaderSuite::Q4qNaxTile => "q4q_nax_tile.metal",
             ShaderSuite::Q4qNaxReg => "q4q_nax_reg.metal",
+            ShaderSuite::Exl3Trellis => "exl3_trellis.metal",
+            ShaderSuite::Exl3NaxTile => "exl3_nax_tile.metal",
+            ShaderSuite::Exl3NaxReg => "exl3_nax_reg.metal",
         }
     }
 
@@ -346,6 +369,13 @@ impl PipelineCache {
             }
             ShaderSuite::Q4qNaxReg => format!(
                 "#define LOOPY_DECODE_ONLY 1\n#define LOOPY_NAX_REG 1\n{SRC_COMMON}\n{SRC_QWEN4_QUANT}\n{SRC_Q4Q_NAX}"
+            ),
+            ShaderSuite::Exl3Trellis => format!("{SRC_COMMON}\n{SRC_EXL3_TRELLIS}"),
+            ShaderSuite::Exl3NaxTile => format!(
+                "#define LOOPY_EXL3_DECODE_ONLY 1\n{SRC_COMMON}\n{SRC_EXL3_TRELLIS}\n{SRC_EXL3_NAX}"
+            ),
+            ShaderSuite::Exl3NaxReg => format!(
+                "#define LOOPY_EXL3_DECODE_ONLY 1\n#define LOOPY_EXL3_NAX_REG 1\n{SRC_COMMON}\n{SRC_EXL3_TRELLIS}\n{SRC_EXL3_NAX}"
             ),
         }
     }
@@ -381,6 +411,9 @@ impl PipelineCache {
                 _ => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Precise),
             };
         }
+        if matches!(suite, ShaderSuite::Exl3Trellis) {
+            return (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Precise);
+        }
         if !matches!(suite, ShaderSuite::Qwen4Quant | ShaderSuite::Qwen4Ops) {
             return (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast);
         }
@@ -403,7 +436,13 @@ impl PipelineCache {
         if let Some(lib) = self.libs[idx].get() {
             return Ok(lib);
         }
-        let nax = matches!(suite, ShaderSuite::Q4qNaxTile | ShaderSuite::Q4qNaxReg);
+        let nax = matches!(
+            suite,
+            ShaderSuite::Q4qNaxTile
+                | ShaderSuite::Q4qNaxReg
+                | ShaderSuite::Exl3NaxTile
+                | ShaderSuite::Exl3NaxReg
+        );
         // Prefer precompiled AOT `.metallib` when available (avoids runtime Metal compiler
         // latency and 200-300 MiB RSS spikes on iOS).
         if let Some(ref dir) = self.metallib_dir {
@@ -497,8 +536,8 @@ impl PipelineCache {
 
         let lib = self.get_or_compile_library(key.suite)?;
         let fc = MTLFunctionConstantValues::new();
-        let qt1 = key.quant_type as u32;
-        let qt2 = key.quant_type_2 as u32;
+        let qt1 = key.fc0_override.unwrap_or(key.quant_type as u32);
+        let qt2 = key.fc5_override.unwrap_or(key.quant_type_2 as u32);
         let k_eq_v = key.k_eq_v;
         let fp16_acc = key.fp16_acc;
         let is_swa = key.is_swa;
@@ -624,6 +663,7 @@ mod tests {
             ShaderSuite::Inkling2DSpark,
             ShaderSuite::GlimmerOps,
             ShaderSuite::GlimmerDFlash2,
+            ShaderSuite::Exl3Trellis,
         ] {
             if let Err(e) = compile(&PipelineCache::suite_source(suite)) {
                 panic!("{}: {}", PipelineCache::suite_name(suite), e.localizedDescription());
