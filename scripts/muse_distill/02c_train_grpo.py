@@ -12,26 +12,27 @@ students (Qwen3 / Qwen3.5 / Llama) via:
     (recommended with `--beta-kl 0.0` for 1.7B-4B on 32 GiB VRAM).
 
 Key algorithmic & systems invariants:
-  1. Verifiable Rewards (reusing `eval_suite.py` graders verbatim):
-       - Math: exact LaTeX/numeric/Fraction/SymPy grading (`grade_math_response`).
-       - Python: isolated subprocess sandbox with unit tests (`run_python_sandbox`).
-       - Rust: isolated `rustc --edition 2021 --test` verification (`run_rust_sandbox`).
-       - Format: `+0.15` clean `<think>...</think>` with zero leaked markers.
-       - Anti-repetition: `-0.30` catching n-gram loops AND cross-bullet phrase repeats.
-       - Length/conciseness tie-breaker: small bounded `[−0.05, +0.05]` bonus on correct
-         concise solutions (never letting wrong short answers beat correct solutions).
-  2. Dr.GRPO + DAPO Policy Objective:
+  1. Verifiable Rewards (reusing `eval_suite.py` graders verbatim across 4 balanced domains):
+       - Math (40%): exact LaTeX/numeric/Fraction/SymPy grading (`grade_math_response`).
+       - Python (35%): isolated subprocess sandbox with unit tests (`run_python_sandbox`).
+       - Rust (15%): isolated `rustc --edition 2021 --test` verification (`run_rust_sandbox`).
+       - Instruction (10%): programmatic constraint grading (`verify_instruction_constraint`).
+       - Crisp-Budget Reward Shaping: `+1.0` exact pass, `+0.15` clean `<think>...</think>`
+         inside `--target-think-tokens 550`, `-0.35` penalty for `unclosed_think_truncated`,
+         `-0.30` repetition penalty (think & answer), and terse math-answer tie-breaker.
+  2. Dr.GRPO + DAPO Policy Objective (V2 safe defaults locked: `--no-rslora`, `r=64, alpha=64`,
+     `lr=4e-6`, `beta_kl=0.04`):
        - Unbiased group-relative advantage `A_i = r_i - mean(r)` (no std-division difficulty
          bias by default; zero-variance groups are skipped cleanly).
        - Clip-higher PPO/DAPO surrogate (`eps_low=0.20`, `eps_high=0.28`) to prevent entropy
          collapse on high-advantage exploratory reasoning tokens.
-       - Optional lightweight unbiased Schulman k3 KL penalty (`beta_kl=0.01`, or `0.0`).
+       - Unbiased Schulman k3 KL penalty (`beta_kl=0.04` default via zero-VRAM `disable_adapter()`).
        - Chunked FP32 log-prob computation (slices hidden states / logits into small token
          chunks so `[B*G, L, V]` FP32 logits are NEVER materialized in VRAM!).
   3. Strict Eval Contamination Guards:
-       - Automatically excludes `HuggingFaceH4/MATH-500:test`, `openai/gsm8k:test`,
-         `openai/openai_humaneval:test`, `google-research-datasets/mbpp:test`, all built-in
-         `eval_suite.py` fallback problems, and any `--exclude-prompts-jsonl` files.
+       - Automatically excludes ALL 290 `eval_suite.py` prompts (`HuggingFaceH4/MATH-500:test`,
+         `openai/gsm8k:test`, `openai/openai_humaneval:test`, `google-research-datasets/mbpp:test`,
+         `BUILTIN_PYTHON_50`, `BUILTIN_RUST_10`, `BUILTIN_INSTRUCTION_30`, and custom JSONLs).
   4. Built-in `--smoke-test`:
        - Runs a synthetic tiny causal LM 2-step GRPO pass verifying non-NaN loss, gradient
          flow, Dr.GRPO advantage & zero-variance skip, DAPO clip-higher asymmetry, verifiable
@@ -159,7 +160,7 @@ class ContaminationGuard:
             self.sources_loaded[source] = self.sources_loaded.get(source, 0) + 1
 
     def load_builtin_eval_fallbacks(self) -> None:
-        """Always registers built-in eval_suite.py GSM8K, MATH-500, Python-50, and Rust-10 suites."""
+        """Always registers ALL built-in eval_suite.py benchmarks (GSM8K, MATH-500, Python-50, Rust-10, Instruction-30)."""
         for q, _ in getattr(_EVAL_MOD, "BUILTIN_GSM8K_FALLBACK", ()):
             self.add_prompt(q, source="builtin_gsm8k_eval")
         for q, _ in getattr(_EVAL_MOD, "BUILTIN_MATH500_FALLBACK", ()):
@@ -168,6 +169,8 @@ class ContaminationGuard:
             self.add_prompt(spec, entry_point=ep, source="builtin_python_50_eval")
         for _slug, ep, prompt, _tests, _ref in getattr(_EVAL_MOD, "BUILTIN_RUST_10", ()):
             self.add_prompt(prompt, entry_point=ep, source="builtin_rust_10_eval")
+        for _slug, prompt, _vid, _vargs in getattr(_EVAL_MOD, "BUILTIN_INSTRUCTION_30", ()):
+            self.add_prompt(prompt, source="builtin_instruction_30_eval")
 
     def load_jsonl_exclusions(self, paths: Sequence[pathlib.Path]) -> None:
         for path in paths:
@@ -236,7 +239,19 @@ class ContaminationGuard:
         src = (source or "").strip().lower()
         if sp in ("test", "eval", "val", "validation"):
             return True, f"forbidden_split({sp})"
-        if any(tok in src for tok in (":test", "math-500", "math500", "humaneval", "builtin_gsm8k", "builtin_python_50", "builtin_rust_10")):
+        if any(
+            tok in src
+            for tok in (
+                ":test",
+                "math-500",
+                "math500",
+                "humaneval",
+                "builtin_gsm8k",
+                "builtin_python_50",
+                "builtin_rust_10",
+                "builtin_instruction_30",
+            )
+        ):
             return True, f"forbidden_source({src})"
 
         for v in _prompt_variants(prompt_text):
@@ -257,19 +272,114 @@ class ContaminationGuard:
 
 
 # ---------------------------------------------------------------------------
-# Verifiable Train-Only RLVR Prompt Pool (Math + Python + Rust)
+# Verifiable Train-Only RLVR Prompt Pool (Balanced 4-Domain: Math + Python + Rust + Instruction)
 # ---------------------------------------------------------------------------
+DEFAULT_DOMAIN_WEIGHTS: Dict[str, float] = {
+    "math": 0.40,
+    "python": 0.35,
+    "rust": 0.15,
+    "instruction": 0.10,
+}
+
+
 @dataclass
 class VerifiablePrompt:
     id: str
-    task_type: str  # "math" | "python" | "rust"
+    task_type: str  # "math" | "python" | "rust" | "instruction"
     prompt: str
     system: str = DEFAULT_SYSTEM_PROMPT
     expected_answer: Optional[str] = None
     entry_point: Optional[str] = None
     test_code: Optional[str] = None
+    verifier_id: Optional[str] = None
+    verifier_args: Optional[Dict[str, Any]] = None
     source: str = "train_seed"
     split: str = "train"
+
+
+def parse_domain_weights(spec: str) -> Dict[str, float]:
+    """Parses `'math:0.40,python:0.35,rust:0.15,instruction:0.10'` into normalized weights."""
+    weights: Dict[str, float] = {}
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part or ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        k = k.strip().lower()
+        val = float(v.strip())
+        if k in ("math", "python", "rust", "instruction") and val > 0.0:
+            weights[k] = val
+    if not weights:
+        weights = dict(DEFAULT_DOMAIN_WEIGHTS)
+    total = sum(weights.values())
+    return {k: v / total for k, v in weights.items()}
+
+
+class BalancedDomainSampler:
+    """Stratified multi-domain batch sampler enforcing exact 40/35/15/10 Math/Python/Rust/Instruction balance.
+
+    Fixes V2 GRPO's Python dip (`66% -> 52%`), which occurred when flat shuffling let 2,000 math
+    prompts drown out smaller executable Python/Rust/Instruction pools.
+    """
+
+    def __init__(
+        self,
+        prompts: Sequence[VerifiablePrompt],
+        domain_weights: Optional[Dict[str, float]] = None,
+        *,
+        seed: int = 42,
+        exclude_domains: Sequence[str] = (),
+    ) -> None:
+        self.rng = random.Random(seed)
+        self.by_domain: Dict[str, List[VerifiablePrompt]] = {}
+        self.queues: Dict[str, List[VerifiablePrompt]] = {}
+        excl = set(exclude_domains)
+        for p in prompts:
+            if p.task_type in excl:
+                continue
+            self.by_domain.setdefault(p.task_type, []).append(p)
+        if not self.by_domain:
+            raise ValueError("BalancedDomainSampler received zero prompts in active domains")
+
+        raw_w = dict(domain_weights or DEFAULT_DOMAIN_WEIGHTS)
+        active_w = {d: float(raw_w.get(d, 0.0)) for d in self.by_domain if raw_w.get(d, 0.0) > 0.0}
+        if not active_w:
+            active_w = {d: 1.0 for d in self.by_domain}
+        z = sum(active_w.values())
+        self.weights: Dict[str, float] = {d: w / z for d, w in active_w.items()}
+        self._domains = sorted(self.weights.keys())
+        self._cum_probs: List[float] = []
+        acc = 0.0
+        for d in self._domains:
+            acc += self.weights[d]
+            self._cum_probs.append(acc)
+        # Deficit-tracking scheduler gives low-variance exact proportions even for small batches
+        self._counts: Dict[str, int] = {d: 0 for d in self._domains}
+        self._total_sampled = 0
+
+    def _pop_from(self, domain: str) -> VerifiablePrompt:
+        q = self.queues.get(domain)
+        if not q:
+            q = list(self.by_domain[domain])
+            self.rng.shuffle(q)
+            self.queues[domain] = q
+        return q.pop()
+
+    def sample_batch(self, n: int) -> List[VerifiablePrompt]:
+        out: List[VerifiablePrompt] = []
+        for _ in range(max(1, int(n))):
+            self._total_sampled += 1
+            # Deterministic smooth deficit selection with small random tie-break
+            best_d = max(
+                self._domains,
+                key=lambda d: (
+                    self.weights[d] * self._total_sampled - self._counts[d],
+                    self.rng.random() * 1e-6,
+                ),
+            )
+            self._counts[best_d] += 1
+            out.append(self._pop_from(best_d))
+        return out
 
 
 # Curated train-only verifiable prompts strictly disjoint from eval_suite.py benchmarks
@@ -472,15 +582,22 @@ def load_verifiable_prompts(
     prompts_jsonl: Sequence[pathlib.Path] = (),
     use_hf_datasets: bool = True,
     max_math: int = 2000,
-    max_code: int = 800,
+    max_code: int = 1200,
     seed: int = 42,
     offline: bool = False,
 ) -> Tuple[List[VerifiablePrompt], Dict[str, int]]:
-    """Loads train-only verifiable math + Python/Rust prompts with strict contamination filtering."""
+    """Loads train-only verifiable 4-domain prompts (Math + Python + Rust + Instruction) with strict contamination filtering."""
     rng = random.Random(seed)
     items: List[VerifiablePrompt] = []
     seen_ids: Set[str] = set()
-    stats: Dict[str, int] = {"accepted": 0, "blocked_contaminated": 0, "math": 0, "python": 0, "rust": 0}
+    stats: Dict[str, int] = {
+        "accepted": 0,
+        "blocked_contaminated": 0,
+        "math": 0,
+        "python": 0,
+        "rust": 0,
+        "instruction": 0,
+    }
 
     def try_add(vp: VerifiablePrompt) -> bool:
         if vp.id in seen_ids:
@@ -520,8 +637,12 @@ def load_verifiable_prompts(
                 expected = obj.get("expected_answer") or obj.get("answer")
                 test_code = obj.get("test_code")
                 ep = obj.get("entry_point")
-                if ttype not in ("math", "python", "rust"):
-                    if test_code:
+                vid = obj.get("verifier_id")
+                vargs = obj.get("verifier_args")
+                if ttype not in ("math", "python", "rust", "instruction"):
+                    if vid:
+                        ttype = "instruction"
+                    elif test_code:
                         ttype = "rust" if ("#[test]" in str(test_code) or "fn " in str(test_code)) else "python"
                     elif expected is not None:
                         ttype = "math"
@@ -530,6 +651,8 @@ def load_verifiable_prompts(
                 if ttype == "math" and not str(expected or "").strip():
                     continue
                 if ttype in ("python", "rust") and not str(test_code or "").strip():
+                    continue
+                if ttype == "instruction" and not str(vid or "").strip():
                     continue
                 pid = str(obj.get("id") or _COT_MOD.make_prompt_id(ttype, prompt))
                 try_add(
@@ -541,14 +664,35 @@ def load_verifiable_prompts(
                         expected_answer=str(expected).strip() if expected is not None else None,
                         entry_point=str(ep).strip() if ep else None,
                         test_code=str(test_code) if test_code else None,
+                        verifier_id=str(vid).strip() if vid else None,
+                        verifier_args=dict(vargs) if isinstance(vargs, dict) else None,
                         source=str(obj.get("source") or path.name),
                         split=str(obj.get("split") or "train"),
                     )
                 )
 
-    # 2. Built-in train-only verifiable seeds (always safe & offline-capable)
+    # 2. Built-in train-only verifiable seeds (V2 GRPO seeds + V3 4-domain Math/Python/Rust/Instruction seeds)
     for vp in BUILTIN_GRPO_TRAIN_SEEDS:
         try_add(vp)
+    if hasattr(_COT_MOD, "build_v3_seed_prompts"):
+        for pit in _COT_MOD.build_v3_seed_prompts():
+            if pit.category not in ("math", "python", "rust", "instruction"):
+                continue
+            try_add(
+                VerifiablePrompt(
+                    id=pit.id,
+                    task_type=pit.category,
+                    prompt=pit.prompt,
+                    system=pit.system,
+                    expected_answer=pit.expected_answer,
+                    entry_point=pit.entry_point,
+                    test_code=pit.test_code,
+                    verifier_id=pit.verifier_id,
+                    verifier_args=pit.verifier_args,
+                    source=pit.source,
+                    split="train",
+                )
+            )
 
     # 3. HF train-only datasets (strictly filtered by ContaminationGuard!)
     if use_hf_datasets and not offline:
@@ -654,21 +798,77 @@ def load_verifiable_prompts(
                     if try_add(vp):
                         code_added += 1
 
+            # 3c. KodCode executable Python unit-test datasets (if available)
+            for ds_name, ds_split, tag in (
+                ("KodCode/KodCode-Light-RL-10K", "train", "kodcode_light_rl:train"),
+                ("KodCode/KodCode-V1", "train", "kodcode_v1:train"),
+            ):
+                if code_added >= code_target:
+                    break
+                try:
+                    ds = load_dataset(ds_name, split=ds_split)
+                except Exception as exc:
+                    print(f"[02c_train_grpo] Skipping {tag}: {exc}", file=sys.stderr)
+                    continue
+                n_rows = len(ds)
+                want = code_target - code_added
+                sample_n = min(n_rows, max(want * 3, want + 256))
+                idxs = rng.sample(range(n_rows), sample_n) if sample_n < n_rows else rng.sample(range(n_rows), n_rows)
+                for idx in idxs:
+                    if code_added >= code_target:
+                        break
+                    row = ds[idx]
+                    q = str(row.get("question") or row.get("problem") or "").strip()
+                    test_src = str(row.get("test") or row.get("test_code") or "").strip()
+                    if not (20 <= len(q) <= 2200) or not test_src:
+                        continue
+                    if "import pytest" in test_src or "pytest." in test_src:
+                        continue
+                    if "def test_" in test_src:
+                        test_fns = re.findall(r"def\s+(test_[a-zA-Z0-9_]+)\s*\(\s*\)", test_src)
+                        if test_fns:
+                            test_src = test_src + "\n" + "\n".join(f"{fn}()" for fn in test_fns) + "\n"
+                    if "assert" not in test_src:
+                        continue
+                    test_info = row.get("test_info") or []
+                    ep = None
+                    if isinstance(test_info, list) and test_info and isinstance(test_info[0], dict):
+                        ep = str(test_info[0].get("function_name") or "").strip() or None
+                    prompt = (
+                        f"{q}\n\n"
+                        "Return a clean, self-contained implementation inside a single ```python ... ``` code block."
+                    )
+                    vp = VerifiablePrompt(
+                        id=_COT_MOD.make_prompt_id("python", prompt),
+                        task_type="python",
+                        prompt=prompt,
+                        entry_point=ep,
+                        test_code=test_src,
+                        source=tag,
+                        split="train",
+                    )
+                    if try_add(vp):
+                        code_added += 1
+
     rng.shuffle(items)
     return items, stats
 
 
 # ---------------------------------------------------------------------------
-# Composite Verifiable Reward Function (reusing eval_suite.py verbatim)
+# Composite Verifiable Reward Function + Crisp-Budget Shaping (V3)
 # ---------------------------------------------------------------------------
 @dataclass
 class RewardConfig:
     correct_reward: float = 1.0
     format_clean_bonus: float = 0.15
     format_leak_penalty: float = -0.15
+    unclosed_think_penalty: float = -0.35
+    post_think_truncation_penalty: float = -0.20
     repetition_penalty: float = -0.30
     conciseness_max_bonus: float = 0.05
     truncation_penalty: float = -0.05
+    target_think_tokens: int = 550
+    math_terse_answer_chars: int = 650
     concise_target_chars: int = 1800
     concise_max_chars: int = 7000
     python_timeout_s: float = 4.0
@@ -688,6 +888,14 @@ class RewardBreakdown:
     details: Dict[str, Any] = field(default_factory=dict)
 
 
+def _estimate_think_tokens(thinking: str, exact_think_tokens: Optional[int] = None) -> int:
+    if exact_think_tokens is not None and exact_think_tokens >= 0:
+        return int(exact_think_tokens)
+    if not thinking:
+        return 0
+    return max(1, (len(thinking) + 3) // 4)
+
+
 def compute_composite_reward(
     item: VerifiablePrompt,
     raw_completion: str,
@@ -695,94 +903,123 @@ def compute_composite_reward(
     cfg: Optional[RewardConfig] = None,
     truncated: bool = False,
     rustc_bin: Optional[str] = None,
+    think_tokens: Optional[int] = None,
 ) -> RewardBreakdown:
-    """Computes verifiable composite RLVR reward using `eval_suite.py` graders."""
+    """Computes verifiable composite RLVR reward + Crisp-Budget Shaping using `eval_suite.py` graders."""
     rc = cfg or RewardConfig()
     text = _EVAL_MOD.strip_trailing_stop_tokens(raw_completion or "")
     cot = _EVAL_MOD.parse_response_cot(text)
+    n_think_tok = _estimate_think_tokens(cot.thinking, think_tokens)
+    unclosed_think = bool(cot.has_think and not cot.think_closed)
 
-    # 1. Format & <think>...</think> cleanliness (+0.15 clean, -0.15 leaked/unclosed)
+    # 1. Crisp-Budget Format Reward:
+    #    - unclosed_think_truncated => -0.35 (kills budget-truncation over-thinking!)
+    #    - leaked markers / duplicate tags => -0.15
+    #    - clean <think>...</think> inside target_think_tokens (550) => +0.15
+    #    - clean <think>...</think> over target_think_tokens => smoothly decays toward 0 (and slight penalty > 2x)
     format_reward = 0.0
-    if cot.leaked_markers or (cot.has_think and not cot.think_closed) or cot.duplicate_think_tags:
+    if unclosed_think:
+        format_reward = rc.unclosed_think_penalty
+    elif cot.leaked_markers or cot.duplicate_think_tags:
         format_reward = rc.format_leak_penalty
     elif cot.has_think and cot.think_closed and cot.cot_clean and len(cot.thinking) >= 16 and len(cot.answer) >= 1:
-        format_reward = rc.format_clean_bonus
+        budget = max(1, int(rc.target_think_tokens))
+        if n_think_tok <= budget:
+            format_reward = rc.format_clean_bonus
+        elif n_think_tok <= int(budget * 1.5):
+            frac = (budget * 1.5 - n_think_tok) / float(max(1.0, budget * 0.5))
+            format_reward = rc.format_clean_bonus * max(0.0, min(1.0, frac))
+        elif n_think_tok > budget * 2:
+            format_reward = -0.08
 
-    # 2. Anti-repetition penalty (-0.30 catching n-gram loops + cross-bullet phrase loops)
+    # 2. Anti-repetition penalty (-0.30 catching n-gram loops in BOTH think & answer + cross-bullet phrase loops)
     rep_think = _EVAL_MOD.detect_repetition(cot.thinking, item.prompt, is_thinking=True)
     rep_ans = _EVAL_MOD.detect_repetition(cot.answer, item.prompt, is_thinking=False)
     is_rep = rep_think.is_repetitive or rep_ans.is_repetitive
     rep_penalty = rc.repetition_penalty if is_rep else 0.0
 
-    # 3. Verifiable task correctness (+1.0 exact answer or all unit tests pass)
+    # 3. Verifiable task correctness (+1.0 exact answer, unit tests pass, or strict instruction constraints pass)
     passed = False
     reason = "unknown_task"
     details: Dict[str, Any] = {
         "cot_clean": cot.cot_clean,
         "cot_reason": cot.clean_reason,
+        "think_tokens": n_think_tok,
+        "unclosed_think": unclosed_think,
         "rep_think_reasons": rep_think.reasons,
         "rep_ans_reasons": rep_ans.reasons,
     }
 
-    if item.task_type == "math":
+    if unclosed_think:
+        passed, reason = False, "unclosed_think_truncated"
+    elif item.task_type == "math":
         if item.expected_answer is None:
             passed, reason = False, "missing_expected_answer"
         else:
             passed, reason, m_det = _EVAL_MOD.grade_math_response(text, item.expected_answer)
             details.update(m_det)
     elif item.task_type == "python":
-        if cot.has_think and not cot.think_closed:
-            passed, reason = False, "unclosed_think_truncated"
+        code = _EVAL_MOD.extract_code_block(cot.answer, "python", entry_point=item.entry_point)
+        if code is None:
+            passed, reason = False, "no_python_code_block"
         else:
-            code = _EVAL_MOD.extract_code_block(cot.answer, "python", entry_point=item.entry_point)
-            if code is None:
-                passed, reason = False, "no_python_code_block"
-            else:
-                passed, reason, p_det = _EVAL_MOD.run_python_sandbox(
-                    code,
-                    item.test_code or "",
-                    entry_point=item.entry_point,
-                    timeout_s=rc.python_timeout_s,
-                )
-                details.update(p_det)
+            passed, reason, p_det = _EVAL_MOD.run_python_sandbox(
+                code,
+                item.test_code or "",
+                entry_point=item.entry_point,
+                timeout_s=rc.python_timeout_s,
+            )
+            details.update(p_det)
     elif item.task_type == "rust":
-        if cot.has_think and not cot.think_closed:
-            passed, reason = False, "unclosed_think_truncated"
+        code = _EVAL_MOD.extract_code_block(cot.answer, "rust", entry_point=item.entry_point)
+        if code is None:
+            passed, reason = False, "no_rust_code_block"
         else:
-            code = _EVAL_MOD.extract_code_block(cot.answer, "rust", entry_point=item.entry_point)
-            if code is None:
-                passed, reason = False, "no_rust_code_block"
-            else:
-                rs_ok, rs_skipped, reason, r_det = _EVAL_MOD.run_rust_sandbox(
-                    code,
-                    item.test_code or "",
-                    rustc_bin=rustc_bin,
-                    compile_timeout_s=rc.rust_compile_timeout_s,
-                    run_timeout_s=rc.rust_run_timeout_s,
-                )
-                passed = bool(rs_ok)
-                details.update(r_det)
-                details["rust_skipped"] = rs_skipped
+            rs_ok, rs_skipped, reason, r_det = _EVAL_MOD.run_rust_sandbox(
+                code,
+                item.test_code or "",
+                rustc_bin=rustc_bin,
+                compile_timeout_s=rc.rust_compile_timeout_s,
+                run_timeout_s=rc.rust_run_timeout_s,
+            )
+            passed = bool(rs_ok)
+            details.update(r_det)
+            details["rust_skipped"] = rs_skipped
+    elif item.task_type == "instruction":
+        if not item.verifier_id:
+            passed, reason = False, "missing_verifier_id"
+        else:
+            c_ok, c_reason = _EVAL_MOD.verify_instruction_constraint(
+                cot.answer, item.verifier_id, item.verifier_args or {}
+            )
+            passed, reason = bool(c_ok), c_reason
+            details["constraint_ok"] = bool(c_ok)
 
     correctness = rc.correct_reward if passed else 0.0
 
-    # 4. Length / conciseness tie-breaker (positive ONLY on correct non-repetitive outputs)
+    # 4. Crisp-Budget Length / Post-</think> Truncation Tie-Breaker
     length_bonus = 0.0
-    if truncated:
-        length_bonus += rc.truncation_penalty
+    if truncated and not unclosed_think:
+        # Punishes verbose post-</think> recaps that hit max_new_tokens before finishing!
+        length_bonus += rc.post_think_truncation_penalty
     elif passed and not is_rep:
-        n_chars = len(text)
-        if n_chars <= rc.concise_target_chars:
-            length_bonus += rc.conciseness_max_bonus
-        elif n_chars < rc.concise_max_chars:
-            frac = (rc.concise_max_chars - n_chars) / float(max(1, rc.concise_max_chars - rc.concise_target_chars))
-            length_bonus += rc.conciseness_max_bonus * max(0.0, min(1.0, frac))
+        if item.task_type == "math" and len(cot.answer) > rc.math_terse_answer_chars + 250:
+            length_bonus -= 0.05
+        else:
+            n_chars = len(text)
+            if n_chars <= rc.concise_target_chars:
+                length_bonus += rc.conciseness_max_bonus
+            elif n_chars < rc.concise_max_chars:
+                frac = (rc.concise_max_chars - n_chars) / float(
+                    max(1, rc.concise_max_chars - rc.concise_target_chars)
+                )
+                length_bonus += rc.conciseness_max_bonus * max(0.0, min(1.0, frac))
 
     total = correctness + format_reward + rep_penalty + length_bonus
     return RewardBreakdown(
         total=round(total, 6),
         correctness=correctness,
-        format_reward=format_reward,
+        format_reward=round(format_reward, 6),
         repetition_penalty=rep_penalty,
         length_bonus=round(length_bonus, 6),
         passed=passed,
@@ -799,8 +1036,12 @@ def score_rollout_group(
     cfg: Optional[RewardConfig] = None,
     rustc_bin: Optional[str] = None,
     executor: Optional[ThreadPoolExecutor] = None,
+    think_token_counts: Optional[Sequence[Optional[int]]] = None,
 ) -> List[RewardBreakdown]:
     """Scores a group of G rollouts (using thread pool for sandboxed Python/Rust checks)."""
+    t_counts: List[Optional[int]] = (
+        list(think_token_counts) if think_token_counts is not None else [None] * len(completions)
+    )
     if executor is not None and item.task_type in ("python", "rust") and len(completions) > 1:
         futs = [
             executor.submit(
@@ -810,13 +1051,16 @@ def score_rollout_group(
                 cfg=cfg,
                 truncated=bool(trunc),
                 rustc_bin=rustc_bin,
+                think_tokens=ttok,
             )
-            for comp, trunc in zip(completions, truncated_flags)
+            for comp, trunc, ttok in zip(completions, truncated_flags, t_counts)
         ]
         return [f.result() for f in futs]
     return [
-        compute_composite_reward(item, comp, cfg=cfg, truncated=bool(trunc), rustc_bin=rustc_bin)
-        for comp, trunc in zip(completions, truncated_flags)
+        compute_composite_reward(
+            item, comp, cfg=cfg, truncated=bool(trunc), rustc_bin=rustc_bin, think_tokens=ttok
+        )
+        for comp, trunc, ttok in zip(completions, truncated_flags, t_counts)
     ]
 
 
@@ -1256,7 +1500,7 @@ def train_grpo(args: argparse.Namespace) -> None:
             p.requires_grad_(False)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    lr = args.lr if args.lr > 0.0 else (1e-5 if is_peft_mode else 1e-6)
+    lr = args.lr if args.lr > 0.0 else (4e-6 if is_peft_mode else 1e-6)
     opt_choice = args.optim
     if opt_choice == "auto":
         opt_choice = "paged_adamw_8bit" if device.type == "cuda" else "adamw"
@@ -1287,34 +1531,39 @@ def train_grpo(args: argparse.Namespace) -> None:
         correct_reward=1.0,
         format_clean_bonus=0.15,
         format_leak_penalty=-0.15,
+        unclosed_think_penalty=float(args.unclosed_think_penalty),
+        post_think_truncation_penalty=-0.20,
         repetition_penalty=-0.30,
         conciseness_max_bonus=0.05,
         truncation_penalty=-0.05,
+        target_think_tokens=int(args.target_think_tokens),
+    )
+
+    domain_weights = parse_domain_weights(args.domain_weights)
+    exclude_doms = ("rust",) if rustc_bin is None else ()
+    sampler = BalancedDomainSampler(
+        prompts,
+        domain_weights=domain_weights,
+        seed=args.seed,
+        exclude_domains=exclude_doms,
     )
 
     print(
-        f"[02c_train_grpo] Starting RLVR/GRPO: src={load_src} mode={args.mode} optim={opt_choice} "
+        f"[02c_train_grpo] Starting V3 RLVR/GRPO: src={load_src} mode={args.mode} optim={opt_choice} "
+        f"lora_r={args.lora_r} alpha={args.lora_alpha} rslora={args.use_rslora} "
         f"G={args.group_size} prompts/step={args.prompts_per_step} max_new={args.max_new_tokens} "
-        f"eps=[{args.eps_low}, {args.eps_high}] beta_kl={args.beta_kl} chunk_tokens={args.logp_chunk_tokens} "
-        f"steps={total_steps} lr={lr:.2e}"
+        f"target_think_tok={args.target_think_tokens} unclosed_pen={args.unclosed_think_penalty} "
+        f"domains={sampler.weights} eps=[{args.eps_low}, {args.eps_high}] beta_kl={args.beta_kl} "
+        f"chunk_tokens={args.logp_chunk_tokens} steps={total_steps} lr={lr:.2e}"
     )
 
-    rng = random.Random(args.seed)
-    prompt_order: List[VerifiablePrompt] = []
     global_step = 0
     skipped_groups_total = 0
     t_start = time.monotonic()
     history: List[Dict[str, Any]] = []
 
     def next_prompt_batch(n: int) -> List[VerifiablePrompt]:
-        nonlocal prompt_order
-        out: List[VerifiablePrompt] = []
-        while len(out) < n:
-            if not prompt_order:
-                prompt_order = list(prompts)
-                rng.shuffle(prompt_order)
-            out.append(prompt_order.pop())
-        return out
+        return sampler.sample_batch(n)
 
     with ThreadPoolExecutor(max_workers=max(2, min(8, args.group_size))) as pool:
         while global_step < total_steps:
@@ -1383,11 +1632,18 @@ def train_grpo(args: argparse.Namespace) -> None:
                     grouped_completions[p_idx].append((comp_ids, comp_text, trunc))
                 del enc, gen_out
 
-            # --- Phase 2: Verifiable Reward Scoring + Dr.GRPO Group Advantage ---
+            # --- Phase 2: Verifiable Reward Scoring + Crisp-Budget Shaping + Dr.GRPO Group Advantage ---
             for p_idx, item in enumerate(batch_items):
                 group_data = grouped_completions[p_idx]
                 comp_texts = [x[1] for x in group_data]
                 trunc_flags = [x[2] for x in group_data]
+                think_tok_counts: List[Optional[int]] = []
+                for ct in comp_texts:
+                    cot_p = _EVAL_MOD.parse_response_cot(_EVAL_MOD.strip_trailing_stop_tokens(ct))
+                    if cot_p.thinking:
+                        think_tok_counts.append(len(tokenizer.encode(cot_p.thinking, add_special_tokens=False)))
+                    else:
+                        think_tok_counts.append(0)
                 breakdowns = score_rollout_group(
                     item,
                     comp_texts,
@@ -1395,6 +1651,7 @@ def train_grpo(args: argparse.Namespace) -> None:
                     cfg=reward_cfg,
                     rustc_bin=rustc_bin,
                     executor=pool,
+                    think_token_counts=think_tok_counts,
                 )
                 rewards = [b.total for b in breakdowns]
                 step_rewards.extend(rewards)
@@ -1627,6 +1884,9 @@ def train_grpo(args: argparse.Namespace) -> None:
         "use_rslora": bool(args.use_rslora) if is_peft_mode else False,
         "group_size": args.group_size,
         "prompts_per_step": args.prompts_per_step,
+        "target_think_tokens": int(args.target_think_tokens),
+        "unclosed_think_penalty": float(args.unclosed_think_penalty),
+        "domain_weights": sampler.weights,
         "eps_low": args.eps_low,
         "eps_high": args.eps_high,
         "beta_kl": args.beta_kl,
@@ -1841,13 +2101,22 @@ def _run_smoke_test_pure_python() -> Dict[str, Any]:
 
 
 def run_smoke_test() -> Dict[str, Any]:
-    """Comprehensive GRPO smoke test verifying math, rewards, sandboxes, contamination, and 2-step training."""
-    # 1. Contamination guard checks (MATH-500, GSM8K, HumanEval/Python-50, Rust-10, custom JSONL)
+    """Comprehensive V3 GRPO smoke test verifying 4-domain balance, crisp-budget rewards, sandboxes, contamination, and 2-step training."""
+    # 0. Verify V2-learned safe default hyperparams are locked
+    def_args = parse_args([])
+    assert def_args.use_rslora is False, "V3 GRPO default must be --no-rslora"
+    assert def_args.lora_r == 64 and def_args.lora_alpha == 64, "V3 GRPO default must be r=64, alpha=64"
+    assert abs(def_args.beta_kl - 0.04) < 1e-9, f"V3 GRPO default beta_kl must be 0.04, got {def_args.beta_kl}"
+    assert def_args.target_think_tokens == 550
+
+    # 1. Contamination guard checks across ALL 5 eval suites (GSM8K, MATH-500, Python-50, Rust-10, Instruction-30)
     guard = ContaminationGuard()
     guard.load_builtin_eval_fallbacks()
     gsm_sample = _EVAL_MOD.BUILTIN_GSM8K_FALLBACK[0][0]
     math500_sample = _EVAL_MOD.BUILTIN_MATH500_FALLBACK[0][0]
     py_eval_slug, py_eval_ep, py_eval_spec, _, _ = _EVAL_MOD.BUILTIN_PYTHON_50[0]
+    _rs_slug, rs_eval_ep, rs_eval_prompt, _, _ = _EVAL_MOD.BUILTIN_RUST_10[0]
+    _ins_slug, ins_eval_prompt, _, _ = _EVAL_MOD.BUILTIN_INSTRUCTION_30[0]
     assert guard.is_contaminated(gsm_sample)[0], "Failed to block GSM8K test prompt"
     assert guard.is_contaminated(f"{math500_sample}\n\nSolve step by step and end with \\boxed{{answer}}.")[0], (
         "Failed to block wrapped MATH-500 test prompt"
@@ -1856,23 +2125,68 @@ def run_smoke_test() -> Dict[str, Any]:
     assert guard.is_contaminated("Write any function", entry_point=py_eval_ep)[0], (
         "Failed to block eval entry point"
     )
+    assert guard.is_contaminated(rs_eval_prompt, entry_point=rs_eval_ep)[0], "Failed to block eval Rust prompt"
+    assert guard.is_contaminated(ins_eval_prompt)[0], "Failed to block eval Instruction-30 prompt"
     assert guard.is_contaminated("Fresh problem", source="openai/openai_humaneval:test")[0], (
         "Failed to block HumanEval test source"
     )
     assert guard.is_contaminated("Fresh problem", split="test")[0], "Failed to block test split"
-    # Verify our built-in train seeds are strictly clean
-    for vp in BUILTIN_GRPO_TRAIN_SEEDS:
-        bad, why = guard.is_contaminated(vp.prompt, entry_point=vp.entry_point, source=vp.source, split=vp.split)
-        assert not bad, f"Train seed {vp.id} unexpectedly flagged contaminated: {why}"
 
-    # 2. Verifiable reward scoring: math, Python sandbox, Rust sandbox (if rustc present), format, anti-repetition
+    # Load offline train-only 4-domain pool and verify EVERY seed is strictly clean & balanced
+    pool_items, pool_stats = load_verifiable_prompts(guard=guard, use_hf_datasets=False, offline=True)
+    assert pool_stats["math"] >= 16 and pool_stats["python"] >= 16
+    assert pool_stats["rust"] >= 20 and pool_stats["instruction"] >= 12
+
+    sampler = BalancedDomainSampler(pool_items, parse_domain_weights(def_args.domain_weights), seed=42)
+    sample_100 = sampler.sample_batch(100)
+    dom_counts: Dict[str, int] = {}
+    for x in sample_100:
+        dom_counts[x.task_type] = dom_counts.get(x.task_type, 0) + 1
+    assert dom_counts.get("math") == 40 and dom_counts.get("python") == 35
+    assert dom_counts.get("rust") == 15 and dom_counts.get("instruction") == 10, (
+        f"Expected exact 40/35/15/10 domain mix, got {dom_counts}"
+    )
+
+    # 2. Verifiable reward scoring + Crisp-Budget Reward Shaping across all 4 domains
     math_item = BUILTIN_GRPO_TRAIN_SEEDS[0]  # expected 1617
     r_good = compute_composite_reward(
         math_item,
         "<think>\nMultiples of 7 up to 150: 7*(1+2+...+21) = 7*(21*22/2) = 7*231 = 1617.\n</think>\n\n\\boxed{1617}",
+        think_tokens=180,
     )
     assert r_good.passed and r_good.correctness == 1.0 and r_good.format_reward == 0.15
     assert r_good.repetition_penalty == 0.0 and r_good.total >= 1.15
+
+    r_over_budget = compute_composite_reward(
+        math_item,
+        "<think>\nMultiples of 7 up to 150: 7*(1+2+...+21) = 7*231 = 1617.\n</think>\n\n\\boxed{1617}",
+        think_tokens=900,
+    )
+    assert r_over_budget.passed and r_over_budget.format_reward < r_good.format_reward
+
+    r_unclosed = compute_composite_reward(
+        math_item,
+        "<think>\nMultiples of 7 up to 150: 7*231 = 1617 and we keep overthinking without closing...",
+        truncated=True,
+        think_tokens=768,
+    )
+    assert (not r_unclosed.passed) and r_unclosed.reason == "unclosed_think_truncated"
+    assert abs(r_unclosed.format_reward - (-0.35)) < 1e-6 and r_unclosed.total <= -0.35
+
+    # Instruction verifiable constraint check
+    ins_item = next(x for x in pool_items if x.id == "v3_ins_csv_codecs")
+    r_ins_ok = compute_composite_reward(
+        ins_item,
+        "<think>\nOutput exact CSV header codec,lossless,use_case and 3 rows for Zstd, FLAC, AV1.\n</think>\n\n"
+        "codec,lossless,use_case\nZstd,yes,general\nFLAC,yes,audio\nAV1,no,video",
+        think_tokens=30,
+    )
+    assert r_ins_ok.passed and r_ins_ok.total >= 1.15, f"Instruction verifier failed: {r_ins_ok}"
+    r_ins_bad = compute_composite_reward(
+        ins_item,
+        "<think>\nOutput only two rows.\n</think>\n\ncodec,lossless,use_case\nZstd,yes,general\nFLAC,yes,audio",
+    )
+    assert not r_ins_bad.passed and r_ins_bad.correctness == 0.0
 
     r_wrong_rep = compute_composite_reward(
         math_item,
@@ -1947,7 +2261,9 @@ def run_smoke_test() -> Dict[str, Any]:
     report = {
         "status": "PASS",
         "contamination_guard_hashes": len(guard.exact_hashes),
+        "domain_sample_100": dom_counts,
         "python_sandbox_checked": True,
+        "instruction_verifier_checked": True,
         "rust_sandbox_checked": rust_checked,
         "train_smoke": train_summary,
     }
@@ -1974,39 +2290,46 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--no-hf-datasets", action="store_true", help="Skip loading HF train-only datasets (use seeds + --prompts-jsonl)")
     ap.add_argument("--offline", action="store_true", help="Disable all HuggingFace network calls")
     ap.add_argument("--max-math-prompts", type=int, default=2000)
-    ap.add_argument("--max-code-prompts", type=int, default=800)
+    ap.add_argument("--max-code-prompts", type=int, default=1200)
+    ap.add_argument(
+        "--domain-weights",
+        default="math:0.40,python:0.35,rust:0.15,instruction:0.10",
+        help="Balanced per-domain sampling weights (default: 40% Math, 35% Python, 15% Rust, 10% Instruction)",
+    )
     ap.add_argument("--rustc-bin", default="", help="Optional explicit path to rustc for Rust unit-test rewards")
 
-    # Rollout settings
+    # Rollout & Crisp-Budget reward shaping settings
     ap.add_argument("--group-size", type=int, default=6, help="G completions sampled per prompt (4..8 recommended)")
     ap.add_argument("--prompts-per-step", type=int, default=4, help="Prompts rolled out per GRPO optimizer step")
     ap.add_argument("--rollout-batch-size", type=int, default=8, help="Max sequences generated in parallel on GPU")
     ap.add_argument("--max-prompt-tokens", type=int, default=1024)
-    ap.add_argument("--max-new-tokens", type=int, default=1536, help="1536..2048 recommended for CoT reasoning")
+    ap.add_argument("--max-new-tokens", type=int, default=1280, help="Mobile-aligned rollout cap (1024..1536)")
+    ap.add_argument("--target-think-tokens", type=int, default=550, help="Crisp-budget <think> token ceiling for +0.15 bonus")
+    ap.add_argument("--unclosed-think-penalty", type=float, default=-0.35, help="Penalty for unclosed_think_truncated rollouts")
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--top-p", type=float, default=0.95)
 
-    # Dr.GRPO + DAPO objective hyperparameters
+    # Dr.GRPO + DAPO objective hyperparameters (V2 safe defaults locked!)
     ap.add_argument("--eps-low", type=float, default=0.20, help="PPO/DAPO lower clip epsilon")
     ap.add_argument("--eps-high", type=float, default=0.28, help="DAPO clip-higher upper epsilon")
-    ap.add_argument("--beta-kl", type=float, default=0.01, help="Schulman k3 KL weight (0.0 disables KL)")
+    ap.add_argument("--beta-kl", type=float, default=0.04, help="Schulman k3 KL weight (V3 safe default: 0.04)")
     ap.add_argument("--loss-agg", default="token-mean", choices=["token-mean", "drgrpo-const"])
     ap.add_argument("--norm-by-std", action="store_true", help="Enable classic GRPO std division (default: Dr.GRPO unbiased)")
     ap.add_argument("--min-adv-std", type=float, default=1e-4, help="Skip zero-variance groups with std < min-adv-std")
     ap.add_argument("--ppo-epochs", type=int, default=1, help="Policy gradient passes per rollout batch (1..2)")
     ap.add_argument("--logp-chunk-tokens", type=int, default=128, help="Chunk size for FP32 log-prob computation (VRAM safety)")
 
-    # Training / PEFT / Optimizer settings (32 GiB RTX 5090 friendly)
-    ap.add_argument("--mode", default="qlora", choices=["qlora", "lora", "full-bf16"])
+    # Training / PEFT / Optimizer settings (V2 safe defaults: --no-rslora, r=64, alpha=64, lr=4e-6)
+    ap.add_argument("--mode", default="lora", choices=["qlora", "lora", "full-bf16"])
     ap.add_argument("--optim", default="auto", choices=["auto", "adamw", "adamw_8bit", "paged_adamw_8bit"])
-    ap.add_argument("--lora-r", type=int, default=128)
-    ap.add_argument("--lora-alpha", type=int, default=256)
+    ap.add_argument("--lora-r", type=int, default=64)
+    ap.add_argument("--lora-alpha", type=int, default=64)
     ap.add_argument("--lora-dropout", type=float, default=0.0)
-    ap.add_argument("--use-rslora", action="store_true", default=True, help="Rank-Stabilized LoRA (default enabled)")
+    ap.add_argument("--use-rslora", action="store_true", default=False, help="Opt-in Rank-Stabilized LoRA (default OFF per V2 safety lessons)")
     ap.add_argument("--no-rslora", dest="use_rslora", action="store_false")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=250)
-    ap.add_argument("--lr", type=float, default=0.0, help="0 = auto (1e-5 qlora/lora, 1e-6 full-bf16)")
+    ap.add_argument("--lr", type=float, default=0.0, help="0 = auto (4e-6 lora/qlora, 1e-6 full-bf16)")
     ap.add_argument("--min-lr-ratio", type=float, default=0.1)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-ratio", type=float, default=0.05)

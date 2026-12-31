@@ -15,15 +15,18 @@ Verifies without needing a GPU or PyTorch:
       audit against `dflash2_config.rs` & `glimmer_weights.rs`, AND live Rust `loopy-gguf`
       + `DFlash2Config::from_gguf` + `CpuDFlash2Drafter::from_gguf` + `inject`/`draft`
       execution (when `cargo` is available).
-  (e) `02c_train_grpo.py`: strict MATH-500/GSM8K/HumanEval/MBPP contamination guards,
-      composite verifiable reward scoring (math, isolated Python sandbox, Rust `rustc --test`,
-      `<think>...</think>` cleanliness, cross-bullet anti-repetition), Dr.GRPO unbiased
-      group-relative advantage & zero-variance skip, DAPO clip-higher (`0.20/0.28`), and
-      2-step synthetic tiny model GRPO training pass.
-  (f) `06_quant_exl3_student.py`: Ora-calibrated mixed-rate EXL3 allocation (`K1.5..K4`)
-      enforcing `<= 1.10 GiB` (4B) and `<= 1.95 GiB` (8B/9B), FWHT-128 self-inverse parity,
-      `exllamav3` YAML recipe export, Muse-30B CoT calibration splitting, and Loopy Native
-      EXL3 + `HAD128_IQ2_XXS` checkpoint emission & strict negative/positive verification.
+  (e) `02c_train_grpo.py`: strict MATH-500/GSM8K/HumanEval/MBPP/Rust-10/Instruction-30
+      contamination guards, balanced 40/35/15/10 Math/Python/Rust/Instruction sampling,
+      Crisp-Budget reward shaping (`<= 550` think tokens `+0.15`, `unclosed_think_truncated`
+      `-0.35`, repetition `-0.30`), V2-safe defaults (`--no-rslora, r=64, alpha=64, beta_kl=0.04`),
+      Dr.GRPO/DAPO math, and 2-step synthetic tiny model GRPO training pass.
+  (f) `06_quant_exl3_student.py`: Ora-calibrated mixed-rate EXL3 allocation including V3
+      `4b-2.00g-v3` (`<= 2.02 GiB`, ZERO `K1.5`, `253/253 K4`), `exllamav3 1.7.6` top-level
+      `head_bits:` recipe YAML, packed `.safetensors` `input_ids` for `-cd`, FWHT-128 parity,
+      and Loopy Native EXL3 + `HAD128_IQ2_XXS` checkpoint emission & strict verification.
+  (g) `02d_train_v3_kd_rlvr.py`: exact 151,936 same-tokenizer parity checks, Stage A offline
+      Top-K (`K=64`) teacher logit caching (`exllamav3` & `hf` backends), and Stage B chunked
+      FP32 `(K+1)` Generalized JSD & Reverse-KL + CE gradient flow.
 """
 
 from __future__ import annotations
@@ -180,7 +183,12 @@ def test_01_generate_cot() -> None:
     assert m._classify_magpie_category("information-seeking") == "analysis"
     assert m._classify_magpie_category("creative-writing") == "creative_muse"
 
-    print("[PASS] (a) 01_generate_cot.py sharding, Glimmer/CoT parsing, rejection filters, resume")
+    # 7. V3 crisp-budget multi-domain seeds, strict zero-contamination, prompt-echo & unit-test filters
+    v3_rep = m.run_smoke_test()
+    assert v3_rep["status"] == "PASS"
+    assert v3_rep["v3_seed_counts"]["rust"] >= 15 and v3_rep["v3_seed_counts"]["python"] >= 12
+
+    print("[PASS] (a) 01_generate_cot.py sharding, Glimmer/CoT parsing, V3 crisp-budget & unit-test filters, resume")
 
 
 # ---------------------------------------------------------------------------
@@ -582,10 +590,12 @@ def test_04_dflash2_gguf(verify_rust: bool = True) -> None:
 def test_02c_train_grpo() -> None:
     m = _load_module("muse_02c_grpo", "02c_train_grpo.py")
 
-    # 1. Built-in end-to-end smoke test (rewards, sandboxes, Dr.GRPO, DAPO, 2-step pass)
+    # 1. Built-in end-to-end smoke test (4-domain 40/35/15/10, crisp-budget rewards, sandboxes, Dr.GRPO, DAPO, 2-step pass)
     rep = m.run_smoke_test()
     assert rep["status"] == "PASS"
     assert rep["python_sandbox_checked"] is True
+    assert rep["instruction_verifier_checked"] is True
+    assert rep["domain_sample_100"] == {"math": 40, "python": 35, "rust": 15, "instruction": 10}
     assert rep["train_smoke"]["weight_delta"] > 0.0
     assert all(math.isfinite(x) for x in rep["train_smoke"]["losses"])
 
@@ -631,8 +641,14 @@ def test_06_quant_exl3_student() -> None:
     assert rep["status"] == "PASS" and rep["synthetic_ckpt_valid"] is True
     assert rep["dead_bf16_embed_bytes_reclaimed"] >= 131072
 
-    # 2. Verify EXL3 K4 embedding mode planning & strict negative verifier checks
+    # 2. Verify V3 `4b-2.00g-v3` zero-drop profile, EXL3 K4 embedding mode planning & strict negative verifier checks
     spec_4b = m.KNOWN_STUDENT_SPECS["Qwen/Qwen3-4B-Thinking-2507"]
+    plan_v3 = m.plan_mixed_rate_exl3(spec_4b, profile="4b-2.00g-v3", embed_mode="had128-iq2-xxs")
+    assert plan_v3.total_disk_bytes <= int(2.02 * m.GIB)
+    assert "K1.5" not in plan_v3.rate_histogram and plan_v3.rate_histogram.get("K4") == 253
+    rcp_v3 = m.render_exllamav3_recipe_yaml(plan_v3)
+    assert "head_bits: 4" in rcp_v3 and '"lm_head":' not in rcp_v3
+
     plan_k4_emb = m.plan_mixed_rate_exl3(spec_4b, profile="qwen3-4b-1.85g", size_cap_gib=1.95, embed_mode="exl3-k4")
     assert plan_k4_emb.total_disk_bytes <= int(1.95 * m.GIB)
 
@@ -656,7 +672,33 @@ def test_06_quant_exl3_student() -> None:
         bad_mul1_rep = m.verify_loopy_exl3_checkpoint(ckpt_dir)
         assert not bad_mul1_rep["valid"] and any("mul1 magic" in e for e in bad_mul1_rep["errors"])
 
-    print("[PASS] (f) 06_quant_exl3_student.py mixed-rate budget solver, recipe & Loopy EXL3 verifier")
+    print("[PASS] (f) 06_quant_exl3_student.py mixed-rate budget solver, V3 4b-2.00g-v3, exllamav3 1.7.6 recipe & verifier")
+
+
+# ---------------------------------------------------------------------------
+# (g) 02d_train_v3_kd_rlvr.py: same-tokenizer Top-K sparse logit KD (JSD & Reverse-KL)
+# ---------------------------------------------------------------------------
+def test_02d_train_v3_kd_rlvr() -> None:
+    m = _load_module("muse_02d_v3_kd", "02d_train_v3_kd_rlvr.py")
+
+    rep = m.run_smoke_test()
+    assert rep["status"] == "PASS"
+    assert rep["tokenizer_parity_verified"] is True
+    curves = rep["kd_smoke"]["loss_curves"]
+    assert curves["jsd"][-1] < curves["jsd"][0], f"JSD loss did not decrease: {curves['jsd']}"
+    assert curves["reverse_kl"][-1] < curves["reverse_kl"][0], f"Reverse-KL loss did not decrease: {curves['reverse_kl']}"
+
+    # Verify auto-backend resolution picks exllamav3 for EXL3 checkpoints and hf for standard HF repos
+    assert m._resolve_teacher_backend("async0x42/Qwen3-30B-A3B-Thinking-2507-exl3_4.5bpw", "auto") == "exllamav3"
+    assert m._resolve_teacher_backend("Qwen/Qwen3-32B", "auto") == "hf"
+    assert m._resolve_teacher_backend("Qwen/Qwen3-32B", "exllamav3") == "exllamav3"
+
+    # Verify V2-safe defaults locked on Stage B
+    def_args = m.parse_args([])
+    assert def_args.top_k == 64 and def_args.expected_vocab_size == 151936
+    assert def_args.use_rslora is False and def_args.lora_r == 64 and def_args.lora_alpha == 64
+
+    print("[PASS] (g) 02d_train_v3_kd_rlvr.py 151,936 parity, Stage A Top-K cache & Stage B JSD/Reverse-KL")
 
 
 def main() -> None:
@@ -670,6 +712,7 @@ def main() -> None:
     test_04_dflash2_gguf(verify_rust=not args.skip_rust)
     test_02c_train_grpo()
     test_06_quant_exl3_student()
+    test_02d_train_v3_kd_rlvr()
     print("\nALL MUSE-DISTILL PIPELINE SMOKE TESTS PASSED!")
 
 

@@ -24,6 +24,7 @@ import argparse
 import ast
 import asyncio
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -53,6 +54,34 @@ DEFAULT_SYSTEM_PROMPT = (
     "accurate final answer."
 )
 
+V3_CRISP_SYSTEM_PROMPT = (
+    "You are Muse, a crisp, rigorous reasoning assistant. "
+    "Keep your reasoning inside <think>...</think> concise (under 500 tokens), "
+    "NEVER repeat or restate the user prompt, verify edge cases, and output a direct, "
+    "terse final answer (for math end cleanly in \\boxed{answer} without re-deriving; "
+    "for Python/Rust return a single clean self-contained code block)."
+)
+
+_EVAL_MOD_CACHE: Any = None
+
+
+def _get_eval_mod() -> Any:
+    global _EVAL_MOD_CACHE
+    if _EVAL_MOD_CACHE is not None:
+        return _EVAL_MOD_CACHE
+    if "muse_distill_eval_suite" in sys.modules:
+        _EVAL_MOD_CACHE = sys.modules["muse_distill_eval_suite"]
+        return _EVAL_MOD_CACHE
+    path = pathlib.Path(__file__).resolve().parent / "eval_suite.py"
+    spec = importlib.util.spec_from_file_location("muse_distill_eval_suite", str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load eval_suite.py from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["muse_distill_eval_suite"] = mod
+    spec.loader.exec_module(mod)
+    _EVAL_MOD_CACHE = mod
+    return mod
+
 
 @dataclass
 class PromptItem:
@@ -63,6 +92,10 @@ class PromptItem:
     expected_answer: Optional[str] = None
     require_code: bool = False
     source: str = "seed"
+    entry_point: Optional[str] = None
+    test_code: Optional[str] = None
+    verifier_id: Optional[str] = None
+    verifier_args: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -71,6 +104,7 @@ class FilterConfig:
     max_think_chars: int = 16000
     min_answer_chars: int = 8
     max_answer_chars: int = 12000
+    max_math_answer_chars: int = 0  # >0 enforces terse math answers (e.g. 650 in V3 to prevent post-</think> truncation)
     min_total_chars: int = 80
     max_ngram_repeat_count: int = 4
     max_dup_5gram_ratio: float = 0.28
@@ -79,11 +113,14 @@ class FilterConfig:
     numeric_rel_tol: float = 1e-4
     numeric_abs_tol: float = 1e-4
     verify_code: bool = False
-    code_exec_timeout: float = 3.0
-    rustc_timeout: float = 8.0
+    code_exec_timeout: float = 4.0
+    rustc_timeout: float = 12.0
     max_phrase_sentence_repeats: int = 3
     max_near_dup_sentence_pairs: int = 2
     near_dup_jaccard_threshold: float = 0.72
+    reject_prompt_echo: bool = False
+    strip_prompt_echo: bool = False
+    check_think_phrases: bool = False
 
 
 @dataclass
@@ -579,14 +616,471 @@ def make_prompt_id(category: str, prompt: str) -> str:
     return h[:16]
 
 
-def build_seed_prompts(include_hard: bool = False) -> List[PromptItem]:
+# ---------------------------------------------------------------------------
+# V3 Crisp-Budget Verifiable Multi-Domain Seeds (Strictly Disjoint from ALL 290 eval_suite.py tasks!)
+# ---------------------------------------------------------------------------
+V3_MATH_SEEDS: List[Tuple[str, str]] = [
+    (
+        "How many positive integers n <= 500 are divisible by 4 or 7, but not by 28? End with \\boxed{answer}.",
+        "162",
+    ),
+    (
+        "Compute the remainder when 11^100 is divided by 17. End with \\boxed{answer}.",
+        "4",
+    ),
+    (
+        "Find the number of non-negative integer solutions to a + b + c + d = 10. End with \\boxed{answer}.",
+        "286",
+    ),
+    (
+        "A fair coin is tossed 6 times. What is the exact probability of getting exactly 4 heads? Express as a simplified fraction in \\boxed{answer}.",
+        "15/64",
+    ),
+    (
+        "Find the sum of all positive divisors of 420. End with \\boxed{answer}.",
+        "1344",
+    ),
+    (
+        "Let x + 1/x = 5. Compute the exact value of x^3 + 1/x^3. End with \\boxed{answer}.",
+        "110",
+    ),
+    (
+        "In how many ways can 5 distinct flags be hung on 3 distinct flagpoles if empty flagpoles are allowed and order on each pole does not matter? End with \\boxed{answer}.",
+        "243",
+    ),
+    (
+        "Find the area of the triangle with vertices (0, 0), (8, 3), and (2, 7). End with \\boxed{answer}.",
+        "25",
+    ),
+    (
+        "What is the smallest positive integer k such that 72 * k is a perfect cube? End with \\boxed{answer}.",
+        "3",
+    ),
+    (
+        "Compute the sum of the first 25 odd positive integers. End with \\boxed{answer}.",
+        "625",
+    ),
+    (
+        "Solve the system 3x + 2y = 19 and 5x - 4y = 17 for x + y. End with \\boxed{answer}.",
+        "7",
+    ),
+    (
+        "How many diagonals does a regular 12-sided polygon (dodecagon) have? End with \\boxed{answer}.",
+        "54",
+    ),
+]
+
+# Execution-verified Python tasks with real unit tests (strictly disjoint from HumanEval, MBPP:test, & BUILTIN_PYTHON_50)
+V3_PYTHON_UNITTEST_SEEDS: List[Tuple[str, str, str, str]] = [
+    (
+        "v3_py_varint_dec",
+        "decode_varint_u64",
+        "Write a Python function `decode_varint_u64(data: bytes) -> tuple[int, int]` that decodes one unsigned LEB128 varint from the start of `data`, returning `(value, bytes_consumed)`. Raise `ValueError` on truncated input or more than 10 bytes. Return a single ```python ... ``` code block.",
+        "assert decode_varint_u64(b'\\x00') == (0, 1)\nassert decode_varint_u64(b'\\x7f\\xff') == (127, 1)\nassert decode_varint_u64(b'\\xac\\x02\\x99') == (300, 2)\ntry:\n    decode_varint_u64(b'\\x80')\n    assert False\nexcept ValueError:\n    pass\n",
+    ),
+    (
+        "v3_py_varint_enc",
+        "encode_varint_u64",
+        "Write a Python function `encode_varint_u64(n: int) -> bytes` that encodes a non-negative integer `n` into unsigned LEB128 bytes (raise `ValueError` if `n < 0`). Return a single ```python ... ``` code block.",
+        "assert encode_varint_u64(0) == b'\\x00'\nassert encode_varint_u64(127) == b'\\x7f'\nassert encode_varint_u64(128) == b'\\x80\\x01'\nassert encode_varint_u64(300) == b'\\xac\\x02'\ntry:\n    encode_varint_u64(-1)\n    assert False\nexcept ValueError:\n    pass\n",
+    ),
+    (
+        "v3_py_weighted_iv",
+        "weighted_interval_max",
+        "Write a Python function `weighted_interval_max(jobs: list[tuple[int, int, int]]) -> int` where each job is `(start, end, profit)` with half-open `[start, end)`, returning the maximum total profit from non-overlapping jobs. Return a single ```python ... ``` code block.",
+        "assert weighted_interval_max([]) == 0\nassert weighted_interval_max([(1, 3, 50), (2, 4, 10), (3, 5, 40), (3, 6, 70)]) == 120\nassert weighted_interval_max([(1, 2, 5), (2, 3, 6), (1, 3, 10)]) == 11\n",
+    ),
+    (
+        "v3_py_sparse_dot",
+        "sparse_dot_product",
+        "Write a Python function `sparse_dot_product(a: list[tuple[int, float]], b: list[tuple[int, float]]) -> float` that computes the exact dot product of two sparse vectors sorted by strictly increasing index `(idx, val)` in O(len(a)+len(b)) time. Return a single ```python ... ``` code block.",
+        "assert sparse_dot_product([], [(0, 3.0)]) == 0.0\nassert abs(sparse_dot_product([(0, 2.0), (3, -1.5), (7, 4.0)], [(1, 5.0), (3, 2.0), (7, 0.5)]) - (-1.0)) < 1e-9\n",
+    ),
+    (
+        "v3_py_kmp",
+        "kmp_find_all",
+        "Write a Python function `kmp_find_all(text: str, pattern: str) -> list[int]` returning all starting indices where `pattern` occurs in `text` (overlapping matches included; return `[]` if `pattern` is empty). Return a single ```python ... ``` code block.",
+        "assert kmp_find_all('ababa', 'aba') == [0, 2]\nassert kmp_find_all('aaaaa', 'aa') == [0, 1, 2, 3]\nassert kmp_find_all('abc', '') == []\nassert kmp_find_all('hello', 'xyz') == []\n",
+    ),
+    (
+        "v3_py_next_greater",
+        "monotonic_next_greater",
+        "Write a Python function `monotonic_next_greater(nums: list[int]) -> list[int]` that returns for each index `i` the first element strictly to the right of `i` that is strictly greater than `nums[i]`, or `-1` if none exists, in O(n) time. Return a single ```python ... ``` code block.",
+        "assert monotonic_next_greater([]) == []\nassert monotonic_next_greater([2, 1, 2, 4, 3]) == [4, 2, 4, -1, -1]\nassert monotonic_next_greater([5, 4, 3]) == [-1, -1, -1]\n",
+    ),
+    (
+        "v3_py_dsu_comp",
+        "dsu_count_components",
+        "Write a Python function `dsu_count_components(n: int, edges: list[tuple[int, int]]) -> int` returning the number of connected components in an undirected graph with vertices `0..n-1`. Return a single ```python ... ``` code block.",
+        "assert dsu_count_components(0, []) == 0\nassert dsu_count_components(5, [(0, 1), (1, 2), (3, 4)]) == 2\nassert dsu_count_components(4, [(0, 1), (1, 2), (2, 0)]) == 2\n",
+    ),
+    (
+        "v3_py_part_eq",
+        "partition_equal_subset",
+        "Write a Python function `partition_equal_subset(nums: list[int]) -> bool` returning True iff the positive integers in `nums` can be partitioned into two subsets with equal sum. Return a single ```python ... ``` code block.",
+        "assert partition_equal_subset([1, 5, 11, 5]) is True\nassert partition_equal_subset([1, 2, 3, 5]) is False\nassert partition_equal_subset([]) is True\nassert partition_equal_subset([2, 2, 3, 5]) is False\n",
+    ),
+    (
+        "v3_py_inversions",
+        "fenwick_inversions",
+        "Write a Python function `fenwick_inversions(nums: list[int]) -> int` returning the number of index pairs `(i, j)` with `i < j` and `nums[i] > nums[j]` in O(n log n) time. Return a single ```python ... ``` code block.",
+        "assert fenwick_inversions([]) == 0\nassert fenwick_inversions([1, 2, 3, 4]) == 0\nassert fenwick_inversions([4, 3, 2, 1]) == 6\nassert fenwick_inversions([2, 4, 1, 3, 5]) == 3\n",
+    ),
+    (
+        "v3_py_hist_rect",
+        "histogram_largest_rect",
+        "Write a Python function `histogram_largest_rect(heights: list[int]) -> int` returning the area of the largest rectangle in a histogram of unit-width bars in O(n) time. Return a single ```python ... ``` code block.",
+        "assert histogram_largest_rect([]) == 0\nassert histogram_largest_rect([2, 1, 5, 6, 2, 3]) == 10\nassert histogram_largest_rect([2, 4]) == 4\nassert histogram_largest_rect([6, 2, 5, 4, 5, 1, 6]) == 12\n",
+    ),
+    (
+        "v3_py_glob",
+        "glob_star_match",
+        "Write a Python function `glob_star_match(text: str, pattern: str) -> bool` supporting `?` (matches any single char) and `*` (matches any sequence of 0+ chars) over the entire `text`. Return a single ```python ... ``` code block.",
+        "assert glob_star_match('aa', 'a') is False\nassert glob_star_match('aa', '*') is True\nassert glob_star_match('cb', '?a') is False\nassert glob_star_match('adceb', '*a*b') is True\nassert glob_star_match('acdcb', 'a*c?b') is False\n",
+    ),
+    (
+        "v3_py_topo_levels",
+        "topo_kahn_levels",
+        "Write a Python function `topo_kahn_levels(n: int, edges: list[tuple[int, int]]) -> list[list[int]]` that groups DAG nodes `0..n-1` into topological levels (each level sorted ascending), or returns `[]` if a cycle exists (for `n > 0`). Return a single ```python ... ``` code block.",
+        "assert topo_kahn_levels(4, [(0, 2), (1, 2), (2, 3)]) == [[0, 1], [2], [3]]\nassert topo_kahn_levels(3, [(0, 1), (1, 2), (2, 0)]) == []\nassert topo_kahn_levels(0, []) == []\n",
+    ),
+    (
+        "v3_py_spiral_fill",
+        "matrix_spiral_fill",
+        "Write a Python function `matrix_spiral_fill(n: int) -> list[list[int]]` generating an `n x n` matrix filled with `1..n*n` in clockwise spiral order (return `[]` for `n <= 0`). Return a single ```python ... ``` code block.",
+        "assert matrix_spiral_fill(0) == []\nassert matrix_spiral_fill(1) == [[1]]\nassert matrix_spiral_fill(3) == [[1, 2, 3], [8, 9, 4], [7, 6, 5]]\n",
+    ),
+    (
+        "v3_py_cal_gaps",
+        "merge_calendar_gaps",
+        "Write a Python function `merge_calendar_gaps(busy: list[tuple[int, int]], start: int, end: int) -> list[tuple[int, int]]` returning sorted free intervals inside `[start, end)` not covered by any `[s, e)` in `busy`. Return a single ```python ... ``` code block.",
+        "assert merge_calendar_gaps([], 9, 17) == [(9, 17)]\nassert merge_calendar_gaps([(10, 12), (11, 13), (15, 16)], 9, 17) == [(9, 10), (13, 15), (16, 17)]\nassert merge_calendar_gaps([(8, 20)], 9, 17) == []\n",
+    ),
+    (
+        "v3_py_flatten_dict",
+        "flatten_nested_dict",
+        "Write a Python function `flatten_nested_dict(obj: dict, sep: str = '.') -> dict` that flattens nested dicts by joining keys with `sep` (empty nested dicts become `{}`). Return a single ```python ... ``` code block.",
+        "assert flatten_nested_dict({}) == {}\nassert flatten_nested_dict({'a': 1, 'b': {'c': 2, 'd': {'e': 3}}}) == {'a': 1, 'b.c': 2, 'b.d.e': 3}\nassert flatten_nested_dict({'x': {'y': [1, 2]}}, sep='/') == {'x/y': [1, 2]}\n",
+    ),
+    (
+        "v3_py_lcp_words",
+        "trie_lcp_words",
+        "Write a Python function `trie_lcp_words(words: list[str]) -> str` returning the longest common prefix across all strings in `words` (empty string if `words` is empty). Return a single ```python ... ``` code block.",
+        "assert trie_lcp_words([]) == ''\nassert trie_lcp_words(['flower', 'flow', 'flight']) == 'fl'\nassert trie_lcp_words(['dog', 'racecar', 'car']) == ''\nassert trie_lcp_words(['alone']) == 'alone'\n",
+    ),
+]
+
+# Execution-verified Rust tasks (`rustc --edition 2021 --test`) strictly disjoint from BUILTIN_RUST_10!
+V3_RUST_UNITTEST_SEEDS: List[Tuple[str, str, str, str]] = [
+    (
+        "v3_rs_split_trimmed",
+        "split_once_trimmed",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn split_once_trimmed<'a>(s: &'a str, sep: char) -> (&'a str, Option<&'a str>)\n```\nthat splits `s` on the first occurrence of `sep`, trimming surrounding ASCII/Unicode whitespace on both halves (returning `(s.trim(), None)` if `sep` is absent). Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_split_trimmed() {\n        assert_eq!(split_once_trimmed(\"  key = val = 2  \", '='), (\"key\", Some(\"val = 2\")));\n        assert_eq!(split_once_trimmed(\"  solo  \", '='), (\"solo\", None));\n        assert_eq!(split_once_trimmed(\"a:\", ':'), (\"a\", Some(\"\")));\n    }\n",
+    ),
+    (
+        "v3_rs_common_prefix",
+        "common_prefix_slice",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn common_prefix_slice<'a>(a: &'a str, b: &str) -> &'a str\n```\nreturning the longest common UTF-8 character prefix slice borrowed from `a`. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_common_prefix() {\n        assert_eq!(common_prefix_slice(\"rustacean\", \"rustic\"), \"rust\");\n        assert_eq!(common_prefix_slice(\"café\", \"cafe\"), \"caf\");\n        assert_eq!(common_prefix_slice(\"abc\", \"xyz\"), \"\");\n    }\n",
+    ),
+    (
+        "v3_rs_dedup_inplace",
+        "dedup_in_place",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn dedup_in_place(nums: &mut Vec<i64>) -> usize\n```\nthat removes duplicate elements from a sorted `Vec<i64>` in place preserving order, truncates `nums` to its unique length, and returns the new length. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_dedup_inplace() {\n        let mut v = vec![1, 1, 2, 2, 2, 5, 6, 6];\n        assert_eq!(dedup_in_place(&mut v), 4);\n        assert_eq!(v, vec![1, 2, 5, 6]);\n        let mut e: Vec<i64> = vec![];\n        assert_eq!(dedup_in_place(&mut e), 0);\n    }\n",
+    ),
+    (
+        "v3_rs_rotate_left",
+        "rotate_slice_left",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn rotate_slice_left(xs: &mut [i64], k: usize)\n```\nthat rotates `xs` left by `k` positions in place (handling `xs.is_empty()` and `k >= xs.len()` cleanly). Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_rotate_left() {\n        let mut a = [1, 2, 3, 4, 5];\n        rotate_slice_left(&mut a, 2);\n        assert_eq!(a, [3, 4, 5, 1, 2]);\n        rotate_slice_left(&mut a, 10);\n        assert_eq!(a, [3, 4, 5, 1, 2]);\n        let mut empty: [i64; 0] = [];\n        rotate_slice_left(&mut empty, 3);\n    }\n",
+    ),
+    (
+        "v3_rs_running_xor",
+        "running_xor_prefix",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn running_xor_prefix(xs: &[u64]) -> Vec<u64>\n```\nreturning a vector of length `xs.len() + 1` with `out[0] = 0` and `out[i+1] = out[i] ^ xs[i]`. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_running_xor() {\n        assert_eq!(running_xor_prefix(&[]), vec![0]);\n        assert_eq!(running_xor_prefix(&[3, 5, 6]), vec![0, 3, 6, 0]);\n    }\n",
+    ),
+    (
+        "v3_rs_group_runs",
+        "group_consecutive_runs",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn group_consecutive_runs(xs: &[i64]) -> Vec<(i64, usize)>\n```\ncollapsing consecutive identical values into `(value, count)` pairs. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_group_runs() {\n        assert_eq!(group_consecutive_runs(&[]), vec![]);\n        assert_eq!(group_consecutive_runs(&[2, 2, -1, 4, 4, 4, 2]), vec![(2, 2), (-1, 1), (4, 3), (2, 1)]);\n    }\n",
+    ),
+    (
+        "v3_rs_bellman_ford",
+        "bellman_ford_dist",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn bellman_ford_dist(n: usize, edges: &[(usize, usize, i64)], src: usize) -> Option<Vec<Option<i64>>>\n```\ncomputing shortest-path distances from `src` in a directed weighted graph (allowing negative weights) and returning `None` if a negative-weight cycle is reachable from `src`. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_bf_ok() {\n        let edges = [(0, 1, 4), (0, 2, 5), (1, 2, -3), (2, 3, 2)];\n        assert_eq!(bellman_ford_dist(5, &edges, 0), Some(vec![Some(0), Some(4), Some(1), Some(3), None]));\n    }\n    #[test]\n    fn test_bf_neg_cycle() {\n        let edges = [(0, 1, 1), (1, 2, -2), (2, 1, -2)];\n        assert_eq!(bellman_ford_dist(3, &edges, 0), None);\n    }\n",
+    ),
+    (
+        "v3_rs_bipartite",
+        "is_bipartite_graph",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn is_bipartite_graph(n: usize, edges: &[(usize, usize)]) -> bool\n```\ndetermining whether an undirected graph on vertices `0..n` is 2-colorable (bipartite), handling disconnected graphs and self-loops cleanly. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_bipartite() {\n        assert!(is_bipartite_graph(4, &[(0, 1), (1, 2), (2, 3), (3, 0)]));\n        assert!(!is_bipartite_graph(3, &[(0, 1), (1, 2), (2, 0)]));\n        assert!(!is_bipartite_graph(2, &[(0, 0)]));\n        assert!(is_bipartite_graph(5, &[(0, 1), (2, 3)]));\n    }\n",
+    ),
+    (
+        "v3_rs_components",
+        "count_components",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn count_components(n: usize, edges: &[(usize, usize)]) -> usize\n```\nreturning the number of connected components in an undirected graph on `0..n`. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_components() {\n        assert_eq!(count_components(0, &[]), 0);\n        assert_eq!(count_components(5, &[(0, 1), (1, 2), (3, 4)]), 2);\n        assert_eq!(count_components(4, &[]), 4);\n    }\n",
+    ),
+    (
+        "v3_rs_kruskal",
+        "kruskal_mst_cost",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn kruskal_mst_cost(n: usize, edges: &[(usize, usize, u64)]) -> Option<u64>\n```\ncomputing the minimum spanning tree total weight of an undirected graph `(0..n, edges)`, returning `Some(0)` if `n <= 1` and `None` if disconnected. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_kruskal() {\n        assert_eq!(kruskal_mst_cost(4, &[(0, 1, 1), (1, 2, 2), (2, 3, 3), (0, 3, 10), (0, 2, 4)]), Some(6));\n        assert_eq!(kruskal_mst_cost(4, &[(0, 1, 5)]), None);\n        assert_eq!(kruskal_mst_cost(1, &[]), Some(0));\n    }\n",
+    ),
+    (
+        "v3_rs_coin_change",
+        "coin_change_min",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn coin_change_min(coins: &[usize], amount: usize) -> Option<usize>\n```\nreturning the minimum number of coins summing to `amount`, or `None` if impossible. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_coin_change() {\n        assert_eq!(coin_change_min(&[1, 2, 5], 11), Some(3));\n        assert_eq!(coin_change_min(&[2], 3), None);\n        assert_eq!(coin_change_min(&[5], 0), Some(0));\n    }\n",
+    ),
+    (
+        "v3_rs_lis",
+        "lis_length",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn lis_length(nums: &[i64]) -> usize\n```\ncomputing the length of the longest strictly increasing subsequence in O(n log n) time. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_lis() {\n        assert_eq!(lis_length(&[]), 0);\n        assert_eq!(lis_length(&[10, 9, 2, 5, 3, 7, 101, 18]), 4);\n        assert_eq!(lis_length(&[7, 7, 7, 7]), 1);\n    }\n",
+    ),
+    (
+        "v3_rs_knapsack",
+        "knapsack_01_max",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn knapsack_01_max(weights: &[usize], values: &[u64], cap: usize) -> u64\n```\ncomputing the maximum value achievable in 0/1 knapsack with capacity `cap`. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_knapsack() {\n        assert_eq!(knapsack_01_max(&[2, 3, 4, 5], &[3, 4, 5, 6], 5), 7);\n        assert_eq!(knapsack_01_max(&[10], &[100], 5), 0);\n        assert_eq!(knapsack_01_max(&[], &[], 10), 0);\n    }\n",
+    ),
+    (
+        "v3_rs_house_robber",
+        "house_robber_max",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn house_robber_max(nums: &[u64]) -> u64\n```\nreturning the maximum sum of non-adjacent elements in `nums`. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_house_robber() {\n        assert_eq!(house_robber_max(&[]), 0);\n        assert_eq!(house_robber_max(&[2, 7, 9, 3, 1]), 12);\n        assert_eq!(house_robber_max(&[1, 2, 3, 1]), 4);\n    }\n",
+    ),
+    (
+        "v3_rs_parse_hex",
+        "parse_hex_u64",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn parse_hex_u64(s: &str) -> Result<u64, &'static str>\n```\nparsing an optional `0x`/`0X` prefix followed by 1..=16 ASCII hex digits into `u64`, returning `Err(...)` on empty input, invalid characters, or overflow. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_parse_hex() {\n        assert_eq!(parse_hex_u64(\"0x1aF\"), Ok(0x1af));\n        assert_eq!(parse_hex_u64(\"FF\"), Ok(255));\n        assert!(parse_hex_u64(\"\").is_err());\n        assert!(parse_hex_u64(\"0x\").is_err());\n        assert!(parse_hex_u64(\"0x1234567890abcdef0\").is_err());\n    }\n",
+    ),
+    (
+        "v3_rs_parse_kv",
+        "parse_kv_pairs",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn parse_kv_pairs<'a>(input: &'a str) -> std::collections::HashMap<&'a str, &'a str>\n```\nparsing `;`-separated `key=value` entries (trimming whitespace, skipping empty entries or entries missing `=`, last value wins on duplicate keys). Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_parse_kv() {\n        let m = parse_kv_pairs(\" a = 1 ; b=two ; bad ; a = 3 ; \");\n        assert_eq!(m.get(\"a\"), Some(&\"3\"));\n        assert_eq!(m.get(\"b\"), Some(&\"two\"));\n        assert_eq!(m.len(), 2);\n    }\n",
+    ),
+    (
+        "v3_rs_balanced_delims",
+        "balanced_delims",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn balanced_delims(s: &str) -> bool\n```\nchecking whether all `()`, `[]`, and `{}` delimiters in `s` are properly nested and balanced (ignoring other characters). Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_balanced_delims() {\n        assert!(balanced_delims(\"fn f(a: [i32; 2]) { a[0]; }\"));\n        assert!(!balanced_delims(\"([)]\"));\n        assert!(!balanced_delims(\"(((\"));\n        assert!(balanced_delims(\"\"));\n    }\n",
+    ),
+    (
+        "v3_rs_min_stack",
+        "MinStack",
+        "Write a self-contained Rust struct `MinStack` using `std` only with `pub fn new() -> Self`, `pub fn push(&mut self, val: i64)`, `pub fn pop(&mut self) -> Option<i64>`, and `pub fn min(&self) -> Option<i64>` all in O(1) time. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_min_stack() {\n        let mut s = MinStack::new();\n        assert_eq!(s.min(), None);\n        s.push(5); s.push(2); s.push(2); s.push(4);\n        assert_eq!(s.min(), Some(2));\n        assert_eq!(s.pop(), Some(4));\n        assert_eq!(s.pop(), Some(2));\n        assert_eq!(s.min(), Some(2));\n        assert_eq!(s.pop(), Some(2));\n        assert_eq!(s.min(), Some(5));\n    }\n",
+    ),
+    (
+        "v3_rs_ring_queue",
+        "RingQueue",
+        "Write a self-contained Rust struct `RingQueue` using `std` only with `pub fn with_capacity(cap: usize) -> Self`, `pub fn push(&mut self, val: i64) -> bool` (returns false when full), `pub fn pop(&mut self) -> Option<i64>`, and `pub fn len(&self) -> usize`. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_ring_queue() {\n        let mut q = RingQueue::with_capacity(2);\n        assert!(q.push(10));\n        assert!(q.push(20));\n        assert!(!q.push(30));\n        assert_eq!(q.len(), 2);\n        assert_eq!(q.pop(), Some(10));\n        assert!(q.push(30));\n        assert_eq!(q.pop(), Some(20));\n        assert_eq!(q.pop(), Some(30));\n        assert_eq!(q.pop(), None);\n    }\n",
+    ),
+    (
+        "v3_rs_floyd_warshall",
+        "floyd_warshall_pair",
+        "Write a self-contained Rust function using `std` only:\n```rust\npub fn floyd_warshall_pair(n: usize, edges: &[(usize, usize, i64)], src: usize, dst: usize) -> Option<i64>\n```\ncomputing the shortest distance from `src` to `dst` in a directed graph without negative cycles, returning `None` if `dst` is unreachable or out of bounds. Return a single ```rust ... ``` block.",
+        "    #[test]\n    fn test_floyd_pair() {\n        let edges = [(0, 1, 3), (1, 2, 4), (0, 2, 10), (2, 3, -2)];\n        assert_eq!(floyd_warshall_pair(4, &edges, 0, 3), Some(5));\n        assert_eq!(floyd_warshall_pair(4, &edges, 3, 0), None);\n        assert_eq!(floyd_warshall_pair(4, &edges, 2, 2), Some(0));\n    }\n",
+    ),
+]
+
+# Verifiable strict instruction-following + anti-repetition seeds (strictly disjoint from BUILTIN_INSTRUCTION_30!)
+V3_INSTRUCTION_SEEDS: List[Tuple[str, str, str, Dict[str, Any]]] = [
+    (
+        "v3_ins_ssd_4_bullets",
+        "Explain 4 distinct NVMe SSD internals (NAND flash pages, wear leveling, FTL mapping, and garbage collection). Output ONLY 4 bullet points starting with `- `, each between 6 and 18 words, with zero intro or outro.",
+        "exact_bullets",
+        {"count": 4, "bullets_only": True, "min_words_per_bullet": 6, "max_words_per_bullet": 18},
+    ),
+    (
+        "v3_ins_net_5_bullets",
+        "Contrast 5 distinct OSI/Internet networking layers (physical, link, network, transport, and application). Output ONLY 5 bullet points starting with `- `, each at most 18 words, with no extra text.",
+        "exact_bullets",
+        {"count": 5, "bullets_only": True, "min_words_per_bullet": 5, "max_words_per_bullet": 18},
+    ),
+    (
+        "v3_ins_docker_4_numbered",
+        "List 4 steps to shrink a production Docker image size. Output ONLY a numbered list `1.` through `4.`, each at most 15 words, with no intro or outro.",
+        "exact_numbered",
+        {"count": 4, "max_words_per_item": 15},
+    ),
+    (
+        "v3_ins_sql_5_numbered",
+        "Give a 5-step checklist to diagnose a slow PostgreSQL query. Output ONLY lines `1.` through `5.`, each at most 15 words.",
+        "exact_numbered",
+        {"count": 5, "max_words_per_item": 15},
+    ),
+    (
+        "v3_ins_json_cache",
+        'Return ONLY valid JSON (no surrounding prose) describing an in-memory cache config with exact keys `"policy"` (string), `"max_entries"` (integer), `"ttl_seconds"` (integer), and `"metrics_enabled"` (boolean).',
+        "json_schema",
+        {
+            "root_type": "object",
+            "required_keys": ["policy", "max_entries", "ttl_seconds", "metrics_enabled"],
+            "exact_keys": True,
+            "key_types": {"policy": "str", "max_entries": "int", "ttl_seconds": "int", "metrics_enabled": "bool"},
+            "no_prose": True,
+        },
+    ),
+    (
+        "v3_ins_json_alerts",
+        'Return ONLY a valid JSON array of exactly 3 monitoring alert rules, each an object with keys `"metric"`, `"threshold"`, and `"severity"`. No prose outside the JSON.',
+        "json_schema",
+        {
+            "root_type": "array",
+            "array_length": 3,
+            "item_keys": ["metric", "threshold", "severity"],
+            "no_prose": True,
+        },
+    ),
+    (
+        "v3_ins_json_job",
+        'Return ONLY valid JSON with exact keys `"job_name"` (string), `"retries"` (integer), `"dry_run"` (boolean), and `"steps"` (array of exactly 3 strings).',
+        "json_schema",
+        {
+            "root_type": "object",
+            "required_keys": ["job_name", "retries", "dry_run", "steps"],
+            "exact_keys": True,
+            "key_types": {"job_name": "str", "retries": "int", "dry_run": "bool", "steps": "list"},
+            "list_lengths": {"steps": 3},
+            "no_prose": True,
+        },
+    ),
+    (
+        "v3_ins_two_sent_bloom",
+        "Explain what a Bloom filter does and its false-positive trade-off in EXACTLY 2 sentences and at most 45 words total.",
+        "word_and_sentence_limit",
+        {"exact_sentences": 2, "max_words": 45, "min_words": 14},
+    ),
+    (
+        "v3_ins_three_sent_raft",
+        "Explain how Raft leader election works in EXACTLY 3 sentences and at most 65 words total.",
+        "word_and_sentence_limit",
+        {"exact_sentences": 3, "max_words": 65, "min_words": 18},
+    ),
+    (
+        "v3_ins_forbid_gc",
+        'Explain tracing garbage collection in 25 to 65 words WITHOUT using the words "heap" or "pointer".',
+        "forbidden_words",
+        {"forbidden": ["heap", "pointer"], "min_words": 25, "max_words": 65},
+    ),
+    (
+        "v3_ins_forbid_tls",
+        'Explain public-key certificates in 25 to 65 words WITHOUT using the words "browser" or "trust".',
+        "forbidden_words",
+        {"forbidden": ["browser", "trust"], "min_words": 25, "max_words": 65},
+    ),
+    (
+        "v3_ins_headings_mig",
+        "Describe a zero-downtime database column migration (at most 110 words) using these exact Markdown headings in order on their own lines: `## Prepare`, `## Backfill`, and `## Cutover`.",
+        "required_headings",
+        {"headings": ["## Prepare", "## Backfill", "## Cutover"], "max_words": 110},
+    ),
+    (
+        "v3_ins_table_ds",
+        "Output a Markdown table with 3 columns (`Structure | Lookup | Insert`) and EXACTLY 3 data rows comparing Dynamic Array, Hash Table, and Balanced BST.",
+        "markdown_table",
+        {"columns": 3, "data_rows": 3},
+    ),
+    (
+        "v3_ins_csv_codecs",
+        "Output ONLY valid CSV (no extra commentary) with exact header `codec,lossless,use_case` and EXACTLY 3 data rows for Zstd, FLAC, and AV1.",
+        "csv_exact",
+        {"header": "codec,lossless,use_case", "data_rows": 3},
+    ),
+    (
+        "v3_ins_prefix_perf",
+        "Diagnose high p99 latency in a Go gRPC service in EXACTLY 3 non-empty lines starting with `SIGNAL: `, `CAUSE: `, and `ACTION: ` respectively.",
+        "exact_lines_and_prefix",
+        {"lines": 3, "line_prefixes": ["SIGNAL:", "CAUSE:", "ACTION:"]},
+    ),
+    (
+        "v3_ins_upper_alert",
+        'Write a 10 to 24 word maintenance alert about an upcoming TLS certificate rotation. Your entire final answer MUST be in ALL UPPERCASE, start with "ALERT:", and end with "DONE."',
+        "case_and_delimiters",
+        {"all_uppercase": True, "must_start": "ALERT:", "must_end": "DONE.", "min_words": 10, "max_words": 24},
+    ),
+]
+
+
+def build_v3_seed_prompts() -> List[PromptItem]:
+    """Builds the strictly disjoint V3 verifiable 4-domain seed pool (Math + Python + Rust + Instruction)."""
     items: List[PromptItem] = []
+    for text, expected in V3_MATH_SEEDS:
+        items.append(
+            PromptItem(
+                id=make_prompt_id("math", text),
+                category="math",
+                prompt=text,
+                system=V3_CRISP_SYSTEM_PROMPT,
+                expected_answer=expected,
+                require_code=False,
+                source="v3_math_seed",
+            )
+        )
+    for slug, ep, text, tests in V3_PYTHON_UNITTEST_SEEDS:
+        items.append(
+            PromptItem(
+                id=slug,
+                category="python",
+                prompt=text,
+                system=V3_CRISP_SYSTEM_PROMPT,
+                require_code=True,
+                source="v3_python_seed",
+                entry_point=ep,
+                test_code=tests,
+            )
+        )
+    for slug, ep, text, tests in V3_RUST_UNITTEST_SEEDS:
+        items.append(
+            PromptItem(
+                id=slug,
+                category="rust",
+                prompt=text,
+                system=V3_CRISP_SYSTEM_PROMPT,
+                require_code=True,
+                source="v3_rust_seed",
+                entry_point=ep,
+                test_code=tests,
+            )
+        )
+    for slug, text, vid, vargs in V3_INSTRUCTION_SEEDS:
+        items.append(
+            PromptItem(
+                id=slug,
+                category="instruction",
+                prompt=text,
+                system=V3_CRISP_SYSTEM_PROMPT,
+                require_code=False,
+                source="v3_instruction_seed",
+                verifier_id=vid,
+                verifier_args=vargs,
+            )
+        )
+    return items
+
+
+def build_seed_prompts(include_hard: bool = False, include_v3: bool = False) -> List[PromptItem]:
+    items: List[PromptItem] = []
+    if include_v3:
+        items.extend(build_v3_seed_prompts())
     for cat, text, expected, req_code in BUILTIN_SEED_SPECS:
         items.append(
             PromptItem(
                 id=make_prompt_id(cat, text),
                 category=cat,
                 prompt=text,
+                system=V3_CRISP_SYSTEM_PROMPT if include_v3 else DEFAULT_SYSTEM_PROMPT,
                 expected_answer=expected,
                 require_code=req_code,
                 source="builtin_seed",
@@ -599,6 +1093,7 @@ def build_seed_prompts(include_hard: bool = False) -> List[PromptItem]:
                     id=make_prompt_id(cat, text),
                     category=cat,
                     prompt=text,
+                    system=V3_CRISP_SYSTEM_PROMPT if include_v3 else DEFAULT_SYSTEM_PROMPT,
                     expected_answer=expected,
                     require_code=req_code,
                     source="hard_seed",
@@ -654,11 +1149,12 @@ def load_hf_prompt_mix(
     num_prompts: int,
     seed: int = 42,
     hard_mix: bool = False,
+    v3_code_rust_mix: bool = False,
     exclude_hashes: Optional[Set[str]] = None,
 ) -> List[PromptItem]:
     """Loads a balanced high-bar prompt mix from open HuggingFace datasets.
 
-    Standard mix (`hard_mix=False`):
+    Standard mix (`hard_mix=False, v3_code_rust_mix=False`):
       - 35% math (15% GSM8K train + 20% competition math)
       - 30% code (Magicoder-OSS-Instruct-75K -> Evol-Instruct-Code-80k)
       - 35% analysis / general / Muse creative (`smol-magpie-ultra` -> `oasst2`)
@@ -668,6 +1164,14 @@ def load_hf_prompt_mix(
         STRICTLY excludes MATH-500 test & GSM8K test for zero eval contamination!)
       - 35% algorithmic Python & Rust code (Magicoder -> Evol-Instruct-Code)
       - 20% crisp non-repetitive instruction-following & analysis (`smol-magpie-ultra`)
+
+    V3 Crisp Code/Rust mix (`v3_code_rust_mix=True`):
+      - STRICTLY excludes ALL 290 eval_suite.py tasks (GSM8K:test, MATH-500:test,
+        HumanEval:test, MBPP:test, BUILTIN_PYTHON_50, BUILTIN_RUST_10, BUILTIN_INSTRUCTION_30).
+      - 38% hard train-only math (`NuminaMath-CoT` / `competition_math` / small `gsm8k:train`)
+      - 37% execution-verified Python with real unit tests (`mbpp:train`, `KodCode`, curated)
+      - 13% Rust algorithmic/systems prompts (verified via `rustc --edition 2021 --test`)
+      - 12% crisp instruction-following & anti-repetition tasks
     """
     try:
         from datasets import load_dataset  # type: ignore
@@ -679,6 +1183,8 @@ def load_hf_prompt_mix(
     items: List[PromptItem] = []
     seen_ids: Set[str] = set()
     excl: Set[str] = set(exclude_hashes or ())
+    excl_entry_points: Set[str] = set()
+    sys_prompt = V3_CRISP_SYSTEM_PROMPT if v3_code_rust_mix else DEFAULT_SYSTEM_PROMPT
 
     def try_load(name: str, config: Optional[str], split: str):
         try:
@@ -687,26 +1193,73 @@ def load_hf_prompt_mix(
             print(f"[01_generate_cot] Skipping HF dataset {name} ({config}/{split}): {exc}", file=sys.stderr)
             return None
 
-    # Auto-exclude HuggingFaceH4/MATH-500:test and openai/gsm8k:test so qwedsacf/competition_math
-    # (whose "train" split contains all 12.5k MATH problems) can never leak eval test problems.
-    if hard_mix:
+    # Auto-exclude ALL eval benchmarks so training sets can NEVER leak eval test problems.
+    if hard_mix or v3_code_rust_mix:
         auto_excl = 0
-        for ds_name, ds_cfg, ds_split, field_name in (
-            ("HuggingFaceH4/MATH-500", None, "test", "problem"),
-            ("openai/gsm8k", "main", "test", "question"),
-        ):
+        eval_specs: List[Tuple[str, Optional[str], str, Tuple[str, ...], Optional[str]]] = [
+            ("HuggingFaceH4/MATH-500", None, "test", ("problem",), None),
+            ("openai/gsm8k", "main", "test", ("question",), None),
+        ]
+        if v3_code_rust_mix:
+            eval_specs.extend([
+                ("openai/openai_humaneval", None, "test", ("prompt",), "entry_point"),
+                ("google-research-datasets/mbpp", "sanitized", "test", ("prompt", "text"), "code"),
+                ("google-research-datasets/mbpp", "full", "test", ("text", "prompt"), "code"),
+            ])
+            # Also exclude ALL built-in eval_suite.py fallbacks (Python-50, Rust-10, Instruction-30, Math)
+            try:
+                ev_mod = _get_eval_mod()
+                for q, _ in getattr(ev_mod, "BUILTIN_GSM8K_FALLBACK", ()):
+                    excl.add(prompt_text_hash(q))
+                    auto_excl += 1
+                for q, _ in getattr(ev_mod, "BUILTIN_MATH500_FALLBACK", ()):
+                    excl.add(prompt_text_hash(q))
+                    auto_excl += 1
+                for _sl, ep, spec_txt, _t, _r in getattr(ev_mod, "BUILTIN_PYTHON_50", ()):
+                    excl.add(prompt_text_hash(spec_txt))
+                    if ep:
+                        excl_entry_points.add(ep.strip().lower())
+                    auto_excl += 1
+                for _sl, ep, pr_txt, _t, _r in getattr(ev_mod, "BUILTIN_RUST_10", ()):
+                    excl.add(prompt_text_hash(pr_txt))
+                    if ep:
+                        excl_entry_points.add(ep.strip().lower())
+                    auto_excl += 1
+                for _sl, pr_txt, _vid, _va in getattr(ev_mod, "BUILTIN_INSTRUCTION_30", ()):
+                    excl.add(prompt_text_hash(pr_txt))
+                    auto_excl += 1
+            except Exception as exc:
+                print(f"[01_generate_cot] Warning: could not load eval_suite built-ins for exclusion: {exc}", file=sys.stderr)
+
+        for ds_name, ds_cfg, ds_split, field_names, ep_field in eval_specs:
             eval_ds = try_load(ds_name, ds_cfg, ds_split)
             if eval_ds is None:
                 continue
             for row in eval_ds:
-                q_txt = str(row.get(field_name, "")).strip()
-                if q_txt:
-                    excl.add(prompt_text_hash(q_txt))
-                    auto_excl += 1
+                if ep_field == "entry_point" and row.get("entry_point"):
+                    excl_entry_points.add(str(row["entry_point"]).strip().lower())
+                elif ep_field == "code" and row.get("code"):
+                    try:
+                        ep_val = _get_eval_mod()._extract_mbpp_entry_point(str(row["code"]))
+                        if ep_val:
+                            excl_entry_points.add(ep_val.strip().lower())
+                    except Exception:
+                        pass
+                for fn in field_names:
+                    q_txt = str(row.get(fn, "")).strip()
+                    if q_txt:
+                        excl.add(prompt_text_hash(q_txt))
+                        auto_excl += 1
+                        break
         if auto_excl > 0:
-            print(f"[01_generate_cot] Auto-excluded {auto_excl} eval-test prompts (MATH-500/GSM8K test) from hard_mix.")
+            print(
+                f"[01_generate_cot] Auto-excluded {auto_excl} eval-test prompts "
+                f"and {len(excl_entry_points)} eval entry points (zero test contamination)."
+            )
 
-    def is_excluded(raw_q: str, wrapped_q: str = "") -> bool:
+    def is_excluded(raw_q: str, wrapped_q: str = "", entry_point: Optional[str] = None) -> bool:
+        if entry_point and entry_point.strip().lower() in excl_entry_points:
+            return True
         if not excl:
             return False
         if prompt_text_hash(raw_q) in excl:
@@ -718,20 +1271,31 @@ def load_hf_prompt_mix(
     def add_item(item: PromptItem, raw_q: str = "") -> bool:
         if item.id in seen_ids:
             return False
-        if is_excluded(raw_q or item.prompt, item.prompt):
+        if is_excluded(raw_q or item.prompt, item.prompt, entry_point=item.entry_point):
             return False
         seen_ids.add(item.id)
         items.append(item)
         return True
 
-    if hard_mix:
+    if v3_code_rust_mix:
+        target_gsm8k = int(num_prompts * 0.06)
+        target_math_comp = int(num_prompts * 0.32)
+        target_py_exec = int(num_prompts * 0.37)
+        target_rust = int(num_prompts * 0.13)
+        target_code = 0
+        target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_py_exec - target_rust)
+    elif hard_mix:
         target_gsm8k = int(num_prompts * 0.05)
         target_math_comp = int(num_prompts * 0.40)
+        target_py_exec = 0
+        target_rust = 0
         target_code = int(num_prompts * 0.35)
         target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_code)
     else:
         target_gsm8k = int(num_prompts * 0.15)
         target_math_comp = int(num_prompts * 0.20)
+        target_py_exec = 0
+        target_rust = 0
         target_code = int(num_prompts * 0.30)
         target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_code)
 
@@ -754,6 +1318,7 @@ def load_hf_prompt_mix(
                         id=make_prompt_id("math", prompt),
                         category="math",
                         prompt=prompt,
+                        system=sys_prompt,
                         expected_answer=exp,
                         source="openai/gsm8k",
                     ),
@@ -764,12 +1329,12 @@ def load_hf_prompt_mix(
     # Roll any unmet GSM8K quota into competition math
     target_math_comp += max(0, target_gsm8k - gsm_added)
 
-    # 2. Competition math: NEVER load MATH-500 test in hard_mix (zero test-set leakage!)
+    # 2. Competition math: NEVER load MATH-500 test (zero test-set leakage!)
     math_comp_added = 0
-    if hard_mix:
+    if hard_mix or v3_code_rust_mix:
         math_sources = [
-            ("qwedsacf/competition_math", None, "train", "competition_math"),
             ("AI-MO/NuminaMath-CoT", None, "train", "numina_math_cot"),
+            ("qwedsacf/competition_math", None, "train", "competition_math"),
             ("hendrycks/competition_math", None, "train", "hendrycks_math"),
         ]
     else:
@@ -795,8 +1360,7 @@ def load_hf_prompt_mix(
             if not (15 <= len(q) <= 3000):
                 continue
             exp = str(row.get("answer", "")).strip() or _extract_boxed_answer(str(row.get("solution", "")))
-            # In hard_mix, require an exact ground-truth answer so every math trace is verified!
-            if hard_mix and not exp:
+            if (hard_mix or v3_code_rust_mix) and not exp:
                 continue
             prompt = f"{q}\n\nShow clear reasoning and put the final answer in \\boxed{{...}}."
             if add_item(
@@ -804,6 +1368,7 @@ def load_hf_prompt_mix(
                     id=make_prompt_id("math", prompt),
                     category="math",
                     prompt=prompt,
+                    system=sys_prompt,
                     expected_answer=exp or None,
                     source=src_tag,
                 ),
@@ -811,7 +1376,148 @@ def load_hf_prompt_mix(
             ):
                 math_comp_added += 1
 
-    # 3. High-bar coding prompts (cascade Magicoder -> Evol-Instruct-Code; prioritize Python/Rust in hard_mix)
+    # 3a. V3 Execution-verified Python with real unit tests (`mbpp:train`, `KodCode`, Magicoder Python backfill)
+    if v3_code_rust_mix and target_py_exec > 0:
+        py_added = 0
+        ev_mod = _get_eval_mod()
+        # First: MBPP train splits (strictly train split ONLY; test split excluded above!)
+        for ds_name, ds_cfg, ds_split, src_tag in (
+            ("google-research-datasets/mbpp", "sanitized", "train", "mbpp_sanitized:train"),
+            ("google-research-datasets/mbpp", "full", "train", "mbpp_full:train"),
+        ):
+            if py_added >= target_py_exec:
+                break
+            ds = try_load(ds_name, ds_cfg, ds_split)
+            if ds is None:
+                continue
+            idxs = list(range(len(ds)))
+            rng.shuffle(idxs)
+            for i in idxs:
+                if py_added >= target_py_exec:
+                    break
+                row = ds[i]
+                desc = str(row.get("prompt") or row.get("text") or "").strip()
+                ref_code = str(row.get("code") or "")
+                ep = ev_mod._extract_mbpp_entry_point(ref_code)
+                sig = ev_mod._extract_mbpp_signature(ref_code)
+                imports = "\n".join(row.get("test_imports") or [])
+                tests = "\n".join(row.get("test_list") or [])
+                if not desc or not tests.strip():
+                    continue
+                test_src = (imports + "\n" if imports else "") + tests + "\n"
+                sig_hint = f"\nUse this exact function signature: `{sig}`" if sig else ""
+                prompt = (
+                    f"{desc}{sig_hint}\n\n"
+                    "Return a clean, self-contained implementation inside a single ```python ... ``` code block."
+                )
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("python", prompt),
+                        category="python",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        require_code=True,
+                        source=src_tag,
+                        entry_point=ep,
+                        test_code=test_src,
+                    ),
+                    raw_q=desc,
+                ):
+                    py_added += 1
+
+        # Second: KodCode open executable Python unit-test datasets (if accessible)
+        for ds_name, ds_cfg, ds_split, src_tag in (
+            ("KodCode/KodCode-Light-RL-10K", None, "train", "kodcode_light_rl"),
+            ("KodCode/KodCode-V1", None, "train", "kodcode_v1"),
+        ):
+            if py_added >= target_py_exec:
+                break
+            ds = try_load(ds_name, ds_cfg, ds_split)
+            if ds is None:
+                continue
+            need = target_py_exec - py_added
+            n_rows = len(ds)
+            sample_n = min(n_rows, max(need * 3, need + 512))
+            idxs = rng.sample(range(n_rows), sample_n) if sample_n < n_rows else rng.sample(range(n_rows), n_rows)
+            for i in idxs:
+                if py_added >= target_py_exec:
+                    break
+                row = ds[i]
+                q = str(row.get("question") or row.get("problem") or "").strip()
+                test_src = str(row.get("test") or row.get("test_code") or "").strip()
+                test_info = row.get("test_info") or []
+                ep = None
+                if isinstance(test_info, list) and test_info and isinstance(test_info[0], dict):
+                    ep = str(test_info[0].get("function_name") or "").strip() or None
+                if not (20 <= len(q) <= 2500):
+                    continue
+                # Skip pytest-only tests if they require external pytest runner; keep plain assert tests
+                if "import pytest" in test_src or "def test_" in test_src:
+                    # Wrap simple `def test_*` suites so plain python -I executes them cleanly
+                    if "import pytest" in test_src or "pytest." in test_src:
+                        continue
+                    test_fns = re.findall(r"def\s+(test_[a-zA-Z0-9_]+)\s*\(\s*\)", test_src)
+                    if test_fns:
+                        test_src = test_src + "\n" + "\n".join(f"{fn}()" for fn in test_fns) + "\n"
+                if not test_src or "assert" not in test_src:
+                    continue
+                prompt = f"{q}\n\nReturn a clean, self-contained solution inside a single ```python ... ``` code block."
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("python", prompt),
+                        category="python",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        require_code=True,
+                        source=src_tag,
+                        entry_point=ep,
+                        test_code=test_src,
+                    ),
+                    raw_q=q,
+                ):
+                    py_added += 1
+
+        # Backfill any unmet Python/Rust quota from Magicoder filtered to Python & Rust
+        if py_added < target_py_exec:
+            target_code += (target_py_exec - py_added)
+
+    # 3b. V3 Rust prompts from HF Magicoder (`lang == 'rust'`) supplementing V3_RUST_UNITTEST_SEEDS
+    if v3_code_rust_mix and target_rust > 0:
+        rust_added = 0
+        ds_mc = try_load("ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train")
+        if ds_mc is not None:
+            idxs = list(range(len(ds_mc)))
+            rng.shuffle(idxs)
+            for i in idxs:
+                if rust_added >= target_rust:
+                    break
+                row = ds_mc[i]
+                lang = str(row.get("lang", "")).strip().lower()
+                q = str(row.get("problem") or row.get("instruction") or "").strip()
+                if lang != "rust" or not (20 <= len(q) <= 2200):
+                    continue
+                # Prefer self-contained std-only algorithmic Rust tasks that rustc can verify cleanly
+                if any(ext in q.lower() for ext in ("tokio", "serde", "actix", "rocket", "diesel", "sqlx", "clap", "reqwest")):
+                    continue
+                prompt = (
+                    f"{q}\n\n"
+                    "Use Rust `std` only (no external crates) and return a self-contained implementation "
+                    "with a `#[cfg(test)]` unit test module inside a single ```rust ... ``` block."
+                )
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("rust", prompt),
+                        category="rust",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        require_code=True,
+                        source="magicoder_rust_std",
+                    ),
+                    raw_q=q,
+                ):
+                    rust_added += 1
+
+    # 3. High-bar coding prompts (cascade Magicoder -> Evol-Instruct-Code; prioritize Python/Rust)
     code_added = 0
     code_sources = [
         ("ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train", "magicoder"),
@@ -826,7 +1532,7 @@ def load_hf_prompt_mix(
             continue
         need = target_code - code_added
         n_rows = len(ds)
-        sample_n = min(n_rows, max(need * (4 if hard_mix else 2), need + 512))
+        sample_n = min(n_rows, max(need * (4 if (hard_mix or v3_code_rust_mix) else 2), need + 512))
         idxs = rng.sample(range(n_rows), sample_n) if sample_n < n_rows else rng.sample(range(n_rows), n_rows)
         fallback_buf: List[PromptItem] = []
         for i in idxs:
@@ -837,14 +1543,16 @@ def load_hf_prompt_mix(
             if not (20 <= len(q) <= 3000):
                 continue
             lang = str(row.get("lang", "")).strip().lower()
+            cat_name = "python" if (v3_code_rust_mix and lang == "python") else ("rust" if (v3_code_rust_mix and lang == "rust") else "code")
             item = PromptItem(
-                id=make_prompt_id("code", q),
-                category="code",
+                id=make_prompt_id(cat_name, q),
+                category=cat_name,
                 prompt=q,
+                system=sys_prompt,
                 require_code=True,
                 source=src_tag,
             )
-            if hard_mix:
+            if hard_mix or v3_code_rust_mix:
                 if lang in ("python", "rust") or _HARD_CODE_RE.search(q):
                     if add_item(item, raw_q=q):
                         code_added += 1
@@ -853,14 +1561,14 @@ def load_hf_prompt_mix(
             else:
                 if add_item(item, raw_q=q):
                     code_added += 1
-        if hard_mix and code_added < target_code:
+        if (hard_mix or v3_code_rust_mix) and code_added < target_code:
             for item in fallback_buf:
                 if code_added >= target_code:
                     break
                 if add_item(item, raw_q=item.prompt):
                     code_added += 1
 
-    # 4. Analysis / STEM / general / Muse creative prompts (`smol-magpie-ultra` -> `oasst2`)
+    # 4. Analysis / STEM / general / instruction prompts (`smol-magpie-ultra` -> `oasst2`)
     gen_added = 0
     gen_sources = [
         ("HuggingFaceTB/smoltalk", "smol-magpie-ultra", "train", "smol_magpie_ultra"),
@@ -885,12 +1593,13 @@ def load_hf_prompt_mix(
                 continue
             q = _extract_first_user_turn(row)
             if 20 <= len(q) <= 2500:
-                cat = _classify_magpie_category(row.get("category"))
+                cat = "instruction" if v3_code_rust_mix else _classify_magpie_category(row.get("category"))
                 if add_item(
                     PromptItem(
                         id=make_prompt_id(cat, q),
                         category=cat,
                         prompt=q,
+                        system=sys_prompt,
                         source=src_tag,
                     ),
                     raw_q=q,
@@ -1569,6 +2278,56 @@ def verify_expected_answer(answer_text: str, expected: str, cfg: FilterConfig) -
     return False, f"string_mismatch(got={cand},want={expected})"
 
 
+def _normalize_echo_words(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+
+def strip_leading_prompt_echo(prompt: str, thinking: str) -> Tuple[str, bool]:
+    """Strips a verbatim leading copy of the user prompt from the start of `thinking`."""
+    p_clean = (prompt or "").strip()
+    t_clean = (thinking or "").strip()
+    if not p_clean or not t_clean:
+        return t_clean, False
+    # Exact or prefix-line verbatim match at start of thinking
+    if len(p_clean) >= 24 and t_clean.startswith(p_clean):
+        rem = t_clean[len(p_clean) :].lstrip(" \t\r\n:-")
+        return rem, True
+    # Also handle first paragraph of prompt verbatim-copied before a newline
+    first_para = p_clean.split("\n\n", 1)[0].strip()
+    if len(first_para) >= 32 and t_clean.startswith(first_para):
+        rem = t_clean[len(first_para) :].lstrip(" \t\r\n:-")
+        return rem, True
+    return t_clean, False
+
+
+def detect_prompt_echo(prompt: str, thinking: str, answer: str) -> Tuple[bool, str]:
+    """Detects verbatim or near-verbatim echoing of the user prompt in thinking or answer."""
+    p_norm = re.sub(r"\s+", " ", (prompt or "").strip().lower())
+    if len(p_norm) < 32:
+        return False, ""
+    p_words = _normalize_echo_words(prompt)
+    if len(p_words) < 10:
+        return False, ""
+
+    # Check a substantial leading substring of the prompt (first 64 normalized chars or full prompt)
+    probe_str = p_norm[: min(len(p_norm), 80)]
+    for part_name, txt in (("think", thinking), ("answer", answer)):
+        t_norm = re.sub(r"\s+", " ", (txt or "").strip().lower())
+        if not t_norm:
+            continue
+        if len(probe_str) >= 40 and probe_str in t_norm:
+            return True, f"{part_name}_prompt_echo_substring"
+        # Check contiguous 12-word prompt window copied verbatim into thinking/answer
+        t_words = _normalize_echo_words(txt)
+        win = min(12, len(p_words))
+        if win >= 10 and len(t_words) >= win:
+            p_grams = {tuple(p_words[i : i + win]) for i in range(len(p_words) - win + 1)}
+            for j in range(len(t_words) - win + 1):
+                if tuple(t_words[j : j + win]) in p_grams:
+                    return True, f"{part_name}_prompt_echo_{win}gram"
+    return False, ""
+
+
 def filter_cot_sample(
     item: PromptItem,
     raw_content: str,
@@ -1579,6 +2338,15 @@ def filter_cot_sample(
     thinking, answer, parse_err = extract_thinking_and_answer(raw_content, reasoning_content)
     if parse_err is not None:
         return FilterResult(accepted=False, reason=parse_err)
+
+    echo_stripped = False
+    if cfg.strip_prompt_echo:
+        thinking, echo_stripped = strip_leading_prompt_echo(item.prompt, thinking)
+
+    if cfg.reject_prompt_echo:
+        is_echo, echo_reason = detect_prompt_echo(item.prompt, thinking, answer)
+        if is_echo:
+            return FilterResult(accepted=False, reason=echo_reason)
 
     # Reject leaked special tokens / recipient markers in final answer
     for bad in (
@@ -1604,11 +2372,13 @@ def filter_cot_sample(
         return FilterResult(accepted=False, reason=f"answer_too_short({len(answer)})")
     if len(answer) > cfg.max_answer_chars:
         return FilterResult(accepted=False, reason=f"answer_too_long({len(answer)})")
+    if cfg.max_math_answer_chars > 0 and item.category == "math" and len(answer) > cfg.max_math_answer_chars:
+        return FilterResult(accepted=False, reason=f"math_answer_too_verbose({len(answer)}>{cfg.max_math_answer_chars})")
     if len(thinking) + len(answer) < cfg.min_total_chars:
         return FilterResult(accepted=False, reason="total_too_short")
 
-    # Repetition / loop checks on thinking & answer (stronger phrase checks applied on answer prose)
-    rep_t, rep_t_reason, m_t = detect_repetition(thinking, cfg, check_phrases=False)
+    # Repetition / loop checks on thinking & answer
+    rep_t, rep_t_reason, m_t = detect_repetition(thinking, cfg, check_phrases=cfg.check_think_phrases)
     if rep_t:
         return FilterResult(accepted=False, reason=f"think_{rep_t_reason}", metrics=m_t)
     rep_a, rep_a_reason, m_a = detect_repetition(answer, cfg, check_phrases=True)
@@ -1621,19 +2391,63 @@ def filter_cot_sample(
         if not ok:
             return FilterResult(accepted=False, reason=gt_reason)
 
-    # Code-block format & optional execution/rustc verification
+    # Strict verifiable instruction constraint check when verifier_id is provided
+    instr_status = ""
+    if item.verifier_id:
+        ev_mod = _get_eval_mod()
+        c_ok, c_reason = ev_mod.verify_instruction_constraint(answer, item.verifier_id, item.verifier_args or {})
+        if not c_ok:
+            return FilterResult(accepted=False, reason=f"instruction_constraint_failed:{c_reason}")
+        instr_status = "instruction_verified"
+
+    # Code-block format & execution/rustc verification (uses real unit-test harness when item.test_code is set!)
     if item.require_code and "```" not in answer:
         return FilterResult(accepted=False, reason="missing_code_block")
     code_status = ""
     if cfg.verify_code and ("```" in answer):
-        code_ok, code_status = verify_code_blocks(answer, cfg)
-        if not code_ok:
-            return FilterResult(accepted=False, reason=code_status)
+        if item.test_code and item.category in ("python", "rust"):
+            ev_mod = _get_eval_mod()
+            if item.category == "python":
+                code = ev_mod.extract_code_block(answer, "python", entry_point=item.entry_point)
+                if code is None:
+                    return FilterResult(accepted=False, reason="no_python_code_block")
+                py_ok, py_reason, _ = ev_mod.run_python_sandbox(
+                    code,
+                    item.test_code,
+                    entry_point=item.entry_point,
+                    timeout_s=cfg.code_exec_timeout,
+                )
+                if not py_ok:
+                    return FilterResult(accepted=False, reason=f"python_unit_test_failed:{py_reason}")
+                code_status = "python_unit_tests_passed"
+            else:
+                code = ev_mod.extract_code_block(answer, "rust", entry_point=item.entry_point)
+                if code is None:
+                    return FilterResult(accepted=False, reason="no_rust_code_block")
+                rs_ok, rs_skipped, rs_reason, _ = ev_mod.run_rust_sandbox(
+                    code,
+                    item.test_code,
+                    rustc_bin=_find_rustc(),
+                    compile_timeout_s=max(12.0, cfg.rustc_timeout),
+                    run_timeout_s=cfg.code_exec_timeout,
+                )
+                if rs_skipped:
+                    code_status = "rust_skipped_no_rustc"
+                elif not rs_ok:
+                    return FilterResult(accepted=False, reason=f"rust_unit_test_failed:{rs_reason}")
+                else:
+                    code_status = "rust_unit_tests_passed"
+        else:
+            code_ok, code_status = verify_code_blocks(answer, cfg)
+            if not code_ok:
+                return FilterResult(accepted=False, reason=code_status)
 
     assistant_text = f"<think>\n{thinking}\n</think>\n\n{answer}"
     metrics = {
         "think_chars": len(thinking),
         "answer_chars": len(answer),
+        **({"echo_stripped": True} if echo_stripped else {}),
+        **({"instr_verify": instr_status} if instr_status else {}),
         **({"code_verify": code_status} if code_status else {}),
         **{f"think_{k}": v for k, v in m_t.items()},
         **{f"answer_{k}": v for k, v in m_a.items()},
@@ -1734,11 +2548,30 @@ async def run_generation(args: argparse.Namespace) -> None:
     if rej_path is not None:
         rej_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Resolve --hard-mix smart defaults
+    # Resolve --v3-code-rust-mix / --hard-mix smart defaults
     reasoning_effort = args.reasoning_effort
     max_tokens = args.max_tokens
     verify_code = bool(args.verify_code)
-    if args.hard_mix:
+    max_think_chars = args.max_think_chars
+    max_math_answer_chars = args.max_math_answer_chars
+    reject_prompt_echo = bool(args.reject_prompt_echo)
+    strip_prompt_echo = bool(args.strip_prompt_echo)
+    check_think_phrases = False
+
+    if args.v3_code_rust_mix:
+        if not reasoning_effort:
+            reasoning_effort = "medium"
+        if max_tokens <= 0:
+            max_tokens = 2048
+        if not args.no_verify_code:
+            verify_code = True
+        if max_think_chars <= 0 or max_think_chars == 16000:
+            max_think_chars = 2400
+        if max_math_answer_chars <= 0:
+            max_math_answer_chars = 650
+        reject_prompt_echo = True
+        check_think_phrases = True
+    elif args.hard_mix:
         if not reasoning_effort:
             reasoning_effort = "medium"
         if max_tokens <= 0:
@@ -1757,7 +2590,7 @@ async def run_generation(args: argparse.Namespace) -> None:
         print(f"[01_generate_cot] Loaded {len(exclude_hashes)} excluded eval/test prompt hashes.")
 
     # Assemble prompt pool
-    pool: List[PromptItem] = build_seed_prompts(include_hard=args.hard_mix)
+    pool: List[PromptItem] = build_seed_prompts(include_hard=args.hard_mix, include_v3=args.v3_code_rust_mix)
     if args.extra_prompts_jsonl:
         pool.extend(load_extra_prompts_jsonl(pathlib.Path(args.extra_prompts_jsonl)))
     if not args.seed_only:
@@ -1766,6 +2599,7 @@ async def run_generation(args: argparse.Namespace) -> None:
                 args.num_prompts,
                 seed=args.seed,
                 hard_mix=args.hard_mix,
+                v3_code_rust_mix=args.v3_code_rust_mix,
                 exclude_hashes=exclude_hashes,
             )
         )
@@ -1784,7 +2618,8 @@ async def run_generation(args: argparse.Namespace) -> None:
 
     print(
         f"[01_generate_cot] Shard {args.shard_id}/{args.num_shards} "
-        f"(hard_mix={args.hard_mix}, effort={reasoning_effort}, max_tokens={max_tokens}, verify_code={verify_code}): "
+        f"(v3_mix={args.v3_code_rust_mix}, hard_mix={args.hard_mix}, effort={reasoning_effort}, "
+        f"max_tokens={max_tokens}, max_think_chars={max_think_chars}, verify_code={verify_code}): "
         f"total={len(shard_items)}, already_done={len(shard_items) - len(pending)}, pending={len(pending)}"
     )
     if not pending:
@@ -1800,11 +2635,15 @@ async def run_generation(args: argparse.Namespace) -> None:
 
     filter_cfg = FilterConfig(
         min_think_chars=args.min_think_chars,
-        max_think_chars=args.max_think_chars,
+        max_think_chars=max_think_chars,
         min_answer_chars=args.min_answer_chars,
+        max_math_answer_chars=max_math_answer_chars,
         verify_code=verify_code,
         code_exec_timeout=args.code_exec_timeout,
         rustc_timeout=args.rustc_timeout,
+        reject_prompt_echo=reject_prompt_echo,
+        strip_prompt_echo=strip_prompt_echo,
+        check_think_phrases=check_think_phrases,
     )
     sem = asyncio.Semaphore(args.concurrency)
     write_lock = asyncio.Lock()
@@ -1893,11 +2732,16 @@ async def run_generation(args: argparse.Namespace) -> None:
                 rec = {
                     "id": item.id,
                     "category": item.category,
+                    "task_type": item.category if item.category in ("math", "python", "rust", "instruction") else None,
                     "source": item.source,
                     "system": item.system,
                     "prompt": item.prompt,
                     "expected_answer": item.expected_answer,
                     "require_code": item.require_code,
+                    "entry_point": item.entry_point,
+                    "test_code": item.test_code,
+                    "verifier_id": item.verifier_id,
+                    "verifier_args": item.verifier_args,
                     "thinking": res.thinking,
                     "answer": res.answer,
                     "assistant_text": res.assistant_text,
@@ -1910,6 +2754,7 @@ async def run_generation(args: argparse.Namespace) -> None:
                         "teacher": model_id,
                         "reasoning_effort": reasoning_effort,
                         "hard_mix": bool(args.hard_mix),
+                        "v3_code_rust_mix": bool(args.v3_code_rust_mix),
                         "completion_tokens": comp_toks,
                         "finish_reason": choice.get("finish_reason"),
                         **res.metrics,
@@ -1961,8 +2806,130 @@ async def run_generation(args: argparse.Namespace) -> None:
         print(f"[01_generate_cot] Top rejection reasons: {top_rej}")
 
 
+def run_smoke_test() -> Dict[str, Any]:
+    """Self-contained CPU smoke test verifying V3 seeds, strict eval disjointness, prompt-echo rejection, and unit-test verification."""
+    ev_mod = _get_eval_mod()
+    v3_seeds = build_v3_seed_prompts()
+    by_cat: Dict[str, int] = {}
+    for it in v3_seeds:
+        by_cat[it.category] = by_cat.get(it.category, 0) + 1
+    assert by_cat.get("math", 0) >= 10 and by_cat.get("python", 0) >= 12
+    assert by_cat.get("rust", 0) >= 15 and by_cat.get("instruction", 0) >= 12
+
+    # Verify strict zero-contamination against ALL eval_suite.py built-in prompts & entry points
+    eval_hashes: Set[str] = set()
+    eval_eps: Set[str] = set()
+    for q, _ in ev_mod.BUILTIN_GSM8K_FALLBACK:
+        eval_hashes.add(prompt_text_hash(q))
+    for q, _ in ev_mod.BUILTIN_MATH500_FALLBACK:
+        eval_hashes.add(prompt_text_hash(q))
+    for _sl, ep, sp, _t, _r in ev_mod.BUILTIN_PYTHON_50:
+        eval_hashes.add(prompt_text_hash(sp))
+        eval_eps.add(ep.lower())
+    for _sl, ep, pr, _t, _r in ev_mod.BUILTIN_RUST_10:
+        eval_hashes.add(prompt_text_hash(pr))
+        eval_eps.add(ep.lower())
+    for _sl, pr, _vid, _va in ev_mod.BUILTIN_INSTRUCTION_30:
+        eval_hashes.add(prompt_text_hash(pr))
+
+    for it in v3_seeds:
+        assert prompt_text_hash(it.prompt) not in eval_hashes, f"V3 seed {it.id} collided with eval_suite prompt!"
+        if it.entry_point:
+            assert it.entry_point.lower() not in eval_eps, f"V3 seed {it.id} entry_point {it.entry_point} collided with eval_suite!"
+
+    v3_cfg = FilterConfig(
+        max_think_chars=2400,
+        max_math_answer_chars=650,
+        verify_code=True,
+        reject_prompt_echo=True,
+        check_think_phrases=True,
+    )
+
+    # 1. Reject think_chars > 2400
+    math_it = next(x for x in v3_seeds if x.category == "math")
+    long_think = " ".join(f"step{i}" for i in range(420))  # > 2400 chars
+    r_long = filter_cot_sample(math_it, f"<think>{long_think}</think>\n\\boxed{{{math_it.expected_answer}}}", cfg=v3_cfg)
+    assert not r_long.accepted and "think_too_long" in r_long.reason
+
+    # 2. Reject prompt echoing & verify leading echo stripping helper
+    r_echo = filter_cot_sample(
+        math_it,
+        f"<think>{math_it.prompt}\nMultiples of 4: 125, multiples of 7: 71, multiples of 28: 17. Total = 125 + 71 - 2*17 = 162.</think>\n\\boxed{{162}}",
+        cfg=v3_cfg,
+    )
+    assert not r_echo.accepted and "prompt_echo" in r_echo.reason
+
+    strip_cfg = FilterConfig(max_think_chars=2400, max_math_answer_chars=650, reject_prompt_echo=True, strip_prompt_echo=True)
+    r_stripped = filter_cot_sample(
+        math_it,
+        f"<think>{math_it.prompt}\nMultiples of 4: 125, multiples of 7: 71, multiples of 28: 17. Divisible by 4 or 7 but not 28 gives 125 + 71 - 2*17 = 162.</think>\n\\boxed{{{math_it.expected_answer}}}",
+        cfg=strip_cfg,
+    )
+    assert r_stripped.accepted and r_stripped.metrics.get("echo_stripped") is True
+
+    # Reject bloated verbose math answer (> max_math_answer_chars)
+    r_verbose_math = filter_cot_sample(
+        math_it,
+        "<think>Multiples of 4: 125, multiples of 7: 71, multiples of 28: 17. Result is 162.</think>\n"
+        + ("We can check each group carefully in detail. " * 20)
+        + "\\boxed{162}",
+        cfg=v3_cfg,
+    )
+    assert not r_verbose_math.accepted and "math_answer_too_verbose" in r_verbose_math.reason
+
+    # 3. Real Python unit-test execution pass & fail
+    py_it = next(x for x in v3_seeds if x.id == "v3_py_varint_enc")
+    r_py_ok = filter_cot_sample(
+        py_it,
+        "<think>Encode 7 bits per byte in little-endian order with continuation bit 0x80 until value < 0x80.</think>\n"
+        "```python\ndef encode_varint_u64(n: int) -> bytes:\n    if n < 0:\n        raise ValueError('negative')\n    out = bytearray()\n    while True:\n        b = n & 0x7F\n        n >>= 7\n        if n:\n            out.append(b | 0x80)\n        else:\n            out.append(b)\n            return bytes(out)\n```",
+        cfg=v3_cfg,
+    )
+    assert r_py_ok.accepted and r_py_ok.metrics.get("code_verify") == "python_unit_tests_passed", f"Py failed: {r_py_ok}"
+    r_py_bad = filter_cot_sample(
+        py_it,
+        "<think>Just return a single zero byte for every input.</think>\n```python\ndef encode_varint_u64(n: int) -> bytes:\n    return b'\\x00'\n```",
+        cfg=v3_cfg,
+    )
+    assert not r_py_bad.accepted and "python_unit_test_failed" in r_py_bad.reason
+
+    # 4. Real Instruction constraint verification pass & fail
+    ins_it = next(x for x in v3_seeds if x.id == "v3_ins_csv_codecs")
+    r_ins_ok = filter_cot_sample(
+        ins_it,
+        "<think>Output exact CSV header codec,lossless,use_case followed by 3 rows for Zstd, FLAC, AV1 with no prose.</think>\n"
+        "codec,lossless,use_case\nZstd,yes,general_compression\nFLAC,yes,audio_archival\nAV1,no,video_streaming",
+        cfg=v3_cfg,
+    )
+    assert r_ins_ok.accepted and r_ins_ok.metrics.get("instr_verify") == "instruction_verified", f"Instr failed: {r_ins_ok}"
+    r_ins_bad = filter_cot_sample(
+        ins_it,
+        "<think>Output the CSV table for codecs, accidentally omitting the third codec row completely.</think>\ncodec,lossless,use_case\nZstd,yes,general\nFLAC,yes,audio",
+        cfg=v3_cfg,
+    )
+    assert not r_ins_bad.accepted and "instruction_constraint_failed" in r_ins_bad.reason, f"Unexpected reason: {r_ins_bad.reason}"
+
+    # 5. Real Rust `rustc --edition 2021 --test` verification when rustc is installed
+    rs_checked = False
+    if _find_rustc():
+        rs_it = next(x for x in v3_seeds if x.id == "v3_rs_running_xor")
+        r_rs_ok = filter_cot_sample(
+            rs_it,
+            "<think>Allocate Vec of length xs.len()+1 starting with 0 and accumulate XOR over each element.</think>\n"
+            "```rust\npub fn running_xor_prefix(xs: &[u64]) -> Vec<u64> {\n    let mut out = Vec::with_capacity(xs.len() + 1);\n    out.push(0);\n    let mut acc = 0u64;\n    for &x in xs { acc ^= x; out.push(acc); }\n    out\n}\n```",
+            cfg=v3_cfg,
+        )
+        assert r_rs_ok.accepted and r_rs_ok.metrics.get("code_verify") == "rust_unit_tests_passed", f"Rust failed: {r_rs_ok}"
+        rs_checked = True
+
+    rep = {"status": "PASS", "v3_seed_counts": by_cat, "rust_unit_test_checked": rs_checked}
+    print(f"[01_generate_cot] SMOKE TEST PASSED: {json.dumps(rep)}")
+    return rep
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="High-throughput async CoT generator hitting `loopy serve`.")
+    ap.add_argument("--smoke-test", action="store_true", help="Run V3 seed disjointness, prompt-echo, and unit-test filter smoke test")
     ap.add_argument("--base-url", default="http://127.0.0.1:18080", help="loopy serve base URL")
     ap.add_argument("--model", default="", help="Optional model ID override (auto-detected from /health)")
     ap.add_argument("--api-key", default="", help="Optional Bearer token")
@@ -1972,29 +2939,42 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--num-prompts", type=int, default=12000, help="Total prompt cap across all shards")
     ap.add_argument("--seed", type=int, default=42, help="Deterministic shuffle seed")
     ap.add_argument("--seed-only", action="store_true", help="Use only built-in high-bar seeds (no HF downloads)")
-    ap.add_argument("--hard-mix", action="store_true", help="V2 hard-reasoning mix (45% verified math, 35% Python/Rust code, 20% crisp analysis; defaults effort=medium, max_tokens=4096, verify_code=True)")
-    ap.add_argument("--verify-code", action="store_true", help="Verify extracted Python (ast+sandbox exec) and Rust (rustc --emit=metadata) code blocks")
-    ap.add_argument("--no-verify-code", action="store_true", help="Disable code verification even when --hard-mix is set")
-    ap.add_argument("--code-exec-timeout", type=float, default=3.0, help="Timeout (s) for Python code execution sanity check")
-    ap.add_argument("--rustc-timeout", type=float, default=8.0, help="Timeout (s) for rustc syntax/borrow check")
+    ap.add_argument("--hard-mix", action="store_true", help="V2 hard-reasoning mix (45% verified math, 35% Python/Rust code, 20% crisp analysis)")
+    ap.add_argument(
+        "--v3-code-rust-mix",
+        action="store_true",
+        help="V3 crisp-budget mix (think_chars<=2400, prompt-echo rejected, verified Math + executable Python + rustc --test Rust + Instruction; zero test contamination)",
+    )
+    ap.add_argument("--verify-code", action="store_true", help="Verify extracted Python (unit-test sandbox) and Rust (rustc --test) code blocks")
+    ap.add_argument("--no-verify-code", action="store_true", help="Disable code verification even when --hard-mix/--v3-code-rust-mix is set")
+    ap.add_argument("--reject-prompt-echo", action="store_true", help="Reject traces that echo the user prompt (default ON in --v3-code-rust-mix)")
+    ap.add_argument("--strip-prompt-echo", action="store_true", help="Strip verbatim leading prompt echo from thinking before filtering")
+    ap.add_argument("--max-math-answer-chars", type=int, default=0, help="Optional cap on math final answer chars (default 650 in --v3-code-rust-mix)")
+    ap.add_argument("--code-exec-timeout", type=float, default=4.0, help="Timeout (s) for Python code execution sanity check")
+    ap.add_argument("--rustc-timeout", type=float, default=12.0, help="Timeout (s) for rustc syntax/borrow/test check")
     ap.add_argument("--extra-prompts-jsonl", default="", help="Optional JSONL of custom prompts")
     ap.add_argument("--exclude-prompts-jsonl", action="append", default=[], help="Optional eval/test JSONL(s) whose prompts must be excluded (repeatable)")
-    ap.add_argument("--reasoning-effort", default="", choices=["", "off", "low", "medium", "high", "xhigh"], help="Reasoning effort (default: medium in --hard-mix, high otherwise)")
+    ap.add_argument("--reasoning-effort", default="", choices=["", "off", "low", "medium", "high", "xhigh"], help="Reasoning effort (default: medium in --hard-mix/--v3-code-rust-mix, high otherwise)")
     ap.add_argument("--temperature", type=float, default=0.0, help="Must be 0.0 for Muse Glimmer greedy serve")
-    ap.add_argument("--max-tokens", type=int, default=0, help="Max completion tokens (0 = auto: 4096 for --hard-mix, 2560 otherwise)")
+    ap.add_argument("--max-tokens", type=int, default=0, help="Max completion tokens (0 = auto: 2048 for --v3-code-rust-mix, 4096 for --hard-mix, 2560 otherwise)")
     ap.add_argument("--min-think-chars", type=int, default=40)
     ap.add_argument("--max-think-chars", type=int, default=16000)
     ap.add_argument("--min-answer-chars", type=int, default=8)
     ap.add_argument("--timeout", type=float, default=600.0, help="Per-request HTTP timeout (seconds)")
     ap.add_argument("--max-retries", type=int, default=4)
     ap.add_argument("--log-every", type=int, default=16)
-    ap.add_argument("--output", required=True, help="Output accepted CoT JSONL path")
+    ap.add_argument("--output", default="", help="Output accepted CoT JSONL path")
     ap.add_argument("--rejected-out", default="", help="Optional rejected samples log JSONL path")
     return ap.parse_args(argv)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
+    if args.smoke_test:
+        run_smoke_test()
+        return
+    if not args.output:
+        raise SystemExit("--output is required unless --smoke-test is specified.")
     asyncio.run(run_generation(args))
 
 
