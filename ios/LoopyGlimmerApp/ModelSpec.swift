@@ -214,7 +214,7 @@ struct Exl3PackageSpec: Equatable, Hashable {
                 f("tokenizer_config.json", 693, "928c3c44a7d2168cede835051a5f630c22b9ef4c6f6bd672d2ba8677af2343b3", weight: false),
                 f("tokenizer.json", 11_422_650, "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506", weight: false),
                 f("quantization_config.json", 600, "5ca4693ea491cb014702e04a8634503ac43a32b833dfaf262ac88b90c703fe3b", weight: false),
-                f("model.safetensors.index.json", 75_347, "5989919792445297f8f6d70f815d201d4c0183ff6010e0b62d678cbcf8955df", weight: true),
+                f("model.safetensors.index.json", 75_347, "5989919792445297f8f6d70f815d201d4c0183ff6010e0b62d678cbcf8955df2", weight: true),
                 f("embed_had128_iq2_xxs.safetensors", 100_283_072, "1d148988f9be1237847be117bab344aafc03a87640441988fa603b649f189a16", weight: true),
                 f("model.safetensors", 1_067_272_972, "56ff511884bb29c74c1512e021633a53eead632cad461d84f54b19ff18bf69f0", weight: true),
             ]
