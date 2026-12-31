@@ -221,7 +221,13 @@ struct SetupView: View {
                 Text("\(store.target.familyTitle) · \(store.target.title)").font(.title2.bold())
                 switch store.phase {
                 case .missing:
-                    if store.target == .ora19 {
+                    if store.target == .muse4b {
+                        Text("Distilled 4B reasoning model (3.90-bit EXL3, ~2.1 GB). Fast, accurate on-device thinking with a 118 MB 3-layer DFlash-2 drafter.")
+                    } else if store.target == .muse4bMini {
+                        Text("Ultra-compact 4B reasoning model (2.07-bit EXL3, ~1.2 GB). Fits easily on any phone while sharing the 118 MB 3-layer DFlash-2 drafter.")
+                    } else if store.target == .muse17b {
+                        Text("Pocket 1.7B reasoning model (Q4_K GGUF, ~1.0 GB). Built for maximum speed and lowest memory use with a 52 MB 2-layer DFlash-2 drafter.")
+                    } else if store.target == .ora19 {
                         Text("Compact 1.9-bit EXL3 quantization of Muse Glimmer 1.5 30B (97.3% accuracy, 2.3 GB smaller — all 52 layers fit in 8 GB iPhone RAM alongside DFlash-2).")
                     } else if store.target == .wsp {
                         Text("This experimental IQ3 model uses weight-space programming to help Glimmer finish answers. It is based on the uncensored AtomicChat model. Answers may differ from Ora.")
@@ -260,6 +266,9 @@ struct SetupView: View {
         guard let drafter = store.target.drafter else { return base }
         if drafter == .glimmer30B {
             return "\(base) Shares a \(drafter.displaySize) accelerator with other 30B models."
+        }
+        if drafter == .muse4BV2 {
+            return "\(base) Shares a \(drafter.displaySize) 3-layer fast drafter with other Muse 4B V2 variants."
         }
         return "\(base) Includes an optional \(drafter.displaySize) fast drafter."
     }

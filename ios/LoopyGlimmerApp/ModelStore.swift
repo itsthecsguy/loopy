@@ -24,7 +24,7 @@ final class ModelStore: NSObject, ObservableObject {
     }
 
     enum Target: String, CaseIterable {
-        case ora19, ora, wsp
+        case muse4b, muse4bMini, muse17b, ora19, ora, wsp
 
         static var selected: Target {
             if let saved = UserDefaults.standard.string(forKey: "glimmerTarget"),
@@ -32,35 +32,45 @@ final class ModelStore: NSObject, ObservableObject {
                 return parsed
             }
             // Keep existing Build <=19 testers on their installed Ora 2.5bpw seamlessly;
-            // fresh installs default to Ora 1.9bpw (6.6 GB, fits 52/52 + DFlash-2 in 8 GiB RAM).
+            // fresh installs default to Muse 4B V2 (2.1 GB, fast on-device reasoning).
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             let legacyOraPresent = [Target.ora.slimFileName, Target.ora.fileName].contains {
                 FileManager.default.fileExists(atPath: docs.appendingPathComponent($0).path)
             }
-            return legacyOraPresent ? .ora : .ora19
+            return legacyOraPresent ? .ora : .muse4b
         }
 
         var otherTargets: [Target] { Self.allCases.filter { $0 != self } }
         var exl3Package: Exl3PackageSpec? {
             switch self {
+            case .muse4b: return .muse4BV2
+            case .muse4bMini: return .muse4BMini
             case .ora19: return .ora19Bpw
-            case .ora, .wsp: return nil
+            case .muse17b, .ora, .wsp: return nil
             }
         }
         var familyTitle: String {
             switch self {
+            case .muse4b, .muse4bMini: return "Muse Distill 4B V2"
+            case .muse17b: return "Muse Distill 1.7B"
             case .ora19, .ora, .wsp: return "Muse Glimmer 1.5 30B"
             }
         }
         var title: String {
             switch self {
-            case .ora19: return "Ora 1.9bpw"
-            case .ora: return "Ora 2.5bpw"
-            case .wsp: return "WSP IQ3"
+            case .muse4b: return "Muse 4B V2 (2 GB)"
+            case .muse4bMini: return "Muse 4B Mini (1.1 GB)"
+            case .muse17b: return "Muse 1.7B (1 GB)"
+            case .ora19: return "Ora 1.9bpw (6.6 GB)"
+            case .ora: return "Ora 2.5bpw (8.9 GB)"
+            case .wsp: return "WSP IQ3 (11.3 GB)"
             }
         }
         var navigationTitle: String {
             switch self {
+            case .muse4b: return "Loopy · Muse 4B"
+            case .muse4bMini: return "Loopy · 4B Mini"
+            case .muse17b: return "Loopy · Muse 1.7B"
             case .ora19: return "Loopy · Ora 1.9"
             case .ora: return "Loopy"
             case .wsp: return "Loopy · WSP IQ3"
@@ -68,6 +78,9 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var fileName: String {
             switch self {
+            case .muse4b: return Exl3PackageSpec.muse4BV2.directoryName
+            case .muse4bMini: return Exl3PackageSpec.muse4BMini.directoryName
+            case .muse17b: return "Muse-Distill-1.7B-Ora-Q4_K.gguf"
             case .ora19: return Exl3PackageSpec.ora19Bpw.directoryName
             case .ora: return "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf"
             case .wsp: return "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S_RCO-WSP-v4-Baked.gguf"
@@ -78,6 +91,9 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var fileSize: Int64 {
             switch self {
+            case .muse4b: return Exl3PackageSpec.muse4BV2.totalDownloadSize
+            case .muse4bMini: return Exl3PackageSpec.muse4BMini.totalDownloadSize
+            case .muse17b: return 1_023_621_024
             case .ora19: return Exl3PackageSpec.ora19Bpw.totalDownloadSize
             case .ora: return 8_878_685_888
             case .wsp: return 11_345_303_872
@@ -85,13 +101,20 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var fileSHA256: String {
             switch self {
-            case .ora19: return ""
+            case .muse4b, .muse4bMini, .ora19: return ""
+            case .muse17b: return "37f0bd5212ff31514e74285608f56cad81c17899f51e673636ab4f4e09ece0a7"
             case .ora: return "4d89510f733a0d9ef08eda22157f7ac7df6e1fdd0c3c3186085c9bb68a6567f8"
             case .wsp: return "e8e2b47def4ff68817aa3a04807532d5aa098a33a96b53d68b6126b062d744a2"
             }
         }
         var source: URL {
             switch self {
+            case .muse4b:
+                return Exl3PackageSpec.muse4BV2.files[0].source
+            case .muse4bMini:
+                return Exl3PackageSpec.muse4BMini.files[0].source
+            case .muse17b:
+                return URL(string: "https://huggingface.co/thecsguy/Muse-Distill-1.7B-GGUF/resolve/7f2fa70216e018554b3968cccde2131a561d76b5/\(fileName)")!
             case .ora19:
                 return Exl3PackageSpec.ora19Bpw.files[0].source
             case .ora:
@@ -102,6 +125,9 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var leanPackSize: Int64 {
             switch self {
+            case .muse4b: return 2_073_000_000
+            case .muse4bMini: return 1_168_000_000
+            case .muse17b: return 860_000_000
             case .ora19: return 6_606_000_000
             case .ora: return 7_920_000_000
             case .wsp: return 9_500_000_000
@@ -110,6 +136,9 @@ final class ModelStore: NSObject, ObservableObject {
         // Layers, embeddings, output, tokenizer and shortlist.
         var retained: Int64 {
             switch self {
+            case .muse4b: return 2_085_000_000
+            case .muse4bMini: return 1_180_000_000
+            case .muse17b: return 1_050_000_000
             case .ora19: return 6_640_000_000
             case .ora: return 9_060_000_000
             case .wsp: return 11_600_000_000
@@ -120,6 +149,9 @@ final class ModelStore: NSObject, ObservableObject {
         var migrationFreeSpace: Int64 { leanPackSize + setupHeadroom }
         var verifiedKey: String {
             switch self {
+            case .muse4b: return "verifiedMuse4BV2"
+            case .muse4bMini: return "verifiedMuse4BMini"
+            case .muse17b: return "verifiedMuse17B"
             case .ora19: return "verifiedOra19"
             case .ora: return "verified"
             case .wsp: return "verifiedWSP"
@@ -127,6 +159,9 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var resumeFile: String {
             switch self {
+            case .muse4b: return "muse4b.resume"
+            case .muse4bMini: return "muse4bMini.resume"
+            case .muse17b: return "muse17b.resume"
             case .ora19: return "ora19.resume"
             case .ora: return "model.resume"
             case .wsp: return "wsp.resume"
@@ -134,10 +169,11 @@ final class ModelStore: NSObject, ObservableObject {
         }
 
         /// Per-target optional DFlash-2 speculative drafter. Targets that share an equal
-        /// `DrafterSpec` (e.g. `ora19`, `ora`, and `wsp`) share one installed drafter on disk;
-        /// 1–2 GB targets can specify their own compact drafter or `nil`.
+        /// `DrafterSpec` share one installed drafter on disk.
         var drafter: DrafterSpec? {
             switch self {
+            case .muse4b, .muse4bMini: return .muse4BV2
+            case .muse17b: return .muse17B
             case .ora19, .ora, .wsp: return .glimmer30B
             }
         }

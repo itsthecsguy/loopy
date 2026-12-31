@@ -159,8 +159,19 @@ final class LoopyGlimmerBridge: ObservableObject {
         LoadProfile(layers: 30, useDrafter: false),
         LoadProfile(layers: 24, useDrafter: false),
     ]
+    // Compact 1-2 GB distilled Qwen3 models fit 100% resident alongside their DFlash-2 drafters.
+    private static let muse4BProfiles: [LoadProfile] = [
+        LoadProfile(layers: 36, useDrafter: true),
+        LoadProfile(layers: 36, useDrafter: false),
+    ]
+    private static let muse17BProfiles: [LoadProfile] = [
+        LoadProfile(layers: 28, useDrafter: true),
+        LoadProfile(layers: 28, useDrafter: false),
+    ]
     private static var profiles: [LoadProfile] {
         switch ModelStore.Target.selected {
+        case .muse4b, .muse4bMini: return muse4BProfiles
+        case .muse17b: return muse17BProfiles
         case .ora19: return ora19Profiles
         case .ora: return oraProfiles
         case .wsp: return wspProfiles
