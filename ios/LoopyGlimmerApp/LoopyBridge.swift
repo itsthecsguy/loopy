@@ -140,17 +140,31 @@ final class LoopyGlimmerBridge: ObservableObject {
             LoadProfile(layers: 28, useDrafter: false),
         ]
     }()
+    // Ora 1.9bpw EXL3 is 6.10 GiB plain / 6.94 GiB with the 30B DFlash-2 drafter, so all 52 layers
+    // fit 100% resident inside an 8 GiB iPhone GPU working set with >1 GiB headroom.
+    private static let ora19Profiles: [LoadProfile] = [
+        LoadProfile(layers: 52, useDrafter: true),
+        LoadProfile(layers: 44, useDrafter: true),
+        LoadProfile(layers: 52, useDrafter: false),
+        LoadProfile(layers: 44, useDrafter: false),
+        LoadProfile(layers: 36, useDrafter: false),
+        LoadProfile(layers: 28, useDrafter: false),
+    ]
     // WSP has 9.46 GB of layer weights. On an 8 GiB working set the first 36
     // layers use 5.68 GiB, leaving room for the drafter, streaming slots and KV.
+    private static let wspProfiles: [LoadProfile] = [
+        LoadProfile(layers: 36, useDrafter: true),
+        LoadProfile(layers: 42, useDrafter: false),
+        LoadProfile(layers: 36, useDrafter: false),
+        LoadProfile(layers: 30, useDrafter: false),
+        LoadProfile(layers: 24, useDrafter: false),
+    ]
     private static var profiles: [LoadProfile] {
-        guard ModelStore.Target.selected == .wsp else { return oraProfiles }
-        return [
-            LoadProfile(layers: 36, useDrafter: true),
-            LoadProfile(layers: 42, useDrafter: false),
-            LoadProfile(layers: 36, useDrafter: false),
-            LoadProfile(layers: 30, useDrafter: false),
-            LoadProfile(layers: 24, useDrafter: false),
-        ]
+        switch ModelStore.Target.selected {
+        case .ora19: return ora19Profiles
+        case .ora: return oraProfiles
+        case .wsp: return wspProfiles
+        }
     }
 
     /// Thinking and answer together.
@@ -248,7 +262,8 @@ final class LoopyGlimmerBridge: ObservableObject {
     private static var memoryChoicePath: String {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = ModelStore.Target.selected == .wsp ? "memory-choice-wsp.json" : "memory-choice.json"
+        let target = ModelStore.Target.selected
+        let file = target == .ora ? "memory-choice.json" : "memory-choice-\(target.rawValue).json"
         return dir.appendingPathComponent(file).path
     }
 
@@ -285,8 +300,9 @@ final class LoopyGlimmerBridge: ObservableObject {
         saveJob?.stop()
         state = .loading
         let wantDrafter = drafterEnabled && drafterPath != nil
-        let first = (step == 0 && !wantDrafter) ? 1 : step
         let profiles = Self.profiles
+        let firstPlain = profiles.firstIndex(where: { !$0.useDrafter }) ?? 0
+        let first = (step == 0 && !wantDrafter) ? firstPlain : step
         queue.async { [self] in
             let old = handleLock.withLock { () -> OpaquePointer? in
                 let h = handle
@@ -317,7 +333,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                     DispatchQueue.main.async { [self] in
                         findingSetup = false
                         // Preserve step 0 if we only skipped it because the drafter wasn't downloaded yet.
-                        if !(self.step == 0 && !wantDrafter && idx == 1) {
+                        if !(self.step == 0 && !wantDrafter && idx == firstPlain) {
                             self.step = idx
                         }
                         telemetry = GlimmerTelemetry(

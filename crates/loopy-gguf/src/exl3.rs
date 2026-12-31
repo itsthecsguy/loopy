@@ -948,12 +948,18 @@ struct RawRopeParams {
     rope_theta: Option<f32>,
 }
 
+/// Slim EXL3 directory manifest written by `loopy_glimmer_prepare_slim` after building `<fp>.lpack`
+/// so the redundant `.safetensors` weight shards can be deleted on mobile devices.
+pub const EXL3_SLIM_MANIFEST: &str = "loopy_exl3_slim.json";
+
 /// Zero-copy EXL3 checkpoint reader supporting both `ora-vllm` sharded checkpoints
 /// (`oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR`) and native `exllamav3/` checkpoints
-/// (both Muse-Glimmer and Qwen3 dense models).
+/// (both Muse-Glimmer and Qwen3 dense models), as well as slimmed EXL3 directories whose
+/// weights live exclusively in a prebuilt `.lpack`.
 pub struct Exl3Checkpoint {
     dir: PathBuf,
-    shards: ShardedSafetensors,
+    shards: Option<ShardedSafetensors>,
+    fingerprint_override: Option<[u8; 16]>,
     config: Exl3MuseConfig,
     matrices: Vec<Exl3MatrixDesc>,
     matrix_by_loopy: HashMap<String, usize>,
@@ -967,13 +973,15 @@ pub struct Exl3Checkpoint {
 
 impl Exl3Checkpoint {
     /// Returns `true` if `path` looks like an EXL3 safetensors checkpoint directory (`ora` with
-    /// `use_qtip_trellis: true` or native `exl3`).
+    /// `use_qtip_trellis: true` or native `exl3`), including slimmed directories with
+    /// `loopy_exl3_slim.json`.
     pub fn is_exl3_dir(path: impl AsRef<Path>) -> bool {
         let dir = Self::resolve_dir(path.as_ref());
         let cfg_path = dir.join("config.json");
         let has_weights = dir.join("model.safetensors.index.json").is_file()
             || dir.join("model.safetensors").is_file();
-        if !cfg_path.is_file() || !has_weights {
+        let has_slim = dir.join(EXL3_SLIM_MANIFEST).is_file();
+        if !cfg_path.is_file() || (!has_weights && !has_slim) {
             return false;
         }
         let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
@@ -1030,7 +1038,19 @@ impl Exl3Checkpoint {
             GgufError::SafetensorsError(format!("invalid {}: {e}", cfg_path.display()))
         })?;
 
-        let shards = ShardedSafetensors::open(&dir)?;
+        let has_weights = dir.join("model.safetensors.index.json").is_file()
+            || dir.join("model.safetensors").is_file();
+        let slim_path = dir.join(EXL3_SLIM_MANIFEST);
+        let shards = if has_weights {
+            Some(ShardedSafetensors::open(&dir)?)
+        } else if slim_path.is_file() {
+            None
+        } else {
+            return Err(GgufError::SafetensorsError(format!(
+                "missing safetensors weights and {EXL3_SLIM_MANIFEST} in {}",
+                dir.display()
+            )));
+        };
 
         // Determine checkpoint format from quantization_config / sibling quantization_config.json / tensors.
         let mut qcfg_val = raw_cfg.quantization_config.clone();
@@ -1091,14 +1111,18 @@ impl Exl3Checkpoint {
             }
             None => {
                 // Fallback detection from tensor suffixes.
-                if shards.tensor_names().any(|n| n.ends_with(".trellis")) {
-                    Exl3CheckpointFormat::NativeExl3
-                } else if shards.tensor_names().any(|n| n.ends_with(".qtip_su")) {
-                    Exl3CheckpointFormat::OraHumming
+                if let Some(ref sh) = shards {
+                    if sh.tensor_names().any(|n| n.ends_with(".trellis")) {
+                        Exl3CheckpointFormat::NativeExl3
+                    } else if sh.tensor_names().any(|n| n.ends_with(".qtip_su")) {
+                        Exl3CheckpointFormat::OraHumming
+                    } else {
+                        return Err(GgufError::SafetensorsError(
+                            "cannot identify EXL3 checkpoint format from config.json or tensors".into(),
+                        ));
+                    }
                 } else {
-                    return Err(GgufError::SafetensorsError(
-                        "cannot identify EXL3 checkpoint format from config.json or tensors".into(),
-                    ));
+                    Exl3CheckpointFormat::NativeExl3
                 }
             }
         };
@@ -1197,6 +1221,55 @@ impl Exl3Checkpoint {
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(vocab_size.div_ceil(EXL3_ROWS) * EXL3_ROWS);
+
+        let Some(shards) = shards else {
+            let fp = Self::read_slim_manifest_fingerprint(&slim_path)?;
+            let config = Exl3MuseConfig {
+                model_type,
+                n_layers,
+                hidden_size,
+                intermediate_size,
+                num_attention_heads,
+                num_key_value_heads,
+                head_dim,
+                vocab_size,
+                max_position_embeddings,
+                sliding_window,
+                rms_norm_eps,
+                post_norm_eps,
+                rope_theta,
+                final_logit_softcapping,
+                output_multiplier,
+                qk_scale_factor,
+                tie_word_embeddings,
+                bos_token_id: tc.bos_token_id,
+                eos_token_id: tc.eos_token_id,
+                pad_token_id: tc.pad_token_id,
+                layer_is_swa,
+                layer_rope_theta,
+                format,
+                lm_head_logical_vocab,
+                lm_head_padded_vocab,
+                embed_had128_iq2_xxs: qcfg_val
+                    .as_ref()
+                    .and_then(|v| v.get("gguf_embeddings"))
+                    .is_some(),
+            };
+            return Ok(Self {
+                dir,
+                shards: None,
+                fingerprint_override: Some(fp),
+                config,
+                matrices: Vec::new(),
+                matrix_by_loopy: HashMap::new(),
+                matrix_by_hf: HashMap::new(),
+                norms: Vec::new(),
+                norm_by_loopy: HashMap::new(),
+                embed_had128: None,
+                embed_raw: None,
+                embed_exl3: None,
+            });
+        };
 
         // Detect tensor prefix (`model.language_model.` vs `model.`).
         let lm_prefix = if shards.contains_tensor("model.language_model.norm.weight")
@@ -1380,7 +1453,8 @@ impl Exl3Checkpoint {
 
         Ok(Self {
             dir,
-            shards,
+            shards: Some(shards),
+            fingerprint_override: None,
             config,
             matrices,
             matrix_by_loopy,
@@ -1393,12 +1467,102 @@ impl Exl3Checkpoint {
         })
     }
 
+    fn read_slim_manifest_fingerprint(path: &Path) -> Result<[u8; 16]> {
+        let raw = std::fs::read_to_string(path)?;
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            GgufError::SafetensorsError(format!("invalid {}: {e}", path.display()))
+        })?;
+        let hex = val
+            .get("fingerprint")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                GgufError::SafetensorsError(format!(
+                    "missing \"fingerprint\" in {}",
+                    path.display()
+                ))
+            })?;
+        if hex.len() != 32 {
+            return Err(GgufError::SafetensorsError(format!(
+                "invalid fingerprint length {} in {}",
+                hex.len(),
+                path.display()
+            )));
+        }
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| {
+                GgufError::SafetensorsError(format!(
+                    "invalid hex fingerprint in {}",
+                    path.display()
+                ))
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// Atomically writes `loopy_exl3_slim.json` inside `dir` storing the `.lpack` source
+    /// fingerprint so the checkpoint directory stays valid after its `.safetensors` shards are
+    /// removed.
+    pub fn write_slim_manifest(dir: impl AsRef<Path>, fp: [u8; 16]) -> Result<()> {
+        let dir = dir.as_ref();
+        let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+        let payload = format!("{{\"fingerprint\":\"{hex}\"}}\n");
+        let tmp = dir.join(format!("{EXL3_SLIM_MANIFEST}.tmp"));
+        let dst = dir.join(EXL3_SLIM_MANIFEST);
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(payload.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &dst)?;
+        Ok(())
+    }
+
+    /// Removes redundant `.safetensors` weight shards and `model.safetensors.index.json` inside
+    /// `dir` after `<fp>.lpack` and `loopy_exl3_slim.json` have been synced to disk.
+    pub fn remove_weight_shards(dir: impl AsRef<Path>) -> Result<u64> {
+        let dir = dir.as_ref();
+        let mut removed = 0u64;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.ends_with(".safetensors") || name == "model.safetensors.index.json" {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                std::fs::remove_file(&path)?;
+                removed += len;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// Returns `true` when this EXL3 directory has been slimmed (weights live exclusively in
+    /// `<fingerprint>.lpack` and the `.safetensors` shards were deleted).
+    pub fn is_slim(&self) -> bool {
+        self.shards.is_none()
+    }
+
+    pub fn try_shards(&self) -> Result<&ShardedSafetensors> {
+        self.shards.as_ref().ok_or_else(|| {
+            GgufError::SafetensorsError(format!(
+                "slim EXL3 checkpoint {} has no safetensors shards; requires matching .lpack",
+                self.dir.display()
+            ))
+        })
+    }
+
     pub fn shards(&self) -> &ShardedSafetensors {
-        &self.shards
+        self.shards
+            .as_ref()
+            .expect("EXL3 checkpoint is slim (no safetensors shards); weights must come from .lpack")
     }
 
     pub fn config(&self) -> &Exl3MuseConfig {
@@ -1406,7 +1570,8 @@ impl Exl3Checkpoint {
     }
 
     pub fn fingerprint(&self) -> [u8; 16] {
-        self.shards.fingerprint()
+        self.fingerprint_override
+            .unwrap_or_else(|| self.shards().fingerprint())
     }
 
     pub fn matrices(&self) -> &[Exl3MatrixDesc] {
@@ -1447,7 +1612,7 @@ impl Exl3Checkpoint {
 
     /// Reads and packs one EXL3 matrix into strip-major exact-wire bytes (`u32[N/128][K/256][8][16][4*k2]`).
     pub fn pack_matrix_wire(&self, desc: &Exl3MatrixDesc) -> Result<Vec<u8>> {
-        let raw = self.shards.tensor_bytes(&desc.weight_tensor)?;
+        let raw = self.try_shards()?.tensor_bytes(&desc.weight_tensor)?;
         match desc.format {
             Exl3CheckpointFormat::OraHumming => {
                 pack_exl3_from_ora_humming(raw, desc.n_rows, desc.n_cols, desc.rate)
@@ -1460,7 +1625,7 @@ impl Exl3Checkpoint {
 
     /// Packs one EXL3 matrix into preallocated strip-major exact-wire buffer `dst`.
     pub fn pack_matrix_wire_into(&self, desc: &Exl3MatrixDesc, dst: &mut [u8]) -> Result<()> {
-        let raw = self.shards.tensor_bytes(&desc.weight_tensor)?;
+        let raw = self.try_shards()?.tensor_bytes(&desc.weight_tensor)?;
         match desc.format {
             Exl3CheckpointFormat::OraHumming => {
                 pack_exl3_from_ora_humming_into(raw, desc.n_rows, desc.n_cols, desc.rate, dst)
@@ -1473,17 +1638,18 @@ impl Exl3Checkpoint {
 
     /// Raw F16 bytes of `su` (`[K]`) for `desc`.
     pub fn matrix_su_bytes(&self, desc: &Exl3MatrixDesc) -> Result<&[u8]> {
-        self.shards.require_f16(&desc.su_tensor, &[desc.n_cols])
+        self.try_shards()?.require_f16(&desc.su_tensor, &[desc.n_cols])
     }
 
     /// Raw F16 bytes of `sv` (`[N]`) for `desc`.
     pub fn matrix_sv_bytes(&self, desc: &Exl3MatrixDesc) -> Result<&[u8]> {
-        self.shards.require_f16(&desc.sv_tensor, &[desc.n_rows])
+        self.try_shards()?.require_f16(&desc.sv_tensor, &[desc.n_rows])
     }
 
     /// Dequantizes a single token embedding row (`HAD128_IQ2_XXS`, raw `BF16`/`F16`/`F32`, or
     /// EXL3-quantized `embed_tokens`) directly from mmap into `dst` (`len == hidden_size`).
     pub fn read_embed_row_f32(&self, token_id: usize, dst: &mut [f32]) -> Result<()> {
+        let shards = self.try_shards()?;
         if let Some(emb) = self.embed_had128.as_ref() {
             if token_id >= emb.vocab_size {
                 return Err(GgufError::BufferSizeMismatch(format!(
@@ -1498,8 +1664,8 @@ impl Exl3Checkpoint {
                     emb.hidden_size
                 )));
             }
-            let table = self.shards.tensor_bytes(&emb.weight_tensor)?;
-            let su = self.shards.require_f16(&emb.su_tensor, &[emb.hidden_size])?;
+            let table = shards.tensor_bytes(&emb.weight_tensor)?;
+            let su = shards.require_f16(&emb.su_tensor, &[emb.hidden_size])?;
             let off = token_id * emb.row_bytes;
             return dequantize_row_had128_iq2_xxs(&table[off..off + emb.row_bytes], su, dst);
         }
@@ -1517,7 +1683,7 @@ impl Exl3Checkpoint {
                     emb.hidden_size
                 )));
             }
-            let table = self.shards.tensor_bytes(&emb.weight_tensor)?;
+            let table = shards.tensor_bytes(&emb.weight_tensor)?;
             let off = token_id * emb.row_bytes;
             return dequantize_row(emb.ggml_type, &table[off..off + emb.row_bytes], dst);
         }
@@ -1545,11 +1711,12 @@ impl Exl3Checkpoint {
 
     /// Reads a norm tensor (`BF16`, `F16`, or `F32`) as `Vec<f32>`.
     pub fn read_norm_f32(&self, desc: &Exl3NormDesc) -> Result<Vec<f32>> {
-        let info = self.shards.tensor_info(&desc.hf_tensor)?;
-        let bytes = self.shards.tensor_bytes(&desc.hf_tensor)?;
+        let shards = self.try_shards()?;
+        let info = shards.tensor_info(&desc.hf_tensor)?;
+        let bytes = shards.tensor_bytes(&desc.hf_tensor)?;
         match info.dtype.as_str() {
-            "BF16" => self.shards.read_bf16_as_f32(&desc.hf_tensor, &info.shape),
-            "F16" => self.shards.read_f16_as_f32(&desc.hf_tensor, &info.shape),
+            "BF16" => shards.read_bf16_as_f32(&desc.hf_tensor, &info.shape),
+            "F16" => shards.read_f16_as_f32(&desc.hf_tensor, &info.shape),
             "F32" => {
                 let mut out = Vec::with_capacity(desc.len);
                 for &chunk in bytes.as_chunks::<4>().0 {

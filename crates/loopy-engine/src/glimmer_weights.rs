@@ -1467,6 +1467,9 @@ fn resolve_exl3_pack(ckpt: &Exl3Checkpoint) -> Option<Arc<LoopyPack>> {
             }
         }
     }
+    if ckpt.is_slim() {
+        return None;
+    }
     if LoopyPack::build_exl3_to_path(ckpt, &pack_path).is_ok() {
         if let Ok(pack) = LoopyPack::open(&pack_path) {
             return Some(Arc::new(pack));
@@ -3120,17 +3123,38 @@ impl GlimmerWeights {
     ) -> Result<Self> {
         let config = glimmer_config_from_exl3(&ckpt)?;
         let pack = resolve_exl3_pack(&ckpt);
+        if ckpt.is_slim() && pack.is_none() {
+            return Err(EngineError::InvalidArgument(format!(
+                "slim EXL3 checkpoint {} requires matching .lpack in pack_dir",
+                ckpt.dir().display()
+            )));
+        }
         let c = ckpt.config();
 
         let per_layer: Vec<usize> = (0..config.n_layers)
             .map(|il| exl3_layer_mat_bytes(&ckpt, pack.as_deref(), il))
             .collect();
-        let has_untied_head = ckpt.matrix_by_loopy_name("output.weight").is_some();
+        let has_untied_head = pack
+            .as_deref()
+            .is_some_and(|p| p.entry("output.weight").is_some())
+            || ckpt.matrix_by_loopy_name("output.weight").is_some();
         let tied_head = !has_untied_head && c.tie_word_embeddings;
+        let embed_is_exl3 = pack
+            .as_deref()
+            .and_then(|p| p.entry("token_embd.weight"))
+            .is_some_and(|e| matches!(e.layout, PackedLayout::Exl3 { .. }))
+            || ckpt.embed_exl3().is_some();
+        let embed_is_raw = pack
+            .as_deref()
+            .and_then(|p| p.entry("token_embd.weight"))
+            .is_some_and(|e| matches!(e.layout, PackedLayout::Raw { .. }))
+            || ckpt.embed_raw().is_some();
         let lm_head_bytes = if has_untied_head {
             exl3_mat_bytes(&ckpt, pack.as_deref(), "output.weight")
         } else if tied_head {
-            if let Some(m) = ckpt.embed_exl3() {
+            if let Some(e) = pack.as_deref().and_then(|p| p.entry("token_embd.weight")) {
+                align_up(e.layout.total_bytes(), 64)
+            } else if let Some(m) = ckpt.embed_exl3() {
                 align_up(m.rate.wire_bytes(m.n_rows, m.n_cols).unwrap_or(0), 64)
                     + align_up(m.n_cols * 2, 64)
                     + align_up(m.n_rows * 2, 64)
@@ -3193,7 +3217,7 @@ impl GlimmerWeights {
 
         let mut skip: HashSet<String> = HashSet::new();
         // Keep embed_tokens CPU/disk-only unless output.weight is tied to an EXL3 embed_tokens!
-        if !(tied_head && ckpt.embed_exl3().is_some()) {
+        if !(tied_head && embed_is_exl3) {
             skip.insert("token_embd.weight".to_string());
         }
         for il in n_resident_layers..config.n_layers {
@@ -3644,9 +3668,9 @@ impl GlimmerWeights {
         let output = if has_untied_head {
             load_exl3_mat("output.weight", d, vocab, &mut extra, &mut extra_gpu_bytes)?
         } else if tied_head {
-            if ckpt.embed_exl3().is_some() {
+            if embed_is_exl3 {
                 load_exl3_mat("token_embd.weight", d, vocab, &mut extra, &mut extra_gpu_bytes)?
-            } else if ckpt.embed_raw().is_some() {
+            } else if embed_is_raw {
                 // Convert tied raw BF16/F16/F32 embed_tokens to GPU F16 for fast Inkling2Quant lm_head.
                 let mut f16_vals = Vec::with_capacity(vocab * d);
                 let mut row_f32 = vec![0.0f32; d];

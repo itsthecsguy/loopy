@@ -3978,6 +3978,7 @@ enum Exl3JobKind {
 }
 
 fn build_exl3_plan(ckpt: &Exl3Checkpoint) -> Result<Exl3PackPlan> {
+    let _ = ckpt.try_shards()?;
     let mut entries = Vec::new();
     let mut jobs = Vec::new();
     let mut cur_off = 0usize;

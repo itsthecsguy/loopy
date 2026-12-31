@@ -557,8 +557,32 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
         return -1;
     };
     let build = || -> Result<(), String> {
-        let gguf = GgufFile::open(mpath).map_err(|e| format!("failed to open model: {e}"))?;
         let dir_path = std::path::Path::new(dir);
+        let user_data = user_data as usize;
+        if !is_drafter && Exl3Checkpoint::is_exl3_dir(mpath) {
+            let ckpt = Exl3Checkpoint::open(mpath)
+                .map_err(|e| format!("failed to open EXL3 checkpoint: {e}"))?;
+            let fp = ckpt.fingerprint();
+            let fp_hex = LoopyPack::fingerprint_hex(&fp);
+            let pack_out = dir_path.join(format!("{fp_hex}.lpack"));
+            let pack_ready = LoopyPack::open(&pack_out).is_ok_and(|p| p.source_fingerprint() == fp);
+            if !pack_ready {
+                LoopyPack::build_exl3_to_path_low_memory(&ckpt, &pack_out, &|done, total| {
+                    let scaled_total = total.max(1) * 100 / 95;
+                    on_progress.is_none_or(|cb| cb(done, scaled_total, user_data as *mut c_void))
+                })
+                .map_err(|e| format!("failed to pack EXL3 model: {e}"))?;
+            }
+            Exl3Checkpoint::write_slim_manifest(ckpt.dir(), fp)
+                .map_err(|e| format!("failed to write EXL3 slim manifest: {e}"))?;
+            Exl3Checkpoint::remove_weight_shards(ckpt.dir())
+                .map_err(|e| format!("failed to clean EXL3 weight shards: {e}"))?;
+            if let Some(cb) = on_progress {
+                let _ = cb(100, 100, user_data as *mut c_void);
+            }
+            return Ok(());
+        }
+        let gguf = GgufFile::open(mpath).map_err(|e| format!("failed to open model: {e}"))?;
         let slim_p = std::path::Path::new(slim_path);
         let fp = LoopyPack::effective_fingerprint(&gguf);
         let fp_hex = LoopyPack::fingerprint_hex(&fp);
@@ -594,7 +618,6 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
         let exclude: std::collections::HashSet<&str> = keep.iter().copied().collect();
 
         let pack_ready = LoopyPack::open(&pack_out).is_ok_and(|p| p.source_fingerprint() == fp);
-        let user_data = user_data as usize;
         if !pack_ready {
             // Map pack building to 0..85% of total progress.
             LoopyPack::build_to_path_low_memory_excluding(&gguf, &pack_out, &exclude, &|done, total| {
@@ -758,6 +781,9 @@ pub unsafe extern "C" fn loopy_glimmer_needs_migration(
     let (Some(spath), Some(dir)) = (cstr_to_str(slim_path), cstr_to_str(pack_dir)) else {
         return false;
     };
+    if Exl3Checkpoint::is_exl3_dir(spath) {
+        return false;
+    }
     let Ok(gguf) = GgufFile::open(spath) else {
         return false;
     };
@@ -3452,6 +3478,64 @@ mod tests {
             );
             assert_eq!(stats.generated_tokens, 4);
             loopy_glimmer_destroy(h);
+
+            // Now test mobile slimming: `loopy_glimmer_prepare_slim` writes `loopy_exl3_slim.json`,
+            // deletes `model.safetensors`, preserves the exact fingerprint, and reloads cleanly
+            // from the slim directory + `.lpack` with bit-identical generation!
+            assert_eq!(
+                loopy_glimmer_prepare_slim(
+                    m_c.as_ptr(),
+                    p_c.as_ptr(),
+                    m_c.as_ptr(),
+                    false,
+                    None,
+                    std::ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "prepare_slim failed: {}",
+                CStr::from_ptr(err.as_ptr()).to_string_lossy()
+            );
+            assert!(!model_dir.join("model.safetensors").exists());
+            assert!(model_dir.join(loopy_gguf::EXL3_SLIM_MANIFEST).exists());
+            assert!(Exl3Checkpoint::is_exl3_dir(&model_dir));
+            assert!(!loopy_glimmer_needs_migration(m_c.as_ptr(), p_c.as_ptr(), false));
+
+            let mut slim_fp_hex = [0i8; 64];
+            assert_eq!(
+                loopy_glimmer_pack_fingerprint(m_c.as_ptr(), slim_fp_hex.as_mut_ptr(), slim_fp_hex.len()),
+                0
+            );
+            assert_eq!(CStr::from_ptr(slim_fp_hex.as_ptr()).to_str().unwrap(), fp_str);
+
+            let h_slim =
+                loopy_glimmer_create(m_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(
+                !h_slim.is_null(),
+                "slim EXL3 create failed: {}",
+                CStr::from_ptr(err.as_ptr()).to_string_lossy()
+            );
+            let mut out_slim = String::new();
+            let mut stats_slim = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_slim,
+                    prompt.as_ptr(),
+                    4,
+                    Some(collect_tok),
+                    (&mut out_slim as *mut String).cast::<c_void>(),
+                    &mut stats_slim,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "slim generate failed: {}",
+                CStr::from_ptr(err.as_ptr()).to_string_lossy()
+            );
+            assert_eq!(stats_slim.generated_tokens, 4);
+            assert_eq!(out_slim, out);
+            loopy_glimmer_destroy(h_slim);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

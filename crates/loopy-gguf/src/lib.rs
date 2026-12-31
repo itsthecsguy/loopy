@@ -24,7 +24,8 @@ pub use exl3::{
     unpack_exl3_wire_to_native_trellis, unrotate_ora_humming_tile, Exl3Checkpoint,
     Exl3CheckpointFormat, Exl3EmbedDesc, Exl3MatrixDesc, Exl3MuseConfig, Exl3NormDesc, Exl3Rate,
     EXL3_CHUNK_K, EXL3_HADAMARD_BLOCK, EXL3_INV_SQRT_128_F32, EXL3_MUL1_BYTESUM_BIAS,
-    EXL3_MUL1_K_BIAS_F16_BITS, EXL3_MUL1_K_INV_F16_BITS, EXL3_MUL1_MULT, EXL3_ROWS, EXL3_TILE,
+    EXL3_MUL1_K_BIAS_F16_BITS, EXL3_MUL1_K_INV_F16_BITS, EXL3_MUL1_MULT, EXL3_ROWS,
+    EXL3_SLIM_MANIFEST, EXL3_TILE,
 };
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};
 pub use pack::{

@@ -24,52 +24,121 @@ final class ModelStore: NSObject, ObservableObject {
     }
 
     enum Target: String, CaseIterable {
-        case ora, wsp
+        case ora19, ora, wsp
 
         static var selected: Target {
-            Target(rawValue: UserDefaults.standard.string(forKey: "glimmerTarget") ?? "") ?? .ora
+            if let saved = UserDefaults.standard.string(forKey: "glimmerTarget"),
+               let parsed = Target(rawValue: saved) {
+                return parsed
+            }
+            // Keep existing Build <=19 testers on their installed Ora 2.5bpw seamlessly;
+            // fresh installs default to Ora 1.9bpw (6.6 GB, fits 52/52 + DFlash-2 in 8 GiB RAM).
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let legacyOraPresent = [Target.ora.slimFileName, Target.ora.fileName].contains {
+                FileManager.default.fileExists(atPath: docs.appendingPathComponent($0).path)
+            }
+            return legacyOraPresent ? .ora : .ora19
         }
 
-        var other: Target { self == .ora ? .wsp : .ora }
         var otherTargets: [Target] { Self.allCases.filter { $0 != self } }
-        var familyTitle: String {
+        var exl3Package: Exl3PackageSpec? {
             switch self {
-            case .ora, .wsp: return "Muse Glimmer 1.5 30B"
+            case .ora19: return .ora19Bpw
+            case .ora, .wsp: return nil
             }
         }
-        var title: String { self == .ora ? "Ora" : "WSP IQ3" }
-        var navigationTitle: String { self == .wsp ? "Loopy · WSP IQ3" : "Loopy" }
-        var fileName: String {
-            self == .ora ? "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf"
-                : "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S_RCO-WSP-v4-Baked.gguf"
+        var familyTitle: String {
+            switch self {
+            case .ora19, .ora, .wsp: return "Muse Glimmer 1.5 30B"
+            }
         }
-        var slimFileName: String { String(fileName.dropLast(5)) + ".slim.gguf" }
-        var fileSize: Int64 { self == .ora ? 8_878_685_888 : 11_345_303_872 }
+        var title: String {
+            switch self {
+            case .ora19: return "Ora 1.9bpw"
+            case .ora: return "Ora 2.5bpw"
+            case .wsp: return "WSP IQ3"
+            }
+        }
+        var navigationTitle: String {
+            switch self {
+            case .ora19: return "Loopy · Ora 1.9"
+            case .ora: return "Loopy"
+            case .wsp: return "Loopy · WSP IQ3"
+            }
+        }
+        var fileName: String {
+            switch self {
+            case .ora19: return Exl3PackageSpec.ora19Bpw.directoryName
+            case .ora: return "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf"
+            case .wsp: return "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S_RCO-WSP-v4-Baked.gguf"
+            }
+        }
+        var slimFileName: String {
+            exl3Package != nil ? fileName : String(fileName.dropLast(5)) + ".slim.gguf"
+        }
+        var fileSize: Int64 {
+            switch self {
+            case .ora19: return Exl3PackageSpec.ora19Bpw.totalDownloadSize
+            case .ora: return 8_878_685_888
+            case .wsp: return 11_345_303_872
+            }
+        }
         var fileSHA256: String {
-            self == .ora ? "4d89510f733a0d9ef08eda22157f7ac7df6e1fdd0c3c3186085c9bb68a6567f8"
-                : "e8e2b47def4ff68817aa3a04807532d5aa098a33a96b53d68b6126b062d744a2"
+            switch self {
+            case .ora19: return ""
+            case .ora: return "4d89510f733a0d9ef08eda22157f7ac7df6e1fdd0c3c3186085c9bb68a6567f8"
+            case .wsp: return "e8e2b47def4ff68817aa3a04807532d5aa098a33a96b53d68b6126b062d744a2"
+            }
         }
         var source: URL {
-            let path = self == .ora
-                ? "oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF/resolve/58f7004c2a7fec4c466aa8ea4522209f01e1b626"
-                : "jstarks/Muse-Glimmer-1.5-30B-Weight-Space-Programming/resolve/59a53ebf63cf89ebc9b6332a69c8a6a05d0cfebe"
-            return URL(string: "https://huggingface.co/\(path)/\(fileName)")!
+            switch self {
+            case .ora19:
+                return Exl3PackageSpec.ora19Bpw.files[0].source
+            case .ora:
+                return URL(string: "https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF/resolve/58f7004c2a7fec4c466aa8ea4522209f01e1b626/\(fileName)")!
+            case .wsp:
+                return URL(string: "https://huggingface.co/jstarks/Muse-Glimmer-1.5-30B-Weight-Space-Programming/resolve/59a53ebf63cf89ebc9b6332a69c8a6a05d0cfebe/\(fileName)")!
+            }
         }
-        var leanPackSize: Int64 { self == .ora ? 7_920_000_000 : 9_500_000_000 }
+        var leanPackSize: Int64 {
+            switch self {
+            case .ora19: return 6_606_000_000
+            case .ora: return 7_920_000_000
+            case .wsp: return 9_500_000_000
+            }
+        }
         // Layers, embeddings, output, tokenizer and shortlist.
-        var retained: Int64 { self == .ora ? 9_060_000_000 : 11_600_000_000 }
+        var retained: Int64 {
+            switch self {
+            case .ora19: return 6_640_000_000
+            case .ora: return 9_060_000_000
+            case .wsp: return 11_600_000_000
+            }
+        }
         var setupHeadroom: Int64 { min(max(fileSize / 10, 200_000_000), 500_000_000) }
         var setupSize: Int64 { fileSize + retained + setupHeadroom }
         var migrationFreeSpace: Int64 { leanPackSize + setupHeadroom }
-        var verifiedKey: String { self == .ora ? "verified" : "verifiedWSP" }
-        var resumeFile: String { self == .ora ? "model.resume" : "wsp.resume" }
+        var verifiedKey: String {
+            switch self {
+            case .ora19: return "verifiedOra19"
+            case .ora: return "verified"
+            case .wsp: return "verifiedWSP"
+            }
+        }
+        var resumeFile: String {
+            switch self {
+            case .ora19: return "ora19.resume"
+            case .ora: return "model.resume"
+            case .wsp: return "wsp.resume"
+            }
+        }
 
         /// Per-target optional DFlash-2 speculative drafter. Targets that share an equal
-        /// `DrafterSpec` (e.g. `ora` and `wsp`) share one installed drafter on disk; 1–2 GB
-        /// targets can specify their own compact 45–61 MiB 2L drafter or `nil`.
+        /// `DrafterSpec` (e.g. `ora19`, `ora`, and `wsp`) share one installed drafter on disk;
+        /// 1–2 GB targets can specify their own compact drafter or `nil`.
         var drafter: DrafterSpec? {
             switch self {
-            case .ora, .wsp: return .glimmer30B
+            case .ora19, .ora, .wsp: return .glimmer30B
             }
         }
     }
@@ -87,7 +156,8 @@ final class ModelStore: NSObject, ObservableObject {
     var fullModelURL: URL { folder.appendingPathComponent(target.fileName) }
     var slimModelURL: URL { folder.appendingPathComponent(target.slimFileName) }
     var modelURL: URL {
-        FileManager.default.fileExists(atPath: slimModelURL.path) ? slimModelURL : fullModelURL
+        if target.exl3Package != nil { return fullModelURL }
+        return FileManager.default.fileExists(atPath: slimModelURL.path) ? slimModelURL : fullModelURL
     }
     var fullDrafterURL: URL? { target.drafter.map { folder.appendingPathComponent($0.fileName) } }
     var drafterSlimURL: URL? { target.drafter.map { folder.appendingPathComponent($0.slimFileName) } }
@@ -113,6 +183,8 @@ final class ModelStore: NSObject, ObservableObject {
     private let support: URL
     private var resumeURL: URL { support.appendingPathComponent(target.resumeFile) }
     private var task: URLSessionDownloadTask?
+    private var activeExl3File: RemoteFile?
+    private var completedExl3Bytes: Int64 = 0
     private var drafterTask: URLSessionDownloadTask?
     private var activeDrafterSpec: DrafterSpec?
     private var speedMark = (time: Date.distantPast, bytes: Int64(0), rate: 0.0)
@@ -161,11 +233,39 @@ final class ModelStore: NSObject, ObservableObject {
             drafterPhase = .idle
         }
         moveError = nil
+        activeExl3File = nil
+        completedExl3Bytes = 0
         phase = .missing
         restoreSelection()
     }
 
     private func restoreSelection() {
+        if let pkg = target.exl3Package {
+            let dir = folder.appendingPathComponent(pkg.directoryName)
+            if hasReadySlimTarget() {
+                pruneOrphanedPacks()
+                phase = .ready
+                checkDrafter(autoPrepare: false)
+            } else if hasAllDownloadedExl3Files(pkg, in: dir) {
+                prepareExl3Target(pkg, in: dir)
+            } else {
+                let requested = target
+                session.getAllTasks { [weak self] tasks in
+                    DispatchQueue.main.async {
+                        guard let self, self.target == requested, self.task == nil,
+                              let running = tasks.compactMap({ $0 as? URLSessionDownloadTask }).first(where: { $0.state == .running }),
+                              let url = running.originalRequest?.url,
+                              let file = pkg.files.first(where: { $0.source == url })
+                        else { return }
+                        self.task = running
+                        self.activeExl3File = file
+                        self.completedExl3Bytes = self.downloadedExl3Bytes(pkg, in: dir, excluding: file.name)
+                        self.phase = .downloading(done: self.completedExl3Bytes + running.countOfBytesReceived, bytesPerSecond: 0)
+                    }
+                }
+            }
+            return
+        }
         if hasReadySlimTarget() {
             // Remove any stale full GGUF left from an earlier build to keep storage halved.
             if FileManager.default.fileExists(atPath: fullModelURL.path) {
@@ -202,13 +302,24 @@ final class ModelStore: NSObject, ObservableObject {
         }
     }
 
-    var canResume: Bool { FileManager.default.fileExists(atPath: resumeURL.path) }
+    var canResume: Bool {
+        if FileManager.default.fileExists(atPath: resumeURL.path) { return true }
+        if let pkg = target.exl3Package {
+            let dir = folder.appendingPathComponent(pkg.directoryName)
+            return downloadedExl3Bytes(pkg, in: dir, excluding: nil) > 0
+        }
+        return false
+    }
 
     // MARK: Target actions
 
     /// Downloads if the model is not there yet, otherwise retries checking and preparing it.
     func start() {
         guard !isBusy else { return }
+        if let pkg = target.exl3Package {
+            startExl3(pkg)
+            return
+        }
         if hasReadySlimTarget() {
             if !attemptedTargetMigration && needsMigration(slimModelURL, isDrafter: false) {
                 migrateTarget()
@@ -241,6 +352,57 @@ final class ModelStore: NSObject, ObservableObject {
         task?.resume()
     }
 
+    private func startExl3(_ pkg: Exl3PackageSpec) {
+        let dir = folder.appendingPathComponent(pkg.directoryName)
+        if hasReadySlimTarget() {
+            pruneOrphanedPacks()
+            phase = .ready
+            checkDrafter(autoPrepare: false)
+            return
+        }
+        if hasAllDownloadedExl3Files(pkg, in: dir) {
+            prepareExl3Target(pkg, in: dir)
+            return
+        }
+        let alreadyHave = downloadedExl3Bytes(pkg, in: dir, excluding: nil)
+        let need = max(target.setupSize - alreadyHave, target.retained + target.setupHeadroom)
+        if let free = freeSpace(), free < need {
+            phase = .failed("Not enough storage: \(Self.gb(need)) needed during setup (\(Self.gb(target.retained)) kept afterward), \(Self.gb(free)) free.")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            excludeFromBackup(dir)
+        } catch {
+            phase = .failed("Could not create model folder: \(error.localizedDescription)")
+            return
+        }
+        moveError = nil
+        startNextExl3File(pkg, in: dir)
+    }
+
+    private func startNextExl3File(_ pkg: Exl3PackageSpec, in dir: URL) {
+        guard let next = pkg.files.first(where: { fileLength(dir.appendingPathComponent($0.name)) != $0.size }) else {
+            activeExl3File = nil
+            prepareExl3Target(pkg, in: dir)
+            return
+        }
+        let dest = dir.appendingPathComponent(next.name)
+        try? FileManager.default.removeItem(at: dest)
+        activeExl3File = next
+        completedExl3Bytes = downloadedExl3Bytes(pkg, in: dir, excluding: next.name)
+        let resumeKey = support.appendingPathComponent("\(target.rawValue)-\(next.name).resume")
+        if let data = try? Data(contentsOf: resumeKey) {
+            try? FileManager.default.removeItem(at: resumeKey)
+            task = session.downloadTask(withResumeData: data)
+        } else {
+            task = session.downloadTask(with: next.source)
+        }
+        speedMark = (.distantPast, 0, 0)
+        phase = .downloading(done: completedExl3Bytes, bytesPerSecond: 0)
+        task?.resume()
+    }
+
     func pauseDownload() {
         task?.cancel(byProducingResumeData: { _ in })
     }
@@ -250,6 +412,12 @@ final class ModelStore: NSObject, ObservableObject {
         guard canSwitch else { return }
         let fm = FileManager.default
         for url in [slimModelURL, fullModelURL, resumeURL] { try? fm.removeItem(at: url) }
+        if let pkg = target.exl3Package {
+            for file in pkg.files {
+                UserDefaults.standard.removeObject(forKey: pkg.verifiedKey(prefix: target.verifiedKey, file: file))
+                try? fm.removeItem(at: support.appendingPathComponent("\(target.rawValue)-\(file.name).resume"))
+            }
+        }
         UserDefaults.standard.removeObject(forKey: target.verifiedKey)
         attemptedTargetMigration = false
         if let spec = target.drafter {
@@ -481,11 +649,66 @@ final class ModelStore: NSObject, ObservableObject {
         }
     }
 
+    private func prepareExl3Target(_ pkg: Exl3PackageSpec, in dir: URL) {
+        phase = .verifying(0)
+        excludeFromBackup(dir)
+        let prefix = target.verifiedKey
+        let total = max(pkg.totalDownloadSize, 1)
+        work.async { [self] in
+            var verifiedBytes: Int64 = 0
+            for file in pkg.files {
+                let url = dir.appendingPathComponent(file.name)
+                let key = pkg.verifiedKey(prefix: prefix, file: file)
+                if UserDefaults.standard.string(forKey: key) != file.sha256 {
+                    do {
+                        let base = verifiedBytes
+                        let sum = try sha256(of: url, totalSize: total, baseBytes: base, reportProgress: true)
+                        guard sum == file.sha256 else {
+                            try? FileManager.default.removeItem(at: url)
+                            set(.failed("The file \(file.name) is damaged and was removed. Download again to resume."))
+                            return
+                        }
+                        UserDefaults.standard.set(sum, forKey: key)
+                    } catch {
+                        set(.failed("Could not read \(file.name): \(error.localizedDescription)"))
+                        return
+                    }
+                }
+                verifiedBytes += file.size
+                set(.verifying(Double(verifiedBytes) / Double(total)))
+            }
+
+            set(.preparing(0))
+            var err = [CChar](repeating: 0, count: 512)
+            let me = Unmanaged.passUnretained(self).toOpaque()
+            let rc = loopy_glimmer_prepare_slim(
+                dir.path, folder.path, dir.path, false,
+                { done, total, user in
+                    guard let user, total > 0 else { return true }
+                    let store = Unmanaged<ModelStore>.fromOpaque(user).takeUnretainedValue()
+                    let fraction = Double(done) / Double(total)
+                    DispatchQueue.main.async {
+                        if case .preparing(let old) = store.phase, fraction > old { store.phase = .preparing(fraction) }
+                    }
+                    return true
+                },
+                me, &err, err.count)
+            guard rc == 0 else {
+                set(.failed(String(cString: err)))
+                return
+            }
+            excludeFromBackup(dir)
+            for url in contents() where ["lpack", "head1b"].contains(url.pathExtension) { excludeFromBackup(url) }
+            pruneOrphanedPacks()
+            set(.ready)
+        }
+    }
+
     private func set(_ new: Phase) {
         DispatchQueue.main.async { self.phase = new }
     }
 
-    private func sha256(of url: URL, totalSize: Int64, reportProgress: Bool) throws -> String {
+    private func sha256(of url: URL, totalSize: Int64, baseBytes: Int64 = 0, reportProgress: Bool) throws -> String {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var hash = SHA256()
@@ -498,7 +721,7 @@ final class ModelStore: NSObject, ObservableObject {
                 return true
             }
             if !more { break }
-            if reportProgress { set(.verifying(Double(done) / Double(totalSize))) }
+            if reportProgress { set(.verifying(Double(baseBytes + done) / Double(totalSize))) }
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -536,7 +759,30 @@ final class ModelStore: NSObject, ObservableObject {
         }
     }
 
+    private func hasAllDownloadedExl3Files(_ pkg: Exl3PackageSpec, in dir: URL) -> Bool {
+        pkg.files.allSatisfy { fileLength(dir.appendingPathComponent($0.name)) == $0.size }
+    }
+
+    private func downloadedExl3Bytes(_ pkg: Exl3PackageSpec, in dir: URL, excluding activeName: String?) -> Int64 {
+        pkg.files.reduce(0) { sum, file in
+            guard file.name != activeName else { return sum }
+            return fileLength(dir.appendingPathComponent(file.name)) == file.size ? sum + file.size : sum
+        }
+    }
+
     private func hasReadySlimTarget() -> Bool {
+        if let pkg = target.exl3Package {
+            let dir = folder.appendingPathComponent(pkg.directoryName)
+            let manifest = dir.appendingPathComponent(Exl3PackageSpec.slimManifestName)
+            guard FileManager.default.fileExists(atPath: manifest.path) else { return false }
+            guard pkg.requiredRuntimeFiles.allSatisfy({
+                FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path)
+            }) else { return false }
+            if let fp = packFingerprint(of: dir) {
+                return FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(fp).lpack").path)
+            }
+            return false
+        }
         guard FileManager.default.fileExists(atPath: slimModelURL.path) else { return false }
         if let fp = packFingerprint(of: slimModelURL) {
             return FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(fp).lpack").path)
@@ -600,9 +846,10 @@ extension ModelStore: URLSessionDownloadDelegate {
         let now = Date()
         let elapsed = now.timeIntervalSince(speedMark.time)
         guard elapsed >= 1 else { return }
-        if speedMark.bytes > 0 { speedMark.rate = Double(totalBytesWritten - speedMark.bytes) / elapsed }
-        speedMark = (now, totalBytesWritten, max(0, speedMark.rate))
-        phase = .downloading(done: totalBytesWritten, bytesPerSecond: speedMark.rate)
+        let totalDone = (activeExl3File != nil ? completedExl3Bytes : 0) + totalBytesWritten
+        if speedMark.bytes > 0 { speedMark.rate = Double(totalDone - speedMark.bytes) / elapsed }
+        speedMark = (now, totalDone, max(0, speedMark.rate))
+        phase = .downloading(done: totalDone, bytesPerSecond: speedMark.rate)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
@@ -623,6 +870,24 @@ extension ModelStore: URLSessionDownloadDelegate {
                 UserDefaults.standard.removeObject(forKey: spec.verifiedKey)
             } catch {
                 drafterPhase = .failed("Could not save drafter: \(error.localizedDescription)")
+            }
+            return
+        }
+
+        if let pkg = target.exl3Package, let file = activeExl3File {
+            guard (200..<300).contains(status), fileLength(location) == file.size else {
+                moveError = "Download failed for \(file.name) (HTTP \(status)). Try again."
+                return
+            }
+            let dir = folder.appendingPathComponent(pkg.directoryName)
+            let dest = dir.appendingPathComponent(file.name)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: location, to: dest)
+                UserDefaults.standard.removeObject(forKey: pkg.verifiedKey(prefix: target.verifiedKey, file: file))
+            } catch {
+                moveError = "Could not save \(file.name): \(error.localizedDescription)"
             }
             return
         }
@@ -658,6 +923,25 @@ extension ModelStore: URLSessionDownloadDelegate {
         }
 
         self.task = nil
+        if let pkg = target.exl3Package {
+            let file = activeExl3File
+            activeExl3File = nil
+            let dir = folder.appendingPathComponent(pkg.directoryName)
+            if let error = error as NSError? {
+                if let file, let data = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
+                    try? data.write(to: support.appendingPathComponent("\(target.rawValue)-\(file.name).resume"))
+                }
+                phase = error.code == NSURLErrorCancelled
+                    ? .missing
+                    : .failed("Download stopped: \(error.localizedDescription)")
+            } else if let moveError {
+                phase = .failed(moveError)
+            } else {
+                startNextExl3File(pkg, in: dir)
+            }
+            return
+        }
+
         if let error = error as NSError? {
             if let data = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
                 try? data.write(to: resumeURL)

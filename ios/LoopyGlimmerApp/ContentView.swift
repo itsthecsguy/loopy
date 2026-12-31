@@ -221,7 +221,9 @@ struct SetupView: View {
                 Text("\(store.target.familyTitle) · \(store.target.title)").font(.title2.bold())
                 switch store.phase {
                 case .missing:
-                    if store.target == .wsp {
+                    if store.target == .ora19 {
+                        Text("Compact 1.9-bit EXL3 quantization of Muse Glimmer 1.5 30B (97.3% accuracy, 2.3 GB smaller — all 52 layers fit in 8 GB iPhone RAM alongside DFlash-2).")
+                    } else if store.target == .wsp {
                         Text("This experimental IQ3 model uses weight-space programming to help Glimmer finish answers. It is based on the uncensored AtomicChat model. Answers may differ from Ora.")
                     }
                     Text(setupSummary)
@@ -257,7 +259,7 @@ struct SetupView: View {
         let base = "Download \(ModelStore.gb(store.target.fileSize)) over Wi-Fi. Setup needs \(ModelStore.gb(store.target.setupSize)) free and keeps about \(ModelStore.gb(store.target.retained))."
         guard let drafter = store.target.drafter else { return base }
         if drafter == .glimmer30B {
-            return "\(base) Both models share a \(drafter.displaySize) accelerator."
+            return "\(base) Shares a \(drafter.displaySize) accelerator with other 30B models."
         }
         return "\(base) Includes an optional \(drafter.displaySize) fast drafter."
     }

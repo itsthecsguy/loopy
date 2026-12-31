@@ -67,5 +67,21 @@ struct ModelSpecTests {
         precondition(DrafterSpec.formatSize(61_000_000) == "61 MB")
         precondition(DrafterSpec.formatSize(930_578_688) == "0.9 GB")
         precondition(DrafterSpec.formatSize(1_680_000_000) == "1.7 GB")
+
+        // 5. Ora 1.9bpw EXL3 multi-file package spec (pinned commit + exact sizes & SHA-256s).
+        let ora19 = Exl3PackageSpec.ora19Bpw
+        precondition(ora19.directoryName == "Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR")
+        precondition(ora19.files.count == 8)
+        precondition(ora19.totalDownloadSize == 6_635_270_251)
+        precondition(ora19.requiredRuntimeFiles.count == 5)
+        precondition(ora19.files.filter(\.isWeightShard).count == 3)
+        for file in ora19.files {
+            precondition(file.sha256.count == 64)
+            precondition(file.source.absoluteString.contains("8131e6afa60f6443c59df9e5362cd31376ba7498"))
+        }
+        // Deleting ora19 keeps shared 30B drafter when ora is still installed.
+        let ora19AndOra: [(id: String, drafter: DrafterSpec?)] = [("ora19", d30), ("ora", d30)]
+        precondition(DrafterSpec.shouldRetain(d30, excludingTargetID: "ora19", installedTargets: ora19AndOra))
+        precondition(!DrafterSpec.shouldRetain(d30, excludingTargetID: "ora19", installedTargets: [("ora19", d30), ("distill4b", d4b)]))
     }
 }

@@ -66,7 +66,7 @@ struct DrafterSpec: Equatable, Hashable {
         installedTargets.contains { $0.id != excludingTargetID && $0.drafter == spec }
     }
 
-    /// Shared 5-layer DFlash-2 drafter for Muse Glimmer 1.5 30B (`ora` and `wsp`).
+    /// Shared 5-layer DFlash-2 drafter for Muse Glimmer 1.5 30B (`ora19`, `ora`, and `wsp`).
     static let glimmer30B = DrafterSpec(
         fileName: "dflash-Muse-Glimmer-1.5-30B-Q2_K_S-MIX.gguf",
         fileSize: 930_578_688,
@@ -76,4 +76,68 @@ struct DrafterSpec: Equatable, Hashable {
         verifiedKey: "verifiedDrafter",
         leanPackSize: 880_000_000
     )
+}
+
+/// One immutable file inside a multi-file EXL3 checkpoint directory.
+struct RemoteFile: Equatable, Hashable {
+    let name: String
+    let size: Int64
+    let sha256: String
+    let source: URL
+    /// Weight shards (`*.safetensors` + index) are deleted after `.lpack` slimming;
+    /// config and tokenizer files remain on disk for runtime loading.
+    let isWeightShard: Bool
+}
+
+/// Describes a multi-file EXL3 checkpoint directory downloaded into Documents, verified file-by-file,
+/// packed into a zero-copy `.lpack`, and slimmed by deleting its redundant `.safetensors` shards.
+struct Exl3PackageSpec: Equatable, Hashable {
+    static let slimManifestName = "loopy_exl3_slim.json"
+
+    let directoryName: String
+    let files: [RemoteFile]
+
+    var totalDownloadSize: Int64 {
+        files.reduce(0) { $0 + $1.size }
+    }
+
+    var metadataSize: Int64 {
+        files.filter { !$0.isWeightShard }.reduce(0) { $0 + $1.size }
+    }
+
+    var requiredRuntimeFiles: [String] {
+        files.filter { !$0.isWeightShard }.map(\.name)
+    }
+
+    func verifiedKey(prefix: String, file: RemoteFile) -> String {
+        "\(prefix).\(file.name)"
+    }
+
+    /// `oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR` pinned at commit
+    /// `8131e6afa60f6443c59df9e5362cd31376ba7498` (6.61 GB text-only EXL3 trellis + HAD128_IQ2_XXS).
+    static let ora19Bpw: Exl3PackageSpec = {
+        let base = "https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR/resolve/8131e6afa60f6443c59df9e5362cd31376ba7498"
+        func f(_ name: String, _ size: Int64, _ sha256: String, weight: Bool) -> RemoteFile {
+            RemoteFile(
+                name: name,
+                size: size,
+                sha256: sha256,
+                source: URL(string: "\(base)/\(name)")!,
+                isWeightShard: weight
+            )
+        }
+        return Exl3PackageSpec(
+            directoryName: "Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR",
+            files: [
+                f("config.json", 226_925, "5363290817c9330441c7bb691e79d06ec217f585f47b9399598ab6e04fe0f1c3", weight: false),
+                f("generation_config.json", 178, "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9", weight: false),
+                f("chat_template.jinja", 17_034, "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3", weight: false),
+                f("tokenizer_config.json", 79_967, "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f", weight: false),
+                f("tokenizer.json", 28_129_897, "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d", weight: false),
+                f("model.safetensors.index.json", 186_674, "7f25a74ba97cf36e5a9ec518e091250c01484bb2164f843373ff6aebc9d8d4c4", weight: true),
+                f("model-00002-of-00002.safetensors", 1_265_003_464, "b84b4940228e6eae780d6d4a0ad7182147f22aaaef6a98db3d924d10b28326b4", weight: true),
+                f("model-00001-of-00002.safetensors", 5_341_626_112, "80885102d029bf9363bc1039545870aa22ed569e289eff787e9895ceb56880a5", weight: true),
+            ]
+        )
+    }()
 }
