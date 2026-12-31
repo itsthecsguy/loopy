@@ -873,3 +873,486 @@ fn exl3_with_dflash2_drafter_exact_greedy_parity() {
     std::env::remove_var("LOOPY_NO_PACK");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ===========================================================================
+// Qwen3 Dense EXL3 (Native ExLlamaV3 format) End-to-End CPU vs Metal Parity
+// ===========================================================================
+
+#[derive(Copy, Clone)]
+enum Qwen3EmbedMode {
+    UntiedHad128,
+    TiedExl3K4,
+    TiedRawBf16,
+}
+
+/// Generates one Native ExLlamaV3 matrix `(trellis_i16_bytes, suh_f16, svh_f16)`.
+fn gen_native_exl3_mat(
+    rng: &mut Rng,
+    rows: usize,
+    cols: usize,
+    rate: Exl3Rate,
+    scale: f32,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let k2 = rate.k2();
+    let n_k16 = cols / 16;
+    let n_n16 = rows / 16;
+    let u16_per_tile = 8 * k2;
+    let mut nat = Vec::with_capacity(n_k16 * n_n16 * u16_per_tile * 2);
+    for _ in 0..(n_k16 * n_n16 * u16_per_tile) {
+        nat.extend_from_slice(&((rng.next_u32() & 0xFFFF) as u16).to_le_bytes());
+    }
+    let mut su = Vec::with_capacity(cols * 2);
+    for _ in 0..cols {
+        let s = if (rng.next_u32() & 1) == 0 { 1.0f32 } else { -1.0f32 };
+        su.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+    }
+    let mut sv = Vec::with_capacity(rows * 2);
+    for _ in 0..rows {
+        let s = if (rng.next_u32() & 1) == 0 { scale } else { -scale };
+        sv.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+    }
+    (nat, su, sv)
+}
+
+/// Builds a synthetic 2-layer Qwen3 dense Native EXL3 checkpoint mirroring Qwen3-4B/8B topology:
+/// GQA-4 (`n_heads=4, n_kv=1, head_dim=128`), learned `q_norm`/`k_norm`, ungated attention,
+/// no post-norms, NeoX RoPE (`theta=1e6`) on all global layers, all 6 EXL3 rates (`K1.5..K4`),
+/// and optional `N % 128 != 0` / `K % 256 != 0` padding (`ff=320 -> 384/512`, `vocab=320 -> 384`).
+fn build_mini_qwen3_exl3_checkpoint(tag: &str, ff_logical: usize, embed_mode: Qwen3EmbedMode) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "loopy_qwen3_exl3_engine_test_{tag}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let d = 256usize;
+    let n_heads = 4usize;
+    let n_kv = 1usize;
+    let hd = 128usize;
+    let q_dim = n_heads * hd; // 512
+    let kv_dim = n_kv * hd; // 128
+    let ff_pad_n = ff_logical.next_multiple_of(128);
+    let ff_pad_k = ff_logical.next_multiple_of(256);
+    let vocab_logical = 320usize;
+    let vocab_padded = 384usize;
+    let mul1 = loopy_gguf::EXL3_MUL1_MULT.to_le_bytes().to_vec();
+    let mut rng = Rng::new(0x9E30_5EED_CAFE_1234 ^ (ff_logical as u64));
+
+    let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    let add_nat = |rng: &mut Rng,
+                   tensors: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                   prefix: &str,
+                   rows: usize,
+                   cols: usize,
+                   rate: Exl3Rate,
+                   scale: f32| {
+        let (nat, su, sv) = gen_native_exl3_mat(rng, rows, cols, rate, scale);
+        tensors.push((
+            format!("{prefix}.trellis"),
+            "I16",
+            vec![cols / 16, rows / 16, 8 * rate.k2()],
+            nat,
+        ));
+        tensors.push((format!("{prefix}.suh"), "F16", vec![cols], su));
+        tensors.push((format!("{prefix}.svh"), "F16", vec![rows], sv));
+        tensors.push((format!("{prefix}.mul1"), "I32", vec![], mul1.clone()));
+    };
+
+    let mut gguf_embeddings = serde_json::Value::Null;
+    let tie_word_embeddings = !matches!(embed_mode, Qwen3EmbedMode::UntiedHad128);
+    match embed_mode {
+        Qwen3EmbedMode::UntiedHad128 => {
+            let row_bytes = had128_iq2_xxs_row_bytes(d).unwrap();
+            let mut emb_table = Vec::with_capacity(vocab_logical * row_bytes);
+            for _ in 0..vocab_logical {
+                let row: Vec<f32> = (0..d).map(|_| rng.next_f32() * 0.35).collect();
+                emb_table.extend_from_slice(&quantize_row_iq2_xxs(&row).unwrap());
+            }
+            let mut emb_su = Vec::with_capacity(d * 2);
+            for _ in 0..d {
+                let s = if (rng.next_u32() & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                emb_su.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+            }
+            tensors.push(("model.embed_tokens.weight".into(), "U8", vec![vocab_logical, row_bytes], emb_table));
+            tensors.push(("model.embed_tokens.had128_su".into(), "F16", vec![d], emb_su));
+            gguf_embeddings = serde_json::json!({
+                "model.embed_tokens": {
+                    "ggml_type": 16,
+                    "ggml_type_name": "HAD128_IQ2_XXS",
+                    "had128": true,
+                    "su_tensor": "model.embed_tokens.had128_su",
+                    "vocab_size": vocab_logical,
+                    "hidden_size": d,
+                    "row_bytes": row_bytes
+                }
+            });
+            add_nat(&mut rng, &mut tensors, "lm_head", vocab_padded, d, Exl3Rate::K3, 0.15);
+        }
+        Qwen3EmbedMode::TiedExl3K4 => {
+            add_nat(&mut rng, &mut tensors, "model.embed_tokens", vocab_padded, d, Exl3Rate::K4, 0.2);
+        }
+        Qwen3EmbedMode::TiedRawBf16 => {
+            let vals: Vec<f32> = (0..vocab_logical * d).map(|_| rng.next_f32() * 0.3).collect();
+            tensors.push(("model.embed_tokens.weight".into(), "BF16", vec![vocab_logical, d], bf16_bytes(&vals)));
+        }
+    }
+
+    let layer_rates: [[Exl3Rate; 7]; 2] = [
+        [
+            Exl3Rate::K1_5, // q
+            Exl3Rate::K4,   // k
+            Exl3Rate::K3_5, // v
+            Exl3Rate::K2,   // o
+            Exl3Rate::K1_5, // gate
+            Exl3Rate::K2,   // up
+            Exl3Rate::K2_5, // down
+        ],
+        [
+            Exl3Rate::K2_5,
+            Exl3Rate::K3,
+            Exl3Rate::K4,
+            Exl3Rate::K1_5,
+            Exl3Rate::K2,
+            Exl3Rate::K3_5,
+            Exl3Rate::K3,
+        ],
+    ];
+
+    for (il, rates) in layer_rates.iter().enumerate() {
+        // Qwen3 norms are raw (NO +1.0 offset).
+        let in_norm: Vec<f32> = (0..d).map(|_| 0.8 + rng.next_f32() * 0.4).collect();
+        let pa_norm: Vec<f32> = (0..d).map(|_| 0.8 + rng.next_f32() * 0.4).collect();
+        let q_norm: Vec<f32> = (0..hd).map(|_| 0.7 + rng.next_f32() * 0.5).collect();
+        let k_norm: Vec<f32> = (0..hd).map(|_| 0.7 + rng.next_f32() * 0.5).collect();
+        tensors.push((format!("model.layers.{il}.input_layernorm.weight"), "BF16", vec![d], bf16_bytes(&in_norm)));
+        tensors.push((format!("model.layers.{il}.post_attention_layernorm.weight"), "BF16", vec![d], bf16_bytes(&pa_norm)));
+        tensors.push((format!("model.layers.{il}.self_attn.q_norm.weight"), "BF16", vec![hd], bf16_bytes(&q_norm)));
+        tensors.push((format!("model.layers.{il}.self_attn.k_norm.weight"), "BF16", vec![hd], bf16_bytes(&k_norm)));
+
+        let p = format!("model.layers.{il}");
+        add_nat(&mut rng, &mut tensors, &format!("{p}.self_attn.q_proj"), q_dim, d, rates[0], 0.08);
+        add_nat(&mut rng, &mut tensors, &format!("{p}.self_attn.k_proj"), kv_dim, d, rates[1], 0.08);
+        add_nat(&mut rng, &mut tensors, &format!("{p}.self_attn.v_proj"), kv_dim, d, rates[2], 0.08);
+        add_nat(&mut rng, &mut tensors, &format!("{p}.self_attn.o_proj"), d, q_dim, rates[3], 0.08);
+        add_nat(&mut rng, &mut tensors, &format!("{p}.mlp.gate_proj"), ff_pad_n, d, rates[4], 0.08);
+        add_nat(&mut rng, &mut tensors, &format!("{p}.mlp.up_proj"), ff_pad_n, d, rates[5], 0.08);
+        add_nat(&mut rng, &mut tensors, &format!("{p}.mlp.down_proj"), d, ff_pad_k, rates[6], 0.08);
+    }
+
+    let out_norm: Vec<f32> = (0..d).map(|_| 0.8 + rng.next_f32() * 0.4).collect();
+    tensors.push(("model.norm.weight".into(), "BF16", vec![d], bf16_bytes(&out_norm)));
+
+    let borrowed: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
+        .iter()
+        .map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone()))
+        .collect();
+    write_safetensors(&dir.join("model.safetensors"), &borrowed);
+
+    let mut qcfg = serde_json::json!({
+        "quant_method": "exl3",
+        "codebook": "mul1"
+    });
+    if !gguf_embeddings.is_null() {
+        qcfg["gguf_embeddings"] = gguf_embeddings;
+    }
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::json!({
+            "architectures": ["Qwen3ForCausalLM"],
+            "model_type": "qwen3",
+            "num_hidden_layers": 2,
+            "hidden_size": d,
+            "intermediate_size": ff_logical,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": n_kv,
+            "head_dim": hd,
+            "vocab_size": vocab_logical,
+            "max_position_embeddings": 40960,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1_000_000.0,
+            "tie_word_embeddings": tie_word_embeddings,
+            "quantization_config": qcfg
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    dir
+}
+
+/// Decodes an EXL3 matrix by descriptor to `[logical_rows, logical_cols]` (zero-clamped input cols).
+fn decode_exl3_desc_f32(ckpt: &Exl3Checkpoint, desc: &loopy_gguf::Exl3MatrixDesc) -> Vec<f32> {
+    let wire = ckpt.pack_matrix_wire(desc).unwrap();
+    let su_raw = ckpt.matrix_su_bytes(desc).unwrap();
+    let sv_raw = ckpt.matrix_sv_bytes(desc).unwrap();
+    let su: Vec<f32> = su_raw.as_chunks::<2>().0.iter().map(|&b| f16::from_le_bytes(b).to_f32()).collect();
+    let sv: Vec<f32> = sv_raw.as_chunks::<2>().0.iter().map(|&b| f16::from_le_bytes(b).to_f32()).collect();
+    let hat_f16 = decode_exl3_wire_to_f16(&wire, desc.n_rows, desc.n_cols, desc.rate).unwrap();
+    let mut w = vec![0.0f32; desc.n_rows * desc.n_cols];
+    for rb in 0..(desc.n_rows / EXL3_ROWS) {
+        let mut col_buf = [0.0f32; EXL3_ROWS];
+        for k in 0..desc.n_cols {
+            for r in 0..EXL3_ROWS {
+                col_buf[r] = hat_f16[(rb * EXL3_ROWS + r) * desc.n_cols + k].to_f32();
+            }
+            fwht128_block_inplace(&mut col_buf);
+            for r in 0..EXL3_ROWS {
+                w[(rb * EXL3_ROWS + r) * desc.n_cols + k] = col_buf[r] * sv[rb * EXL3_ROWS + r];
+            }
+        }
+    }
+    let mut out = vec![0.0f32; desc.logical_rows * desc.logical_cols];
+    for r in 0..desc.logical_rows {
+        let row = &mut w[r * desc.n_cols..(r + 1) * desc.n_cols];
+        fwht128_inplace(row).unwrap();
+        for c in 0..desc.logical_cols {
+            out[r * desc.logical_cols + c] = row[c] * su[c];
+        }
+    }
+    out
+}
+
+/// Independent FP32 CPU reference for Qwen3 dense EXL3.
+struct CpuExl3Qwen3 {
+    cfg: GlimmerConfig,
+    ckpt: Arc<Exl3Checkpoint>,
+    mats: HashMap<String, Vec<f32>>,
+    norms: HashMap<String, Vec<f32>>,
+    k_cache: Vec<Vec<Vec<f32>>>,
+    v_cache: Vec<Vec<Vec<f32>>>,
+}
+
+impl CpuExl3Qwen3 {
+    fn from_ckpt(ckpt: Arc<Exl3Checkpoint>) -> Self {
+        let cfg = glimmer_config_from_exl3(&ckpt).unwrap();
+        assert_eq!(cfg.arch, "qwen3");
+        assert!(!cfg.has_embd_norm);
+        assert!(!cfg.has_attn_gate);
+        assert!(!cfg.has_post_norms);
+        assert!(cfg.rope_neox && cfg.rope_on_global);
+
+        let mut mats = HashMap::new();
+        let mut norms = HashMap::new();
+        for il in 0..cfg.n_layers {
+            for sfx in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+                let name = format!("blk.{il}.{sfx}.weight");
+                let desc = ckpt.matrix_by_loopy_name(&name).unwrap();
+                mats.insert(name, decode_exl3_desc_f32(&ckpt, desc));
+            }
+            for nsfx in ["attn_norm", "ffn_norm", "attn_q_norm", "attn_k_norm"] {
+                let name = format!("blk.{il}.{nsfx}.weight");
+                let v = ckpt.read_norm_f32(ckpt.norm_by_loopy_name(&name).unwrap()).unwrap();
+                norms.insert(name, v);
+            }
+        }
+        let head = if let Some(desc) = ckpt.matrix_by_loopy_name("output.weight") {
+            decode_exl3_desc_f32(&ckpt, desc)
+        } else if let Some(desc) = ckpt.embed_exl3() {
+            decode_exl3_desc_f32(&ckpt, desc)
+        } else {
+            let mut tbl = vec![0.0f32; cfg.vocab_size * cfg.hidden_size];
+            for r in 0..cfg.vocab_size {
+                ckpt.read_embed_row_f32(r, &mut tbl[r * cfg.hidden_size..(r + 1) * cfg.hidden_size])
+                    .unwrap();
+            }
+            tbl
+        };
+        mats.insert("output.weight".into(), head);
+        let out_norm = ckpt
+            .read_norm_f32(ckpt.norm_by_loopy_name("output_norm.weight").unwrap())
+            .unwrap();
+        norms.insert("output_norm.weight".into(), out_norm);
+
+        Self {
+            k_cache: vec![Vec::new(); cfg.n_layers],
+            v_cache: vec![Vec::new(); cfg.n_layers],
+            cfg,
+            ckpt,
+            mats,
+            norms,
+        }
+    }
+
+    fn forward_token(&mut self, tok: u32, pos: usize) -> Vec<f32> {
+        let d = self.cfg.hidden_size;
+        let hd = self.cfg.head_dim;
+        let nh = self.cfg.n_heads;
+        let nkv = self.cfg.n_kv_heads;
+        let ff = self.cfg.ff_dim;
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let mut h = vec![0.0f32; d];
+        self.ckpt.read_embed_row_f32(tok as usize, &mut h).unwrap();
+        let attn_scale = 1.0 / (hd as f32).sqrt();
+
+        for il in 0..self.cfg.n_layers {
+            let xn = rms_norm(&h, Some(&self.norms[&format!("blk.{il}.attn_norm.weight")]), self.cfg.rms_norm_eps);
+            let mut q = matvec(&self.mats[&format!("blk.{il}.attn_q.weight")], q_dim, d, &xn);
+            let mut k = matvec(&self.mats[&format!("blk.{il}.attn_k.weight")], kv_dim, d, &xn);
+            let v = matvec(&self.mats[&format!("blk.{il}.attn_v.weight")], kv_dim, d, &xn);
+
+            let qnw = &self.norms[&format!("blk.{il}.attn_q_norm.weight")];
+            let knw = &self.norms[&format!("blk.{il}.attn_k_norm.weight")];
+            for head in 0..nh {
+                let s = &mut q[head * hd..(head + 1) * hd];
+                let normed = rms_norm(s, Some(qnw), self.cfg.rms_norm_eps);
+                s.copy_from_slice(&normed);
+            }
+            for head in 0..nkv {
+                let s = &mut k[head * hd..(head + 1) * hd];
+                let normed = rms_norm(s, Some(knw), self.cfg.rms_norm_eps);
+                s.copy_from_slice(&normed);
+            }
+            apply_rope_neox(&mut q, hd, pos, self.cfg.rope_theta);
+            apply_rope_neox(&mut k, hd, pos, self.cfg.rope_theta);
+            self.k_cache[il].push(k);
+            self.v_cache[il].push(v);
+
+            let mut attn_out = vec![0.0f32; q_dim];
+            let gqa = nh / nkv;
+            for head in 0..nh {
+                let kvh = head / gqa;
+                let qh = &q[head * hd..(head + 1) * hd];
+                let mut scores = Vec::with_capacity(pos + 1);
+                let mut max_s = f32::NEG_INFINITY;
+                for k_row in self.k_cache[il].iter().take(pos + 1) {
+                    let kh = &k_row[kvh * hd..(kvh + 1) * hd];
+                    let dot: f32 = qh.iter().zip(kh).map(|(&a, &b)| a * b).sum::<f32>() * attn_scale;
+                    if dot > max_s {
+                        max_s = dot;
+                    }
+                    scores.push(dot);
+                }
+                let mut sum_e = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    sum_e += *s;
+                }
+                let out_h = &mut attn_out[head * hd..(head + 1) * hd];
+                for (t, &s) in scores.iter().enumerate() {
+                    let p = s / sum_e;
+                    let vh = &self.v_cache[il][t][kvh * hd..(kvh + 1) * hd];
+                    for j in 0..hd {
+                        out_h[j] += p * vh[j];
+                    }
+                }
+            }
+            let o = matvec(&self.mats[&format!("blk.{il}.attn_output.weight")], d, q_dim, &attn_out);
+            for i in 0..d {
+                h[i] += o[i];
+            }
+
+            let fn_in = rms_norm(&h, Some(&self.norms[&format!("blk.{il}.ffn_norm.weight")]), self.cfg.rms_norm_eps);
+            let fg = matvec(&self.mats[&format!("blk.{il}.ffn_gate.weight")], ff, d, &fn_in);
+            let fu = matvec(&self.mats[&format!("blk.{il}.ffn_up.weight")], ff, d, &fn_in);
+            let mut fmid = vec![0.0f32; ff];
+            for i in 0..ff {
+                let silu = fg[i] / (1.0 + (-fg[i]).exp());
+                fmid[i] = silu * fu[i];
+            }
+            let fd = matvec(&self.mats[&format!("blk.{il}.ffn_down.weight")], d, ff, &fmid);
+            for i in 0..d {
+                h[i] += fd[i];
+            }
+        }
+
+        let hn = rms_norm(&h, Some(&self.norms["output_norm.weight"]), self.cfg.rms_norm_eps);
+        matvec(&self.mats["output.weight"], self.cfg.vocab_size, d, &hn)
+    }
+}
+
+#[test]
+fn qwen3_exl3_matches_cpu_reference_padded_lpack_and_tied_embeds() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dev = Device::system_default().unwrap();
+    let toks = [5u32, 31, 97, 180, 249, 319, 14, 73];
+
+    // 1. Untied HAD128_IQ2_XXS + padded FFN (320 -> 384/512) + padded EXL3 K3 lm_head:
+    //    test both LOOPY_NO_PACK=1, zero-copy .lpack, and batched prefill vs single-step!
+    {
+        let dir = build_mini_qwen3_exl3_checkpoint("untied_padded", 320, Qwen3EmbedMode::UntiedHad128);
+        let pack_dir = dir.join("packs");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let ckpt = Arc::new(Exl3Checkpoint::open(&dir).unwrap());
+        let mut cpu = CpuExl3Qwen3::from_ckpt(ckpt.clone());
+        let cpu_ref: Vec<(u32, f32)> = toks
+            .iter()
+            .enumerate()
+            .map(|(pos, &t)| greedy_argmax_val(&cpu.forward_token(t, pos)))
+            .collect();
+
+        std::env::set_var("LOOPY_NO_PACK", "1");
+        std::env::remove_var("LOOPY_GLIMMER_HEAD_2STAGE");
+        let mut eng_np = MetalGlimmerEngine::load_exl3(dev.clone(), ckpt.clone(), test_opts(), &[]).unwrap();
+        assert!(!eng_np.packed_weights());
+        for (pos, &tok) in toks.iter().enumerate() {
+            let (gt, gv) = eng_np.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+            let (ct, cv) = cpu_ref[pos];
+            assert!(gt[0] < 320, "qwen3 padded lm_head row leaked: {}", gt[0]);
+            assert_eq!(gt[0], ct, "qwen3 nopack pos={pos}: gpu_tok={} != cpu_tok={ct}", gt[0]);
+            assert!((gv[0] - cv).abs() < 0.03, "qwen3 nopack pos={pos}: gpu={} vs cpu={cv}", gv[0]);
+        }
+
+        std::env::remove_var("LOOPY_NO_PACK");
+        std::env::set_var("LOOPY_PACK_DIR", &pack_dir);
+        let pack_path = pack_dir.join(format!("{}.lpack", LoopyPack::fingerprint_hex(&ckpt.fingerprint())));
+        LoopyPack::build_exl3_to_path_low_memory(&ckpt, &pack_path, &|_, _| true).unwrap();
+
+        let mut eng_pk = MetalGlimmerEngine::load_exl3(dev.clone(), ckpt.clone(), test_opts(), &[]).unwrap();
+        assert!(eng_pk.packed_weights());
+        let mut last = 0u32;
+        for (pos, &tok) in toks.iter().enumerate() {
+            let (gt, gv) = eng_pk.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+            let (ct, cv) = cpu_ref[pos];
+            assert_eq!(gt[0], ct, "qwen3 lpack pos={pos}: gpu_tok={} != cpu_tok={ct}", gt[0]);
+            assert!((gv[0] - cv).abs() < 0.03, "qwen3 lpack pos={pos}: gpu={} vs cpu={cv}", gv[0]);
+            last = gt[0];
+        }
+        let mut seq_single = vec![last];
+        for _ in 0..7 {
+            last = eng_pk.forward_slot(0, &[last], GlimmerHeadMode::All).unwrap().0[0];
+            seq_single.push(last);
+        }
+        let mut eng_batch = MetalGlimmerEngine::load_exl3(dev.clone(), ckpt, test_opts(), &[]).unwrap();
+        let (seq_batch, _) = eng_batch.bench_target(&toks, 8, &[]).unwrap();
+        assert_eq!(seq_batch, seq_single, "qwen3 EXL3 batched prefill diverged from single-step decode");
+
+        std::env::remove_var("LOOPY_PACK_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Tied EXL3 K4 embed_tokens (unpadded ff=512, .lpack) + Tied Raw BF16 embed_tokens
+    for (tag, mode) in [
+        ("tied_exl3_k4", Qwen3EmbedMode::TiedExl3K4),
+        ("tied_raw_bf16", Qwen3EmbedMode::TiedRawBf16),
+    ] {
+        let dir = build_mini_qwen3_exl3_checkpoint(tag, 512, mode);
+        let pack_dir = dir.join("packs");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        let ckpt = Arc::new(Exl3Checkpoint::open(&dir).unwrap());
+        let mut cpu = CpuExl3Qwen3::from_ckpt(ckpt.clone());
+        let cpu_ref: Vec<(u32, f32)> = toks
+            .iter()
+            .enumerate()
+            .map(|(pos, &t)| greedy_argmax_val(&cpu.forward_token(t, pos)))
+            .collect();
+
+        std::env::remove_var("LOOPY_NO_PACK");
+        std::env::set_var("LOOPY_PACK_DIR", &pack_dir);
+        let pack_path = pack_dir.join(format!("{}.lpack", LoopyPack::fingerprint_hex(&ckpt.fingerprint())));
+        LoopyPack::build_exl3_to_path_low_memory(&ckpt, &pack_path, &|_, _| true).unwrap();
+
+        let mut eng = MetalGlimmerEngine::load_exl3(dev.clone(), ckpt, test_opts(), &[]).unwrap();
+        assert!(eng.packed_weights());
+        for (pos, &tok) in toks.iter().enumerate() {
+            let (gt, gv) = eng.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+            let (ct, cv) = cpu_ref[pos];
+            assert_eq!(gt[0], ct, "qwen3 {tag} pos={pos}: gpu_tok={} != cpu_tok={ct}", gt[0]);
+            assert!((gv[0] - cv).abs() < 0.03, "qwen3 {tag} pos={pos}: gpu={} vs cpu={cv}", gv[0]);
+        }
+
+        std::env::remove_var("LOOPY_PACK_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

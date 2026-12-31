@@ -36,7 +36,7 @@ pub const EXL3_CHUNK_K: u32 = 256;
 /// Orthonormal 128-point Sylvester FWHT scale `1 / sqrt(128)` matching `ora-vllm` (`0x3DB504F3`).
 pub const EXL3_INV_SQRT_128_F32: f32 = f32::from_bits(0x3DB5_04F3);
 
-const SPLITK_SCRATCH_CAP_BYTES: usize = 256 * 1024;
+const SPLITK_SCRATCH_CAP_BYTES: usize = 512 * 1024;
 const NAX_MAX_CHECK_ERR: f64 = 2e-3;
 
 /// Supported EXL3 procedural trellis rates (`mul1` codebook, `k2 = 2 * rate`).
@@ -132,8 +132,11 @@ pub struct Exl3Mat {
     pub rows: u32,
     /// Padded wire row count (multiple of 128, e.g. `202112` for `lm_head`).
     pub padded_rows: u32,
-    /// Input column count (multiple of 256).
+    /// Physical padded input column count (multiple of 256).
     pub cols: u32,
+    /// Logical unpadded input column count (`<= cols`, `0` or `== cols` means unpadded).
+    /// Columns in `[logical_cols, cols)` are zero-padded during `exl3_had128_in_{f32,f16}`.
+    pub logical_cols: u32,
     /// Output destination buffer (`f32[n_tok][out_stride]`).
     pub out: BufferView,
     /// Stride between consecutive token rows in `out` (in `f32` elements, `>= rows`).
@@ -141,7 +144,7 @@ pub struct Exl3Mat {
 }
 
 impl Exl3Mat {
-    /// Constructs an `Exl3Mat` with `padded_rows = rows.next_multiple_of(128)`.
+    /// Constructs an `Exl3Mat` with `padded_rows = rows.next_multiple_of(128)` and `logical_cols = cols`.
     pub fn new(
         wire: BufferView,
         su: BufferView,
@@ -160,9 +163,15 @@ impl Exl3Mat {
             rows,
             padded_rows: rows.next_multiple_of(EXL3_ROWS),
             cols,
+            logical_cols: cols,
             out,
             out_stride,
         }
+    }
+
+    #[inline]
+    pub fn effective_logical_cols(&self) -> u32 {
+        if self.logical_cols == 0 { self.cols } else { self.logical_cols }
     }
 
     #[inline]
@@ -201,7 +210,7 @@ struct Exl3HadInParams {
     x_stride: u32,
     out_stride: u32,
     n_kb: u32,
-    _pad0: u32,
+    logical_cols: u32,
     _pad1: u32,
 }
 
@@ -275,6 +284,13 @@ fn check_mat(op: &str, m: &Exl3Mat) -> Result<(), MetalError> {
     if m.cols == 0 || !m.cols.is_multiple_of(EXL3_CHUNK_K) {
         return Err(invalid(format!(
             "{op}: cols={} must be a positive multiple of 256",
+            m.cols
+        )));
+    }
+    let log_cols = m.effective_logical_cols();
+    if log_cols == 0 || log_cols > m.cols {
+        return Err(invalid(format!(
+            "{op}: logical_cols={log_cols} out of range 1..={}",
             m.cols
         )));
     }
@@ -706,10 +722,10 @@ impl Exl3Kernels {
     /// Required byte size of the shared `x_rot_scratch` buffer for projections up to
     /// `(max_cols, max_tok)`. Covers:
     /// - 2 FP16 staged rotation planes + per-256-K `x_pow2` (for fused `gate_up_swiglu` & MMA/NAX)
-    /// - 2 FP32 rotation planes (for `T<=4` GEMV & `gate_up_swiglu`)
+    /// - 4 FP32 rotation planes (for concurrent Q/K/V/Gate `T<=4` GEMV without inter-projection barriers)
     /// - Split-K partial buffer for small-row `T=1` projections.
     pub fn x_rot_scratch_bytes(max_cols: u32, max_tok: u32) -> usize {
-        let cols = max_cols.max(EXL3_CHUNK_K) as usize;
+        let cols = max_cols.max(EXL3_CHUNK_K).next_multiple_of(EXL3_CHUNK_K) as usize;
         let n_tok = max_tok.max(1) as usize;
         let n_tok_pad = (max_tok.max(1)).next_multiple_of(32) as usize;
         let n_kb = cols.div_ceil(EXL3_CHUNK_K as usize);
@@ -717,9 +733,8 @@ impl Exl3Kernels {
         let f16_plane = align_up(n_tok_pad * cols * 2, 256) + align_up(n_tok_pad * n_kb * 4, 256);
         let two_f16 = 2 * f16_plane;
         let f32_single = align_up(n_tok * cols * 4, 256);
-        let f32_pair_small = 2 * align_up(n_tok.min(4) * cols * 4, 256);
-        let f32_with_splitk = align_up(cols * 4, 256) + SPLITK_SCRATCH_CAP_BYTES;
-        two_f16.max(f32_single).max(f32_pair_small).max(f32_with_splitk)
+        let f32_quad_small = 4 * align_up(n_tok.min(4) * cols * 4, 256) + SPLITK_SCRATCH_CAP_BYTES;
+        two_f16.max(f32_single).max(f32_quad_small)
     }
 
     /// Required byte size of the argmax stage-1 partial scratch buffer for `lm_head_argmax`.
@@ -766,7 +781,21 @@ impl Exl3Kernels {
         x_stride: u32,
         n_tok: u32,
     ) -> Result<(), MetalError> {
-        check_x("had128_in_f32", x, x_stride, cols, n_tok)?;
+        self.had128_in_f32_clamped(cmd, x, su, x_rot_f32, cols, cols, x_stride, n_tok)
+    }
+
+    fn had128_in_f32_clamped(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        su: &BufferView,
+        x_rot_f32: &BufferView,
+        cols: u32,
+        logical_cols: u32,
+        x_stride: u32,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("had128_in_f32", x, x_stride, logical_cols, n_tok)?;
         if !cols.is_multiple_of(EXL3_CHUNK_K) {
             return Err(invalid(format!("had128_in_f32: cols={cols} not multiple of 256")));
         }
@@ -781,7 +810,7 @@ impl Exl3Kernels {
             x_stride,
             out_stride: cols,
             n_kb: cols / EXL3_CHUNK_K,
-            _pad0: 0,
+            logical_cols,
             _pad1: 0,
         };
         cmd.set_pipeline(&pso);
@@ -807,7 +836,22 @@ impl Exl3Kernels {
         x_stride: u32,
         n_tok: u32,
     ) -> Result<(), MetalError> {
-        check_x("had128_in_f16", x, x_stride, cols, n_tok)?;
+        self.had128_in_f16_clamped(cmd, x, su, x_rot_h, x_pow2, cols, cols, x_stride, n_tok)
+    }
+
+    fn had128_in_f16_clamped(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        su: &BufferView,
+        x_rot_h: &BufferView,
+        x_pow2: &BufferView,
+        cols: u32,
+        logical_cols: u32,
+        x_stride: u32,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("had128_in_f16", x, x_stride, logical_cols, n_tok)?;
         if !cols.is_multiple_of(EXL3_CHUNK_K) {
             return Err(invalid(format!("had128_in_f16: cols={cols} not multiple of 256")));
         }
@@ -824,7 +868,7 @@ impl Exl3Kernels {
             x_stride,
             out_stride: cols,
             n_kb,
-            _pad0: 0,
+            logical_cols,
             _pad1: 0,
         };
         cmd.set_pipeline(&pso);
@@ -840,14 +884,14 @@ impl Exl3Kernels {
     fn choose_split_k(padded_rows: u32, cols: u32) -> u32 {
         let n_rb = padded_rows / EXL3_ROWS;
         let n_kb = cols / EXL3_CHUNK_K;
-        // Split-K only when n_rb is small enough that GPU cores would otherwise be underutilized
-        // and partials fit inside SPLITK_SCRATCH_CAP_BYTES.
+        // Split-K when n_rb < 128 so wide Apple Silicon GPUs (e.g. M5/M6) maintain full core
+        // occupancy and avoid wave-tail stalls on medium/small matrices (e.g. 256..6656 rows).
         let max_ks_mem = (SPLITK_SCRATCH_CAP_BYTES / (padded_rows as usize * 4)) as u32;
-        if n_rb >= 64 || max_ks_mem < 2 || n_kb < 4 {
+        if n_rb >= 128 || max_ks_mem < 2 || n_kb < 4 {
             return 1;
         }
         let mut ks = 1u32;
-        while ks * 2 <= 8 && ks * 2 <= max_ks_mem && ks * 2 <= n_kb && n_rb * ks < 64 {
+        while ks * 2 <= 8 && ks * 2 <= max_ks_mem && ks * 2 <= n_kb && n_rb * ks < 128 {
             ks *= 2;
         }
         ks
@@ -903,7 +947,8 @@ impl Exl3Kernels {
         backend: Exl3Backend,
     ) -> Result<(), MetalError> {
         check_mat("exl3_linear", mat)?;
-        check_x("exl3_linear", x, x_stride, mat.cols, n_tok)?;
+        let log_cols = mat.effective_logical_cols();
+        check_x("exl3_linear", x, x_stride, log_cols, n_tok)?;
         let chosen = self.resolve_backend(mat, n_tok, backend);
         match chosen {
             Exl3Backend::Gemv => {
@@ -915,7 +960,7 @@ impl Exl3Kernels {
                     )));
                 }
                 let x_rot = x_rot_scratch.slice(0, x_rot_bytes);
-                self.had128_in_f32(cmd, x, &mat.su, &x_rot, mat.cols, x_stride, n_tok)?;
+                self.had128_in_f32_clamped(cmd, x, &mat.su, &x_rot, mat.cols, log_cols, x_stride, n_tok)?;
                 cmd.memory_barrier_buffers();
                 self.encode_gemv_with_xrot(cmd, mat, &x_rot, n_tok)
             }
@@ -931,13 +976,13 @@ impl Exl3Kernels {
                 }
                 let x_rot = x_rot_scratch.slice(0, x_rot_bytes);
                 let partials = x_rot_scratch.slice(x_rot_bytes, part_bytes);
-                self.had128_in_f32(cmd, x, &mat.su, &x_rot, mat.cols, x_stride, 1)?;
+                self.had128_in_f32_clamped(cmd, x, &mat.su, &x_rot, mat.cols, log_cols, x_stride, 1)?;
                 cmd.memory_barrier_buffers();
                 self.encode_gemv_splitk_with_xrot(cmd, mat, &x_rot, &partials, ks)
             }
             Exl3Backend::Mma => {
                 let (xh, xp) = self.f16_plane_views(x_rot_scratch, mat.cols, n_tok, 0)?;
-                self.had128_in_f16(cmd, x, &mat.su, &xh, &xp, mat.cols, x_stride, n_tok)?;
+                self.had128_in_f16_clamped(cmd, x, &mat.su, &xh, &xp, mat.cols, log_cols, x_stride, n_tok)?;
                 cmd.memory_barrier_buffers();
                 self.encode_mma_with_xrot(cmd, mat, &xh, &xp, n_tok)
             }
@@ -947,7 +992,7 @@ impl Exl3Kernels {
                     .as_ref()
                     .ok_or_else(|| invalid("Exl3Backend::Nax requested but Exl3Nax is not attached"))?;
                 let (xh, xp) = self.f16_plane_views(x_rot_scratch, mat.cols, n_tok, 0)?;
-                self.had128_in_f16(cmd, x, &mat.su, &xh, &xp, mat.cols, x_stride, n_tok)?;
+                self.had128_in_f16_clamped(cmd, x, &mat.su, &xh, &xp, mat.cols, log_cols, x_stride, n_tok)?;
                 cmd.memory_barrier_buffers();
                 nax.encode_linear(cmd, mat, &xh, &xp, n_tok, chosen == Exl3Backend::NaxReg)
             }
@@ -957,9 +1002,11 @@ impl Exl3Kernels {
 
     /// Runs multiple EXL3 projections sharing input `x`.
     ///
-    /// Automatically checks `(su.buffer, su.offset)` equality: matrices that share an identical
-    /// `su` reuse `x_rot` with zero redundant Hadamard transforms, while matrices with distinct
-    /// `su` (the common case in `Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR`) each run their own `H_128(x * su)`.
+    /// Deduplicates identical `(su.buffer, su.offset)` planes and batches all unique `H_128(x * su)`
+    /// transforms into disjoint scratch slices followed by a single barrier and concurrent matrix
+    /// dispatches whenever `x_rot_scratch` fits all planes simultaneously (e.g. Q/K/V/Gate at T=1..4,
+    /// cutting 7-9 serialized barriers per layer down to 1-2!). Falls back cleanly to serialized
+    /// execution if `x_rot_scratch` is smaller.
     pub fn linear_multi(
         &self,
         cmd: &CommandBatch<'_>,
@@ -972,17 +1019,194 @@ impl Exl3Kernels {
         if mats.is_empty() {
             return Ok(());
         }
-        let mut last_su: Option<(usize, usize, bool, u32)> = None; // (buf_ptr, offset, is_f16, cols)
+        if mats.len() == 1 {
+            return self.linear(cmd, &mats[0], x, x_rot_scratch, x_stride, n_tok);
+        }
+
+        let mut backends = Vec::with_capacity(mats.len());
         for mat in mats {
             check_mat("exl3_linear_multi", mat)?;
-            check_x("exl3_linear_multi", x, x_stride, mat.cols, n_tok)?;
-            let chosen = self.resolve_backend(mat, n_tok, Exl3Backend::Auto);
+            check_x("exl3_linear_multi", x, x_stride, mat.effective_logical_cols(), n_tok)?;
+            backends.push(self.resolve_backend(mat, n_tok, Exl3Backend::Auto));
+        }
+
+        // Fast concurrent path for FP32 GEMV / SplitK multi-projection groups (e.g. Q/K/V/Gate at T<=4).
+        let all_f32_gemv = backends
+            .iter()
+            .all(|b| matches!(b, Exl3Backend::Gemv | Exl3Backend::GemvSplitK));
+        if all_f32_gemv {
+            // Assign each unique (su_ptr, su_off, cols, log_cols) its own FP32 x_rot plane.
+            let mut unique_keys: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(mats.len());
+            let mut plane_spans: Vec<(usize, usize)> = Vec::with_capacity(mats.len());
+            let mut mat_plane: Vec<usize> = Vec::with_capacity(mats.len());
+            let mut cursor = 0usize;
+            for mat in mats {
+                let key = (
+                    Arc::as_ptr(&mat.su.buffer) as usize,
+                    mat.su.offset,
+                    mat.cols,
+                    mat.effective_logical_cols(),
+                );
+                if let Some(idx) = unique_keys.iter().position(|k| *k == key) {
+                    mat_plane.push(idx);
+                } else {
+                    let bytes = align_up(n_tok as usize * mat.cols as usize * 4, 256);
+                    unique_keys.push(key);
+                    plane_spans.push((cursor, bytes));
+                    mat_plane.push(unique_keys.len() - 1);
+                    cursor += bytes;
+                }
+            }
+            // Reserve disjoint partial regions for split-K matrices only when the combined
+            // concurrent multi-projection grid doesn't already saturate the GPU (>= 128 TGs).
+            let total_n_rb: u32 = mats.iter().map(|m| m.padded_rows / EXL3_ROWS).sum();
+            let use_splitk_in_group = total_n_rb < 128;
+            let mut splitk_specs: Vec<Option<(u32, usize, usize)>> = vec![None; mats.len()];
+            let mut any_splitk = false;
+            if use_splitk_in_group {
+                for (i, (mat, &b)) in mats.iter().zip(backends.iter()).enumerate() {
+                    if b == Exl3Backend::GemvSplitK && n_tok == 1 {
+                        let ks = Self::choose_split_k(mat.padded_rows, mat.cols)
+                            .max(2)
+                            .min(mat.cols / EXL3_CHUNK_K);
+                        let part_bytes = align_up(ks as usize * mat.padded_rows as usize * 4, 256);
+                        splitk_specs[i] = Some((ks, cursor, part_bytes));
+                        cursor += part_bytes;
+                        any_splitk = true;
+                    }
+                }
+            }
+            if cursor <= x_rot_scratch.len {
+                // Phase 1: launch all unique `had128_in_f32` transforms concurrently.
+                let mut launched = vec![false; unique_keys.len()];
+                for (i, mat) in mats.iter().enumerate() {
+                    let pi = mat_plane[i];
+                    if !launched[pi] {
+                        launched[pi] = true;
+                        let (off, len) = plane_spans[pi];
+                        let xr = x_rot_scratch.slice(off, len);
+                        self.had128_in_f32_clamped(
+                            cmd,
+                            x,
+                            &mat.su,
+                            &xr,
+                            mat.cols,
+                            mat.effective_logical_cols(),
+                            x_stride,
+                            n_tok,
+                        )?;
+                    }
+                }
+                cmd.memory_barrier_buffers();
+
+                // Phase 2: launch all GEMV and split-K stage-1 kernels concurrently!
+                for (i, mat) in mats.iter().enumerate() {
+                    let (off, len) = plane_spans[mat_plane[i]];
+                    let xr = x_rot_scratch.slice(off, len);
+                    if let Some((ks, p_off, p_len)) = splitk_specs[i] {
+                        let partials = x_rot_scratch.slice(p_off, p_len);
+                        self.encode_gemv_splitk_s1(cmd, mat, &xr, &partials, ks)?;
+                    } else {
+                        self.encode_gemv_with_xrot(cmd, mat, &xr, n_tok)?;
+                    }
+                }
+                // Phase 3: if any matrix used split-K, single barrier + concurrent stage-2 reductions.
+                if any_splitk {
+                    cmd.memory_barrier_buffers();
+                    for (i, mat) in mats.iter().enumerate() {
+                        if let Some((ks, p_off, p_len)) = splitk_specs[i] {
+                            let partials = x_rot_scratch.slice(p_off, p_len);
+                            self.encode_gemv_splitk_s2(cmd, mat, &partials, ks)?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        // Fast concurrent path for FP16 MMA / NAX multi-projection groups (e.g. Q/K/V/Gate at T>=5).
+        let all_f16 = backends
+            .iter()
+            .all(|b| matches!(b, Exl3Backend::Mma | Exl3Backend::NaxTile | Exl3Backend::NaxReg));
+        if all_f16 {
+            let n_tok_pad = n_tok.next_multiple_of(32) as usize;
+            let mut unique_keys: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(mats.len());
+            let mut plane_views: Vec<(BufferView, BufferView)> = Vec::with_capacity(mats.len());
+            let mut mat_plane: Vec<usize> = Vec::with_capacity(mats.len());
+            let mut cursor = 0usize;
+            for mat in mats {
+                let key = (
+                    Arc::as_ptr(&mat.su.buffer) as usize,
+                    mat.su.offset,
+                    mat.cols,
+                    mat.effective_logical_cols(),
+                );
+                if let Some(idx) = unique_keys.iter().position(|k| *k == key) {
+                    mat_plane.push(idx);
+                } else {
+                    let n_kb = (mat.cols / EXL3_CHUNK_K) as usize;
+                    let h_bytes = align_up(n_tok_pad * mat.cols as usize * 2, 256);
+                    let p_bytes = align_up(n_tok_pad * n_kb * 4, 256);
+                    if cursor + h_bytes + p_bytes > x_rot_scratch.len {
+                        cursor = usize::MAX;
+                        break;
+                    }
+                    unique_keys.push(key);
+                    plane_views.push((
+                        x_rot_scratch.slice(cursor, h_bytes),
+                        x_rot_scratch.slice(cursor + h_bytes, p_bytes),
+                    ));
+                    mat_plane.push(unique_keys.len() - 1);
+                    cursor += h_bytes + p_bytes;
+                }
+            }
+            if cursor <= x_rot_scratch.len {
+                let mut launched = vec![false; unique_keys.len()];
+                for (i, mat) in mats.iter().enumerate() {
+                    let pi = mat_plane[i];
+                    if !launched[pi] {
+                        launched[pi] = true;
+                        let (ref xh, ref xp) = plane_views[pi];
+                        self.had128_in_f16_clamped(
+                            cmd,
+                            x,
+                            &mat.su,
+                            xh,
+                            xp,
+                            mat.cols,
+                            mat.effective_logical_cols(),
+                            x_stride,
+                            n_tok,
+                        )?;
+                    }
+                }
+                cmd.memory_barrier_buffers();
+                for (i, (mat, &chosen)) in mats.iter().zip(backends.iter()).enumerate() {
+                    let (ref xh, ref xp) = plane_views[mat_plane[i]];
+                    match chosen {
+                        Exl3Backend::Mma => self.encode_mma_with_xrot(cmd, mat, xh, xp, n_tok)?,
+                        Exl3Backend::NaxTile | Exl3Backend::NaxReg => {
+                            let nax = self.nax.as_ref().unwrap();
+                            nax.encode_linear(cmd, mat, xh, xp, n_tok, chosen == Exl3Backend::NaxReg)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        // General fallback when scratch buffer is smaller than the concurrent multi-plane budget.
+        let mut last_su: Option<(usize, usize, bool, u32, u32)> = None;
+        for (mat, &chosen) in mats.iter().zip(backends.iter()) {
+            let log_cols = mat.effective_logical_cols();
             let is_f16 = matches!(chosen, Exl3Backend::Mma | Exl3Backend::NaxTile | Exl3Backend::NaxReg);
             let su_key = (
                 Arc::as_ptr(&mat.su.buffer) as usize,
                 mat.su.offset,
                 is_f16,
                 mat.cols,
+                log_cols,
             );
             let reuse = last_su == Some(su_key);
             if !reuse {
@@ -991,11 +1215,11 @@ impl Exl3Kernels {
                 }
                 if is_f16 {
                     let (xh, xp) = self.f16_plane_views(x_rot_scratch, mat.cols, n_tok, 0)?;
-                    self.had128_in_f16(cmd, x, &mat.su, &xh, &xp, mat.cols, x_stride, n_tok)?;
+                    self.had128_in_f16_clamped(cmd, x, &mat.su, &xh, &xp, mat.cols, log_cols, x_stride, n_tok)?;
                 } else {
                     let x_rot_bytes = align_up(n_tok as usize * mat.cols as usize * 4, 256);
                     let x_rot = x_rot_scratch.slice(0, x_rot_bytes);
-                    self.had128_in_f32(cmd, x, &mat.su, &x_rot, mat.cols, x_stride, n_tok)?;
+                    self.had128_in_f32_clamped(cmd, x, &mat.su, &x_rot, mat.cols, log_cols, x_stride, n_tok)?;
                 }
                 cmd.memory_barrier_buffers();
                 last_su = Some(su_key);
@@ -1013,7 +1237,6 @@ impl Exl3Kernels {
                     if x_rot_scratch.len >= x_rot_bytes + part_bytes {
                         let partials = x_rot_scratch.slice(x_rot_bytes, part_bytes);
                         self.encode_gemv_splitk_with_xrot(cmd, mat, &x_rot, &partials, ks)?;
-                        // Next split-K matrix may reuse the partials region; serialize before overwriting.
                         last_su = None;
                     } else {
                         self.encode_gemv_with_xrot(cmd, mat, &x_rot, 1)?;
@@ -1075,7 +1298,7 @@ impl Exl3Kernels {
         Ok(())
     }
 
-    fn encode_gemv_splitk_with_xrot(
+    fn encode_gemv_splitk_s1(
         &self,
         cmd: &CommandBatch<'_>,
         mat: &Exl3Mat,
@@ -1089,10 +1312,6 @@ impl Exl3Kernels {
             mat.rate.k2(),
             0,
             1,
-        ))?;
-        let pso2 = self.cache.get_pipeline(PipelineKey::simple(
-            ShaderSuite::Exl3Trellis,
-            "exl3_splitk_reduce_had128_out",
         ))?;
         let p = Exl3LinearParams {
             rows: mat.rows,
@@ -1111,8 +1330,31 @@ impl Exl3Kernels {
         cmd.set_view(2, partials);
         cmd.set_bytes(3, &p);
         cmd.dispatch_threadgroups([n_rb, k_split, 1], [256, 1, 1]);
-        cmd.memory_barrier_buffers();
+        Ok(())
+    }
 
+    fn encode_gemv_splitk_s2(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mat: &Exl3Mat,
+        partials: &BufferView,
+        k_split: u32,
+    ) -> Result<(), MetalError> {
+        let pso2 = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::Exl3Trellis,
+            "exl3_splitk_reduce_had128_out",
+        ))?;
+        let p = Exl3LinearParams {
+            rows: mat.rows,
+            padded_rows: mat.padded_rows,
+            cols: mat.cols,
+            n_tok: 1,
+            x_stride: mat.cols,
+            out_stride: mat.out_stride,
+            n_kb: mat.cols / EXL3_CHUNK_K,
+            k_split,
+        };
+        let n_rb = mat.padded_rows / EXL3_ROWS;
         cmd.set_pipeline(&pso2);
         cmd.set_view(0, partials);
         cmd.set_view(1, &mat.sv);
@@ -1120,6 +1362,19 @@ impl Exl3Kernels {
         cmd.set_bytes(3, &p);
         cmd.dispatch_threadgroups([n_rb.div_ceil(4), 1, 1], [128, 1, 1]);
         Ok(())
+    }
+
+    fn encode_gemv_splitk_with_xrot(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mat: &Exl3Mat,
+        x_rot_f32: &BufferView,
+        partials: &BufferView,
+        k_split: u32,
+    ) -> Result<(), MetalError> {
+        self.encode_gemv_splitk_s1(cmd, mat, x_rot_f32, partials, k_split)?;
+        cmd.memory_barrier_buffers();
+        self.encode_gemv_splitk_s2(cmd, mat, partials, k_split)
     }
 
     fn encode_mma_with_xrot(
@@ -1183,13 +1438,18 @@ impl Exl3Kernels {
     ) -> Result<(), MetalError> {
         check_mat("exl3_gate_up_swiglu(gate)", gate)?;
         check_mat("exl3_gate_up_swiglu(up)", up)?;
-        if gate.rows != up.rows || gate.padded_rows != up.padded_rows || gate.cols != up.cols {
+        let log_cols = gate.effective_logical_cols();
+        if gate.rows != up.rows
+            || gate.padded_rows != up.padded_rows
+            || gate.cols != up.cols
+            || log_cols != up.effective_logical_cols()
+        {
             return Err(invalid(format!(
                 "exl3_gate_up_swiglu: shape mismatch gate={}x{} vs up={}x{}",
                 gate.rows, gate.cols, up.rows, up.cols
             )));
         }
-        check_x("exl3_gate_up_swiglu", x, x_stride, gate.cols, n_tok)?;
+        check_x("exl3_gate_up_swiglu", x, x_stride, log_cols, n_tok)?;
 
         let shared_su = gate.same_su(up);
 
@@ -1198,12 +1458,12 @@ impl Exl3Kernels {
             if let Some(ref nax) = self.nax {
                 if nax.supports_reg(gate.rate) && nax.supports_reg(up.rate) {
                     let (xh_g, xp_g) = self.f16_plane_views(x_rot_scratch, gate.cols, n_tok, 0)?;
-                    self.had128_in_f16(cmd, x, &gate.su, &xh_g, &xp_g, gate.cols, x_stride, n_tok)?;
+                    self.had128_in_f16_clamped(cmd, x, &gate.su, &xh_g, &xp_g, gate.cols, log_cols, x_stride, n_tok)?;
                     let (xh_u, xp_u) = if shared_su {
                         (xh_g.clone(), xp_g.clone())
                     } else {
                         let (xh_u, xp_u) = self.f16_plane_views(x_rot_scratch, up.cols, n_tok, 1)?;
-                        self.had128_in_f16(cmd, x, &up.su, &xh_u, &xp_u, up.cols, x_stride, n_tok)?;
+                        self.had128_in_f16_clamped(cmd, x, &up.su, &xh_u, &xp_u, up.cols, log_cols, x_stride, n_tok)?;
                         (xh_u, xp_u)
                     };
                     cmd.memory_barrier_buffers();
@@ -1236,7 +1496,7 @@ impl Exl3Kernels {
             let nt_key = if nt <= 1 { 1 } else if nt <= 2 { 2 } else { 4 };
             let x_slice = x.slice(
                 t0 as usize * x_stride as usize * 4,
-                ((nt as usize - 1) * x_stride as usize + gate.cols as usize) * 4,
+                ((nt as usize - 1) * x_stride as usize + log_cols as usize) * 4,
             );
             let out_slice = out.slice(
                 t0 as usize * out_stride as usize * 4,
@@ -1245,9 +1505,9 @@ impl Exl3Kernels {
             if t0 > 0 {
                 cmd.memory_barrier_buffers();
             }
-            self.had128_in_f32(cmd, &x_slice, &gate.su, &xr_g, gate.cols, x_stride, nt)?;
+            self.had128_in_f32_clamped(cmd, &x_slice, &gate.su, &xr_g, gate.cols, log_cols, x_stride, nt)?;
             if !shared_su {
-                self.had128_in_f32(cmd, &x_slice, &up.su, &xr_u, up.cols, x_stride, nt)?;
+                self.had128_in_f32_clamped(cmd, &x_slice, &up.su, &xr_u, up.cols, log_cols, x_stride, nt)?;
             }
             cmd.memory_barrier_buffers();
 
@@ -1314,7 +1574,8 @@ impl Exl3Kernels {
         softcap: f32,
     ) -> Result<(), MetalError> {
         check_mat("exl3_lm_head_argmax", head)?;
-        check_x("exl3_lm_head_argmax", x, x_stride, head.cols, n_tok)?;
+        let log_cols = head.effective_logical_cols();
+        check_x("exl3_lm_head_argmax", x, x_stride, log_cols, n_tok)?;
         let n_rb = head.padded_rows / EXL3_ROWS;
         let part_each = align_up(n_rb as usize * n_tok as usize * 4, 256);
         if argmax_scratch.len < 2 * part_each {
@@ -1335,7 +1596,7 @@ impl Exl3Kernels {
         let part_val = argmax_scratch.slice(0, part_each);
         let part_idx = argmax_scratch.slice(part_each, part_each);
 
-        self.had128_in_f32(cmd, x, &head.su, &x_rot, head.cols, x_stride, n_tok)?;
+        self.had128_in_f32_clamped(cmd, x, &head.su, &x_rot, head.cols, log_cols, x_stride, n_tok)?;
         cmd.memory_barrier_buffers();
 
         let p = Exl3LmHeadParams {
@@ -1399,7 +1660,8 @@ impl Exl3Kernels {
         n_tok: u32,
     ) -> Result<(), MetalError> {
         check_mat("exl3_lm_head_shortlist", head)?;
-        check_x("exl3_lm_head_shortlist", x, x_stride, head.cols, n_tok)?;
+        let log_cols = head.effective_logical_cols();
+        check_x("exl3_lm_head_shortlist", x, x_stride, log_cols, n_tok)?;
         if n_cand == 0 {
             return Err(invalid("exl3_lm_head_shortlist: n_cand must be > 0"));
         }
@@ -1411,7 +1673,7 @@ impl Exl3Kernels {
             )));
         }
         let x_rot = x_rot_scratch.slice(0, x_rot_bytes);
-        self.had128_in_f32(cmd, x, &head.su, &x_rot, head.cols, x_stride, n_tok)?;
+        self.had128_in_f32_clamped(cmd, x, &head.su, &x_rot, head.cols, log_cols, x_stride, n_tok)?;
         cmd.memory_barrier_buffers();
 
         let pso = self.cache.get_pipeline(exl3_key(

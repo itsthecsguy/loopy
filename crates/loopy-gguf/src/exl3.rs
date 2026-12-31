@@ -20,7 +20,7 @@ use half::f16;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GgufError, Result};
-use crate::quant::{dequantize_row_iq2_xxs, GgmlType};
+use crate::quant::{dequantize_row, dequantize_row_iq2_xxs, GgmlType};
 use crate::safetensors::ShardedSafetensors;
 
 /// Edge length of one EXL3 trellis tile (`16x16` = 256 weights).
@@ -815,6 +815,15 @@ pub struct Exl3MuseConfig {
     pub embed_had128_iq2_xxs: bool,
 }
 
+impl Exl3MuseConfig {
+    /// Returns `true` when this EXL3 checkpoint is a Qwen3 dense model (`Qwen3ForCausalLM`).
+    #[inline]
+    pub fn is_qwen3(&self) -> bool {
+        self.model_type.eq_ignore_ascii_case("qwen3")
+            || self.model_type.eq_ignore_ascii_case("qwen3_text")
+    }
+}
+
 /// Descriptor for one EXL3-quantized linear projection in a checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exl3MatrixDesc {
@@ -829,10 +838,12 @@ pub struct Exl3MatrixDesc {
     pub rate: Exl3Rate,
     /// Physical padded output rows (`N`, always divisible by 128).
     pub n_rows: usize,
-    /// Logical output rows (`<= n_rows`, differs from `n_rows` for padded `lm_head`).
+    /// Logical output rows (`<= n_rows`, differs from `n_rows` for padded `lm_head` or projections).
     pub logical_rows: usize,
-    /// Input columns (`K`, always divisible by 256).
+    /// Physical padded input columns (`K`, always divisible by 256).
     pub n_cols: usize,
+    /// Logical input columns (`<= n_cols`, differs from `n_cols` when `K % 256 != 0` was padded).
+    pub logical_cols: usize,
     pub format: Exl3CheckpointFormat,
 }
 
@@ -842,6 +853,18 @@ pub struct Exl3EmbedDesc {
     pub loopy_name: String,
     pub weight_tensor: String,
     pub su_tensor: String,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub row_bytes: usize,
+}
+
+/// Descriptor for an unquantized dense (`BF16`/`F16`/`F32`) embedding table in a checkpoint
+/// (e.g. stock `exllamav3` output or tied Qwen3 embeddings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exl3RawEmbedDesc {
+    pub loopy_name: String,
+    pub weight_tensor: String,
+    pub ggml_type: GgmlType,
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub row_bytes: usize,
@@ -859,6 +882,8 @@ pub struct Exl3NormDesc {
 struct RawHfConfig {
     #[serde(default)]
     model_type: Option<String>,
+    #[serde(default)]
+    architectures: Option<Vec<String>>,
     #[serde(default)]
     text_config: Option<RawTextConfig>,
     #[serde(flatten)]
@@ -924,7 +949,8 @@ struct RawRopeParams {
 }
 
 /// Zero-copy EXL3 checkpoint reader supporting both `ora-vllm` sharded checkpoints
-/// (`oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR`) and native `exllamav3/` checkpoints.
+/// (`oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR`) and native `exllamav3/` checkpoints
+/// (both Muse-Glimmer and Qwen3 dense models).
 pub struct Exl3Checkpoint {
     dir: PathBuf,
     shards: ShardedSafetensors,
@@ -935,6 +961,8 @@ pub struct Exl3Checkpoint {
     norms: Vec<Exl3NormDesc>,
     norm_by_loopy: HashMap<String, usize>,
     embed_had128: Option<Exl3EmbedDesc>,
+    embed_raw: Option<Exl3RawEmbedDesc>,
+    embed_exl3: Option<Exl3MatrixDesc>,
 }
 
 impl Exl3Checkpoint {
@@ -1076,6 +1104,25 @@ impl Exl3Checkpoint {
         };
 
         let tc = raw_cfg.text_config.as_ref().unwrap_or(&raw_cfg.flat_text);
+        let mut model_type = tc
+            .model_type
+            .clone()
+            .or(raw_cfg.model_type.clone())
+            .unwrap_or_default();
+        if model_type.is_empty() {
+            if raw_cfg
+                .architectures
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|s| s.eq_ignore_ascii_case("Qwen3ForCausalLM")))
+            {
+                model_type = "qwen3".to_string();
+            } else {
+                model_type = "muse_glimmer".to_string();
+            }
+        }
+        let is_qwen3 =
+            model_type.eq_ignore_ascii_case("qwen3") || model_type.eq_ignore_ascii_case("qwen3_text");
+
         let n_layers = tc.num_hidden_layers.ok_or_else(|| {
             GgufError::SafetensorsError("missing num_hidden_layers in config.json".into())
         })?;
@@ -1095,16 +1142,22 @@ impl Exl3Checkpoint {
         let vocab_size = tc.vocab_size.ok_or_else(|| {
             GgufError::SafetensorsError("missing vocab_size in config.json".into())
         })?;
-        let max_position_embeddings = tc.max_position_embeddings.unwrap_or(131_072);
-        let sliding_window = tc.sliding_window.unwrap_or(2048);
-        let rms_norm_eps = tc.rms_norm_eps.unwrap_or(1e-5);
+        let max_position_embeddings = tc
+            .max_position_embeddings
+            .unwrap_or(if is_qwen3 { 40_960 } else { 131_072 });
+        let sliding_window = tc
+            .sliding_window
+            .unwrap_or(if is_qwen3 { 0 } else { 2048 });
+        let rms_norm_eps = tc
+            .rms_norm_eps
+            .unwrap_or(if is_qwen3 { 1e-6 } else { 1e-5 });
         let post_norm_eps = tc.post_norm_eps.unwrap_or(1e-8);
         let rope_theta = tc
             .rope_parameters
             .as_ref()
             .and_then(|r| r.rope_theta)
             .or(tc.rope_theta)
-            .unwrap_or(500_000.0);
+            .unwrap_or(if is_qwen3 { 1_000_000.0 } else { 500_000.0 });
         let final_logit_softcapping = tc.final_logit_softcapping.unwrap_or(0.0);
         let output_multiplier = tc.output_multiplier.unwrap_or(1.0);
         let qk_scale_factor = tc.qk_scale_factor.unwrap_or(1.0);
@@ -1114,10 +1167,12 @@ impl Exl3Checkpoint {
             Some(types) if types.len() == n_layers => {
                 types.iter().map(|s| s == "sliding_attention").collect()
             }
+            _ if is_qwen3 => vec![false; n_layers],
             _ => (0..n_layers).map(|i| (i % 4) != 3).collect(),
         };
         let layer_rope_theta = match &tc.layer_rope_theta {
             Some(thetas) if thetas.len() == n_layers => thetas.clone(),
+            _ if is_qwen3 => vec![rope_theta; n_layers],
             _ => layer_is_swa
                 .iter()
                 .map(|&swa| if swa { rope_theta } else { 0.0 })
@@ -1154,27 +1209,48 @@ impl Exl3Checkpoint {
             "model."
         };
 
-        // Parse HAD128_IQ2_XXS embedding descriptor if present.
-        let embed_had128 = parse_had128_embed(&shards, qcfg_val.as_ref(), lm_prefix, vocab_size, hidden_size)?;
+        // Parse embeddings: HAD128_IQ2_XXS, EXL3-quantized embed_tokens, or raw BF16/F16/F32.
+        let embed_had128 =
+            parse_had128_embed(&shards, qcfg_val.as_ref(), lm_prefix, vocab_size, hidden_size)?;
+        let embed_exl3 = if embed_had128.is_none() {
+            inspect_exl3_matrix(
+                &shards,
+                format,
+                &format!("{lm_prefix}embed_tokens"),
+                "token_embd.weight",
+                Some(vocab_size),
+                Some(hidden_size),
+                &dynamic_rates,
+            )?
+        } else {
+            None
+        };
+        let embed_raw = if embed_had128.is_none() && embed_exl3.is_none() {
+            parse_raw_embed(&shards, lm_prefix, vocab_size, hidden_size)?
+        } else {
+            None
+        };
 
         // Collect EXL3 matrices in deterministic order: layers 0..n_layers, then lm_head.
         let mut matrices = Vec::new();
         let mut matrix_by_loopy = HashMap::new();
         let mut matrix_by_hf = HashMap::new();
 
-        let layer_projs: [(&str, &str); 8] = [
-            ("self_attn.q_proj", "attn_q"),
-            ("self_attn.k_proj", "attn_k"),
-            ("self_attn.v_proj", "attn_v"),
-            ("self_attn.gate_proj", "attn_gate"),
-            ("self_attn.o_proj", "attn_output"),
-            ("mlp.gate_proj", "ffn_gate"),
-            ("mlp.up_proj", "ffn_up"),
-            ("mlp.down_proj", "ffn_down"),
+        let q_dim = num_attention_heads * head_dim;
+        let kv_dim = num_key_value_heads * head_dim;
+        let layer_projs: [(&str, &str, usize, usize); 8] = [
+            ("self_attn.q_proj", "attn_q", q_dim, hidden_size),
+            ("self_attn.k_proj", "attn_k", kv_dim, hidden_size),
+            ("self_attn.v_proj", "attn_v", kv_dim, hidden_size),
+            ("self_attn.gate_proj", "attn_gate", q_dim, hidden_size),
+            ("self_attn.o_proj", "attn_output", hidden_size, q_dim),
+            ("mlp.gate_proj", "ffn_gate", intermediate_size, hidden_size),
+            ("mlp.up_proj", "ffn_up", intermediate_size, hidden_size),
+            ("mlp.down_proj", "ffn_down", hidden_size, intermediate_size),
         ];
 
         for l in 0..n_layers {
-            for &(hf_sub, loopy_sub) in &layer_projs {
+            for &(hf_sub, loopy_sub, exp_rows, exp_cols) in &layer_projs {
                 let hf_prefix = format!("{lm_prefix}layers.{l}.{hf_sub}");
                 let loopy_name = format!("blk.{l}.{loopy_sub}.weight");
                 if let Some(desc) = inspect_exl3_matrix(
@@ -1182,7 +1258,8 @@ impl Exl3Checkpoint {
                     format,
                     &hf_prefix,
                     &loopy_name,
-                    None,
+                    Some(exp_rows),
+                    Some(exp_cols),
                     &dynamic_rates,
                 )? {
                     let idx = matrices.len();
@@ -1200,6 +1277,7 @@ impl Exl3Checkpoint {
             "lm_head",
             "output.weight",
             Some(lm_head_logical_vocab),
+            Some(hidden_size),
             &dynamic_rates,
         )? {
             lm_head_padded_vocab = desc.n_rows;
@@ -1221,16 +1299,29 @@ impl Exl3Checkpoint {
         }
 
         // Collect BF16/F16/F32 norm tensors.
+        // Note: in HF Qwen3, `post_attention_layernorm.weight` IS the FFN pre-norm (`ffn_norm`),
+        // and each layer also has per-head `self_attn.q_norm.weight` / `self_attn.k_norm.weight`.
+        // In Muse-Glimmer, `post_attention_layernorm` is a post-attn sandwich norm and
+        // `pre_feedforward_layernorm` is `ffn_norm`.
         let mut norms = Vec::new();
         let mut norm_by_loopy = HashMap::new();
-        let layer_norms: [(&str, &str); 4] = [
-            ("input_layernorm.weight", "attn_norm"),
-            ("post_attention_layernorm.weight", "post_attention_norm"),
-            ("pre_feedforward_layernorm.weight", "ffn_norm"),
-            ("post_feedforward_layernorm.weight", "post_ffw_norm"),
-        ];
+        let layer_norms: &[(&str, &str)] = if is_qwen3 {
+            &[
+                ("input_layernorm.weight", "attn_norm"),
+                ("post_attention_layernorm.weight", "ffn_norm"),
+                ("self_attn.q_norm.weight", "attn_q_norm"),
+                ("self_attn.k_norm.weight", "attn_k_norm"),
+            ]
+        } else {
+            &[
+                ("input_layernorm.weight", "attn_norm"),
+                ("post_attention_layernorm.weight", "post_attention_norm"),
+                ("pre_feedforward_layernorm.weight", "ffn_norm"),
+                ("post_feedforward_layernorm.weight", "post_ffw_norm"),
+            ]
+        };
         for l in 0..n_layers {
-            for &(hf_sub, loopy_sub) in &layer_norms {
+            for &(hf_sub, loopy_sub) in layer_norms {
                 let hf_tensor = format!("{lm_prefix}layers.{l}.{hf_sub}");
                 if let Ok(info) = shards.tensor_info(&hf_tensor) {
                     let len = info.shape.iter().product();
@@ -1259,11 +1350,7 @@ impl Exl3Checkpoint {
         }
 
         let config = Exl3MuseConfig {
-            model_type: tc
-                .model_type
-                .clone()
-                .or(raw_cfg.model_type)
-                .unwrap_or_else(|| "muse_glimmer".to_string()),
+            model_type,
             n_layers,
             hidden_size,
             intermediate_size,
@@ -1301,6 +1388,8 @@ impl Exl3Checkpoint {
             norms,
             norm_by_loopy,
             embed_had128,
+            embed_raw,
+            embed_exl3,
         })
     }
 
@@ -1348,6 +1437,14 @@ impl Exl3Checkpoint {
         self.embed_had128.as_ref()
     }
 
+    pub fn embed_raw(&self) -> Option<&Exl3RawEmbedDesc> {
+        self.embed_raw.as_ref()
+    }
+
+    pub fn embed_exl3(&self) -> Option<&Exl3MatrixDesc> {
+        self.embed_exl3.as_ref()
+    }
+
     /// Reads and packs one EXL3 matrix into strip-major exact-wire bytes (`u32[N/128][K/256][8][16][4*k2]`).
     pub fn pack_matrix_wire(&self, desc: &Exl3MatrixDesc) -> Result<Vec<u8>> {
         let raw = self.shards.tensor_bytes(&desc.weight_tensor)?;
@@ -1384,29 +1481,66 @@ impl Exl3Checkpoint {
         self.shards.require_f16(&desc.sv_tensor, &[desc.n_rows])
     }
 
-    /// Dequantizes a single token embedding row from `HAD128_IQ2_XXS` directly from mmap.
+    /// Dequantizes a single token embedding row (`HAD128_IQ2_XXS`, raw `BF16`/`F16`/`F32`, or
+    /// EXL3-quantized `embed_tokens`) directly from mmap into `dst` (`len == hidden_size`).
     pub fn read_embed_row_f32(&self, token_id: usize, dst: &mut [f32]) -> Result<()> {
-        let emb = self
-            .embed_had128
-            .as_ref()
-            .ok_or_else(|| GgufError::MissingTensor("HAD128_IQ2_XXS embed_tokens".into()))?;
-        if token_id >= emb.vocab_size {
-            return Err(GgufError::BufferSizeMismatch(format!(
-                "embed token_id {token_id} >= vocab_size {}",
-                emb.vocab_size
-            )));
+        if let Some(emb) = self.embed_had128.as_ref() {
+            if token_id >= emb.vocab_size {
+                return Err(GgufError::BufferSizeMismatch(format!(
+                    "embed token_id {token_id} >= vocab_size {}",
+                    emb.vocab_size
+                )));
+            }
+            if dst.len() != emb.hidden_size {
+                return Err(GgufError::BufferSizeMismatch(format!(
+                    "embed dst len {} != hidden_size {}",
+                    dst.len(),
+                    emb.hidden_size
+                )));
+            }
+            let table = self.shards.tensor_bytes(&emb.weight_tensor)?;
+            let su = self.shards.require_f16(&emb.su_tensor, &[emb.hidden_size])?;
+            let off = token_id * emb.row_bytes;
+            return dequantize_row_had128_iq2_xxs(&table[off..off + emb.row_bytes], su, dst);
         }
-        if dst.len() != emb.hidden_size {
-            return Err(GgufError::BufferSizeMismatch(format!(
-                "embed dst len {} != hidden_size {}",
-                dst.len(),
-                emb.hidden_size
-            )));
+        if let Some(emb) = self.embed_raw.as_ref() {
+            if token_id >= emb.vocab_size {
+                return Err(GgufError::BufferSizeMismatch(format!(
+                    "embed token_id {token_id} >= vocab_size {}",
+                    emb.vocab_size
+                )));
+            }
+            if dst.len() != emb.hidden_size {
+                return Err(GgufError::BufferSizeMismatch(format!(
+                    "embed dst len {} != hidden_size {}",
+                    dst.len(),
+                    emb.hidden_size
+                )));
+            }
+            let table = self.shards.tensor_bytes(&emb.weight_tensor)?;
+            let off = token_id * emb.row_bytes;
+            return dequantize_row(emb.ggml_type, &table[off..off + emb.row_bytes], dst);
         }
-        let table = self.shards.tensor_bytes(&emb.weight_tensor)?;
-        let su = self.shards.require_f16(&emb.su_tensor, &[emb.hidden_size])?;
-        let off = token_id * emb.row_bytes;
-        dequantize_row_had128_iq2_xxs(&table[off..off + emb.row_bytes], su, dst)
+        if let Some(desc) = self.embed_exl3.as_ref() {
+            if token_id >= desc.logical_rows {
+                return Err(GgufError::BufferSizeMismatch(format!(
+                    "embed token_id {token_id} >= vocab_size {}",
+                    desc.logical_rows
+                )));
+            }
+            if dst.len() != desc.logical_cols {
+                return Err(GgufError::BufferSizeMismatch(format!(
+                    "embed dst len {} != hidden_size {}",
+                    dst.len(),
+                    desc.logical_cols
+                )));
+            }
+            let wire = self.pack_matrix_wire(desc)?;
+            let su = self.matrix_su_bytes(desc)?;
+            let sv = self.matrix_sv_bytes(desc)?;
+            return dequantize_exl3_row_f32(&wire, su, sv, desc.n_rows, desc.n_cols, desc.rate, token_id, dst);
+        }
+        Err(GgufError::MissingTensor("embed_tokens".into()))
     }
 
     /// Reads a norm tensor (`BF16`, `F16`, or `F32`) as `Vec<f32>`.
@@ -1541,12 +1675,93 @@ fn parse_had128_embed(
     }))
 }
 
+/// Dequantizes a single logical row `row_idx` from a strip-major EXL3 wire matrix into
+/// `dst` (`dst.len() <= cols`), decoding only the single 128-row block containing `row_idx`.
+#[allow(clippy::too_many_arguments)]
+pub fn dequantize_exl3_row_f32(
+    wire: &[u8],
+    su_f16: &[u8],
+    sv_f16: &[u8],
+    rows: usize,
+    cols: usize,
+    rate: Exl3Rate,
+    row_idx: usize,
+    dst: &mut [f32],
+) -> Result<()> {
+    validate_exl3_dims(rows, cols)?;
+    if row_idx >= rows {
+        return Err(GgufError::BufferSizeMismatch(format!(
+            "EXL3 row_idx {row_idx} >= rows {rows}"
+        )));
+    }
+    if dst.len() > cols {
+        return Err(GgufError::BufferSizeMismatch(format!(
+            "EXL3 row dst len {} > cols {cols}",
+            dst.len()
+        )));
+    }
+    let rb = row_idx / EXL3_ROWS;
+    let r_in = row_idx % EXL3_ROWS;
+    let rb_bytes = rate.wire_bytes(EXL3_ROWS, cols)?;
+    let rb_wire = &wire[rb * rb_bytes..(rb + 1) * rb_bytes];
+    let hat = decode_exl3_wire_to_f16(rb_wire, EXL3_ROWS, cols, rate)?;
+    let sv_val = f16::from_le_bytes([sv_f16[2 * row_idx], sv_f16[2 * row_idx + 1]]).to_f32();
+    let su = read_f16_slice(su_f16, cols, "qtip_su")?;
+
+    let mut row_buf = vec![0.0f32; cols];
+    let mut col_buf = [0.0f32; EXL3_HADAMARD_BLOCK];
+    for c in 0..cols {
+        for r in 0..EXL3_ROWS {
+            col_buf[r] = hat[r * cols + c].to_f32();
+        }
+        fwht128_block_inplace(&mut col_buf);
+        row_buf[c] = col_buf[r_in] * sv_val;
+    }
+    fwht128_inplace(&mut row_buf)?;
+    for (out, (&v, &s)) in dst.iter_mut().zip(row_buf.iter().zip(su.iter())) {
+        *out = v * s;
+    }
+    Ok(())
+}
+
+fn parse_raw_embed(
+    shards: &ShardedSafetensors,
+    lm_prefix: &str,
+    vocab_size: usize,
+    hidden_size: usize,
+) -> Result<Option<Exl3RawEmbedDesc>> {
+    let weight_tensor = format!("{lm_prefix}embed_tokens.weight");
+    if !shards.contains_tensor(&weight_tensor) {
+        return Ok(None);
+    }
+    let info = shards.tensor_info(&weight_tensor)?;
+    if info.shape.len() != 2 || info.shape != [vocab_size, hidden_size] {
+        return Ok(None);
+    }
+    let ggml_type = match info.dtype.as_str() {
+        "BF16" => GgmlType::BF16,
+        "F16" => GgmlType::F16,
+        "F32" => GgmlType::F32,
+        _ => return Ok(None),
+    };
+    let row_bytes = ggml_type.row_byte_size(hidden_size as u64)?;
+    Ok(Some(Exl3RawEmbedDesc {
+        loopy_name: "token_embd.weight".to_string(),
+        weight_tensor,
+        ggml_type,
+        vocab_size,
+        hidden_size,
+        row_bytes,
+    }))
+}
+
 fn inspect_exl3_matrix(
     shards: &ShardedSafetensors,
     format: Exl3CheckpointFormat,
     hf_prefix: &str,
     loopy_name: &str,
     logical_rows_override: Option<usize>,
+    logical_cols_override: Option<usize>,
     dynamic_rates: &HashMap<String, Exl3Rate>,
 ) -> Result<Option<Exl3MatrixDesc>> {
     match format {
@@ -1665,6 +1880,13 @@ fn inspect_exl3_matrix(
                     reason: format!("logical_rows={logical_rows} out of range 1..={n_rows}"),
                 });
             }
+            let logical_cols = logical_cols_override.unwrap_or(n_cols);
+            if logical_cols == 0 || logical_cols > n_cols {
+                return Err(GgufError::InvalidTensorShape {
+                    name: weight_tensor,
+                    reason: format!("logical_cols={logical_cols} out of range 1..={n_cols}"),
+                });
+            }
 
             Ok(Some(Exl3MatrixDesc {
                 loopy_name: loopy_name.to_string(),
@@ -1677,6 +1899,7 @@ fn inspect_exl3_matrix(
                 n_rows,
                 logical_rows,
                 n_cols,
+                logical_cols,
                 format,
             }))
         }
@@ -1728,6 +1951,19 @@ fn inspect_exl3_matrix(
                 )));
             }
             let logical_rows = logical_rows_override.unwrap_or(n_rows);
+            if logical_rows == 0 || logical_rows > n_rows {
+                return Err(GgufError::InvalidTensorShape {
+                    name: weight_tensor,
+                    reason: format!("logical_rows={logical_rows} out of range 1..={n_rows}"),
+                });
+            }
+            let logical_cols = logical_cols_override.unwrap_or(n_cols);
+            if logical_cols == 0 || logical_cols > n_cols {
+                return Err(GgufError::InvalidTensorShape {
+                    name: weight_tensor,
+                    reason: format!("logical_cols={logical_cols} out of range 1..={n_cols}"),
+                });
+            }
             Ok(Some(Exl3MatrixDesc {
                 loopy_name: loopy_name.to_string(),
                 hf_prefix: hf_prefix.to_string(),
@@ -1739,6 +1975,7 @@ fn inspect_exl3_matrix(
                 n_rows,
                 logical_rows,
                 n_cols,
+                logical_cols,
                 format,
             }))
         }
@@ -2328,5 +2565,261 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_ora);
         let _ = std::fs::remove_dir_all(&dir_nat);
+    }
+
+    #[test]
+    fn qwen3_native_exl3_checkpoint_loads_all_embed_modes_and_padded_dims() {
+        struct LocalRng(u64);
+        impl LocalRng {
+            fn next_u32(&mut self) -> u32 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 as u32
+            }
+        }
+        let mut rng = LocalRng(0x9E30_A1B2_C3D4_E5F6);
+        let d = 256usize;
+        let ff_logical = 320usize; // N % 128 != 0 AND K % 256 != 0!
+        let ff_pad_n = 384usize;
+        let ff_pad_k = 512usize;
+        let q_dim = 512usize; // 4 heads * 128
+        let kv_dim = 128usize; // 1 kv head * 128
+        let hd = 128usize;
+        let vocab_logical = 192usize;
+        let vocab_padded = 256usize;
+        let mul1 = EXL3_MUL1_MULT.to_le_bytes().to_vec();
+
+        let make_nat = |rng: &mut LocalRng, rows: usize, cols: usize, rate: Exl3Rate| {
+            let n_k16 = cols / 16;
+            let n_n16 = rows / 16;
+            let u16_per_tile = 8 * rate.k2();
+            let mut nat_bytes = Vec::with_capacity(n_k16 * n_n16 * u16_per_tile * 2);
+            for _ in 0..(n_k16 * n_n16 * u16_per_tile) {
+                nat_bytes.extend_from_slice(&((rng.next_u32() & 0xFFFF) as u16).to_le_bytes());
+            }
+            let su: Vec<u8> = (0..cols)
+                .flat_map(|_| f16::from_f32(if (rng.next_u32() & 1) == 0 { 1.0 } else { -1.0 }).to_le_bytes())
+                .collect();
+            let sv: Vec<u8> = (0..rows)
+                .flat_map(|_| f16::from_f32(if (rng.next_u32() & 1) == 0 { 0.1 } else { -0.1 }).to_le_bytes())
+                .collect();
+            (nat_bytes, su, sv)
+        };
+
+        let make_bf16 = |n: usize, base: f32| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    let v = base + (i as f32) * 1e-3;
+                    ((v.to_bits() >> 16) as u16).to_le_bytes()
+                })
+                .collect()
+        };
+
+        let add_nat_mat = |tensors: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+                           prefix: &str,
+                           rows: usize,
+                           cols: usize,
+                           rate: Exl3Rate,
+                           nat: Vec<u8>,
+                           su: Vec<u8>,
+                           sv: Vec<u8>,
+                           mul1: &[u8]| {
+            tensors.push((
+                format!("{prefix}.trellis"),
+                "I16",
+                vec![cols / 16, rows / 16, 8 * rate.k2()],
+                nat,
+            ));
+            tensors.push((format!("{prefix}.suh"), "F16", vec![cols], su));
+            tensors.push((format!("{prefix}.svh"), "F16", vec![rows], sv));
+            tensors.push((format!("{prefix}.mul1"), "I32", vec![], mul1.to_vec()));
+        };
+
+        let build_layer_tensors = |rng: &mut LocalRng| {
+            let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = vec![
+                ("model.layers.0.input_layernorm.weight".into(), "BF16", vec![d], make_bf16(d, 0.9)),
+                ("model.layers.0.post_attention_layernorm.weight".into(), "BF16", vec![d], make_bf16(d, 1.1)),
+                ("model.layers.0.self_attn.q_norm.weight".into(), "BF16", vec![hd], make_bf16(hd, 1.2)),
+                ("model.layers.0.self_attn.k_norm.weight".into(), "BF16", vec![hd], make_bf16(hd, 0.8)),
+                ("model.norm.weight".into(), "BF16", vec![d], make_bf16(d, 1.0)),
+            ];
+
+            for (pfx, r, c, rate) in [
+                ("model.layers.0.self_attn.q_proj", q_dim, d, Exl3Rate::K1_5),
+                ("model.layers.0.self_attn.k_proj", kv_dim, d, Exl3Rate::K4),
+                ("model.layers.0.self_attn.v_proj", kv_dim, d, Exl3Rate::K4),
+                ("model.layers.0.self_attn.o_proj", d, q_dim, Exl3Rate::K2),
+                ("model.layers.0.mlp.gate_proj", ff_pad_n, d, Exl3Rate::K1_5),
+                ("model.layers.0.mlp.up_proj", ff_pad_n, d, Exl3Rate::K2),
+                ("model.layers.0.mlp.down_proj", d, ff_pad_k, Exl3Rate::K2_5),
+            ] {
+                let (nat, su, sv) = make_nat(rng, r, c, rate);
+                add_nat_mat(&mut tensors, pfx, r, c, rate, nat, su, sv, &mul1);
+            }
+            tensors
+        };
+
+        // Case 1: Untied HAD128_IQ2_XXS embed_tokens + padded EXL3 lm_head + padded FFN
+        let dir1 = std::env::temp_dir().join(format!("loopy_qwen3_exl3_c1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir1);
+        std::fs::create_dir_all(&dir1).unwrap();
+        let mut t1 = build_layer_tensors(&mut rng);
+        let row_bytes = had128_iq2_xxs_row_bytes(d).unwrap();
+        let mut emb_u8 = Vec::with_capacity(vocab_logical * row_bytes);
+        for _ in 0..vocab_logical {
+            let row: Vec<f32> = (0..d).map(|_| ((rng.next_u32() as f64 / u32::MAX as f64) - 0.5) as f32).collect();
+            emb_u8.extend_from_slice(&quantize_row_iq2_xxs(&row).unwrap());
+        }
+        let emb_su: Vec<u8> = (0..d)
+            .flat_map(|_| f16::from_f32(if (rng.next_u32() & 1) == 0 { 1.0 } else { -1.0 }).to_le_bytes())
+            .collect();
+        t1.push(("model.embed_tokens.weight".into(), "U8", vec![vocab_logical, row_bytes], emb_u8.clone()));
+        t1.push(("model.embed_tokens.had128_su".into(), "F16", vec![d], emb_su.clone()));
+        let (h_nat, h_su, h_sv) = make_nat(&mut rng, vocab_padded, d, Exl3Rate::K3);
+        add_nat_mat(&mut t1, "lm_head", vocab_padded, d, Exl3Rate::K3, h_nat, h_su, h_sv, &mul1);
+        let b1: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = t1.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+        write_safetensors(&dir1.join("model.safetensors"), &b1);
+        std::fs::write(
+            dir1.join("config.json"),
+            serde_json::json!({
+                "architectures": ["Qwen3ForCausalLM"],
+                "model_type": "qwen3",
+                "num_hidden_layers": 1,
+                "hidden_size": d,
+                "intermediate_size": ff_logical,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "head_dim": hd,
+                "vocab_size": vocab_logical,
+                "max_position_embeddings": 40960,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1_000_000.0,
+                "tie_word_embeddings": false,
+                "quantization_config": {
+                    "quant_method": "exl3",
+                    "codebook": "mul1",
+                    "gguf_embeddings": {
+                        "model.embed_tokens": {
+                            "ggml_type": 16,
+                            "ggml_type_name": "HAD128_IQ2_XXS",
+                            "had128": true,
+                            "su_tensor": "model.embed_tokens.had128_su",
+                            "vocab_size": vocab_logical,
+                            "hidden_size": d,
+                            "row_bytes": row_bytes
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(Exl3Checkpoint::is_exl3_dir(&dir1));
+        let ckpt1 = Exl3Checkpoint::open(&dir1).unwrap();
+        assert!(ckpt1.config().is_qwen3());
+        assert_eq!(ckpt1.config().layer_is_swa, vec![false]);
+        assert_eq!(ckpt1.config().sliding_window, 0);
+        assert_eq!(ckpt1.config().rope_theta, 1_000_000.0);
+        assert!(ckpt1.norm_by_loopy_name("blk.0.attn_q_norm.weight").is_some());
+        assert!(ckpt1.norm_by_loopy_name("blk.0.attn_k_norm.weight").is_some());
+        assert!(ckpt1.norm_by_loopy_name("blk.0.ffn_norm.weight").is_some());
+        assert!(ckpt1.norm_by_loopy_name("blk.0.post_attention_norm.weight").is_none());
+        let g = ckpt1.matrix_by_loopy_name("blk.0.ffn_gate.weight").unwrap();
+        assert_eq!((g.logical_rows, g.n_rows, g.logical_cols, g.n_cols), (ff_logical, ff_pad_n, d, d));
+        let dn = ckpt1.matrix_by_loopy_name("blk.0.ffn_down.weight").unwrap();
+        assert_eq!((dn.logical_rows, dn.n_rows, dn.logical_cols, dn.n_cols), (d, d, ff_logical, ff_pad_k));
+
+        // Case 2: Tied EXL3 K4 embed_tokens (no lm_head)
+        let dir2 = std::env::temp_dir().join(format!("loopy_qwen3_exl3_c2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut t2 = build_layer_tensors(&mut rng);
+        let (e_nat, e_su, e_sv) = make_nat(&mut rng, vocab_padded, d, Exl3Rate::K4);
+        add_nat_mat(&mut t2, "model.embed_tokens", vocab_padded, d, Exl3Rate::K4, e_nat, e_su, e_sv, &mul1);
+        let b2: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = t2.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+        write_safetensors(&dir2.join("model.safetensors"), &b2);
+        std::fs::write(
+            dir2.join("config.json"),
+            serde_json::json!({
+                "model_type": "qwen3",
+                "num_hidden_layers": 1,
+                "hidden_size": d,
+                "intermediate_size": ff_logical,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "head_dim": hd,
+                "vocab_size": vocab_logical,
+                "tie_word_embeddings": true,
+                "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ckpt2 = Exl3Checkpoint::open(&dir2).unwrap();
+        let edesc = ckpt2.embed_exl3().expect("EXL3 embed_tokens descriptor");
+        assert_eq!(edesc.rate, Exl3Rate::K4);
+        assert_eq!((edesc.logical_rows, edesc.n_rows), (vocab_logical, vocab_padded));
+        let full_emb = dequantize_exl3_matrix_f32(
+            &ckpt2.pack_matrix_wire(edesc).unwrap(),
+            ckpt2.matrix_su_bytes(edesc).unwrap(),
+            ckpt2.matrix_sv_bytes(edesc).unwrap(),
+            edesc.n_rows,
+            edesc.n_cols,
+            edesc.rate,
+        )
+        .unwrap();
+        for tok in [0usize, 13, 127, 128, 191] {
+            let mut got = vec![0.0f32; d];
+            ckpt2.read_embed_row_f32(tok, &mut got).unwrap();
+            for c in 0..d {
+                assert!(
+                    (got[c] - full_emb[tok * d + c]).abs() < 1e-6,
+                    "EXL3 embed row {tok} col {c}: got={} want={}",
+                    got[c],
+                    full_emb[tok * d + c]
+                );
+            }
+        }
+
+        // Case 3: Tied raw BF16 embed_tokens
+        let dir3 = std::env::temp_dir().join(format!("loopy_qwen3_exl3_c3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir3);
+        std::fs::create_dir_all(&dir3).unwrap();
+        let mut t3 = build_layer_tensors(&mut rng);
+        let raw_emb = make_bf16(vocab_logical * d, -0.5);
+        t3.push(("model.embed_tokens.weight".into(), "BF16", vec![vocab_logical, d], raw_emb));
+        let b3: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = t3.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone())).collect();
+        write_safetensors(&dir3.join("model.safetensors"), &b3);
+        std::fs::write(
+            dir3.join("config.json"),
+            serde_json::json!({
+                "model_type": "qwen3",
+                "num_hidden_layers": 1,
+                "hidden_size": d,
+                "intermediate_size": ff_logical,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "head_dim": hd,
+                "vocab_size": vocab_logical,
+                "tie_word_embeddings": true,
+                "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ckpt3 = Exl3Checkpoint::open(&dir3).unwrap();
+        assert!(ckpt3.embed_raw().is_some());
+        let mut row9 = vec![0.0f32; d];
+        ckpt3.read_embed_row_f32(9, &mut row9).unwrap();
+        let want0 = f32::from_bits(((-0.5f32 + (9 * d) as f32 * 1e-3).to_bits() >> 16) << 16);
+        assert_eq!(row9[0], want0);
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }

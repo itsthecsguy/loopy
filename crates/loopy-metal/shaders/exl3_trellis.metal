@@ -47,13 +47,13 @@
 // ---------------------------------------------------------------------------
 
 struct Exl3HadInParams {
-    uint cols;          // K (multiple of 256)
+    uint cols;          // padded K (multiple of 256)
     uint n_tok;         // logical token count
     uint n_tok_pad;     // padded token count (multiple of 32 for f16 staging)
     uint x_stride;      // stride of input x in floats
     uint out_stride;    // stride of x_rot in elements (multiple of 256)
     uint n_kb;          // cols / 256
-    uint _pad0;
+    uint logical_cols;  // unpadded logical K (0 => == cols; columns >= logical_cols zero-padded)
     uint _pad1;
 };
 
@@ -110,10 +110,18 @@ struct Exl3EmbedParams {
 // ---------------------------------------------------------------------------
 
 // Bit-exact 4-state `mul1` procedural decode (`s0, s1, s2, s3` -> `half4`).
-inline half4 exl3_mul1_decode4(uint4 s) {
-    uint4 x = s * 0x83DCD12Du;
+// In Metal 3.2 GEMV (`-fno-fast-math`), folding the horizontal 16-bit byte-pair reduction and
+// FP16 1024.0 exponent bias into one 32-bit IMAD (`p * 0x00010001u + 0x64000000u >> 16`) is
+// fastest; in Metal 4.0 NAX (`LOOPY_EXL3_DECODE_ONLY`), keeping the pure add avoids competing
+// with NAX integer/address pipes. Both are bit-exact across all 65,536 states.
+inline half4 exl3_mul1_decode4(ushort4 s) {
+    uint4 x = uint4(s) * 0x83DCD12Du;
     uint4 p = (x & 0x00FF00FFu) + ((x >> 8u) & 0x00FF00FFu);
+#ifdef LOOPY_EXL3_DECODE_ONLY
     ushort4 sum = ushort4(0x6400u) + ushort4(p) + ushort4(p >> 16u);
+#else
+    ushort4 sum = ushort4((p * 0x00010001u + 0x64000000u) >> 16u);
+#endif
     half4 h = as_type<half4>(sum);
     const half4 k_inv = half4(as_type<half>(ushort(0x1EEEu)));
     const half4 k_bias = half4(as_type<half>(ushort(0xC931u)));
@@ -130,11 +138,15 @@ inline uint exl3_funnelshift_l(uint lo, uint hi, uint sh) {
 // Loop-invariant per-lane tile address descriptor (hoisted ONCE outside the K loop!).
 // Every 16x16 EXL3 tile is 48..128 bytes (1 L1 cache line on Apple Silicon), so direct L1 reads
 // eliminate ALL cross-lane `simd_shuffle` traffic and keep register pressure minimal.
+// Note: for full-tile decode (`t_col` not folded), `off0` is mathematically guaranteed non-zero
+// for all 6 rates `K2 in {3..8}` (`first = 4*lane*K2 + (K2>>1) + 128*K2 - 16`).
 struct Exl3LaneMap {
     uint w0;
     uint w1;
-    uint w2;    // only used when K2 == 7 (K3.5)
-    uint off0;  // bit offset in 0..31 within w0
+    uint w2;      // only used when K2 == 7 (K3.5)
+    uint off0;    // bit offset in 0..31 within w0
+    uint rsh;     // (32 - off0) & 31
+    uint lo_mask; // 0 if off0 == 0 else 0xFFFFFFFF (used by NAX col-folded map)
 };
 
 template <uint K2>
@@ -149,18 +161,37 @@ inline Exl3LaneMap exl3_make_lane_map(uint exl3_lane) {
     if (w1 >= TILE_WORDS) w1 -= TILE_WORDS;
     uint w2 = w0 + 2u;
     if (w2 >= TILE_WORDS) w2 -= TILE_WORDS;
-    return Exl3LaneMap{ w0, w1, w2, first & 31u };
+    uint off0 = first & 31u;
+    return Exl3LaneMap{ w0, w1, w2, off0, (32u - off0) & 31u, (off0 == 0u) ? 0u : 0xFFFFFFFFu };
+}
+
+// Column-folded lane map for NAX register decode (`t_col in {0, 1}` folded into `first` once
+// outside the K loop, eliminating all runtime variable bit-shifts inside the inner loop!).
+template <uint K2>
+inline Exl3LaneMap exl3_make_lane_map_col(uint exl3_lane, uint t_col) {
+    constexpr uint TILE_WORDS = 4u * K2;
+    constexpr uint RING_BITS = 128u * K2;
+    constexpr uint A_OFF = K2 >> 1;
+    uint raw_first = 4u * exl3_lane * K2 + t_col * K2 + A_OFF + RING_BITS - 16u;
+    uint first = (raw_first >= RING_BITS) ? (raw_first - RING_BITS) : raw_first;
+    uint w0 = first >> 5;
+    uint w1 = w0 + 1u;
+    if (w1 >= TILE_WORDS) w1 -= TILE_WORDS;
+    uint w2 = w0 + 2u;
+    if (w2 >= TILE_WORDS) w2 -= TILE_WORDS;
+    uint off0 = first & 31u;
+    return Exl3LaneMap{ w0, w1, w2, off0, (32u - off0) & 31u, (off0 == 0u) ? 0u : 0xFFFFFFFFu };
 }
 
 // Load the lane's contiguous MSB-aligned 64-bit window from a 16x16 tile (`4*K2` uint32s).
-// For K2 in {3, 4, 5, 6, 8} (LW == 2), all SPAN <= 64 - off0 bits fit inside a single
-// `((ulong(a0) << 32) | ulong(a1)) << off0` (zero branches, zero selects).
-// For K2 == 7 (LW == 3), two UB-free funnelshifts produce the exact same MSB-aligned 64-bit window.
+// Used for K2 >= 5 (K2.5..K4) where the 8-state span exceeds 32 bits.
 template <uint K2>
 inline ulong exl3_load_lane_bits(device const uint* tile, Exl3LaneMap lm) {
     uint a0 = tile[lm.w0];
     uint a1 = tile[lm.w1];
-    if (K2 != 7u) {
+    if (K2 == 8u) {
+        return ((ulong(a0) << 32) | ulong(a1)) << 20u;
+    } else if (K2 != 7u) {
         return ((ulong(a0) << 32) | ulong(a1)) << lm.off0;
     } else {
         uint a2 = tile[lm.w2];
@@ -171,6 +202,8 @@ inline ulong exl3_load_lane_bits(device const uint* tile, Exl3LaneMap lm) {
 }
 
 // Decode one 16x16 tile for `lm` (all 8 shifts are compile-time constants!).
+// For K2 in {3, 4} (K1.5 / K2), all 8 states fit inside a SINGLE 32-bit `uint` (`span <= 30`,
+// `off0` guaranteed non-zero), eliminating ALL 64-bit `ulong` shifts and `& 0xFFFFu` masks!
 //   out[0] = (row = g,     col = 2*q,     2*q + 1)
 //   out[1] = (row = g,     col = 2*q + 8, 2*q + 9)
 //   out[2] = (row = g + 8, col = 2*q,     2*q + 1)
@@ -178,37 +211,76 @@ inline ulong exl3_load_lane_bits(device const uint* tile, Exl3LaneMap lm) {
 template <uint K2>
 inline void exl3_decode_k16_direct(device const uint* tile, Exl3LaneMap lm, thread half2 (&out)[4]) {
     constexpr uint STEP = (K2 + 1u) >> 1;
-    ulong b = exl3_load_lane_bits<K2>(tile, lm);
-    half4 r0 = exl3_mul1_decode4(uint4(
-        uint(b >> 48u),
-        uint(b >> (48u - STEP)) & 0xFFFFu,
-        uint(b >> (48u - K2)) & 0xFFFFu,
-        uint(b >> (48u - K2 - STEP)) & 0xFFFFu));
-    half4 r1 = exl3_mul1_decode4(uint4(
-        uint(b >> (48u - 2u * K2)) & 0xFFFFu,
-        uint(b >> (48u - 2u * K2 - STEP)) & 0xFFFFu,
-        uint(b >> (48u - 3u * K2)) & 0xFFFFu,
-        uint(b >> (48u - 3u * K2 - STEP)) & 0xFFFFu));
+    half4 r0, r1;
+    if (K2 <= 4u) {
+        uint a0 = tile[lm.w0];
+        uint a1 = tile[lm.w1];
+        uint u = (a0 << lm.off0) | (a1 >> lm.rsh);
+        r0 = exl3_mul1_decode4(ushort4(
+            u >> 16u,
+            u >> ((16u - STEP) & 31u),
+            u >> ((16u - K2) & 31u),
+            u >> ((16u - K2 - STEP) & 31u)));
+        r1 = exl3_mul1_decode4(ushort4(
+            u >> ((16u - 2u * K2) & 31u),
+            u >> ((16u - 2u * K2 - STEP) & 31u),
+            u >> ((16u - 3u * K2) & 31u),
+            u >> ((16u - 3u * K2 - STEP) & 31u)));
+    } else {
+        ulong b = exl3_load_lane_bits<K2>(tile, lm);
+        r0 = exl3_mul1_decode4(ushort4(
+            uint(b >> 48u),
+            uint(b >> (48u - STEP)),
+            uint(b >> (48u - K2)),
+            uint(b >> (48u - K2 - STEP))));
+        r1 = exl3_mul1_decode4(ushort4(
+            uint(b >> (48u - 2u * K2)),
+            uint(b >> (48u - 2u * K2 - STEP)),
+            uint(b >> (48u - 3u * K2)),
+            uint(b >> (48u - 3u * K2 - STEP))));
+    }
     out[0] = r0.xy;
     out[1] = r0.zw;
     out[2] = r1.xy;
     out[3] = r1.zw;
 }
 
-// Decode only the 2 pairs (`t = t_col` and `t = t_col + 2`) for NAX register mapping!
-// `sh_lo` = `48 - t_col * K2` (hoisted loop-invariant, ZERO lane divergence!).
+// Decode only the 2 pairs (`t = t_col` and `t = t_col + 2`) for NAX register mapping using
+// a column-folded `Exl3LaneMap` (`exl3_make_lane_map_col<K2>(e, t_col)`).
+// ZERO runtime bit-shift variables; for K2 <= 6 (K1.5..K3), all 4 states fit in one 32-bit `uint`!
 template <uint K2>
 inline void exl3_decode_k16_colpair_direct(
-    device const uint* tile, Exl3LaneMap lm, uint sh_lo, thread half2& v_lo, thread half2& v_hi)
+    device const uint* tile, Exl3LaneMap lm, thread half2& v_lo, thread half2& v_hi)
 {
     constexpr uint STEP = (K2 + 1u) >> 1;
-    ulong b = exl3_load_lane_bits<K2>(tile, lm);
-    uint sh_hi = sh_lo - 2u * K2;
-    half4 r = exl3_mul1_decode4(uint4(
-        uint(b >> sh_lo) & 0xFFFFu,
-        uint(b >> (sh_lo - STEP)) & 0xFFFFu,
-        uint(b >> sh_hi) & 0xFFFFu,
-        uint(b >> (sh_hi - STEP)) & 0xFFFFu));
+    half4 r;
+    if (K2 <= 6u) {
+        uint a0 = tile[lm.w0];
+        uint a1 = tile[lm.w1];
+        uint u = (a0 << lm.off0) | ((a1 >> lm.rsh) & lm.lo_mask);
+        r = exl3_mul1_decode4(ushort4(
+            u >> 16u,
+            u >> ((16u - STEP) & 31u),
+            u >> ((16u - 2u * K2) & 31u),
+            u >> ((16u - 2u * K2 - STEP) & 31u)));
+    } else {
+        uint a0 = tile[lm.w0];
+        uint a1 = tile[lm.w1];
+        ulong b;
+        if (K2 == 8u) {
+            b = ((ulong(a0) << 32) | ulong(a1)) << lm.off0;
+        } else {
+            uint a2 = tile[lm.w2];
+            uint hi = (a0 << lm.off0) | ((a1 >> lm.rsh) & lm.lo_mask);
+            uint lo = (a1 << lm.off0) | ((a2 >> lm.rsh) & lm.lo_mask);
+            b = (ulong(hi) << 32) | ulong(lo);
+        }
+        r = exl3_mul1_decode4(ushort4(
+            uint(b >> 48u),
+            uint(b >> (48u - STEP)),
+            uint(b >> (48u - 2u * K2)),
+            uint(b >> (48u - 2u * K2 - STEP))));
+    }
     v_lo = r.xy;
     v_hi = r.zw;
 }
@@ -320,6 +392,17 @@ inline void exl3_pow2_guard(float bmax, thread float& to_f16, thread float& inv_
 // 1. Input Hadamard-128 Transform Kernels (`x_rot = H_128(x * su)`)
 // ===========================================================================
 
+inline float4 exl3_load_x4_clamped(device const float* x_row, uint col0, uint log_cols) {
+    if (col0 + 4u <= log_cols) {
+        return *(device const float4*)(x_row + col0);
+    }
+    return float4(
+        (col0 < log_cols) ? x_row[col0] : 0.0f,
+        (col0 + 1u < log_cols) ? x_row[col0 + 1u] : 0.0f,
+        (col0 + 2u < log_cols) ? x_row[col0 + 2u] : 0.0f,
+        (col0 + 3u < log_cols) ? x_row[col0 + 3u] : 0.0f);
+}
+
 // FP32 output (used by GEMV & shortlist).
 // Grid: [ceil((cols/128) / 4), n_tok, 1], Threads: [128, 1, 1] (4 simdgroups = 4 x 128-blocks).
 kernel void exl3_had128_in_f32(
@@ -337,7 +420,8 @@ kernel void exl3_had128_in_f32(
     if (tok >= p.n_tok || blk128 >= n_blk128) return;
 
     uint col0 = blk128 * 128u + 4u * lane;
-    float4 xv = *(device const float4*)(x + tok * p.x_stride + col0);
+    uint log_cols = (p.logical_cols == 0u) ? p.cols : p.logical_cols;
+    float4 xv = exl3_load_x4_clamped(x + tok * p.x_stride, col0, log_cols);
     float4 sv = float4(*(device const half4*)(su + col0));
     float xmax = simd_max(max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w))));
     float smax = simd_max(max(max(fabs(sv.x), fabs(sv.y)), max(fabs(sv.z), fabs(sv.w))));
@@ -376,8 +460,10 @@ kernel void exl3_had128_in_f16(
 
     uint c0 = base_col + 4u * lane;
     uint c1 = base_col + 128u + 4u * lane;
-    float4 x0 = *(device const float4*)(x + tok * p.x_stride + c0);
-    float4 x1 = *(device const float4*)(x + tok * p.x_stride + c1);
+    uint log_cols = (p.logical_cols == 0u) ? p.cols : p.logical_cols;
+    device const float* x_row = x + tok * p.x_stride;
+    float4 x0 = exl3_load_x4_clamped(x_row, c0, log_cols);
+    float4 x1 = exl3_load_x4_clamped(x_row, c1, log_cols);
     float4 s0 = float4(*(device const half4*)(su + c0));
     float4 s1 = float4(*(device const half4*)(su + c1));
 
@@ -448,14 +534,18 @@ inline void exl3_gemv_strip_accum(
     const uint q = lane & 3u;
     const Exl3LaneMap lm = exl3_make_lane_map<K2>(lane);
 
+    float2 a0[NT];
+    float2 a1[NT];
     EXL3_UNROLL for (uint t = 0u; t < NT; ++t) {
-        acc0[t] = 0.0f;
-        acc1[t] = 0.0f;
+        a0[t] = float2(0.0f);
+        a1[t] = float2(0.0f);
     }
 
+    device const uint* strip_ptr =
+        wire + (ulong(rb) * ulong(n_kb) + ulong(kb_begin)) * ulong(CHUNK_WORDS) + ulong(strip) * ulong(STRIP_WORDS);
+
     for (uint kb = kb_begin; kb < kb_end; ++kb) {
-        device const uint* strip_ptr =
-            wire + (ulong(rb) * ulong(n_kb) + ulong(kb)) * ulong(CHUNK_WORDS) + ulong(strip) * ulong(STRIP_WORDS);
+        uint col_kb = kb * 256u + 2u * q;
 
         EXL3_UNROLL for (uint ks = 0u; ks < 16u; ++ks) {
             half2 v[4];
@@ -464,31 +554,31 @@ inline void exl3_gemv_strip_accum(
             float2 f1 = float2(v[1]);
             float2 f2 = float2(v[2]);
             float2 f3 = float2(v[3]);
-            uint c_lo = kb * 256u + ks * 16u + 2u * q;
-            uint c_hi = c_lo + 8u;
+            uint c_lo = col_kb + ks * 16u;
             EXL3_UNROLL for (uint t = 0u; t < NT; ++t) {
                 uint tidx = (t < live_nt) ? (tok0 + t) : tok0;
-                device const float* xt = x_rot + tidx * x_stride;
-                float2 xl = *(device const float2*)(xt + c_lo);
-                float2 xh = *(device const float2*)(xt + c_hi);
-                acc0[t] = fma(f0.x, xl.x, acc0[t]);
-                acc0[t] = fma(f0.y, xl.y, acc0[t]);
-                acc0[t] = fma(f1.x, xh.x, acc0[t]);
-                acc0[t] = fma(f1.y, xh.y, acc0[t]);
-                acc1[t] = fma(f2.x, xl.x, acc1[t]);
-                acc1[t] = fma(f2.y, xl.y, acc1[t]);
-                acc1[t] = fma(f3.x, xh.x, acc1[t]);
-                acc1[t] = fma(f3.y, xh.y, acc1[t]);
+                device const float* xp = x_rot + tidx * x_stride + c_lo;
+                float2 xl = *(device const float2*)(xp);
+                float2 xh = *(device const float2*)(xp + 8u);
+                a0[t] = fma(f0, xl, a0[t]);
+                a0[t] = fma(f1, xh, a0[t]);
+                a1[t] = fma(f2, xl, a1[t]);
+                a1[t] = fma(f3, xh, a1[t]);
             }
         }
+        strip_ptr += CHUNK_WORDS;
     }
 
     // Reduce across the 4 lanes `q = 0..3` sharing each row `g` and `g + 8`.
     EXL3_UNROLL for (uint t = 0u; t < NT; ++t) {
-        acc0[t] += simd_shuffle_xor(acc0[t], ushort(1));
-        acc0[t] += simd_shuffle_xor(acc0[t], ushort(2));
-        acc1[t] += simd_shuffle_xor(acc1[t], ushort(1));
-        acc1[t] += simd_shuffle_xor(acc1[t], ushort(2));
+        float s0 = a0[t].x + a0[t].y;
+        float s1 = a1[t].x + a1[t].y;
+        s0 += simd_shuffle_xor(s0, ushort(1));
+        s0 += simd_shuffle_xor(s0, ushort(2));
+        s1 += simd_shuffle_xor(s1, ushort(1));
+        s1 += simd_shuffle_xor(s1, ushort(2));
+        acc0[t] = s0;
+        acc1[t] = s1;
     }
 }
 
@@ -780,27 +870,31 @@ inline void exl3_gate_up_swiglu_gemv_body(
     uint lane)
 {
     uint live_nt = min(NT, p.n_tok - tok0);
-    float ag0[NT], ag1[NT];
-    float au0[NT], au1[NT];
+    uint g = lane >> 2;
+    uint q = lane & 3u;
+    float a0[NT], a1[NT];
 
 #define EXL3_GU_GATE(K2) \
-    exl3_gemv_strip_accum<K2, NT>(w_gate, x_rot_gate, rb, p.n_kb, 0u, p.n_kb, p.x_stride, tok0, live_nt, sgid, lane, ag0, ag1);
+    exl3_gemv_strip_accum<K2, NT>(w_gate, x_rot_gate, rb, p.n_kb, 0u, p.n_kb, p.x_stride, tok0, live_nt, sgid, lane, a0, a1);
     EXL3_SWITCH_K2(EXL3_GU_GATE)
 #undef EXL3_GU_GATE
 
+    if (q == 0u) {
+        EXL3_UNROLL for (uint t = 0u; t < NT; ++t) {
+            yg_tg[t * 128u + sgid * 16u + g] = a0[t];
+            yg_tg[t * 128u + sgid * 16u + g + 8u] = a1[t];
+        }
+    }
+
 #define EXL3_GU_UP(K2) \
-    exl3_gemv_strip_accum<K2, NT>(w_up, x_rot_up, rb, p.n_kb, 0u, p.n_kb, p.x_stride, tok0, live_nt, sgid, lane, au0, au1);
+    exl3_gemv_strip_accum<K2, NT>(w_up, x_rot_up, rb, p.n_kb, 0u, p.n_kb, p.x_stride, tok0, live_nt, sgid, lane, a0, a1);
     EXL3_SWITCH_K2_OF(FC_QUANT_TYPE_2, EXL3_GU_UP)
 #undef EXL3_GU_UP
 
-    uint g = lane >> 2;
-    uint q = lane & 3u;
     if (q == 0u) {
         EXL3_UNROLL for (uint t = 0u; t < NT; ++t) {
-            yg_tg[t * 128u + sgid * 16u + g] = ag0[t];
-            yg_tg[t * 128u + sgid * 16u + g + 8u] = ag1[t];
-            yu_tg[t * 128u + sgid * 16u + g] = au0[t];
-            yu_tg[t * 128u + sgid * 16u + g + 8u] = au1[t];
+            yu_tg[t * 128u + sgid * 16u + g] = a0[t];
+            yu_tg[t * 128u + sgid * 16u + g + 8u] = a1[t];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

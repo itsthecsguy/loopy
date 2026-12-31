@@ -197,16 +197,16 @@ inline void exl3_nax_reg_accum(
     const uint g_nax = (lane & 1u) + 2u * ((lane >> 3) & 1u);
     const uint y_nax = ((lane >> 1) & 3u) + 4u * (lane >> 4);
     const uint t_col = g_nax >> 1;
-    const uint sh_lo = 48u - t_col * K2;
     const uint e0 = (y_nax << 2) | ((g_nax & 1u) << 1);
-    const Exl3LaneMap lm0 = exl3_make_lane_map<K2>(e0);
-    const Exl3LaneMap lm1 = exl3_make_lane_map<K2>(e0 + 1u);
+    const Exl3LaneMap lm0 = exl3_make_lane_map_col<K2>(e0, t_col);
+    const Exl3LaneMap lm1 = exl3_make_lane_map_col<K2>(e0 + 1u, t_col);
 
     EXL3_UNROLL for (uint m = 0u; m < NM; ++m) C[m] = float4(0.0f);
 
+    device const uint* strip_ptr =
+        wire + ulong(rb) * ulong(n_kb) * ulong(CHUNK_WORDS) + ulong(strip) * ulong(STRIP_WORDS);
+
     for (uint kb = 0u; kb < n_kb; ++kb) {
-        device const uint* strip_ptr =
-            wire + (ulong(rb) * ulong(n_kb) + ulong(kb)) * ulong(CHUNK_WORDS) + ulong(strip) * ulong(STRIP_WORDS);
         float4 T[NM];
         EXL3_UNROLL for (uint m = 0u; m < NM; ++m) T[m] = float4(0.0f);
 
@@ -215,8 +215,8 @@ inline void exl3_nax_reg_accum(
             EXL3_UNROLL for (uint kt = 0u; kt < 4u; ++kt) {
                 device const uint* tp = qtr_ptr + kt * TILE_WORDS;
                 half2 v0, v2, v1, v3;
-                exl3_decode_k16_colpair_direct<K2>(tp, lm0, sh_lo, v0, v2);
-                exl3_decode_k16_colpair_direct<K2>(tp, lm1, sh_lo, v1, v3);
+                exl3_decode_k16_colpair_direct<K2>(tp, lm0, v0, v2);
+                exl3_decode_k16_colpair_direct<K2>(tp, lm1, v1, v3);
                 B[(2u * kt + 0u) * 4u + 0u] = v0.x;
                 B[(2u * kt + 0u) * 4u + 1u] = v0.y;
                 B[(2u * kt + 0u) * 4u + 2u] = v1.x;
@@ -238,6 +238,7 @@ inline void exl3_nax_reg_accum(
             float pw = x_pow2[(tok0 + y_nax + 8u * m) * n_kb + kb];
             C[m] = fma(T[m], pw, C[m]);
         }
+        strip_ptr += CHUNK_WORDS;
     }
 }
 
@@ -328,23 +329,26 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
     constexpr uint NM = M_TILE >> 3;
     const uint g_nax = (lane & 1u) + 2u * ((lane >> 3) & 1u);
     const uint y_nax = ((lane >> 1) & 3u) + 4u * (lane >> 4);
-    float4 cg[NM];
-    float4 cu[NM];
+    float4 acc[NM];
 
 #define EXL3_NAX_GU_GATE(K2) \
-    exl3_nax_reg_accum<K2, M_TILE>(w_gate, x_rot_gate_h, x_pow2_gate, rb, p.n_kb, p.x_stride, tok0, sgid, lane, cg);
+    exl3_nax_reg_accum<K2, M_TILE>(w_gate, x_rot_gate_h, x_pow2_gate, rb, p.n_kb, p.x_stride, tok0, sgid, lane, acc);
     EXL3_SWITCH_K2(EXL3_NAX_GU_GATE)
 #undef EXL3_NAX_GU_GATE
 
+    EXL3_UNROLL for (uint m = 0u; m < NM; ++m) {
+        uint t_loc = y_nax + 8u * m;
+        *(threadgroup float4*)(yg_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = acc[m];
+    }
+
 #define EXL3_NAX_GU_UP(K2) \
-    exl3_nax_reg_accum<K2, M_TILE>(w_up, x_rot_up_h, x_pow2_up, rb, p.n_kb, p.x_stride, tok0, sgid, lane, cu);
+    exl3_nax_reg_accum<K2, M_TILE>(w_up, x_rot_up_h, x_pow2_up, rb, p.n_kb, p.x_stride, tok0, sgid, lane, acc);
     EXL3_SWITCH_K2_OF(FC_QUANT_TYPE_2, EXL3_NAX_GU_UP)
 #undef EXL3_NAX_GU_UP
 
     EXL3_UNROLL for (uint m = 0u; m < NM; ++m) {
         uint t_loc = y_nax + 8u * m;
-        *(threadgroup float4*)(yg_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = cg[m];
-        *(threadgroup float4*)(yu_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = cu[m];
+        *(threadgroup float4*)(yu_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = acc[m];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -443,6 +443,101 @@ fn exl3_lm_head_padded_vocab_argmax_shortlist_and_topk() {
 }
 
 #[test]
+fn exl3_padded_cols_clamped_input_matches_cpu_reference() {
+    let dev = MetalDevice::system_default().expect("Metal device");
+    let cache = Arc::new(PipelineCache::new(dev.clone()));
+    let mut kernels = Exl3Kernels::new(cache);
+    let _ = kernels.detect_and_attach_nax(false);
+
+    let mut rng = Rng::new(0xC1A0_0320);
+    const ROWS: u32 = 256;
+    const LOGICAL_COLS: u32 = 320; // Not a multiple of 256!
+    const PADDED_COLS: u32 = 512;
+    const X_STRIDE: u32 = 512;
+    const MAX_T: u32 = 16;
+
+    // Put loud non-zero garbage in x[320..512] to prove clamping zeros columns >= logical_cols!
+    let mut x_raw = rng.vec((MAX_T * X_STRIDE) as usize, 1.0);
+    let mut x_zeroed = vec![0.0f32; (MAX_T * PADDED_COLS) as usize];
+    for t in 0..MAX_T as usize {
+        for c in 0..PADDED_COLS as usize {
+            if c < LOGICAL_COLS as usize {
+                x_zeroed[t * PADDED_COLS as usize + c] = x_raw[t * X_STRIDE as usize + c];
+            } else {
+                x_raw[t * X_STRIDE as usize + c] = 999.0;
+            }
+        }
+    }
+
+    let x_buf = dev.alloc_shared_init(&x_raw, None).unwrap();
+    let scratch = dev
+        .alloc_private(Exl3Kernels::x_rot_scratch_bytes(PADDED_COLS, MAX_T), None)
+        .unwrap();
+    let out_buf = dev.alloc_shared_zeroed((MAX_T * ROWS) as usize * 4, None).unwrap();
+
+    for &rate in &[Exl3Rate::K1_5, Exl3Rate::K2, Exl3Rate::K4] {
+        let wire = rng.make_wire(rate, ROWS, PADDED_COLS);
+        let su = rng.make_su(PADDED_COLS as usize);
+        let sv = rng.make_sv(ROWS as usize);
+        let want = cpu_exl3_gemm_f64(
+            &wire,
+            &su,
+            &sv,
+            rate,
+            ROWS as usize,
+            PADDED_COLS as usize,
+            &x_zeroed,
+            MAX_T as usize,
+        );
+
+        let w_buf = dev.alloc_shared_init(&wire, None).unwrap();
+        let su_buf = dev.alloc_shared_init(&su, None).unwrap();
+        let sv_buf = dev.alloc_shared_init(&sv, None).unwrap();
+        let mut mat = Exl3Mat::new(
+            w_buf.full_view(),
+            su_buf.full_view(),
+            sv_buf.full_view(),
+            rate,
+            ROWS,
+            PADDED_COLS,
+            out_buf.full_view(),
+            ROWS,
+        );
+        mat.logical_cols = LOGICAL_COLS;
+
+        let mut cases = vec![
+            (1u32, Exl3Backend::Gemv, 1e-4f64),
+            (1, Exl3Backend::GemvSplitK, 1e-4),
+            (4, Exl3Backend::Gemv, 1e-4),
+            (8, Exl3Backend::Mma, 1e-3),
+            (16, Exl3Backend::Mma, 1e-3),
+        ];
+        if let Some(ref nax) = kernels.nax {
+            if nax.supports_reg(rate) {
+                cases.push((8, Exl3Backend::NaxReg, 1e-3));
+                cases.push((16, Exl3Backend::NaxReg, 1e-3));
+            }
+        }
+        for (nt, backend, tol) in cases {
+            out_buf.zero();
+            let cmd = CommandBatch::begin(&dev, None, Some("exl3_pad_cols")).unwrap();
+            kernels
+                .linear_explicit(&cmd, &mat, &x_buf.full_view(), &scratch.full_view(), X_STRIDE, nt, backend)
+                .unwrap();
+            cmd.commit_and_wait().unwrap();
+            let n_out = (nt * ROWS) as usize;
+            let got = out_buf.read_vec::<f32>(n_out);
+            let (max_abs, rel_rms) = err_stats(&got, &want[..n_out]);
+            assert!(
+                rel_rms < tol && max_abs < tol * 4.0,
+                "padded logical_cols={LOGICAL_COLS}/{PADDED_COLS} rate={} T={nt} backend={backend:?}: rel_rms={rel_rms:.3e} max_abs={max_abs:.3e}",
+                rate.label()
+            );
+        }
+    }
+}
+
+#[test]
 fn had128_iq2_xxs_embedding_matches_cpu_reference() {
     let dev = MetalDevice::system_default().expect("Metal device");
     let cache = Arc::new(PipelineCache::new(dev.clone()));

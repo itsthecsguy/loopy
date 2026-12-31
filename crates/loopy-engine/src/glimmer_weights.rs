@@ -17,10 +17,12 @@ use std::sync::Arc;
 
 use half::f16;
 use loopy_core::{DFlash2Config, GlimmerConfig, ParamStats};
+use loopy_gguf::exl3::dequantize_exl3_row_f32;
 use loopy_gguf::{
     decode_exl3_wire_to_f16, dequantize_row, dequantize_row_had128_iq2_xxs,
     dequantize_tensor_to_f32, fwht128_block_inplace, fwht128_inplace, Exl3Checkpoint,
-    Exl3Rate as GgufExl3Rate, GgmlType, GgufFile, LoopyPack, PackedLayout, TensorInfo, EXL3_ROWS,
+    Exl3Rate as GgufExl3Rate, GgmlType, GgufFile, LoopyPack, PackedLayout, TensorInfo,
+    EXL3_CHUNK_K, EXL3_ROWS,
 };
 use loopy_metal::exl3_trellis::{Exl3Mat, Exl3Rate};
 use loopy_metal::inkling2_quant::{Ink2Mat, Ink2ScaleView};
@@ -56,12 +58,14 @@ pub fn glimmer_use_pread() -> bool {
 #[derive(Clone, Debug)]
 pub struct Exl3MatMeta {
     pub rate: Exl3Rate,
-    /// Input Hadamard FP16 scale vector `[cols]`.
+    /// Input Hadamard FP16 scale vector `[padded_cols]`.
     pub su: BufferView,
     /// Output Hadamard FP16 scale vector `[padded_rows]`.
     pub sv: BufferView,
     /// Physical padded row count (multiple of 128; `>= rows`, e.g. `202112` for `lm_head`).
     pub padded_rows: u32,
+    /// Physical padded col count (multiple of 256; `>= cols`).
+    pub padded_cols: u32,
 }
 
 /// One 2D quantized or float weight matrix `[cols, rows]` backed by a Metal buffer view.
@@ -97,7 +101,8 @@ impl GlimmerMat {
             rate: meta.rate,
             rows: self.rows,
             padded_rows: meta.padded_rows,
-            cols: self.cols,
+            cols: meta.padded_cols,
+            logical_cols: self.cols,
             out,
             out_stride,
         })
@@ -592,8 +597,8 @@ impl GlimmerLayerStreamer {
     }
 }
 
-/// Thread-safe (`Sync`) host-side backing for CPU token embedding lookup (GGUF row table or
-/// EXL3 `HAD128_IQ2_XXS` row table + `had128_su`).
+/// Thread-safe (`Sync`) host-side backing for CPU token embedding lookup (GGUF row table,
+/// EXL3 `HAD128_IQ2_XXS`, EXL3 raw `BF16`/`F16`/`F32`, or EXL3 trellis row table).
 pub enum GlimmerEmbdBacking {
     Gguf {
         gguf: Arc<GgufFile>,
@@ -615,6 +620,43 @@ pub enum GlimmerEmbdBacking {
         n_cols: usize,
         su_f16_bytes: Vec<u8>,
     },
+    Exl3RawPack {
+        pack: Arc<LoopyPack>,
+        ggml_type: GgmlType,
+        weight_offset: usize,
+        row_bytes: usize,
+        n_rows: usize,
+        n_cols: usize,
+    },
+    Exl3RawCheckpoint {
+        ckpt: Arc<Exl3Checkpoint>,
+        weight_tensor: String,
+        ggml_type: GgmlType,
+        row_bytes: usize,
+        n_rows: usize,
+        n_cols: usize,
+    },
+    Exl3TrellisPack {
+        pack: Arc<LoopyPack>,
+        rate: GgufExl3Rate,
+        wire_offset: usize,
+        n_rows: usize,
+        logical_rows: usize,
+        n_cols: usize,
+        logical_cols: usize,
+        su_f16_bytes: Vec<u8>,
+        sv_f16_bytes: Vec<u8>,
+    },
+    Exl3TrellisCheckpoint {
+        wire: Vec<u8>,
+        rate: GgufExl3Rate,
+        n_rows: usize,
+        logical_rows: usize,
+        n_cols: usize,
+        logical_cols: usize,
+        su_f16_bytes: Vec<u8>,
+        sv_f16_bytes: Vec<u8>,
+    },
 }
 
 impl GlimmerEmbdBacking {
@@ -622,7 +664,12 @@ impl GlimmerEmbdBacking {
     pub fn vocab_size(&self) -> usize {
         match self {
             Self::Gguf { mat, .. } => mat.rows as usize,
-            Self::Exl3Had128Pack { n_rows, .. } | Self::Exl3Had128Checkpoint { n_rows, .. } => *n_rows,
+            Self::Exl3Had128Pack { n_rows, .. }
+            | Self::Exl3Had128Checkpoint { n_rows, .. }
+            | Self::Exl3RawPack { n_rows, .. }
+            | Self::Exl3RawCheckpoint { n_rows, .. } => *n_rows,
+            Self::Exl3TrellisPack { logical_rows, .. }
+            | Self::Exl3TrellisCheckpoint { logical_rows, .. } => *logical_rows,
         }
     }
 
@@ -630,7 +677,12 @@ impl GlimmerEmbdBacking {
     pub fn hidden_size(&self) -> usize {
         match self {
             Self::Gguf { mat, .. } => mat.cols as usize,
-            Self::Exl3Had128Pack { n_cols, .. } | Self::Exl3Had128Checkpoint { n_cols, .. } => *n_cols,
+            Self::Exl3Had128Pack { n_cols, .. }
+            | Self::Exl3Had128Checkpoint { n_cols, .. }
+            | Self::Exl3RawPack { n_cols, .. }
+            | Self::Exl3RawCheckpoint { n_cols, .. } => *n_cols,
+            Self::Exl3TrellisPack { logical_cols, .. }
+            | Self::Exl3TrellisCheckpoint { logical_cols, .. } => *logical_cols,
         }
     }
 
@@ -638,9 +690,12 @@ impl GlimmerEmbdBacking {
     pub fn row_bytes(&self) -> usize {
         match self {
             Self::Gguf { mat, .. } => mat.ggml_type.row_byte_size(mat.cols as u64).unwrap_or(0),
-            Self::Exl3Had128Pack { row_bytes, .. } | Self::Exl3Had128Checkpoint { row_bytes, .. } => {
-                *row_bytes
-            }
+            Self::Exl3Had128Pack { row_bytes, .. }
+            | Self::Exl3Had128Checkpoint { row_bytes, .. }
+            | Self::Exl3RawPack { row_bytes, .. }
+            | Self::Exl3RawCheckpoint { row_bytes, .. } => *row_bytes,
+            Self::Exl3TrellisPack { logical_cols, .. }
+            | Self::Exl3TrellisCheckpoint { logical_cols, .. } => *logical_cols * 4,
         }
     }
 
@@ -648,6 +703,13 @@ impl GlimmerEmbdBacking {
         match self {
             Self::Gguf { gguf, mat } => mat.read_row_bytes(gguf, r, dst),
             Self::Exl3Had128Pack {
+                pack,
+                weight_offset,
+                row_bytes,
+                n_rows,
+                ..
+            }
+            | Self::Exl3RawPack {
                 pack,
                 weight_offset,
                 row_bytes,
@@ -684,6 +746,13 @@ impl GlimmerEmbdBacking {
                 row_bytes,
                 n_rows,
                 ..
+            }
+            | Self::Exl3RawCheckpoint {
+                ckpt,
+                weight_tensor,
+                row_bytes,
+                n_rows,
+                ..
             } => {
                 if r >= *n_rows {
                     return Err(EngineError::InvalidArgument(format!(
@@ -701,6 +770,85 @@ impl GlimmerEmbdBacking {
                 dst[..*row_bytes].copy_from_slice(&table[base..base + *row_bytes]);
                 Ok(())
             }
+            Self::Exl3TrellisPack {
+                pack,
+                rate,
+                wire_offset,
+                n_rows,
+                logical_rows,
+                n_cols,
+                logical_cols,
+                su_f16_bytes,
+                sv_f16_bytes,
+            } => {
+                if r >= *logical_rows {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "embed row {r} >= vocab {logical_rows}"
+                    )));
+                }
+                let need = *logical_cols * 4;
+                if dst.len() < need {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "read_row_bytes: dst len {} < {need}",
+                        dst.len()
+                    )));
+                }
+                let rb = r / EXL3_ROWS;
+                let r_in = r % EXL3_ROWS;
+                let rb_bytes = rate.wire_bytes(EXL3_ROWS, *n_cols)?;
+                let sv_slice = &sv_f16_bytes[rb * EXL3_ROWS * 2..(rb + 1) * EXL3_ROWS * 2];
+                let mut row_f32 = vec![0.0f32; *logical_cols];
+                #[cfg(unix)]
+                if glimmer_use_pread() {
+                    if let Some(file) = pack.backing_file() {
+                        let mut rb_buf = vec![0u8; rb_bytes];
+                        let file_off = (pack.data_offset() + *wire_offset + rb * rb_bytes) as u64;
+                        file.read_exact_at(&mut rb_buf, file_off)
+                            .map_err(|e| EngineError::Unsupported(format!("pread exl3 trellis embed rb {rb} failed: {e}")))?;
+                        dequantize_exl3_row_f32(&rb_buf, su_f16_bytes, sv_slice, EXL3_ROWS, *n_cols, *rate, r_in, &mut row_f32)?;
+                        for (i, &v) in row_f32.iter().enumerate() {
+                            dst[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        return Ok(());
+                    }
+                }
+                let wire_bytes = rate.wire_bytes(*n_rows, *n_cols)?;
+                let wire = &pack.data_slice()[*wire_offset..*wire_offset + wire_bytes];
+                dequantize_exl3_row_f32(wire, su_f16_bytes, sv_f16_bytes, *n_rows, *n_cols, *rate, r, &mut row_f32)?;
+                for (i, &v) in row_f32.iter().enumerate() {
+                    dst[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                Ok(())
+            }
+            Self::Exl3TrellisCheckpoint {
+                wire,
+                rate,
+                n_rows,
+                logical_rows,
+                n_cols,
+                logical_cols,
+                su_f16_bytes,
+                sv_f16_bytes,
+            } => {
+                if r >= *logical_rows {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "embed row {r} >= vocab {logical_rows}"
+                    )));
+                }
+                let need = *logical_cols * 4;
+                if dst.len() < need {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "read_row_bytes: dst len {} < {need}",
+                        dst.len()
+                    )));
+                }
+                let mut row_f32 = vec![0.0f32; *logical_cols];
+                dequantize_exl3_row_f32(wire, su_f16_bytes, sv_f16_bytes, *n_rows, *n_cols, *rate, r, &mut row_f32)?;
+                for (i, &v) in row_f32.iter().enumerate() {
+                    dst[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                Ok(())
+            }
         }
     }
 
@@ -715,6 +863,16 @@ impl GlimmerEmbdBacking {
                 dequantize_row_had128_iq2_xxs(raw, su_f16_bytes, dst)?;
                 Ok(())
             }
+            Self::Exl3RawPack { ggml_type, .. } | Self::Exl3RawCheckpoint { ggml_type, .. } => {
+                dequantize_row(*ggml_type, raw, dst)?;
+                Ok(())
+            }
+            Self::Exl3TrellisPack { .. } | Self::Exl3TrellisCheckpoint { .. } => {
+                for (out, &chunk) in dst.iter_mut().zip(raw.as_chunks::<4>().0) {
+                    *out = f32::from_le_bytes(chunk);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -722,8 +880,16 @@ impl GlimmerEmbdBacking {
         match self {
             Self::Gguf { gguf, mat } => mat.dequant_row_host(gguf, r, dst),
             Self::Exl3Had128Pack { row_bytes, .. }
-            | Self::Exl3Had128Checkpoint { row_bytes, .. } => {
+            | Self::Exl3Had128Checkpoint { row_bytes, .. }
+            | Self::Exl3RawPack { row_bytes, .. }
+            | Self::Exl3RawCheckpoint { row_bytes, .. } => {
                 let mut raw = vec![0u8; *row_bytes];
+                self.read_row_bytes(r, &mut raw)?;
+                self.dequant_row_from_bytes(&raw, dst)
+            }
+            Self::Exl3TrellisPack { logical_cols, .. }
+            | Self::Exl3TrellisCheckpoint { logical_cols, .. } => {
+                let mut raw = vec![0u8; *logical_cols * 4];
                 self.read_row_bytes(r, &mut raw)?;
                 self.dequant_row_from_bytes(&raw, dst)
             }
@@ -1232,21 +1398,22 @@ fn exl3_rate_to_metal(rate: GgufExl3Rate) -> Exl3Rate {
     Exl3Rate::from_k2(rate.k2() as u32).expect("EXL3 k2 in 3..=8")
 }
 
-/// Builds a [`GlimmerConfig`] from a HuggingFace EXL3 Muse-Glimmer checkpoint (`config.json`).
-///
-/// Matches HuggingFace `MuseGlimmerForConditionalGeneration` conventions:
-/// - `rope_neox = true`, `rope_on_global = false` (SWA layers use split-half NeoX RoPE, global layers use NoPE).
-/// - `logit_scale = output_multiplier`, `final_logit_softcap = final_logit_softcapping`.
-/// - `has_embd_norm = true`, `has_attn_gate = true`, `has_post_norms = true`.
+/// Builds a [`GlimmerConfig`] from a HuggingFace EXL3 checkpoint (`config.json`), supporting
+/// both `Muse-Glimmer` (`muse_glimmer`) and `Qwen3` dense (`qwen3` / `Qwen3ForCausalLM`).
 pub fn glimmer_config_from_exl3(ckpt: &Exl3Checkpoint) -> Result<GlimmerConfig> {
     let c = ckpt.config();
+    let is_qwen3 = c.is_qwen3();
     let model_name = ckpt
         .dir()
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_string);
     let cfg = GlimmerConfig {
-        arch: GlimmerConfig::ARCH.to_string(),
+        arch: if is_qwen3 {
+            GlimmerConfig::QWEN3_ARCH.to_string()
+        } else {
+            GlimmerConfig::ARCH.to_string()
+        },
         model_name,
         n_layers: c.n_layers,
         context_length: c.max_position_embeddings,
@@ -1258,17 +1425,21 @@ pub fn glimmer_config_from_exl3(ckpt: &Exl3Checkpoint) -> Result<GlimmerConfig> 
         head_dim: c.head_dim,
         rms_norm_eps: c.rms_norm_eps,
         post_norm_eps: c.post_norm_eps,
-        sliding_window: c.sliding_window,
-        layer_is_swa: c.layer_is_swa.clone(),
+        sliding_window: if is_qwen3 { 0 } else { c.sliding_window },
+        layer_is_swa: if is_qwen3 {
+            vec![false; c.n_layers]
+        } else {
+            c.layer_is_swa.clone()
+        },
         rope_theta: c.rope_theta,
         rope_dim: c.head_dim,
-        final_logit_softcap: c.final_logit_softcapping,
-        logit_scale: c.output_multiplier,
-        has_embd_norm: true,
-        has_attn_gate: true,
-        has_post_norms: true,
+        final_logit_softcap: if is_qwen3 { 0.0 } else { c.final_logit_softcapping },
+        logit_scale: if is_qwen3 { 1.0 } else { c.output_multiplier },
+        has_embd_norm: !is_qwen3,
+        has_attn_gate: !is_qwen3,
+        has_post_norms: !is_qwen3,
         rope_neox: true,
-        rope_on_global: false,
+        rope_on_global: is_qwen3,
         bos_token_id: c.bos_token_id,
         eos_token_id: c.eos_token_id,
         eot_token_id: None,
@@ -1406,7 +1577,7 @@ fn build_or_load_head_1b_exl3(
 
     // Read EXL3 wire + su + sv (prefer zero-copy pack slice if present, else pack from checkpoint).
     let (wire_owned, su_raw, sv_raw, gguf_rate, padded_rows) = if let Some(p) = pack {
-        let Some(entry) = p.entry("output.weight") else {
+        let Some(entry) = p.entry("output.weight").or_else(|| p.entry("token_embd.weight")) else {
             return Ok(None);
         };
         let PackedLayout::Exl3 {
@@ -1432,7 +1603,10 @@ fn build_or_load_head_1b_exl3(
             n_rows,
         )
     } else {
-        let Some(desc) = ckpt.matrix_by_loopy_name("output.weight") else {
+        let Some(desc) = ckpt
+            .matrix_by_loopy_name("output.weight")
+            .or_else(|| ckpt.embed_exl3())
+        else {
             return Ok(None);
         };
         (
@@ -2951,7 +3125,23 @@ impl GlimmerWeights {
         let per_layer: Vec<usize> = (0..config.n_layers)
             .map(|il| exl3_layer_mat_bytes(&ckpt, pack.as_deref(), il))
             .collect();
-        let lm_head_bytes = exl3_mat_bytes(&ckpt, pack.as_deref(), "output.weight");
+        let has_untied_head = ckpt.matrix_by_loopy_name("output.weight").is_some();
+        let tied_head = !has_untied_head && c.tie_word_embeddings;
+        let lm_head_bytes = if has_untied_head {
+            exl3_mat_bytes(&ckpt, pack.as_deref(), "output.weight")
+        } else if tied_head {
+            if let Some(m) = ckpt.embed_exl3() {
+                align_up(m.rate.wire_bytes(m.n_rows, m.n_cols).unwrap_or(0), 64)
+                    + align_up(m.n_cols * 2, 64)
+                    + align_up(m.n_rows * 2, 64)
+            } else if let Some(raw) = ckpt.embed_raw() {
+                raw.vocab_size * raw.hidden_size * 2
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let norms_overhead = 8 << 20;
         let head_1b_forced = matches!(
             std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok().as_deref().map(str::trim),
@@ -3002,10 +3192,15 @@ impl GlimmerWeights {
         };
 
         let mut skip: HashSet<String> = HashSet::new();
-        // Always keep HAD128_IQ2_XXS embed_tokens CPU/disk-only (~347 MiB GPU RAM saved).
-        skip.insert("token_embd.weight".to_string());
+        // Keep embed_tokens CPU/disk-only unless output.weight is tied to an EXL3 embed_tokens!
+        if !(tied_head && ckpt.embed_exl3().is_some()) {
+            skip.insert("token_embd.weight".to_string());
+        }
         for il in n_resident_layers..config.n_layers {
             for sfx in STREAMED_LAYER_MAT_SUFFIXES {
+                if sfx == "attn_gate" && !config.has_attn_gate {
+                    continue;
+                }
                 skip.insert(format!("blk.{il}.{sfx}.weight"));
             }
         }
@@ -3062,12 +3257,16 @@ impl GlimmerWeights {
         };
 
         // Helper: load one EXL3 matrix either zero-copy from `.lpack` or in-memory packed from `ckpt`.
+        // Supports padded physical `n_rows = logical_rows.next_multiple_of(128)` and
+        // `n_cols = logical_cols.next_multiple_of(256)` cleanly.
         let load_exl3_mat = |name: &str,
                              cols: usize,
                              logical_rows: usize,
                              extra: &mut Vec<Arc<MetalBuffer>>,
                              extra_gpu_bytes: &mut usize|
          -> Result<GlimmerMat> {
+            let exp_padded_cols = cols.next_multiple_of(EXL3_CHUNK_K);
+            let exp_padded_rows = logical_rows.next_multiple_of(EXL3_ROWS);
             if let Some(ref p) = pack {
                 if let Some(entry) = p.entry(name) {
                     if let PackedLayout::Exl3 {
@@ -3083,11 +3282,11 @@ impl GlimmerWeights {
                         sv_bytes,
                     } = entry.layout
                     {
-                        if n_cols != cols || pack_logical != logical_rows {
+                        if n_cols != exp_padded_cols || n_rows != exp_padded_rows || pack_logical != logical_rows {
                             return Err(EngineError::TensorError {
                                 name: name.to_string(),
                                 reason: format!(
-                                    "expected [{cols}, {logical_rows}], got [{n_cols}, {pack_logical}] in EXL3 pack"
+                                    "expected [{exp_padded_cols} (log {cols}), {exp_padded_rows} (log {logical_rows})], got [{n_cols}, {n_rows} (log {pack_logical})] in EXL3 pack"
                                 ),
                             });
                         }
@@ -3109,23 +3308,27 @@ impl GlimmerWeights {
                                 su,
                                 sv,
                                 padded_rows: n_rows as u32,
+                                padded_cols: n_cols as u32,
                             }),
                         });
                     }
                 }
             }
-            let desc = ckpt.matrix_by_loopy_name(name).ok_or_else(|| {
-                EngineError::TensorError {
-                    name: name.to_string(),
-                    reason: "missing EXL3 matrix in checkpoint".into(),
-                }
+            let desc = if name == "token_embd.weight" {
+                ckpt.embed_exl3()
+            } else {
+                ckpt.matrix_by_loopy_name(name)
+            }
+            .ok_or_else(|| EngineError::TensorError {
+                name: name.to_string(),
+                reason: "missing EXL3 matrix in checkpoint".into(),
             })?;
-            if desc.n_cols != cols || desc.logical_rows != logical_rows {
+            if desc.n_cols != exp_padded_cols || desc.n_rows != exp_padded_rows || desc.logical_rows != logical_rows {
                 return Err(EngineError::TensorError {
                     name: name.to_string(),
                     reason: format!(
-                        "expected [{cols}, {logical_rows}], got [{}, {}] in EXL3 checkpoint",
-                        desc.n_cols, desc.logical_rows
+                        "expected [{exp_padded_cols} (log {cols}), {exp_padded_rows} (log {logical_rows})], got [{}, {} (log {})] in EXL3 checkpoint",
+                        desc.n_cols, desc.n_rows, desc.logical_rows
                     ),
                 });
             }
@@ -3156,6 +3359,7 @@ impl GlimmerWeights {
                     su: BufferView { buffer: su_buf, offset: 0, len: su_len },
                     sv: BufferView { buffer: sv_buf, offset: 0, len: sv_len },
                     padded_rows: desc.n_rows as u32,
+                    padded_cols: desc.n_cols as u32,
                 }),
             })
         };
@@ -3224,22 +3428,32 @@ impl GlimmerWeights {
             Ok(BufferView { buffer: buf, offset: 0, len: bytes })
         };
 
-        // Constant per-head Q/K RMSNorm weights (`q_norm = [qk_scale_factor; hd]`, `k_norm = [1.0; hd]`).
-        let q_norm_buf = device.alloc_shared_init(&vec![c.qk_scale_factor; hd], Some("exl3_q_norm"))?;
-        let k_norm_buf = device.alloc_shared_init(&vec![1.0f32; hd], Some("exl3_k_norm"))?;
-        extra_gpu_bytes += q_norm_buf.len() + k_norm_buf.len();
-        let q_norm_shared = BufferView { buffer: q_norm_buf.clone(), offset: 0, len: hd * 4 };
-        let k_norm_shared = BufferView { buffer: k_norm_buf.clone(), offset: 0, len: hd * 4 };
-        extra.push(q_norm_buf);
-        extra.push(k_norm_buf);
+        // Constant per-head Q/K RMSNorm weights for Muse-Glimmer (`q_norm = [qk_scale_factor; hd]`,
+        // `k_norm = [1.0; hd]`). Qwen3 loads learned per-layer `attn_q_norm` / `attn_k_norm` below.
+        let (q_norm_shared, k_norm_shared) = if !config.is_qwen3() {
+            let q_norm_buf = device.alloc_shared_init(&vec![c.qk_scale_factor; hd], Some("exl3_q_norm"))?;
+            let k_norm_buf = device.alloc_shared_init(&vec![1.0f32; hd], Some("exl3_k_norm"))?;
+            extra_gpu_bytes += q_norm_buf.len() + k_norm_buf.len();
+            let qv = BufferView { buffer: q_norm_buf.clone(), offset: 0, len: hd * 4 };
+            let kv = BufferView { buffer: k_norm_buf.clone(), offset: 0, len: hd * 4 };
+            extra.push(q_norm_buf);
+            extra.push(k_norm_buf);
+            (Some(qv), Some(kv))
+        } else {
+            (None, None)
+        };
 
-        // Build CPU/disk-only `HAD128_IQ2_XXS` embedding backing.
+        // Build CPU/disk-only embedding backing (`HAD128_IQ2_XXS`, EXL3 trellis, or raw BF16/F16/F32).
         let (token_embd, embd_backing) = {
             let dummy = device.alloc_shared_zeroed(16, Some("glm_exl3_embd_dummy"))?;
             extra.push(dummy.clone());
             if let Some(ref p) = pack {
-                if let Some(entry) = p.entry("token_embd.weight") {
-                    if let PackedLayout::Had128Iq2Xxs {
+                let entry = p.entry("token_embd.weight").ok_or_else(|| EngineError::TensorError {
+                    name: "token_embd.weight".into(),
+                    reason: "missing token_embd.weight in EXL3 pack".into(),
+                })?;
+                match entry.layout {
+                    PackedLayout::Had128Iq2Xxs {
                         n_rows,
                         n_cols,
                         row_bytes,
@@ -3247,8 +3461,7 @@ impl GlimmerWeights {
                         weight_bytes,
                         su_offset,
                         su_bytes,
-                    } = entry.layout
-                    {
+                    } => {
                         let su_f16_bytes = p.data_slice()[su_offset..su_offset + su_bytes].to_vec();
                         let mat = GlimmerMat {
                             view: BufferView { buffer: dummy, offset: 0, len: 16 },
@@ -3270,23 +3483,84 @@ impl GlimmerWeights {
                             su_f16_bytes,
                         };
                         (mat, backing)
-                    } else {
+                    }
+                    PackedLayout::Raw {
+                        ggml_type,
+                        dims,
+                        offset,
+                        byte_size,
+                        ..
+                    } => {
+                        let n_cols = dims[0] as usize;
+                        let n_rows = dims[1] as usize;
+                        let row_bytes = ggml_type.row_byte_size(n_cols as u64)?;
+                        let mat = GlimmerMat {
+                            view: BufferView { buffer: dummy, offset: 0, len: 16 },
+                            ty: QuantType::try_from(ggml_type).unwrap_or(QuantType::F16),
+                            ggml_type,
+                            rows: n_rows as u32,
+                            cols: n_cols as u32,
+                            byte_offset: offset,
+                            byte_size,
+                            ilv: false,
+                            exl3: None,
+                        };
+                        let backing = GlimmerEmbdBacking::Exl3RawPack {
+                            pack: p.clone(),
+                            ggml_type,
+                            weight_offset: offset,
+                            row_bytes,
+                            n_rows,
+                            n_cols,
+                        };
+                        (mat, backing)
+                    }
+                    PackedLayout::Exl3 {
+                        rate,
+                        n_rows,
+                        n_cols,
+                        logical_rows,
+                        wire_offset,
+                        wire_bytes,
+                        su_offset,
+                        su_bytes,
+                        sv_offset,
+                        sv_bytes,
+                    } => {
+                        let su_f16_bytes = p.data_slice()[su_offset..su_offset + su_bytes].to_vec();
+                        let sv_f16_bytes = p.data_slice()[sv_offset..sv_offset + sv_bytes].to_vec();
+                        let mat = GlimmerMat {
+                            view: BufferView { buffer: dummy, offset: 0, len: 16 },
+                            ty: QuantType::IQ2XXS,
+                            ggml_type: GgmlType::IQ2_XXS,
+                            rows: logical_rows as u32,
+                            cols: d as u32,
+                            byte_offset: wire_offset,
+                            byte_size: wire_bytes,
+                            ilv: false,
+                            exl3: None,
+                        };
+                        let backing = GlimmerEmbdBacking::Exl3TrellisPack {
+                            pack: p.clone(),
+                            rate,
+                            wire_offset,
+                            n_rows,
+                            logical_rows,
+                            n_cols,
+                            logical_cols: d,
+                            su_f16_bytes,
+                            sv_f16_bytes,
+                        };
+                        (mat, backing)
+                    }
+                    _ => {
                         return Err(EngineError::TensorError {
                             name: "token_embd.weight".into(),
                             reason: "unexpected pack layout for EXL3 token_embd.weight".into(),
                         });
                     }
-                } else {
-                    return Err(EngineError::TensorError {
-                        name: "token_embd.weight".into(),
-                        reason: "missing token_embd.weight in EXL3 pack".into(),
-                    });
                 }
-            } else {
-                let emb = ckpt.embed_had128().ok_or_else(|| EngineError::TensorError {
-                    name: "token_embd.weight".into(),
-                    reason: "EXL3 checkpoint missing HAD128_IQ2_XXS embed_tokens".into(),
-                })?;
+            } else if let Some(emb) = ckpt.embed_had128() {
                 let su_f16_bytes = ckpt
                     .shards()
                     .require_f16(&emb.su_tensor, &[emb.hidden_size])?
@@ -3311,10 +3585,104 @@ impl GlimmerWeights {
                     su_f16_bytes,
                 };
                 (mat, backing)
+            } else if let Some(emb) = ckpt.embed_raw() {
+                let mat = GlimmerMat {
+                    view: BufferView { buffer: dummy, offset: 0, len: 16 },
+                    ty: QuantType::try_from(emb.ggml_type).unwrap_or(QuantType::F16),
+                    ggml_type: emb.ggml_type,
+                    rows: emb.vocab_size as u32,
+                    cols: emb.hidden_size as u32,
+                    byte_offset: 0,
+                    byte_size: emb.vocab_size * emb.row_bytes,
+                    ilv: false,
+                    exl3: None,
+                };
+                let backing = GlimmerEmbdBacking::Exl3RawCheckpoint {
+                    ckpt: ckpt.clone(),
+                    weight_tensor: emb.weight_tensor.clone(),
+                    ggml_type: emb.ggml_type,
+                    row_bytes: emb.row_bytes,
+                    n_rows: emb.vocab_size,
+                    n_cols: emb.hidden_size,
+                };
+                (mat, backing)
+            } else if let Some(desc) = ckpt.embed_exl3() {
+                let wire = ckpt.pack_matrix_wire(desc)?;
+                let wire_len = wire.len();
+                let su_f16_bytes = ckpt.matrix_su_bytes(desc)?.to_vec();
+                let sv_f16_bytes = ckpt.matrix_sv_bytes(desc)?.to_vec();
+                let mat = GlimmerMat {
+                    view: BufferView { buffer: dummy, offset: 0, len: 16 },
+                    ty: QuantType::IQ2XXS,
+                    ggml_type: GgmlType::IQ2_XXS,
+                    rows: desc.logical_rows as u32,
+                    cols: desc.logical_cols as u32,
+                    byte_offset: 0,
+                    byte_size: wire_len,
+                    ilv: false,
+                    exl3: None,
+                };
+                let backing = GlimmerEmbdBacking::Exl3TrellisCheckpoint {
+                    wire,
+                    rate: desc.rate,
+                    n_rows: desc.n_rows,
+                    logical_rows: desc.logical_rows,
+                    n_cols: desc.n_cols,
+                    logical_cols: desc.logical_cols,
+                    su_f16_bytes,
+                    sv_f16_bytes,
+                };
+                (mat, backing)
+            } else {
+                return Err(EngineError::TensorError {
+                    name: "token_embd.weight".into(),
+                    reason: "EXL3 checkpoint missing embed_tokens (HAD128_IQ2_XXS, EXL3, or BF16/F16/F32)".into(),
+                });
             }
         };
 
-        let output = load_exl3_mat("output.weight", d, vocab, &mut extra, &mut extra_gpu_bytes)?;
+        let output = if has_untied_head {
+            load_exl3_mat("output.weight", d, vocab, &mut extra, &mut extra_gpu_bytes)?
+        } else if tied_head {
+            if ckpt.embed_exl3().is_some() {
+                load_exl3_mat("token_embd.weight", d, vocab, &mut extra, &mut extra_gpu_bytes)?
+            } else if ckpt.embed_raw().is_some() {
+                // Convert tied raw BF16/F16/F32 embed_tokens to GPU F16 for fast Inkling2Quant lm_head.
+                let mut f16_vals = Vec::with_capacity(vocab * d);
+                let mut row_f32 = vec![0.0f32; d];
+                for r in 0..vocab {
+                    embd_backing.dequant_row_host(r, &mut row_f32)?;
+                    for &v in &row_f32 {
+                        f16_vals.push(f16::from_f32(v));
+                    }
+                }
+                let buf = device.alloc_shared_init(&f16_vals, Some("glm_exl3_tied_output_f16"))?;
+                let bytes = buf.len();
+                extra_gpu_bytes += bytes;
+                extra.push(buf.clone());
+                GlimmerMat {
+                    view: BufferView { buffer: buf, offset: 0, len: bytes },
+                    ty: QuantType::F16,
+                    ggml_type: GgmlType::F16,
+                    rows: vocab as u32,
+                    cols: d as u32,
+                    byte_offset: 0,
+                    byte_size: bytes,
+                    ilv: false,
+                    exl3: None,
+                }
+            } else {
+                return Err(EngineError::TensorError {
+                    name: "output.weight".into(),
+                    reason: "tied lm_head requires EXL3 or BF16/F16/F32 embed_tokens (or untied lm_head)".into(),
+                });
+            }
+        } else {
+            return Err(EngineError::TensorError {
+                name: "output.weight".into(),
+                reason: "EXL3 checkpoint missing lm_head (and tie_word_embeddings is false)".into(),
+            });
+        };
         let output_1b =
             build_or_load_head_1b_exl3(&device, &ckpt, pack.as_deref(), &output, &mut extra)?;
         if let Some(ref h1b) = output_1b {
@@ -3324,36 +3692,61 @@ impl GlimmerWeights {
         let output_norm =
             load_exl3_norm("output_norm.weight", d, false, &mut extra, &mut extra_gpu_bytes)?;
 
+        // Per-layer sandwich norms are zero-centered (`+1.0`) in Muse-Glimmer, raw (`+0.0`) in Qwen3.
+        let layer_norm_add_one = !config.is_qwen3();
         let mut layers = Vec::with_capacity(n_resident_layers);
         for il in 0..n_resident_layers {
             let n = |s: &str| format!("blk.{il}.{s}.weight");
+            let q_norm = match q_norm_shared.as_ref() {
+                Some(v) => v.clone(),
+                None => load_exl3_norm(&n("attn_q_norm"), hd, false, &mut extra, &mut extra_gpu_bytes)?,
+            };
+            let k_norm = match k_norm_shared.as_ref() {
+                Some(v) => v.clone(),
+                None => load_exl3_norm(&n("attn_k_norm"), hd, false, &mut extra, &mut extra_gpu_bytes)?,
+            };
+            let w_gate = if config.has_attn_gate {
+                Some(load_exl3_mat(&n("attn_gate"), d, q_dim, &mut extra, &mut extra_gpu_bytes)?)
+            } else {
+                None
+            };
+            let post_attn_norm = if config.has_post_norms {
+                Some(load_exl3_norm(
+                    &n("post_attention_norm"),
+                    d,
+                    layer_norm_add_one,
+                    &mut extra,
+                    &mut extra_gpu_bytes,
+                )?)
+            } else {
+                None
+            };
+            let post_ffw_norm = if config.has_post_norms {
+                Some(load_exl3_norm(
+                    &n("post_ffw_norm"),
+                    d,
+                    layer_norm_add_one,
+                    &mut extra,
+                    &mut extra_gpu_bytes,
+                )?)
+            } else {
+                None
+            };
             layers.push(GlimmerLayerWeights {
-                attn_norm: load_exl3_norm(&n("attn_norm"), d, true, &mut extra, &mut extra_gpu_bytes)?,
+                attn_norm: load_exl3_norm(&n("attn_norm"), d, layer_norm_add_one, &mut extra, &mut extra_gpu_bytes)?,
                 wq: load_exl3_mat(&n("attn_q"), d, q_dim, &mut extra, &mut extra_gpu_bytes)?,
                 wk: load_exl3_mat(&n("attn_k"), d, kv_dim, &mut extra, &mut extra_gpu_bytes)?,
                 wv: load_exl3_mat(&n("attn_v"), d, kv_dim, &mut extra, &mut extra_gpu_bytes)?,
-                w_gate: Some(load_exl3_mat(&n("attn_gate"), d, q_dim, &mut extra, &mut extra_gpu_bytes)?),
-                q_norm: q_norm_shared.clone(),
-                k_norm: k_norm_shared.clone(),
+                w_gate,
+                q_norm,
+                k_norm,
                 wo: load_exl3_mat(&n("attn_output"), q_dim, d, &mut extra, &mut extra_gpu_bytes)?,
-                post_attn_norm: Some(load_exl3_norm(
-                    &n("post_attention_norm"),
-                    d,
-                    true,
-                    &mut extra,
-                    &mut extra_gpu_bytes,
-                )?),
-                ffn_norm: load_exl3_norm(&n("ffn_norm"), d, true, &mut extra, &mut extra_gpu_bytes)?,
+                post_attn_norm,
+                ffn_norm: load_exl3_norm(&n("ffn_norm"), d, layer_norm_add_one, &mut extra, &mut extra_gpu_bytes)?,
                 ffn_gate: load_exl3_mat(&n("ffn_gate"), d, ff, &mut extra, &mut extra_gpu_bytes)?,
                 ffn_up: load_exl3_mat(&n("ffn_up"), d, ff, &mut extra, &mut extra_gpu_bytes)?,
                 ffn_down: load_exl3_mat(&n("ffn_down"), ff, d, &mut extra, &mut extra_gpu_bytes)?,
-                post_ffw_norm: Some(load_exl3_norm(
-                    &n("post_ffw_norm"),
-                    d,
-                    true,
-                    &mut extra,
-                    &mut extra_gpu_bytes,
-                )?),
+                post_ffw_norm,
             });
         }
 
@@ -3393,10 +3786,14 @@ impl GlimmerWeights {
                             reason: "expected Exl3 pack entry".into(),
                         });
                     };
-                    if n_cols != cols || logical_rows != rows {
+                    let exp_padded_cols = cols.next_multiple_of(EXL3_CHUNK_K);
+                    let exp_padded_rows = rows.next_multiple_of(EXL3_ROWS);
+                    if n_cols != exp_padded_cols || n_rows != exp_padded_rows || logical_rows != rows {
                         return Err(EngineError::TensorError {
                             name: name.to_string(),
-                            reason: format!("expected [{cols}, {rows}], got [{n_cols}, {logical_rows}]"),
+                            reason: format!(
+                                "expected [{exp_padded_cols}, {exp_padded_rows} (log {rows})], got [{n_cols}, {n_rows} (log {logical_rows})]"
+                            ),
                         });
                     }
                     // Keep tiny su/sv resident in GPU RAM; stream only the bulk trellis wire bytes.
@@ -3428,6 +3825,7 @@ impl GlimmerWeights {
                             su: BufferView { buffer: su_buf, offset: 0, len: su_bytes },
                             sv: BufferView { buffer: sv_buf, offset: 0, len: sv_bytes },
                             padded_rows: n_rows as u32,
+                            padded_cols: n_cols as u32,
                         }),
                     })
                 };
@@ -3438,39 +3836,61 @@ impl GlimmerWeights {
                 let wq = make_stream_spec(&n("attn_q"), d, q_dim, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
                 let wk = make_stream_spec(&n("attn_k"), d, kv_dim, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
                 let wv = make_stream_spec(&n("attn_v"), d, kv_dim, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
-                let w_gate = Some(make_stream_spec(
-                    &n("attn_gate"),
-                    d,
-                    q_dim,
-                    &mut cursor,
-                    &mut extra,
-                    &mut extra_gpu_bytes,
-                )?);
+                let w_gate = if config.has_attn_gate {
+                    Some(make_stream_spec(
+                        &n("attn_gate"),
+                        d,
+                        q_dim,
+                        &mut cursor,
+                        &mut extra,
+                        &mut extra_gpu_bytes,
+                    )?)
+                } else {
+                    None
+                };
                 let wo = make_stream_spec(&n("attn_output"), q_dim, d, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
                 let ffn_gate = make_stream_spec(&n("ffn_gate"), d, ff, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
                 let ffn_up = make_stream_spec(&n("ffn_up"), d, ff, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
                 let ffn_down = make_stream_spec(&n("ffn_down"), ff, d, &mut cursor, &mut extra, &mut extra_gpu_bytes)?;
                 let total_staging_bytes = align_up(cursor, 16384);
                 max_stage = max_stage.max(total_staging_bytes);
-                streamed.push(StreamedLayerSpec {
-                    attn_norm: load_exl3_norm(&n("attn_norm"), d, true, &mut extra, &mut extra_gpu_bytes)?,
-                    q_norm: q_norm_shared.clone(),
-                    k_norm: k_norm_shared.clone(),
-                    post_attn_norm: Some(load_exl3_norm(
+                let q_norm = match q_norm_shared.as_ref() {
+                    Some(v) => v.clone(),
+                    None => load_exl3_norm(&n("attn_q_norm"), hd, false, &mut extra, &mut extra_gpu_bytes)?,
+                };
+                let k_norm = match k_norm_shared.as_ref() {
+                    Some(v) => v.clone(),
+                    None => load_exl3_norm(&n("attn_k_norm"), hd, false, &mut extra, &mut extra_gpu_bytes)?,
+                };
+                let post_attn_norm = if config.has_post_norms {
+                    Some(load_exl3_norm(
                         &n("post_attention_norm"),
                         d,
-                        true,
+                        layer_norm_add_one,
                         &mut extra,
                         &mut extra_gpu_bytes,
-                    )?),
-                    ffn_norm: load_exl3_norm(&n("ffn_norm"), d, true, &mut extra, &mut extra_gpu_bytes)?,
-                    post_ffw_norm: Some(load_exl3_norm(
+                    )?)
+                } else {
+                    None
+                };
+                let post_ffw_norm = if config.has_post_norms {
+                    Some(load_exl3_norm(
                         &n("post_ffw_norm"),
                         d,
-                        true,
+                        layer_norm_add_one,
                         &mut extra,
                         &mut extra_gpu_bytes,
-                    )?),
+                    )?)
+                } else {
+                    None
+                };
+                streamed.push(StreamedLayerSpec {
+                    attn_norm: load_exl3_norm(&n("attn_norm"), d, layer_norm_add_one, &mut extra, &mut extra_gpu_bytes)?,
+                    q_norm,
+                    k_norm,
+                    post_attn_norm,
+                    ffn_norm: load_exl3_norm(&n("ffn_norm"), d, layer_norm_add_one, &mut extra, &mut extra_gpu_bytes)?,
+                    post_ffw_norm,
                     wq,
                     wk,
                     wv,
@@ -3585,6 +4005,12 @@ impl GlimmerWeights {
         if let Some(emb) = ckpt.embed_had128() {
             total_params += (emb.vocab_size as u64) * (emb.hidden_size as u64);
             active_params += emb.hidden_size as u64;
+        } else if let Some(emb) = ckpt.embed_raw() {
+            total_params += (emb.vocab_size as u64) * (emb.hidden_size as u64);
+            active_params += emb.hidden_size as u64;
+        } else if let Some(emb) = ckpt.embed_exl3() {
+            total_params += (emb.logical_rows as u64) * (emb.logical_cols as u64);
+            active_params += emb.logical_cols as u64;
         }
         let param_stats = ParamStats {
             total_params,
@@ -3617,14 +4043,28 @@ impl GlimmerWeights {
         })
     }
 
-    /// Estimates total GPU weight bytes for an EXL3 checkpoint (all layers + EXL3 K2 `lm_head`,
+    /// Estimates total GPU weight bytes for an EXL3 checkpoint (all layers + `lm_head`,
     /// excluding CPU-only `HAD128_IQ2_XXS` `embed_tokens`).
     pub fn estimate_all_resident_exl3_gpu_bytes(ckpt: &Exl3Checkpoint) -> usize {
         let n_layers = ckpt.config().n_layers;
         let layers_sum: usize = (0..n_layers)
             .map(|il| exl3_layer_mat_bytes(ckpt, None, il))
             .sum();
-        let lm_head_bytes = exl3_mat_bytes(ckpt, None, "output.weight");
+        let lm_head_bytes = if ckpt.matrix_by_loopy_name("output.weight").is_some() {
+            exl3_mat_bytes(ckpt, None, "output.weight")
+        } else if ckpt.config().tie_word_embeddings {
+            if let Some(d) = ckpt.embed_exl3() {
+                align_up(d.rate.wire_bytes(d.n_rows, d.n_cols).unwrap_or(0), 64)
+                    + align_up(d.n_cols * 2, 64)
+                    + align_up(d.n_rows * 2, 64)
+            } else if let Some(emb) = ckpt.embed_raw() {
+                emb.vocab_size * emb.hidden_size * 2
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         layers_sum + lm_head_bytes + (8 << 20)
     }
 

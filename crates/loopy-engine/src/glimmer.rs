@@ -1362,7 +1362,7 @@ impl MetalGlimmerEngine {
         let xh_stride = d.max(q_dim).max(ff) as u32;
         let xh = alloc_priv(Qwen4QuantKernels::mmh_halves(xh_stride, mt as u32), 2, "glm_xh")?;
         let exl3_x_rot_bytes = if weights.is_exl3() {
-            Exl3Kernels::x_rot_scratch_bytes(xh_stride, mt.max(max_head_tok) as u32)
+            Exl3Kernels::x_rot_scratch_bytes(xh_stride.next_multiple_of(256), mt.max(max_head_tok) as u32)
         } else {
             16
         };
