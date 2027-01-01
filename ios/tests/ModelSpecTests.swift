@@ -84,7 +84,25 @@ struct ModelSpecTests {
         precondition(DrafterSpec.shouldRetain(d30, excludingTargetID: "ora19", installedTargets: ora19AndOra))
         precondition(!DrafterSpec.shouldRetain(d30, excludingTargetID: "ora19", installedTargets: [("ora19", d30), ("distill4b", d4b)]))
 
-        // 6. Real Muse-Distill-4B-V3 / V2 EXL3 + Muse-Distill-1.7B GGUF drafters & packages.
+        // 6. Real Muse-Distill-4B-V4 / V3 / V2 EXL3 + Muse-Distill-1.7B GGUF drafters & packages.
+        let dm4v4 = DrafterSpec.muse4BV4
+        precondition(dm4v4.fileName == "dflash-muse-v4-4b-3L-Q3_K-MIX.gguf")
+        precondition(dm4v4.fileSize == 118_019_328)
+        precondition(dm4v4.displaySize == "118 MB")
+        precondition(dm4v4.fileSHA256 == "07b6f2c72506e5945d0bba081154c5e3190ca59633f49acc00f63e0e847f615c")
+        precondition(dm4v4.source.absoluteString.contains("thecsguy/Muse-Distill-4B-V4-EXL3/resolve/6c286bd88df7cc7b4978aca12443e45244d97ead"))
+
+        let p4bv4 = Exl3PackageSpec.muse4BV4
+        precondition(p4bv4.directoryName == "Muse-Distill-4B-V4-1.89G")
+        precondition(p4bv4.files.count == 7)
+        precondition(p4bv4.totalDownloadSize == 2_027_522_076)
+        precondition(p4bv4.requiredRuntimeFiles.count == 6)
+        precondition(p4bv4.files.filter(\.isWeightShard).count == 1)
+        for file in p4bv4.files {
+            precondition(file.sha256.count == 64)
+            precondition(file.source.absoluteString.contains("6c286bd88df7cc7b4978aca12443e45244d97ead/4b-1.89g"))
+        }
+
         let dm4v3 = DrafterSpec.muse4BV3
         precondition(dm4v3.fileName == "dflash-muse-v3-4b-3L-Q3_K-MIX.gguf")
         precondition(dm4v3.fileSize == 118_019_328)
@@ -139,9 +157,10 @@ struct ModelSpecTests {
             precondition(file.source.absoluteString.contains("a00560177316e32f7ae01cd471445c9d73220ea9/4b-1.10g"))
         }
 
-        // Deleting muse4b (V3) does not affect muse4bMini's V2 drafter, and vice versa.
+        // Deleting muse4b (V4) does not affect muse4bMini's V2 drafter or muse17b's drafter.
+        precondition(!DrafterSpec.shouldRetain(dm4v4, excludingTargetID: "muse4b", installedTargets: [("muse4b", dm4v4), ("muse4bMini", dm4)]))
+        precondition(!DrafterSpec.shouldRetain(dm4v4, excludingTargetID: "muse4b", installedTargets: [("muse4b", dm4v4), ("muse17b", dm17)]))
         precondition(!DrafterSpec.shouldRetain(dm4v3, excludingTargetID: "muse4b", installedTargets: [("muse4b", dm4v3), ("muse4bMini", dm4)]))
-        precondition(!DrafterSpec.shouldRetain(dm4v3, excludingTargetID: "muse4b", installedTargets: [("muse4b", dm4v3), ("muse17b", dm17)]))
         precondition(DrafterSpec.shouldRetain(dm4, excludingTargetID: "muse4b", installedTargets: [("muse4b", dm4), ("muse4bMini", dm4)]))
     }
 }

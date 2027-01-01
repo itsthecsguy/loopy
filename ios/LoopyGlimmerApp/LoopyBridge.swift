@@ -179,16 +179,49 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     /// Thinking and answer together.
-    private static let maxReplyTokens: UInt32 = 2048
+    private static let maxReplyTokens: UInt32 = 4096
 
     @Published private(set) var state: State = .idle
     @Published private(set) var stopping = false
     /// True while the first load compares two memory setups.
     @Published private(set) var findingSetup = false
+    @Published private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
     @Published var drafterEnabled: Bool {
         didSet { UserDefaults.standard.set(drafterEnabled, forKey: "drafterEnabled") }
     }
-    private(set) var telemetry = GlimmerTelemetry()
+    @Published var effortMode: EffortMode {
+        didSet { UserDefaults.standard.set(effortMode.rawValue, forKey: "effortMode") }
+    }
+    @Published private(set) var telemetry = GlimmerTelemetry()
+
+    var thermalLevel: Int {
+        switch thermalState {
+        case .nominal: return 0
+        case .fair: return 1
+        case .serious: return 2
+        case .critical: return 3
+        @unknown default: return 1
+        }
+    }
+
+    var effectiveEffortMode: EffortMode {
+        effortMode.effective(thermalLevel: thermalLevel)
+    }
+
+    var isEffortThermallyCapped: Bool {
+        effortMode.isThermallyCapped(thermalLevel: thermalLevel)
+    }
+
+    var residencySummary: String {
+        let total = telemetry.residentLayers + telemetry.streamedLayers
+        if total > 0 {
+            let layerText = telemetry.streamedLayers == 0
+                ? "\(telemetry.residentLayers)/\(total)L"
+                : "\(telemetry.residentLayers)/\(total)L"
+            return telemetry.hasDrafter ? "\(layerText) · DFlash-2" : layerText
+        }
+        return ModelStore.gb(ModelStore.Target.selected.retained)
+    }
     var inBackground = false {
         didSet {
             guard inBackground != oldValue else { return }
@@ -235,6 +268,8 @@ final class LoopyGlimmerBridge: ObservableObject {
             UserDefaults.standard.set(true, forKey: "drafterEnabled")
         }
         drafterEnabled = UserDefaults.standard.bool(forKey: "drafterEnabled")
+        effortMode = EffortMode(rawValue: UserDefaults.standard.string(forKey: "effortMode") ?? "") ?? .auto
+        thermalState = ProcessInfo.processInfo.thermalState
         observePhoneState()
     }
 
@@ -381,32 +416,50 @@ final class LoopyGlimmerBridge: ObservableObject {
     private struct LoadError: Error { let message: String }
 
     private func create(modelPath: String, drafterPath: String?, layers: Int32) -> Swift.Result<OpaquePointer, LoadError> {
+        let target = ModelStore.Target.selected
         var cfg = loopy_glimmer_default_config()
+        cfg.ctx_len = target.defaultContextLength
+        cfg.shorten_long_messages = 1
         cfg.resident_layers_override = layers
+        cfg.reasoning_strength = effectiveEffortMode.reasoningStrength
+        let residency: String
+        switch target {
+        case .muse4b, .muse4bMini, .muse17b:
+            residency = "\(ModelStore.gb(target.retained)) resident"
+        case .ora19, .ora, .wsp:
+            residency = "\(layers)L resident, \(ModelStore.gb(target.retained))"
+        }
+        let runtimeContext = DeviceCatalog.current.runtimeContext(
+            modelName: target.familyTitle,
+            residency: residency
+        )
         var err = [CChar](repeating: 0, count: 1024)
         let packDir = (modelPath as NSString).deletingLastPathComponent
         let created: OpaquePointer? = packDir.withCString { packPtr in
             (Bundle.main.resourcePath ?? "").withCString { libPtr in
-                cfg.pack_dir = packPtr
-                cfg.metallib_dir = libPtr
-                if let dp = drafterPath {
-                    return dp.withCString { dPtr in
-                        // Measures once whether all layers in RAM are faster here than streaming the last ones.
-                        // Not in low power mode: later replies are compared with these times.
-                        let slow = ProcessInfo.processInfo.isLowPowerModeEnabled
-                            || ProcessInfo.processInfo.thermalState.rawValue
-                            >= ProcessInfo.ThermalState.serious.rawValue
-                        return loopy_glimmer_create_measured(
-                            modelPath, dPtr, &cfg, Self.memoryChoicePath, !slow,
-                            { user in
-                                guard let user else { return }
-                                let bridge = Unmanaged<LoopyGlimmerBridge>.fromOpaque(user).takeUnretainedValue()
-                                DispatchQueue.main.async { bridge.findingSetup = true }
-                            },
-                            Unmanaged.passUnretained(self).toOpaque(), &err, err.count)
+                runtimeContext.withCString { rcPtr in
+                    cfg.pack_dir = packPtr
+                    cfg.metallib_dir = libPtr
+                    cfg.runtime_context = rcPtr
+                    if let dp = drafterPath {
+                        return dp.withCString { dPtr in
+                            // Measures once whether all layers in RAM are faster here than streaming the last ones.
+                            // Not in low power mode: later replies are compared with these times.
+                            let slow = ProcessInfo.processInfo.isLowPowerModeEnabled
+                                || ProcessInfo.processInfo.thermalState.rawValue
+                                >= ProcessInfo.ThermalState.serious.rawValue
+                            return loopy_glimmer_create_measured(
+                                modelPath, dPtr, &cfg, Self.memoryChoicePath, !slow,
+                                { user in
+                                    guard let user else { return }
+                                    let bridge = Unmanaged<LoopyGlimmerBridge>.fromOpaque(user).takeUnretainedValue()
+                                    DispatchQueue.main.async { bridge.findingSetup = true }
+                                },
+                                Unmanaged.passUnretained(self).toOpaque(), &err, err.count)
+                        }
                     }
+                    return loopy_glimmer_create(modelPath, nil, &cfg, &err, err.count)
                 }
-                return loopy_glimmer_create(modelPath, nil, &cfg, &err, err.count)
             }
         }
         guard let h = created else { return .failure(LoadError(message: String(cString: err))) }
@@ -535,7 +588,7 @@ final class LoopyGlimmerBridge: ObservableObject {
                 } else if rc == -6 && useLessMemory() {
                     // ContentView loads the model again when it sees `.idle`.
                     state = .idle
-                    result.note = "The phone ran out of graphics memory. Loading a smaller setup, please ask again."
+                    result.note = "This \(DeviceCatalog.current.deviceNoun) ran out of graphics memory. Loading a smaller setup, please ask again."
                 } else if rc == -5 {
                     result.note = "That message is too long for the model."
                 } else if box.cancelled {
@@ -692,17 +745,24 @@ final class LoopyGlimmerBridge: ObservableObject {
     }
 
     private func syncThermalState() {
+        let currentThermal = ProcessInfo.processInfo.thermalState
         let level: UInt32
-        switch ProcessInfo.processInfo.thermalState {
+        switch currentThermal {
         case .nominal: level = 0
         case .fair: level = 1
         case .serious: level = 2
         case .critical: level = 3
         @unknown default: level = 1
         }
-        queue.async { [weak self] in
-            guard let h = self?.handle else { return }
-            loopy_glimmer_set_thermal_state(h, level)
+        // Lock-free atomic update inside loopy-ffi: safe to invoke concurrently with an active reply
+        // instead of queuing behind the serial inference queue.
+        handleLock.withLock {
+            if let h = handle {
+                loopy_glimmer_set_thermal_state(h, level)
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.thermalState = currentThermal
         }
     }
 }

@@ -63,6 +63,8 @@ pub(crate) struct ChatPrompt {
     cuts: Vec<Cut>,
     /// Date in the system prompt, fixed by the first message of the conversation.
     pub(crate) date: Option<String>,
+    /// Optional device/runtime line injected into the system prompt and hashed into `chat_digest`.
+    pub(crate) runtime_context: Option<String>,
 }
 
 impl ChatPrompt {
@@ -88,7 +90,15 @@ impl ChatPrompt {
             dropped: 0,
             cuts: Vec::new(),
             date: None,
+            runtime_context: None,
         }
+    }
+
+    pub(crate) fn set_runtime_context(&mut self, ctx: Option<String>) {
+        self.runtime_context = ctx.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
     }
 
     /// Forgets the conversation. The next one gets the date of its first message.
@@ -103,6 +113,11 @@ impl ChatPrompt {
     fn chat_digest(&self, messages: &[(ChatRole, &str)]) -> [u8; 32] {
         let mut digest = Sha256::new();
         digest.update(self.reasoning_strength.to_le_bytes());
+        if let Some(ctx) = self.runtime_context.as_deref().filter(|s| !s.is_empty()) {
+            digest.update([0xFF]);
+            digest.update((ctx.len() as u64).to_le_bytes());
+            digest.update(ctx.as_bytes());
+        }
         for &(role, text) in messages {
             digest.update([u8::from(role == ChatRole::User)]);
             digest.update((text.len() as u64).to_le_bytes());
@@ -167,11 +182,18 @@ impl ChatPrompt {
     }
 
     fn dated_ids(&self, messages: &[ChatMessage], reply: bool, date: &str) -> Result<Vec<u32>> {
+        let runtime_ctx = self.runtime_context.as_deref().filter(|s| !s.is_empty());
         if self.is_qwen3 {
             let mut full = Vec::with_capacity(messages.len() + 1);
-            full.push(ChatMessage::system(format!(
-                "You are Muse, a helpful on-device AI assistant distilled from Muse Glimmer 1.5. Today's date is {date}."
-            )));
+            let system = match runtime_ctx {
+                Some(ctx) => format!(
+                    "You are Muse, a helpful on-device AI assistant distilled from Muse Glimmer 1.5. Today's date is {date}.\n{ctx}"
+                ),
+                None => format!(
+                    "You are Muse, a helpful on-device AI assistant distilled from Muse Glimmer 1.5. Today's date is {date}."
+                ),
+            };
+            full.push(ChatMessage::system(system));
             full.extend_from_slice(messages);
             let opts = ChatFormatOptions {
                 add_generation_prompt: reply,
@@ -181,6 +203,20 @@ impl ChatPrompt {
             return self.encode(&format_qwen4_chat_with_options(&full, opts));
         }
         let opts = ChatFormatOptions { add_generation_prompt: reply, ..Default::default() };
+        if let Some(ctx) = runtime_ctx {
+            let mut full = Vec::with_capacity(messages.len() + 1);
+            match messages.first() {
+                Some(first) if matches!(first.role, ChatRole::System | ChatRole::Developer) => {
+                    full.push(ChatMessage::new(first.role, format!("{}\n\n{ctx}", first.content)));
+                    full.extend_from_slice(&messages[1..]);
+                }
+                _ => {
+                    full.push(ChatMessage::system(ctx));
+                    full.extend_from_slice(messages);
+                }
+            }
+            return self.encode(&format_glimmer_chat_with(&full, opts, self.reasoning_strength, Some(date)));
+        }
         self.encode(&format_glimmer_chat_with(messages, opts, self.reasoning_strength, Some(date)))
     }
 
@@ -729,6 +765,61 @@ mod tests {
         let rendered_chat = text_of(&p, &chat_ids);
         assert!(rendered_chat.contains(&expected_system), "unexpected chat_ids prompt: {rendered_chat:?}");
         assert!(!rendered_chat.contains("You are a helpful assistant."));
+    }
+
+    #[test]
+    fn runtime_context_injected_into_both_qwen3_and_glimmer_prompts() {
+        let ctx = "Runtime: 100% local & offline on iPhone 17 Pro · Apple A19 Pro GPU · iOS 26 in Loopy (Muse 4B V4, 1.9 GB resident).";
+        let gguf = GgufFile::from_bytes(build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        let tok = Arc::new(Tokenizer::from_gguf(&gguf).unwrap());
+
+        // Qwen3 path
+        let mut q3 = ChatPrompt::new_for_arch(tok.clone(), 8, true);
+        q3.date = Some(DATE.into());
+        q3.set_runtime_context(Some(format!("  {ctx}  ")));
+        let q3_ids = q3.fit(&[(ChatRole::User, "Where are you running?")], 4096).unwrap();
+        let q3_rendered = text_of(&q3, &q3_ids);
+        assert!(q3_rendered.contains(ctx), "Qwen3 prompt missing runtime_context: {q3_rendered:?}");
+        assert!(q3_rendered.contains("Today's date is 2026-12-25."), "Qwen3 prompt missing date: {q3_rendered:?}");
+        assert!(q3_rendered.ends_with("<|im_start|>assistant\n<think>"));
+
+        // Glimmer path
+        let mut glm = ChatPrompt::new_for_arch(tok, 8, false);
+        glm.date = Some(DATE.into());
+        glm.set_runtime_context(Some(ctx.into()));
+        let glm_ids = glm.fit(&[(ChatRole::User, "Where are you running?")], 4096).unwrap();
+        let glm_rendered = text_of(&glm, &glm_ids);
+        assert!(glm_rendered.contains(ctx), "Glimmer prompt missing runtime_context: {glm_rendered:?}");
+        assert!(glm_rendered.contains("Current date: 2026-12-25."));
+        assert!(glm_rendered.contains("Reasoning strength: 8."));
+
+        // KV prefix stays stable across turns with runtime_context set.
+        let turn1 = q3.fit(&[(ChatRole::User, "Hi")], 4096).unwrap();
+        let turn2 = q3
+            .fit(&[(ChatRole::User, "Hi"), (ChatRole::Assistant, "Hello!"), (ChatRole::User, "Device?")], 4096)
+            .unwrap();
+        let sys_len = q3.dated_ids(&[], false, DATE).unwrap().len();
+        assert_eq!(turn1[..sys_len], turn2[..sys_len]);
+    }
+
+    #[test]
+    fn runtime_context_hashed_into_chat_digest() {
+        use ChatRole::{Assistant, User};
+        let chat = [(User, "Where are you?"), (Assistant, "On your iPhone."), (User, "Great!")];
+        let mut a = mini();
+        a.set_runtime_context(Some("Runtime: iPhone 17 Pro · A19 Pro".into()));
+        let note = a.context_note(&chat);
+
+        let mut same = mini();
+        same.set_runtime_context(Some("Runtime: iPhone 17 Pro · A19 Pro".into()));
+        assert!(same.restore_note(&note, &chat), "matching runtime_context must restore");
+
+        let mut different = mini();
+        different.set_runtime_context(Some("Runtime: iPad Pro (M4) · M4".into()));
+        assert!(!different.restore_note(&note, &chat), "different runtime_context must invalidate digest");
+
+        let mut empty = mini();
+        assert!(!empty.restore_note(&note, &chat), "missing runtime_context must invalidate digest");
     }
 
     #[test]

@@ -12,7 +12,7 @@ extern "C" {
 typedef struct LoopyGlimmerHandle LoopyGlimmerHandle;
 
 typedef struct LoopyGlimmerConfig {
-    /** Maximum context length (e.g. 2048 or 4096). 0 uses default (4096). */
+    /** Maximum context length (e.g. 2048, 4096, or 8192). 0 uses default (4096 for Glimmer 30B, 8192 for Qwen3). */
     uint32_t ctx_len;
     /** Maximum tokens per forward chunk. 0 (default) = automatic: 128 with the memory-saving options, else 512. */
     uint32_t max_tok;
@@ -33,11 +33,16 @@ typedef struct LoopyGlimmerConfig {
     /** 1 = send the prompt as raw text instead of Muse Glimmer's chat format. */
     uint8_t raw_prompt;
     /**
-     * 0 (default) = a very long message is dropped like any other when the chat outgrows the context, even if
-     * hardly anything remains. 1 = the middle of it is left out instead. The model then still sees part of it, but
-     * up to half the context is read again.
+     * 0 = a very long message is dropped like any other when the chat outgrows the context, even if
+     * hardly anything remains. 1 (default) = the middle of it is left out instead. The model then still sees part of it,
+     * but up to half the context is read again.
      */
     uint8_t shorten_long_messages;
+    /**
+     * Optional runtime environment line injected into the system prompt (both Qwen3 and Glimmer)
+     * and hashed into the context-save digest so KV reuse stays valid across turns. NULL = none.
+     */
+    const char* runtime_context;
 } LoopyGlimmerConfig;
 
 typedef struct LoopyGlimmerStats {
@@ -95,7 +100,7 @@ typedef struct LoopyChatMessage {
  */
 typedef bool (*LoopyTokenCallback)(const char* utf8_piece, bool is_reasoning, void* user_data);
 
-/** Returns default iOS-optimized configuration (head_disk_refine=1, kv_q8=1, ctx_len=4096). */
+/** Returns default iOS-optimized configuration (head_disk_refine=1, kv_q8=1, ctx_len=0 [auto 4096/8192], shorten_long_messages=1). */
 LoopyGlimmerConfig loopy_glimmer_default_config(void);
 
 /** Returns live available Jetsam memory in bytes on iOS (or Metal recommended working set on macOS). */
@@ -381,7 +386,7 @@ void loopy_glimmer_memory_warning(LoopyGlimmerHandle* handle);
 void loopy_glimmer_signal_memory_warning(void);
 
 /**
- * Call when ProcessInfo.processInfo.thermalState changes:
+ * Thread-safe: call when ProcessInfo.processInfo.thermalState changes, even while a reply is running:
  * 0 = nominal, 1 = fair, 2 = serious, 3 = critical.
  */
 void loopy_glimmer_set_thermal_state(LoopyGlimmerHandle* handle, uint32_t thermal_state);

@@ -43,7 +43,7 @@ final class ModelStore: NSObject, ObservableObject {
         var otherTargets: [Target] { Self.allCases.filter { $0 != self } }
         var exl3Package: Exl3PackageSpec? {
             switch self {
-            case .muse4b: return .muse4BV3
+            case .muse4b: return .muse4BV4
             case .muse4bMini: return .muse4BMini
             case .ora19: return .ora19Bpw
             case .muse17b, .ora, .wsp: return nil
@@ -51,15 +51,25 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var familyTitle: String {
             switch self {
-            case .muse4b: return "Muse Distill 4B V3"
+            case .muse4b: return "Muse Distill 4B V4"
             case .muse4bMini: return "Muse Distill 4B V2"
             case .muse17b: return "Muse Distill 1.7B"
             case .ora19, .ora, .wsp: return "Muse Glimmer 1.5 30B"
             }
         }
+        var shortName: String {
+            switch self {
+            case .muse4b: return "Muse 4B V4"
+            case .muse4bMini: return "Muse 4B Mini"
+            case .muse17b: return "Muse 1.7B"
+            case .ora19: return "Ora 1.9bpw"
+            case .ora: return "Ora 2.5bpw"
+            case .wsp: return "WSP IQ3"
+            }
+        }
         var title: String {
             switch self {
-            case .muse4b: return "Muse 4B V3 (1.9 GB)"
+            case .muse4b: return "Muse 4B V4 (1.9 GB)"
             case .muse4bMini: return "Muse 4B Mini (1.1 GB)"
             case .muse17b: return "Muse 1.7B (1 GB)"
             case .ora19: return "Ora 1.9bpw (6.6 GB)"
@@ -69,7 +79,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var navigationTitle: String {
             switch self {
-            case .muse4b: return "Loopy · Muse 4B V3"
+            case .muse4b: return "Loopy · Muse 4B V4"
             case .muse4bMini: return "Loopy · 4B Mini"
             case .muse17b: return "Loopy · Muse 1.7B"
             case .ora19: return "Loopy · Ora 1.9"
@@ -79,7 +89,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var fileName: String {
             switch self {
-            case .muse4b: return Exl3PackageSpec.muse4BV3.directoryName
+            case .muse4b: return Exl3PackageSpec.muse4BV4.directoryName
             case .muse4bMini: return Exl3PackageSpec.muse4BMini.directoryName
             case .muse17b: return "Muse-Distill-1.7B-Ora-Q4_K.gguf"
             case .ora19: return Exl3PackageSpec.ora19Bpw.directoryName
@@ -92,7 +102,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var fileSize: Int64 {
             switch self {
-            case .muse4b: return Exl3PackageSpec.muse4BV3.totalDownloadSize
+            case .muse4b: return Exl3PackageSpec.muse4BV4.totalDownloadSize
             case .muse4bMini: return Exl3PackageSpec.muse4BMini.totalDownloadSize
             case .muse17b: return 1_023_621_024
             case .ora19: return Exl3PackageSpec.ora19Bpw.totalDownloadSize
@@ -111,7 +121,7 @@ final class ModelStore: NSObject, ObservableObject {
         var source: URL {
             switch self {
             case .muse4b:
-                return Exl3PackageSpec.muse4BV3.files[0].source
+                return Exl3PackageSpec.muse4BV4.files[0].source
             case .muse4bMini:
                 return Exl3PackageSpec.muse4BMini.files[0].source
             case .muse17b:
@@ -145,12 +155,39 @@ final class ModelStore: NSObject, ObservableObject {
             case .wsp: return 11_600_000_000
             }
         }
+        var defaultContextLength: UInt32 {
+            switch self {
+            case .muse4b, .muse4bMini, .muse17b: return 8192
+            case .ora19, .ora, .wsp: return 4096
+            }
+        }
+        /// Estimated resident GPU working set (weights + drafter + KV + scratch) in GiB.
+        var estimatedWorkingSetGiB: Double {
+            switch self {
+            case .muse4b: return 2.45
+            case .muse4bMini: return 1.65
+            case .muse17b: return 1.45
+            case .ora19: return 6.95
+            case .ora: return 8.20
+            case .wsp: return 9.80
+            }
+        }
+        var shortSummary: String {
+            switch self {
+            case .muse4b: return "4.0-bit Tied EXL3 · calibrated reasoning & knowledge"
+            case .muse4bMini: return "2.07-bit EXL3 · ultra-compact 4B"
+            case .muse17b: return "Q4_K GGUF · pocket speed & lowest RAM"
+            case .ora19: return "1.9-bit EXL3 · compact 30B MoE"
+            case .ora: return "2.5-bit GGUF · full 30B MoE"
+            case .wsp: return "IQ3 GGUF · experimental 30B MoE"
+            }
+        }
         var setupHeadroom: Int64 { min(max(fileSize / 10, 200_000_000), 500_000_000) }
         var setupSize: Int64 { fileSize + retained + setupHeadroom }
         var migrationFreeSpace: Int64 { leanPackSize + setupHeadroom }
         var verifiedKey: String {
             switch self {
-            case .muse4b: return "verifiedMuse4BV3"
+            case .muse4b: return "verifiedMuse4BV4"
             case .muse4bMini: return "verifiedMuse4BMini"
             case .muse17b: return "verifiedMuse17B"
             case .ora19: return "verifiedOra19"
@@ -160,7 +197,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var resumeFile: String {
             switch self {
-            case .muse4b: return "muse4bV3.resume"
+            case .muse4b: return "muse4bV4.resume"
             case .muse4bMini: return "muse4bMini.resume"
             case .muse17b: return "muse17b.resume"
             case .ora19: return "ora19.resume"
@@ -173,7 +210,7 @@ final class ModelStore: NSObject, ObservableObject {
         /// `DrafterSpec` share one installed drafter on disk.
         var drafter: DrafterSpec? {
             switch self {
-            case .muse4b: return .muse4BV3
+            case .muse4b: return .muse4BV4
             case .muse4bMini: return .muse4BV2
             case .muse17b: return .muse17B
             case .ora19, .ora, .wsp: return .glimmer30B
@@ -257,6 +294,18 @@ final class ModelStore: NSObject, ObservableObject {
         case .preparing, .downloading: return false
         default: return true
         }
+    }
+
+    /// Returns true if `candidate` already has a prepared slim target on disk.
+    func isInstalled(_ candidate: Target) -> Bool {
+        let fm = FileManager.default
+        if let pkg = candidate.exl3Package {
+            let dir = folder.appendingPathComponent(pkg.directoryName)
+            let manifest = dir.appendingPathComponent(Exl3PackageSpec.slimManifestName)
+            return fm.fileExists(atPath: manifest.path)
+        }
+        return fm.fileExists(atPath: folder.appendingPathComponent(candidate.slimFileName).path)
+            || fm.fileExists(atPath: folder.appendingPathComponent(candidate.fileName).path)
     }
 
     /// Called after the engine has let go of the former model and the transfer queues are idle.

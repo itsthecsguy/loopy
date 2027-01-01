@@ -77,7 +77,18 @@ struct DrafterSpec: Equatable, Hashable {
         leanPackSize: 880_000_000
     )
 
-    /// 3-layer on-policy KL DFlash-2 drafter for Muse-Distill-4B-V3 (`muse4b`).
+    /// 3-layer on-policy KL DFlash-2 drafter for Muse-Distill-4B-V4 (`muse4b`).
+    static let muse4BV4 = DrafterSpec(
+        fileName: "dflash-muse-v4-4b-3L-Q3_K-MIX.gguf",
+        fileSize: 118_019_328,
+        fileSHA256: "07b6f2c72506e5945d0bba081154c5e3190ca59633f49acc00f63e0e847f615c",
+        source: URL(string:
+            "https://huggingface.co/thecsguy/Muse-Distill-4B-V4-EXL3/resolve/6c286bd88df7cc7b4978aca12443e45244d97ead/dflash-muse-v4-4b-3L-Q3_K-MIX.gguf")!,
+        verifiedKey: "verifiedDrafterMuse4BV4",
+        leanPackSize: 112_000_000
+    )
+
+    /// 3-layer on-policy KL DFlash-2 drafter for Muse-Distill-4B-V3 (legacy).
     static let muse4BV3 = DrafterSpec(
         fileName: "dflash-muse-v3-4b-3L-Q3_K-MIX.gguf",
         fileSize: 118_019_328,
@@ -170,6 +181,33 @@ struct Exl3PackageSpec: Equatable, Hashable {
                 f("model.safetensors.index.json", 186_674, "7f25a74ba97cf36e5a9ec518e091250c01484bb2164f843373ff6aebc9d8d4c4", weight: true),
                 f("model-00002-of-00002.safetensors", 1_265_003_464, "b84b4940228e6eae780d6d4a0ad7182147f22aaaef6a98db3d924d10b28326b4", weight: true),
                 f("model-00001-of-00002.safetensors", 5_341_626_112, "80885102d029bf9363bc1039545870aa22ed569e289eff787e9895ceb56880a5", weight: true),
+            ]
+        )
+    }()
+
+    /// `thecsguy/Muse-Distill-4B-V4-EXL3` (`4b-1.89g`, 4.00 bpw Tied EXL3 K4, calibrated 6-domain RLVR + identity)
+    /// pinned at commit `6c286bd88df7cc7b4978aca12443e45244d97ead`.
+    static let muse4BV4: Exl3PackageSpec = {
+        let base = "https://huggingface.co/thecsguy/Muse-Distill-4B-V4-EXL3/resolve/6c286bd88df7cc7b4978aca12443e45244d97ead/4b-1.89g"
+        func f(_ name: String, _ size: Int64, _ sha256: String, weight: Bool) -> RemoteFile {
+            RemoteFile(
+                name: name,
+                size: size,
+                sha256: sha256,
+                source: URL(string: "\(base)/\(name)")!,
+                isWeightShard: weight
+            )
+        }
+        return Exl3PackageSpec(
+            directoryName: "Muse-Distill-4B-V4-1.89G",
+            files: [
+                f("config.json", 1_998, "fca2888dcd4ed9acc528ad65f9d888de5c9088f06540166232c2b4e7cbf1b063", weight: false),
+                f("generation_config.json", 214, "028f9b08bebcba78d1e94fc0ab292061dac9560f6d21f019a7f48a3a7caeb8af", weight: false),
+                f("chat_template.jinja", 4_049, "3802169b2a02b81e6adb7ab4f64f91ff02db753c8c3a64a01c35192d3a61d8d7", weight: false),
+                f("tokenizer_config.json", 693, "928c3c44a7d2168cede835051a5f630c22b9ef4c6f6bd672d2ba8677af2343b3", weight: false),
+                f("tokenizer.json", 11_422_650, "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506", weight: false),
+                f("quantization_config.json", 348, "7d60e3f065cb21d72021f5031ad6f5948650d0791035200a946a0595d4aced5f", weight: false),
+                f("model.safetensors", 2_016_092_124, "20ee927e78ea0700cf6f2e12a2099f14161e4c7525b287b93ec0f096a9694da8", weight: true),
             ]
         )
     }()

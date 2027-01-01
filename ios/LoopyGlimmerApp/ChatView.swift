@@ -1,90 +1,274 @@
 import SwiftUI
 import UIKit
 
+private enum ScrollAnchor: Hashable {
+    case userTop(UUID)
+    case bottom
+}
+
 struct ChatView: View {
     @ObservedObject var chat: Chat
     @ObservedObject var bridge: LoopyGlimmerBridge
-    let modelSubtitle: String
+    let target: ModelStore.Target
+    let drafterPhase: ModelStore.DrafterPhase
+    let showDrafterReadyBanner: Bool
+    let onActivateDrafter: () -> Void
+    let onOpenModels: () -> Void
     let retry: () -> Void
+
     @State private var draft = ""
     @State private var position = ScrollPosition(idType: UUID.self, edge: .bottom)
     @FocusState private var typing: Bool
     /// How many of the newest messages are in the list. Scrolling up near the oldest of them adds more.
     @State private var shown = Self.page
-    /// Keeps the messages on screen in place while older ones are added above them. Only on near the top of a
-    /// longer chat, because it also changes where the list rests at the bottom.
+    /// Keeps the messages on screen in place while older ones are added above them.
     @State private var holding = false
     /// A finger, or the push it gave, is moving the list.
     @State private var moving = false
+    @State private var userInteracting = false
+    @State private var scrollState = ChatScrollState()
+    @State private var viewportHeight: CGFloat = 0
+    @State private var pinnedUserHeight: CGFloat = 0
+    @State private var pinnedReplyHeaderHeight: CGFloat = 0
+    @State private var pinnedReplyAnswerHeight: CGFloat = 0
+    @State private var showTelemetry = false
+    @State private var dismissedDrafterBanner = false
+
     private static let page = 60
 
     private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private var pinnedReplyID: UUID? {
+        guard let userID = scrollState.pinnedUserID,
+              let idx = chat.messages.lastIndex(where: { $0.id == userID }),
+              idx + 1 < chat.messages.count else {
+            return nil
+        }
+        return chat.messages[idx + 1].id
+    }
+
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(chat.messages.suffix(shown)) { message in
-                    MessageRow(
-                        message: message,
-                        live: message.id == chat.live.message?.id ? chat.live : .none,
-                        canContinue: bridge.state == .ready
-                            && message.id == chat.messages.last?.id
-                            && message.cutOff,
-                        onContinue: {
-                            chat.send("Continue from where you left off.", with: bridge)
-                            scrollToBottom()
-                        }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(chat.messages.suffix(shown)) { message in
+                        MessageRow(
+                            message: message,
+                            live: message.id == chat.live.message?.id ? chat.live : .none,
+                            canContinue: bridge.state == .ready
+                                && message.id == chat.messages.last?.id
+                                && message.cutOff,
+                            isPinnedUser: message.id == scrollState.pinnedUserID,
+                            isPinnedReply: message.id == pinnedReplyID,
+                            onPinnedUserHeight: { pinnedUserHeight = $0 },
+                            onPinnedReplyHeaderHeight: { pinnedReplyHeaderHeight = $0 },
+                            onPinnedReplyAnswerHeight: { pinnedReplyAnswerHeight = $0 },
+                            onContinue: {
+                                sendText("Continue from where you left off.", proxy: proxy)
+                            }
+                        )
+                    }
+
+                    let spacerHeight = scrollState.trailingSpacerHeight(
+                        viewportHeight: Double(viewportHeight),
+                        activeTurnHeight: Double(pinnedUserHeight + pinnedReplyHeaderHeight + pinnedReplyAnswerHeight)
                     )
+                    if spacerHeight > 0 {
+                        Color.clear.frame(height: spacerHeight)
+                    }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id(ScrollAnchor.bottom)
+                }
+                .scrollTargetLayout(isEnabled: holding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding([.horizontal, .top])
+                .padding(.bottom, 12)
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.top, for: .alignment)
+            .defaultScrollAnchor(.top, for: .sizeChanges)
+            .scrollPosition($position)
+            .onScrollPhaseChange { _, phase, scroll in
+                moving = phase != .idle
+                userInteracting = phase == .interacting
+                let g = scroll.geometry
+                holding = shown < chat.messages.count && g.contentOffset.y < 2 * g.containerSize.height
+                // Messages added while the list is moving would jump, and so would messages added in the same
+                // update that turns `holding` on.
+                if holding, phase == .idle { DispatchQueue.main.async { shown += Self.page } }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { _, height in
+                viewportHeight = height
+            }
+            .onScrollGeometryChange(for: Double.self) { g in
+                Double(max(0, g.contentSize.height + g.contentInsets.bottom - (g.contentOffset.y + g.containerSize.height)))
+            } action: { _, distance in
+                scrollState.updateScrollGeometry(distanceFromBottom: distance, isUserDragging: userInteracting)
+            }
+            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y <= 1 - $0.contentInsets.top } action: { _, atTop in
+                // A tap on the status bar goes to the top without a scroll phase. It asks for the first message.
+                guard atTop, !moving, shown < chat.messages.count else { return }
+                holding = false
+                shown = chat.messages.count
+                position.scrollTo(edge: .top)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: chat.messages.isEmpty) { _, isEmpty in
+                if isEmpty {
+                    scrollState.reset()
+                    pinnedUserHeight = 0
+                    pinnedReplyHeaderHeight = 0
+                    pinnedReplyAnswerHeight = 0
                 }
             }
-            .scrollTargetLayout(isEnabled: holding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding([.horizontal, .top])
-            .padding(.bottom, 12)
-        }
-        .defaultScrollAnchor(.bottom)
-        .defaultScrollAnchor(.top, for: .alignment)
-        .scrollPosition($position)
-        .onScrollPhaseChange { _, phase, scroll in
-            moving = phase != .idle
-            let g = scroll.geometry
-            holding = shown < chat.messages.count && g.contentOffset.y < 2 * g.containerSize.height
-            // Messages added while the list is moving would jump, and so would messages added in the same
-            // update that turns `holding` on.
-            if holding, phase == .idle { DispatchQueue.main.async { shown += Self.page } }
-        }
-        .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y <= 1 - $0.contentInsets.top } action: { _, atTop in
-            // A tap on the status bar goes to the top without a scroll phase. It asks for the first message.
-            guard atTop, !moving, shown < chat.messages.count else { return }
-            holding = false
-            shown = chat.messages.count
-            position.scrollTo(edge: .top)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .onChange(of: chat.messages.last?.note) { _, note in
-            if note == "Paused in background." {
-                scrollToBottom()
+            .onChange(of: chat.messages.last?.note) { _, note in
+                if note == "Paused in background.", !scrollState.userDetached {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(ScrollAnchor.bottom, anchor: .bottom)
+                    }
+                }
             }
-        }
-        .overlay {
-            if chat.messages.isEmpty {
+            .onChange(of: showDrafterReadyBanner) { _, ready in
+                if !ready { dismissedDrafterBanner = false }
+            }
+            .overlay {
+                if chat.messages.isEmpty {
+                    VStack(spacing: 6) {
+                        Text("How can I help?").font(.title2.bold())
+                        Text("\(target.familyTitle) · 100% offline on \(DeviceCatalog.current.marketingName)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if scrollState.shouldShowJumpToLatest(hasMessages: !chat.messages.isEmpty) {
+                    Button {
+                        scrollState.didJumpToLatest()
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(ScrollAnchor.bottom, anchor: .bottom)
+                        }
+                    } label: {
+                        Label("Jump to latest", systemImage: "arrow.down")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.75))
+                            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 10)
+                    .accessibilityLabel("Jump to latest message")
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 6) {
-                    Text("How can I help?").font(.title2.bold())
-                    Text("\(modelSubtitle), running on your iPhone")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                    runtimeStatusCapsule
+                    if showDrafterReadyBanner && !dismissedDrafterBanner {
+                        drafterReadyBanner
+                    }
                 }
-                .allowsHitTesting(false)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
+                .background(.bar)
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 8) {
+                    status
+                    composer(proxy: proxy)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
+            .sheet(isPresented: $showTelemetry) {
+                RuntimeTelemetrySheet(
+                    bridge: bridge,
+                    target: target,
+                    drafterPhase: drafterPhase,
+                    showDrafterReadyBanner: showDrafterReadyBanner,
+                    onActivateDrafter: {
+                        showTelemetry = false
+                        onActivateDrafter()
+                    },
+                    onOpenModels: {
+                        showTelemetry = false
+                        onOpenModels()
+                    }
+                )
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 8) {
-                status
-                composer
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-            .background(.bar)
+    }
+
+    private var thermalDotColor: Color {
+        switch bridge.thermalLevel {
+        case 3: return .red
+        case 2: return .orange
+        case 1: return .yellow
+        default: return .green
         }
+    }
+
+    private var runtimeStatusCapsule: some View {
+        Button {
+            showTelemetry = true
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(thermalDotColor)
+                    .frame(width: 7, height: 7)
+                Text("Offline · \(DeviceCatalog.current.shortChip) · \(target.shortName) · \(bridge.residencySummary)")
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.secondary.opacity(0.14), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Offline runtime status on \(DeviceCatalog.current.marketingName)")
+    }
+
+    private var drafterReadyBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bolt.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+            Text("Fast drafter ready")
+                .font(.caption.weight(.medium))
+            Spacer(minLength: 4)
+            Button("Activate") {
+                dismissedDrafterBanner = true
+                onActivateDrafter()
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            Button {
+                dismissedDrafterBanner = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss drafter banner")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
     }
 
     @ViewBuilder private var status: some View {
@@ -92,7 +276,9 @@ struct ChatView: View {
         case .idle, .loading:
             HStack(spacing: 8) {
                 ProgressView()
-                Text(bridge.findingSetup ? "Finding the fastest setup for this iPhone (once)…" : "Loading the model…")
+                Text(bridge.findingSetup
+                     ? "Finding the fastest setup for this \(DeviceCatalog.current.deviceNoun) (once)…"
+                     : "Loading the model…")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         case .failed(let message):
@@ -105,8 +291,46 @@ struct ChatView: View {
         }
     }
 
-    private var composer: some View {
+    private var effortCapsule: some View {
+        Menu {
+            ForEach(EffortMode.allCases) { mode in
+                Button {
+                    bridge.effortMode = mode
+                } label: {
+                    if bridge.effortMode == mode {
+                        Label("\(mode.title) — \(mode.summary)", systemImage: "checkmark")
+                    } else {
+                        Text("\(mode.title) — \(mode.summary)")
+                    }
+                }
+            }
+            if bridge.isEffortThermallyCapped {
+                Divider()
+                Text("Thermally capped to \(bridge.effectiveEffortMode.title) while \(DeviceCatalog.current.deviceNoun) is warm")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: bridge.isEffortThermallyCapped ? "thermometer.high" : "sparkles")
+                    .font(.caption2.weight(.semibold))
+                Text(bridge.effectiveEffortMode.title)
+                    .font(.caption.weight(.semibold))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                bridge.isEffortThermallyCapped
+                    ? Color.orange.opacity(0.18)
+                    : Color.secondary.opacity(0.15),
+                in: Capsule()
+            )
+            .foregroundStyle(bridge.isEffortThermallyCapped ? .orange : .primary)
+        }
+        .accessibilityLabel("Effort mode: \(bridge.effectiveEffortMode.title)")
+    }
+
+    private func composer(proxy: ScrollViewProxy) -> some View {
         HStack(alignment: .bottom, spacing: 8) {
+            effortCapsule
             TextField("Message", text: $draft, axis: .vertical)
                 .lineLimit(1...6)
                 .focused($typing)
@@ -128,8 +352,10 @@ struct ChatView: View {
                 .disabled(bridge.stopping)
                 .accessibilityLabel(bridge.stopping ? "Stopping" : "Stop replying")
             } else {
-                roundButton("arrow.up", "Send", action: send)
-                    .disabled(text.isEmpty || bridge.state != .ready)
+                roundButton("arrow.up", "Send") {
+                    sendText(text, proxy: proxy)
+                }
+                .disabled(text.isEmpty || bridge.state != .ready)
             }
         }
     }
@@ -143,17 +369,110 @@ struct ChatView: View {
         .accessibilityLabel(label)
     }
 
-    private func send() {
-        let message = text
+    private func sendText(_ message: String, proxy: ScrollViewProxy) {
+        guard !message.isEmpty else { return }
+        typing = false
         draft = ""
-        chat.send(message, with: bridge)
-        scrollToBottom()
+        holding = false
+        pinnedUserHeight = 0
+        pinnedReplyHeaderHeight = 0
+        pinnedReplyAnswerHeight = 0
+        let sentID = chat.send(message, with: bridge)
+        // Never reset `shown = Self.page`, which rips older history out mid-transition.
+        if shown < chat.messages.count {
+            shown = min(chat.messages.count, shown + 2)
+        }
+        scrollState.didSend(userMessageID: sentID)
+        Task { @MainActor in
+            await Task.yield()
+            await Task.yield()
+            withAnimation(.easeOut(duration: 0.22)) {
+                proxy.scrollTo(ScrollAnchor.userTop(sentID), anchor: .top)
+            }
+        }
+    }
+}
+
+private struct RuntimeTelemetrySheet: View {
+    @ObservedObject var bridge: LoopyGlimmerBridge
+    let target: ModelStore.Target
+    let drafterPhase: ModelStore.DrafterPhase
+    let showDrafterReadyBanner: Bool
+    let onActivateDrafter: () -> Void
+    let onOpenModels: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var device: DeviceInfo { DeviceCatalog.current }
+
+    private var drafterStatusLabel: String {
+        if bridge.telemetry.hasDrafter { return "Active (DFlash-2)" }
+        if bridge.telemetry.drafterTooSlow { return "Auto-disabled (slower here)" }
+        switch drafterPhase {
+        case .idle: return "Not downloaded"
+        case .downloading(let p): return String(format: "Downloading %.0f%%", min(max(p, 0), 1) * 100)
+        case .preparing: return "Preparing…"
+        case .ready: return bridge.drafterEnabled ? "Ready to activate" : "Disabled"
+        case .failed: return "Download failed"
+        }
     }
 
-    private func scrollToBottom() {
-        holding = false
-        shown = Self.page
-        position.scrollTo(edge: .bottom)
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("On-Device Runtime") {
+                    LabeledContent("Mode", value: "100% Local & Offline")
+                    LabeledContent("Device", value: device.marketingName)
+                    LabeledContent("Chip", value: "\(device.chip) GPU")
+                    LabeledContent("System", value: device.osLabel())
+                }
+
+                Section("Model & Memory") {
+                    LabeledContent("Model", value: target.familyTitle)
+                    LabeledContent("Residency", value: bridge.residencySummary)
+                    if bridge.telemetry.deviceGiB > 0 {
+                        LabeledContent("GPU RAM", value: String(format: "%.2f GiB", bridge.telemetry.deviceGiB))
+                    }
+                    LabeledContent("Available RAM", value: String(format: "%.2f GiB", RunMonitor.available()))
+                    LabeledContent("Context Window", value: "\(target.defaultContextLength) tokens")
+                    Button("Manage models…") {
+                        onOpenModels()
+                    }
+                }
+
+                Section("Performance & Thermals") {
+                    if bridge.telemetry.decodeTokS > 0 {
+                        LabeledContent("Decode Speed", value: String(format: "%.1f tok/s", bridge.telemetry.decodeTokS))
+                    }
+                    if bridge.telemetry.prefillTokS > 0 {
+                        LabeledContent("Prefill Speed", value: String(format: "%.1f tok/s", bridge.telemetry.prefillTokS))
+                    }
+                    if bridge.telemetry.specTokPerStep > 1.2 {
+                        LabeledContent("Speculation", value: String(format: "%.2f tok/step", bridge.telemetry.specTokPerStep))
+                    }
+                    LabeledContent("Thermal State", value: ProcessInfo.processInfo.heat.capitalized)
+                    LabeledContent(
+                        "Effort Mode",
+                        value: bridge.isEffortThermallyCapped
+                            ? "\(bridge.effectiveEffortMode.title) (capped from \(bridge.effortMode.title))"
+                            : bridge.effortMode.title
+                    )
+                    LabeledContent("Fast Drafter", value: drafterStatusLabel)
+                    if showDrafterReadyBanner {
+                        Button("Activate Fast Drafter (DFlash-2)") {
+                            onActivateDrafter()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Runtime Telemetry")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -164,6 +483,11 @@ private struct MessageRow: View {
     let message: Message
     @ObservedObject var live: LiveReply
     let canContinue: Bool
+    let isPinnedUser: Bool
+    let isPinnedReply: Bool
+    let onPinnedUserHeight: (CGFloat) -> Void
+    let onPinnedReplyHeaderHeight: (CGFloat) -> Void
+    let onPinnedReplyAnswerHeight: (CGFloat) -> Void
     let onContinue: () -> Void
     @State private var showThinking = false
 
@@ -177,6 +501,10 @@ private struct MessageRow: View {
                 // Inside the row, not between rows. The list loses its place when older messages are added
                 // while its top edge is in a gap.
                 .padding(.bottom, 24)
+                .id(ScrollAnchor.userTop(current.id))
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _, height in
+                    if isPinnedUser { onPinnedUserHeight(height) }
+                }
         } else {
             let hasThinking = current.thinking.hasVisibleContent
             let running = active && current.text.isEmpty
@@ -188,9 +516,6 @@ private struct MessageRow: View {
             let hasAfterThinking = hasAnswer || hasNote || hasFooter
 
             if showThinkingHeader {
-                // Toggle without wrapping the LazyVStack height change in `withAnimation`: animating
-                // structural insertions inside a bottom-anchored LazyVStack can trigger layout loops
-                // and transient backing-store spikes under tight iOS memory limits.
                 Button {
                     showThinking.toggle()
                 } label: {
@@ -209,6 +534,9 @@ private struct MessageRow: View {
                 .buttonStyle(.plain)
                 .disabled(!hasThinking)
                 .padding(.bottom, (showThinkingBody || hasAfterThinking) ? 10 : 24)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _, height in
+                    if isPinnedReply { onPinnedReplyHeaderHeight(height) }
+                }
             }
 
             if showThinkingBody {
@@ -229,6 +557,9 @@ private struct MessageRow: View {
                 MessageAnswerView(text: current.text, active: active)
                     .equatable()
                     .padding(.bottom, (hasNote || hasFooter) ? 10 : 24)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _, height in
+                        if isPinnedReply { onPinnedReplyAnswerHeight(height) }
+                    }
             }
 
             if let note = current.note {
@@ -297,13 +628,10 @@ private struct MessageAnswerView: View, Equatable {
     let active: Bool
 
     var body: some View {
-        // Render plain text while streaming so SwiftUI never re-runs regex Markdown
-        // parsing on every update; switch to full MarkdownView when finished.
-        if active {
-            StreamingText(text: text)
-        } else {
-            MarkdownView(text)
-        }
+        // Incremental block-level Markdown during streaming keeps exact block heights
+        // when the reply finishes, eliminating the end-of-reply reflow jump.
+        MarkdownView(text, streaming: active)
+            .equatable()
     }
 }
 
@@ -327,28 +655,5 @@ private struct MessageFooterView: View, Equatable {
         }
         .font(.caption)
         .foregroundStyle(.secondary)
-    }
-}
-
-/// Plain text that grows at the end. Each line is a view of its own, so an update draws only the last line
-/// and not the whole answer again.
-private struct StreamingText: View {
-    let text: String
-
-    var body: some View {
-        let lines = text.textLines
-        // The gap that one Text would leave between its lines.
-        VStack(alignment: .leading, spacing: UIFont.preferredFont(forTextStyle: .body).leading) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                Text(verbatim: line.isEmpty ? " " : String(line)).accessibilityHidden(true)
-            }
-        }
-        // Without its own geometry group, every line is drawn again whenever the text grows.
-        .geometryGroup()
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // One element with the whole text, as if it were one Text.
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
-        .accessibilityAddTraits(.isStaticText)
     }
 }

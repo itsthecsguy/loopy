@@ -60,9 +60,11 @@ struct Message: Identifiable, Codable, Equatable {
         if messages.isEmpty { ContextFile.delete() }
     }
 
-    func send(_ text: String, with bridge: LoopyGlimmerBridge) {
+    @discardableResult
+    func send(_ text: String, with bridge: LoopyGlimmerBridge) -> UUID {
         objectWillChange.send()
-        messages.append(Message(fromUser: true, text: text))
+        let userMessage = Message(fromUser: true, text: text)
+        messages.append(userMessage)
         let turns = messages.filter { !$0.text.isEmpty }.map { (fromUser: $0.fromUser, text: $0.text) }
         let reply = Message(fromUser: false, note: loaded ? nil : "The saved chat is unavailable. This conversation won’t be saved.")
         endExtraTime()
@@ -86,6 +88,7 @@ struct Message: Identifiable, Codable, Equatable {
             self?.live.message = nil
             self?.save()
         }
+        return userMessage.id
     }
 
     func clear() {

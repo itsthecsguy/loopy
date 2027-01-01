@@ -42,6 +42,7 @@ pub struct LoopyGlimmerConfig {
     pub reasoning_strength: u32,
     pub raw_prompt: u8,
     pub shorten_long_messages: u8,
+    pub runtime_context: *const c_char,
 }
 
 #[repr(C)]
@@ -103,11 +104,24 @@ pub struct LoopyGlimmerHandle {
     context_report: String,
     /// Lock-free cancellation flag checked at command-buffer chunk boundaries (~20 ms on iOS).
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Lock-free thermal state (0=nominal..3=critical), updated concurrently from iOS notifications.
+    thermal_level: Arc<std::sync::atomic::AtomicU32>,
+    /// Last thermal state synced into `engine.set_thermal_level(...)`.
+    applied_thermal_level: u32,
     /// Memory state just before the model was loaded, for the test report.
     before_load: MemSnapshot,
 }
 
 impl LoopyGlimmerHandle {
+    /// Applies any lock-free thermal update posted via `loopy_glimmer_set_thermal_state`.
+    fn sync_thermal_level(&mut self) -> u32 {
+        let level = self.thermal_level.load(std::sync::atomic::Ordering::Relaxed);
+        if level != self.applied_thermal_level {
+            self.engine.set_thermal_level(level);
+            self.applied_thermal_level = level;
+        }
+        level
+    }
     /// The start that all conversations share.
     fn start_ids(&self) -> Result<Vec<u32>, (i32, String)> {
         self.prompt.chat_ids(&[], false)
@@ -120,6 +134,7 @@ impl LoopyGlimmerHandle {
     }
 
     fn warm_up(&mut self, ids: &[u32]) -> Result<(), loopy_engine::EngineError> {
+        self.sync_thermal_level();
         let engine = &mut self.engine;
         let run = engine.reset().and_then(|()| {
             let tok = engine.prefill(ids)?;
@@ -244,6 +259,7 @@ impl LoopyGlimmerHandle {
         };
 
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.sync_thermal_level();
         self.engine.set_active(true);
         self.unsaved = None;
         let cached = self.engine.reuse_prefix(ids)?;
@@ -254,6 +270,7 @@ impl LoopyGlimmerHandle {
         let mut cancelled = !emit(Some((String::new(), false)))
             || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
         while !cancelled && rest.len() > chunk {
+            self.sync_thermal_level();
             match self.engine.feed(&rest[..chunk]) {
                 Ok(()) => {}
                 Err(loopy_engine::EngineError::Cancelled) => {
@@ -268,6 +285,8 @@ impl LoopyGlimmerHandle {
         }
         let feed_secs = t0.elapsed().as_secs_f64();
 
+        // Apply any mid-prefill thermal escalation before choosing the speculative draft width.
+        self.sync_thermal_level();
         // On iOS with active Metal 4 NAX (`q4q_nax_reg`, `NAX_M=16`), draft the full 15-token
         // DFlash-2 block (`T=16`); without NAX `reg`, cap at 7 (`T=8`) for RT=1 `q4q_mma`.
         let draft_len = self.engine.recommended_draft_len();
@@ -509,7 +528,7 @@ unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 #[no_mangle]
 pub extern "C" fn loopy_glimmer_default_config() -> LoopyGlimmerConfig {
     LoopyGlimmerConfig {
-        ctx_len: 4096,
+        ctx_len: 0,
         max_tok: 0,
         head_disk_refine: 1,
         kv_q8: 1,
@@ -519,7 +538,8 @@ pub extern "C" fn loopy_glimmer_default_config() -> LoopyGlimmerConfig {
         pack_dir: std::ptr::null(),
         reasoning_strength: 0,
         raw_prompt: 0,
-        shorten_long_messages: 0,
+        shorten_long_messages: 1,
+        runtime_context: std::ptr::null(),
     }
 }
 
@@ -990,6 +1010,7 @@ struct GlimmerFiles {
     tokenizer: Arc<Tokenizer>,
     opts: GlimmerMetalOptions,
     cfg: LoopyGlimmerConfig,
+    runtime_context: Option<String>,
     before_load: MemSnapshot,
 }
 
@@ -1030,20 +1051,25 @@ impl GlimmerFiles {
             (GlimmerTargetFile::Gguf(Arc::new(gguf)), tok)
         };
 
-        // `max_tok == 0` keeps the engine default, which drops to 128 in the memory-saving modes.
-        let mut opts = GlimmerMetalOptions::from_env(if c.ctx_len > 0 { c.ctx_len as usize } else { 4096 });
-        if c.max_tok > 0 {
-            opts.max_tok = c.max_tok as usize;
-        }
-        // Compact Qwen3 models (1.7B/4B) fit their full `lm_head` comfortably in GPU RAM;
-        // skipping the 1-bit sign-projection head shortlist avoids missing special tokens
-        // like `</think>` on Q4_K tied embeddings while also keeping generation faster.
+        let runtime_context = cstr_to_str(c.runtime_context)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        // Compact Qwen3 models (1.7B/4B) fit their full `lm_head` comfortably in GPU RAM
+        // and default to an 8192-token context; 30B Glimmer models default to 4096.
         let is_qwen3_target = match &target {
             GlimmerTargetFile::Exl3(ckpt) => ckpt.config().is_qwen3(),
             GlimmerTargetFile::Gguf(gguf) => {
                 GlimmerConfig::from_gguf(gguf).is_ok_and(|cfg| cfg.is_qwen3())
             }
         };
+        let default_ctx = if is_qwen3_target { 8192 } else { 4096 };
+        // `max_tok == 0` keeps the engine default, which drops to 128 in the memory-saving modes.
+        let mut opts = GlimmerMetalOptions::from_env(if c.ctx_len > 0 { c.ctx_len as usize } else { default_ctx });
+        if c.max_tok > 0 {
+            opts.max_tok = c.max_tok as usize;
+        }
         opts.head_disk_refine = c.head_disk_refine != 0 && !is_qwen3_target;
         opts.kv_q8 = c.kv_q8 != 0;
         // Every chat turn takes back the previous reply to drop its thinking. Without room for that in
@@ -1069,7 +1095,16 @@ impl GlimmerFiles {
             }
             None => None,
         };
-        Ok(Self { device, target, drafter, tokenizer: Arc::new(tokenizer), opts, cfg: c, before_load })
+        Ok(Self {
+            device,
+            target,
+            drafter,
+            tokenizer: Arc::new(tokenizer),
+            opts,
+            cfg: c,
+            runtime_context,
+            before_load,
+        })
     }
 
     fn load(&self, opts: GlimmerMetalOptions, drafter: bool) -> loopy_engine::Result<LoopyGlimmerHandle> {
@@ -1108,6 +1143,7 @@ impl GlimmerFiles {
         };
         let mut prompt = ChatPrompt::new_for_arch(tokenizer, reasoning_strength, engine.config().is_qwen3());
         prompt.shorten_long = self.cfg.shorten_long_messages != 0;
+        prompt.set_runtime_context(self.runtime_context.clone());
         Ok(LoopyGlimmerHandle {
             engine,
             prompt,
@@ -1118,6 +1154,8 @@ impl GlimmerFiles {
             unsaved: None,
             context_report: String::new(),
             cancel,
+            thermal_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            applied_thermal_level: 0,
             before_load: self.before_load,
         })
     }
@@ -1638,7 +1676,9 @@ pub unsafe extern "C" fn loopy_glimmer_set_thermal_state(
     thermal_state: u32,
 ) {
     if !handle.is_null() {
-        (*handle).engine.set_thermal_level(thermal_state);
+        (*handle)
+            .thermal_level
+            .store(thermal_state, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1843,6 +1883,18 @@ mod tests {
 
             loopy_glimmer_memory_warning(h);
             loopy_glimmer_set_thermal_state(h, 2);
+            assert_eq!((*h).thermal_level.load(std::sync::atomic::Ordering::Relaxed), 2);
+            assert_eq!((*h).sync_thermal_level(), 2);
+            assert_eq!((*h).applied_thermal_level, 2);
+            loopy_glimmer_set_thermal_state(h, 3);
+            // Concurrent thread-safe atomic update mirrors loopy_glimmer_cancel.
+            let h_addr = h as usize;
+            std::thread::spawn(move || {
+                loopy_glimmer_set_thermal_state(h_addr as *mut LoopyGlimmerHandle, 1);
+            })
+            .join()
+            .unwrap();
+            assert_eq!((*h).thermal_level.load(std::sync::atomic::Ordering::Relaxed), 1);
             loopy_glimmer_reset(h);
             loopy_glimmer_destroy(h);
         }
@@ -2375,7 +2427,7 @@ mod tests {
             let mut cfg = loopy_glimmer_default_config();
             cfg.ctx_len = 2048;
             cfg.resident_layers_override = 8;
-            assert_eq!(cfg.shorten_long_messages, 0);
+            assert_eq!(cfg.shorten_long_messages, 1);
             cfg.shorten_long_messages = u8::from(shorten);
             let mut err = [0 as c_char; 512];
             let draft = if drafter { models[1].as_ptr() } else { std::ptr::null() };
@@ -3660,5 +3712,32 @@ mod tests {
             loopy_glimmer_destroy(h);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_context_flows_through_c_abi_config_and_survives_reset() {
+        let _pack_rd = lock_pack_dir_shared();
+        let path = std::env::temp_dir().join(format!("loopy_ffi_rtctx_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let rt_str = "Runtime: 100% local & offline on iPhone 17 Pro · Apple A19 Pro GPU · iOS 26 in Loopy (Muse 4B V4, 1.9 GB resident).";
+        let rt_c = CString::new(rt_str).unwrap();
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 256;
+        cfg.resident_layers_override = 4;
+        cfg.runtime_context = rt_c.as_ptr();
+        let mut err = [0 as c_char; 512];
+        unsafe {
+            let h = loopy_glimmer_create(path_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            assert_eq!((*h).prompt.runtime_context.as_deref(), Some(rt_str));
+            let ids = (*h).start_ids().unwrap();
+            let decoded = (*h).prompt.tokenizer.decode(&ids, false).unwrap();
+            assert!(decoded.contains(rt_str), "start_ids missing runtime_context: {decoded:?}");
+            loopy_glimmer_reset(h);
+            assert_eq!((*h).prompt.runtime_context.as_deref(), Some(rt_str));
+            loopy_glimmer_destroy(h);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Shows the download until the model is on the phone, and the chat from then on.
+/// Shows the download until the model is on the device, and the chat from then on.
 struct ContentView: View {
     @ObservedObject var store: ModelStore
     @StateObject private var chat = Chat()
@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var confirmDelete = false
     @State private var copied = false
     @State private var switchingModel = false
+    @State private var showModelManager = false
 
     private var working: Bool { switchingModel || store.isBusy || bridge.isWorking }
     private var needsDrafterAttach: Bool {
@@ -25,9 +26,22 @@ struct ContentView: View {
         NavigationStack {
             Group {
                 if store.phase == .ready {
-                    ChatView(chat: chat, bridge: bridge, modelSubtitle: store.target.familyTitle, retry: load)
+                    ChatView(
+                        chat: chat,
+                        bridge: bridge,
+                        target: store.target,
+                        drafterPhase: store.drafterPhase,
+                        showDrafterReadyBanner: needsDrafterAttach && bridge.state == .ready,
+                        onActivateDrafter: {
+                            bridge.unload { load() }
+                        },
+                        onOpenModels: {
+                            showModelManager = true
+                        },
+                        retry: load
+                    )
                 } else {
-                    SetupView(store: store)
+                    SetupView(store: store, onOpenModels: { showModelManager = true })
                 }
             }
             .disabled(switchingModel)
@@ -53,7 +67,7 @@ struct ContentView: View {
         }
         .onChange(of: store.drafterPhase) { _, _ in
             // Attach the compact DFlash-2 drafter automatically once ready if idle with an empty
-            // chat; if a reply or conversation is active, wait until New chat or the next idle empty state.
+            // chat; if a conversation is active, ChatView surfaces the "Fast drafter ready — Activate" banner.
             attachDrafterIfIdle()
         }
         .onChange(of: working) { _, busy in UIApplication.shared.isIdleTimerDisabled = busy }
@@ -92,6 +106,15 @@ struct ContentView: View {
             chat.saveNow()
             monitor.enter(nil)
         }
+        .sheet(isPresented: $showModelManager) {
+            ModelManagerSheet(
+                store: store,
+                canSwitch: !working && store.canSwitch,
+                onSelect: { next in
+                    switchTarget(to: next)
+                }
+            )
+        }
         .confirmationDialog("Delete \(store.target.title)?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
                 bridge.unload(discardContext: true) {
@@ -99,7 +122,17 @@ struct ContentView: View {
                 }
             }
         } message: {
-            Text("To use \(store.target.title) again, you’ll need to download it. Other installed models and chats stay on your phone.")
+            Text("To use \(store.target.title) again, you’ll need to download it. Other installed models and chats stay on your \(DeviceCatalog.current.deviceNoun).")
+        }
+    }
+
+    private func switchTarget(to next: ModelStore.Target) {
+        guard next != store.target, !working, store.canSwitch else { return }
+        switchingModel = true
+        bridge.unload {
+            store.select(next)
+            switchingModel = false
+            copied = false
         }
     }
 
@@ -159,15 +192,14 @@ struct ContentView: View {
 
     private var menu: some View {
         Menu {
+            Button("Manage models…", systemImage: "square.stack.3d.up") {
+                showModelManager = true
+            }
+            Divider()
             ForEach(store.target.otherTargets, id: \.self) { next in
-                Button("Use \(next.title)", systemImage: "arrow.triangle.2.circlepath") {
-                    guard !working, store.canSwitch else { return }
-                    switchingModel = true
-                    bridge.unload {
-                        store.select(next)
-                        switchingModel = false
-                        copied = false
-                    }
+                let installedTag = store.isInstalled(next) ? " · Installed" : ""
+                Button("Use \(next.title)\(installedTag)", systemImage: store.isInstalled(next) ? "checkmark.circle" : "arrow.down.circle") {
+                    switchTarget(to: next)
                 }
                 .disabled(working || !store.canSwitch)
             }
@@ -212,8 +244,118 @@ struct ContentView: View {
     }
 }
 
+private struct ModelManagerSheet: View {
+    @ObservedObject var store: ModelStore
+    let canSwitch: Bool
+    let onSelect: (ModelStore.Target) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var availableGiB: Double { RunMonitor.available() }
+    private var workingSetGiB: Double { RunMonitor.workingSetGiB() }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(DeviceCatalog.current.displaySummary)
+                                .font(.subheadline.weight(.semibold))
+                            Text(String(format: "%.2f GiB available RAM · %.2f GiB GPU budget", availableGiB, workingSetGiB))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "cpu")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Models") {
+                    ForEach(ModelStore.Target.allCases, id: \.self) { candidate in
+                        let isSelected = candidate == store.target
+                        let installed = store.isInstalled(candidate)
+                        let fit = MemoryFitLevel.evaluate(
+                            estimatedGiB: candidate.estimatedWorkingSetGiB,
+                            availableGiB: availableGiB,
+                            workingSetGiB: workingSetGiB
+                        )
+                        Button {
+                            dismiss()
+                            if !isSelected {
+                                onSelect(candidate)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(candidate.shortName)
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    if isSelected {
+                                        Text("Active")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    Spacer()
+                                    if isSelected {
+                                        Image(systemName: "checkmark")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                Text(candidate.shortSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 6) {
+                                    badge(
+                                        installed ? "Installed" : "Download",
+                                        tint: installed ? .green : .secondary
+                                    )
+                                    badge(ModelStore.gb(candidate.retained), tint: .secondary)
+                                    badge(fit.label, tint: fitColor(fit))
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .disabled(!isSelected && !canSwitch)
+                    }
+                }
+            }
+            .navigationTitle("Models")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func fitColor(_ fit: MemoryFitLevel) -> Color {
+        switch fit {
+        case .fitsRAM: return .green
+        case .tightRAM: return .orange
+        case .streamed: return .secondary
+        }
+    }
+
+    private func badge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(tint)
+    }
+}
+
 struct SetupView: View {
     @ObservedObject var store: ModelStore
+    let onOpenModels: () -> Void
 
     var body: some View {
         ScrollView {
@@ -222,21 +364,24 @@ struct SetupView: View {
                 switch store.phase {
                 case .missing:
                     if store.target == .muse4b {
-                        Text("Distilled 4B V3 reasoning model (4.0-bit Tied EXL3, ~1.9 GB). Stronger math, Python, Rust, and instruction accuracy with a 118 MB on-policy 3-layer DFlash-2 drafter.")
+                        Text("Distilled 4B V4 reasoning model (4.0-bit Tied EXL3, ~1.9 GB). Stronger factual calibration, math, Python, Rust, and on-device identity with a 118 MB on-policy 3-layer DFlash-2 drafter.")
                     } else if store.target == .muse4bMini {
-                        Text("Ultra-compact 4B reasoning model (2.07-bit EXL3, ~1.2 GB). Fits easily on any phone with a 118 MB 3-layer DFlash-2 drafter.")
+                        Text("Ultra-compact 4B reasoning model (2.07-bit EXL3, ~1.2 GB). Fits easily on any \(DeviceCatalog.current.deviceNoun) with a 118 MB 3-layer DFlash-2 drafter.")
                     } else if store.target == .muse17b {
                         Text("Pocket 1.7B reasoning model (Q4_K GGUF, ~1.0 GB). Built for maximum speed and lowest memory use with a 52 MB 2-layer DFlash-2 drafter.")
                     } else if store.target == .ora19 {
-                        Text("Compact 1.9-bit EXL3 quantization of Muse Glimmer 1.5 30B (97.3% accuracy, 2.3 GB smaller — all 52 layers fit in 8 GB iPhone RAM alongside DFlash-2).")
+                        Text("Compact 1.9-bit EXL3 quantization of Muse Glimmer 1.5 30B (97.3% accuracy, 2.3 GB smaller — all 52 layers fit in 8 GB RAM alongside DFlash-2).")
                     } else if store.target == .wsp {
                         Text("This experimental IQ3 model uses weight-space programming to help Glimmer finish answers. It is based on the uncensored AtomicChat model. Answers may differ from Ora.")
                     }
                     Text(setupSummary)
                         .foregroundStyle(.secondary)
-                    Text("Switch models anytime from the ••• menu. Your chats stay on this phone.")
+                    Text("Switch models anytime from the ••• menu or Model Manager. Your chats stay offline on this \(DeviceCatalog.current.deviceNoun).")
                         .font(.footnote).foregroundStyle(.secondary)
                     bigButton(store.canResume ? "Resume download" : "Download model") { store.start() }
+                    Button("Choose another model…", action: onOpenModels)
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
                 case .downloading(let done, let rate):
                     progress(
                         "Downloading", Double(done) / Double(store.target.fileSize),
@@ -267,7 +412,7 @@ struct SetupView: View {
         if drafter == .glimmer30B {
             return "\(base) Shares a \(drafter.displaySize) accelerator with other 30B models."
         }
-        if drafter == .muse4BV3 {
+        if drafter == .muse4BV4 || drafter == .muse4BV3 {
             return "\(base) Includes a \(drafter.displaySize) on-policy 3-layer fast drafter."
         }
         if drafter == .muse4BV2 {

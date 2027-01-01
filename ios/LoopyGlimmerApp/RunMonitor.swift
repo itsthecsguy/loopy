@@ -126,10 +126,9 @@ final class RunMonitor: ObservableObject {
         }
         var lines = [
             "Loopy \(version)",
-            "Device: \(Self.model), \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "Device: \(DeviceCatalog.current.displaySummary) (\(DeviceCatalog.current.machine)), \(ProcessInfo.processInfo.operatingSystemVersionString)",
             String(format: "Memory limit at launch: %.2f GiB, lowest free: %.2f GiB", limitGiB, lowestGiB),
-            String(format: "GPU working set: %.2f GiB",
-                   Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / Double(1 << 30)),
+            String(format: "GPU working set: %.2f GiB", Self.workingSetGiB()),
             String(format: "Model: %.2f GiB, %@, packed %@, loaded in %.1f s",
                    t.deviceGiB, modeDesc, t.packedWeights ? "yes" : "no", t.loadSeconds),
             String(format: "Last reply: %.1f tok/s%@, %d tokens. Prompt: %.1f tok/s, %d tokens, %d reused",
@@ -159,11 +158,9 @@ final class RunMonitor: ObservableObject {
         #endif
     }
 
-    private static let model: String = {
-        var info = utsname()
-        uname(&info)
-        return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-    }()
+    static func workingSetGiB() -> Double {
+        Double(MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0) / Double(1 << 30)
+    }
 }
 
 extension ProcessInfo {
