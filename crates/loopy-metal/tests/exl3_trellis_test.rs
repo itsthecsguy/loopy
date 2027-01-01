@@ -744,6 +744,12 @@ fn exl3_shaders_compile_strict_metal32_and_metal4() {
         .newLibraryWithSource_options_error(&NSString::from_str(&src_m32), Some(&opts32))
         .expect("exl3_trellis.metal must compile cleanly under strict Metal 3.2");
 
+    let glimmer_ops = include_str!("../shaders/glimmer_ops.metal");
+    let src_glm32 = format!("{common}\n{glimmer_ops}");
+    dev.raw()
+        .newLibraryWithSource_options_error(&NSString::from_str(&src_glm32), Some(&opts32))
+        .expect("glimmer_ops.metal (incl. v5 Q4 KV, 3-bucket indirect, AttnRes/Diag-R64, Q8 LoRA) must compile cleanly under strict Metal 3.2");
+
     // 2. Metal 4.0 NAX tile & reg (Apple10+, iOS/macOS 26.0 / 26.2)
     if Exl3Nax::blocked(&dev).is_none() {
         let opts40 = MTLCompileOptions::new();

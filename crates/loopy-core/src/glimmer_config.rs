@@ -121,6 +121,51 @@ pub fn glimmer_fake_quant(x: &mut [f32], mode: GlimmerActQuant) {
     }
 }
 
+/// Optional Muse 4B V4-Loop-Pro (v5) looped-transformer metadata parsed from checkpoint config.
+/// All fields default cleanly for standard unlooped checkpoints (`looped_v5: None`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoopedV5Config {
+    /// First layer index of the recurrent core (inclusive, e.g. `6` for L6..L29).
+    pub core_start: usize,
+    /// End layer index of the recurrent core (exclusive, e.g. `30` for 24L core L6..L29).
+    pub core_end: usize,
+    /// Maximum recurrent core passes (`R=1..=max_loop_passes`, e.g. `3`).
+    pub max_loop_passes: usize,
+    /// Q8_0 LoRA rank for Verifier (`r=1`) and Critic (`r=2`) passes (e.g. `24`).
+    pub lora_rank: usize,
+    /// Cross-loop AttnRes depth-mixing weights enabled.
+    #[serde(default)]
+    pub has_attnres: bool,
+    /// Diagonal + Rank-64 boundary residual adapter enabled.
+    #[serde(default)]
+    pub has_diag_r64: bool,
+    /// Step-level PRM verification head enabled.
+    #[serde(default)]
+    pub has_prm_head: bool,
+    /// Ouroboros Gate0/Gate1 early-exit router enabled.
+    #[serde(default)]
+    pub has_ouro_gate: bool,
+    /// Tier-0 KV-only Express Lane enabled (bypassing MLP on easy tokens).
+    #[serde(default)]
+    pub kv_express_enabled: bool,
+}
+
+impl Default for LoopedV5Config {
+    fn default() -> Self {
+        Self {
+            core_start: 6,
+            core_end: 30,
+            max_loop_passes: 3,
+            lora_rank: 24,
+            has_attnres: true,
+            has_diag_r64: true,
+            has_prm_head: true,
+            has_ouro_gate: true,
+            kv_express_enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GlimmerConfig {
     pub arch: String,
@@ -169,6 +214,9 @@ pub struct GlimmerConfig {
     pub eos_token_id: Option<u32>,
     pub eot_token_id: Option<u32>,
     pub add_bos: bool,
+    /// Optional Muse v5 looped-transformer configuration (absent for unlooped checkpoints).
+    #[serde(default)]
+    pub looped_v5: Option<LoopedV5Config>,
 }
 
 const fn default_true() -> bool {
@@ -283,9 +331,14 @@ impl GlimmerConfig {
             eos_token_id: gguf.get_u32("tokenizer.ggml.eos_token_id"),
             eot_token_id: gguf.get_u32("tokenizer.ggml.eot_token_id"),
             add_bos: gguf.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(false),
+            looped_v5: None,
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn is_looped_v5(&self) -> bool {
+        self.looped_v5.is_some()
     }
 
     pub fn is_qwen3(&self) -> bool {

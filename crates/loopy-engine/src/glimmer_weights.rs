@@ -1443,6 +1443,13 @@ pub fn glimmer_config_from_exl3(ckpt: &Exl3Checkpoint) -> Result<GlimmerConfig> 
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_string);
+    let looped_v5 = fs::read_to_string(ckpt.dir().join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            let obj = v.get("looped_v5").or_else(|| v.get("muse_loop_v5"))?;
+            serde_json::from_value::<loopy_core::glimmer_config::LoopedV5Config>(obj.clone()).ok()
+        });
     let cfg = GlimmerConfig {
         arch: if is_qwen3 {
             GlimmerConfig::QWEN3_ARCH.to_string()
@@ -1479,6 +1486,7 @@ pub fn glimmer_config_from_exl3(ckpt: &Exl3Checkpoint) -> Result<GlimmerConfig> 
         eos_token_id: c.eos_token_id,
         eot_token_id: None,
         add_bos: false,
+        looped_v5,
     };
     cfg.validate()?;
     Ok(cfg)

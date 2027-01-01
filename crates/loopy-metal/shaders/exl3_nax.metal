@@ -352,9 +352,10 @@ kernel void exl3_nax_reg(
 }
 
 // Fused Gate + Up + SwiGLU on Metal 4 NAX Reg (independent rates & independent x_rot_gate / x_rot_up).
-// Stores post-FWHT `gv` as `half` in `yg_h_tg` (8 KB @ M=32, 16 KB @ M=64) and reuses a single
-// `work_tg` float staging slice (<= 16 tokens = 8 KB), keeping total TG memory <= 24 KB for ALL
-// M_TILE in {8, 16, 32, 64} — unlocking M=32 verify & M=64 prefill with full FP32 FWHT128!
+// Keeps total TG memory <= 24 KB for ALL M_TILE in {8, 16, 32, 64} by slicing `work_tg` to
+// SLICE_M <= 16 (<= 8 KB) and storing post-FWHT `silu(gv)` in full FP32 (`<= 16 KB`) for
+// M_TILE <= 32 (exact FP32 parity with T=1 GEMV for all verify batches!) and `half` (`16 KB`)
+// for M_TILE == 64 (prefill).
 template <uint M_TILE>
 inline void exl3_nax_reg_gate_up_swiglu_body(
     device const uint* w_gate,
@@ -378,6 +379,8 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
     constexpr uint SLICE_M = (M_TILE > 16u) ? 16u : M_TILE;
     constexpr uint SLICE_NM = SLICE_M >> 3;
     constexpr uint N_SLICES = M_TILE / SLICE_M;
+    constexpr bool YG_FP32 = (M_TILE <= 32u);
+    threadgroup float* yg_f_tg = (threadgroup float*)yg_h_tg;
     const uint g_nax = (lane & 1u) + 2u * ((lane >> 3) & 1u);
     const uint y_nax = ((lane >> 1) & 3u) + 4u * (lane >> 4);
     const uint row0 = rb * 128u;
@@ -390,7 +393,7 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
     EXL3_SWITCH_K2(EXL3_NAX_GU_GATE)
 #undef EXL3_NAX_GU_GATE
 
-    // Phase 1: FP32 FWHT128 + sv_gate + silu(gv) -> store half4 into yg_h_tg (<= 16 KB @ M=64).
+    // Phase 1: FP32 FWHT128 + sv_gate + silu(gv) -> store float4 (M<=32) or half4 (M=64) into yg_tg (<= 16 KB).
     const float4 svg = float4(*(device const half4*)(sv_gate + row0 + c));
     EXL3_UNROLL for (uint s = 0u; s < N_SLICES; ++s) {
         uint s_tok0 = tok0 + s * SLICE_M;
@@ -411,7 +414,12 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
                 bool sdg = fwht128_4x32_ex(vg, lane, false);
                 float4 gv = float4(vg[0] * svg.x, vg[1] * svg.y, vg[2] * svg.z, vg[3] * svg.w) * (sdg ? 1024.0f : 1.0f);
                 float4 sg = gv / (1.0f + exp(-gv));
-                *(threadgroup half4*)(yg_h_tg + (s * SLICE_M + tl) * 128u + c) = half4(sg);
+                uint yg_off = (s * SLICE_M + tl) * 128u + c;
+                if (YG_FP32) {
+                    *(threadgroup float4*)(yg_f_tg + yg_off) = sg;
+                } else {
+                    *(threadgroup half4*)(yg_h_tg + yg_off) = half4(sg);
+                }
             }
         }
     }
@@ -422,7 +430,7 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
     EXL3_SWITCH_K2_OF(FC_QUANT_TYPE_2, EXL3_NAX_GU_UP)
 #undef EXL3_NAX_GU_UP
 
-    // Phase 2: FP32 FWHT128 + sv_up, fuse multiply with half4 silu(gv) from yg_h_tg, store float4.
+    // Phase 2: FP32 FWHT128 + sv_up, fuse multiply with silu(gv) from yg_tg, store float4.
     const float4 svu = float4(*(device const half4*)(sv_up + row0 + c));
     EXL3_UNROLL for (uint s = 0u; s < N_SLICES; ++s) {
         uint s_tok0 = tok0 + s * SLICE_M;
@@ -442,7 +450,10 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
                 float vu[4] = { pu[0], pu[1], pu[2], pu[3] };
                 bool sdu = fwht128_4x32_ex(vu, lane, false);
                 float4 uv = float4(vu[0] * svu.x, vu[1] * svu.y, vu[2] * svu.z, vu[3] * svu.w) * (sdu ? 1024.0f : 1.0f);
-                float4 sg = float4(*(threadgroup const half4*)(yg_h_tg + (s * SLICE_M + tl) * 128u + c));
+                uint yg_off = (s * SLICE_M + tl) * 128u + c;
+                float4 sg = YG_FP32
+                    ? *(threadgroup const float4*)(yg_f_tg + yg_off)
+                    : float4(*(threadgroup const half4*)(yg_h_tg + yg_off));
                 float4 ov = sg * uv;
                 device float* dst = out + (s_tok0 + tl) * p.out_stride;
                 if (r + 4u <= p.rows) {
@@ -459,7 +470,7 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
 }
 
 // Grid: [padded_rows / 128, ceil(n_tok / M_TILE), 1], Threads: [256, 1, 1].
-// Threadgroup(0): M_TILE * 128 * 2 bytes (yg_h_tg: 2 / 4 / 8 / 16 KB for M = 8 / 16 / 32 / 64).
+// Threadgroup(0): 4 / 8 / 16 / 16 KB (FP32 yg_tg for M=8/16/32, FP16 yg_h_tg for M=64).
 // Threadgroup(1): min(M_TILE, 16) * 128 * 4 bytes (work_tg: 4 / 8 / 8 / 8 KB -> total <= 24 KB!).
 kernel void exl3_nax_reg_gate_up_swiglu(
     device const uint* w_gate [[buffer(0)]],

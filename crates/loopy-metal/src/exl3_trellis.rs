@@ -557,7 +557,18 @@ impl Exl3Nax {
                 gate.rate, up.rate
             )));
         }
-        let m_span = Self::m_span(n_tok, true);
+        // Default `gate_up_swiglu` to `m_span <= 32` (full FP32 `yg_f_tg` within 24 KB <= 32 KB TG)
+        // for 100% bitwise greedy parity across 3K+ long-context prompts; opt into `M=64` FP16
+        // `yg_h_tg` with `LOOPY_EXL3_NAX_GU_M64=1`. (`encode_linear` uses full FP32 `M=64` directly.)
+        let gu_m64 = matches!(
+            std::env::var("LOOPY_EXL3_NAX_GU_M64").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on")
+        );
+        let m_span = if gu_m64 {
+            Self::m_span(n_tok, true)
+        } else {
+            Self::m_span(n_tok, true).min(32)
+        };
         let pso = self.cache.get_pipeline(exl3_key(
             ShaderSuite::Exl3NaxReg,
             "exl3_nax_reg_gate_up_swiglu",
@@ -575,7 +586,11 @@ impl Exl3Nax {
             n_kb: gate.cols / EXL3_CHUNK_K,
             _pad0: 0,
         };
-        let tg_yg_half = m_span as usize * 128 * 2;
+        let tg_yg_bytes = if m_span <= 32 {
+            m_span as usize * 128 * 4
+        } else {
+            m_span as usize * 128 * 2
+        };
         let tg_work_f32 = m_span.min(16) as usize * 128 * 4;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, &gate.wire);
@@ -588,7 +603,7 @@ impl Exl3Nax {
         cmd.set_view(7, x_pow2_up);
         cmd.set_view(8, out);
         cmd.set_bytes(9, &p);
-        cmd.set_threadgroup_memory(0, tg_yg_half);
+        cmd.set_threadgroup_memory(0, tg_yg_bytes);
         cmd.set_threadgroup_memory(1, tg_work_f32);
         cmd.dispatch_threadgroups(
             [gate.padded_rows / EXL3_ROWS, n_tok.div_ceil(m_span), 1],

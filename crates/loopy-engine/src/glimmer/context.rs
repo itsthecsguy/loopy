@@ -13,8 +13,10 @@ use loopy_gguf::LoopyPack;
 use super::*;
 
 const MAGIC: &[u8; 8] = b"LOOPYCTX";
-/// Change this when the file or the meaning of the KV entries changes.
-const FORMAT: u32 = 1;
+/// Current saved-context format version (`2`: supports FP16, INT8, and Asym INT4 KV + FP16 sinks).
+const FORMAT: u32 = 2;
+/// Legacy saved-context format version (`1`: FP16 and INT8 KV) accepted backward-safely on open.
+const LEGACY_FORMAT_V1: u32 = 1;
 /// Positions kept below the window, as in a ring of the normal size, so that the next prompt may differ
 /// in its last few tokens.
 const SLACK: usize = GLM_MAX_TREE;
@@ -79,16 +81,23 @@ impl Section<'_> {
     }
 }
 
-/// The buffers of one layer: K, V and, if these are INT8, their FP16 scales.
+/// The buffers of one layer: K, V and optional scales (`f16` for INT8, `half2` for Asym INT4).
 fn layer_sections(
     bufs: [Option<&Arc<MetalBuffer>>; 4],
     kv_dim: usize,
     heads: usize,
     cap: usize,
     keep: Range<usize>,
+    is_q4: bool,
 ) -> impl Iterator<Item = Section<'_>> {
-    let kv_row = if bufs[2].is_some() { kv_dim } else { 2 * kv_dim };
-    let rows = [kv_row, kv_row, 2 * heads, 2 * heads];
+    let (kv_row, scale_row) = if is_q4 {
+        (kv_dim / 2, 4 * heads)
+    } else if bufs[2].is_some() {
+        (kv_dim, 2 * heads)
+    } else {
+        (2 * kv_dim, 0)
+    };
+    let rows = [kv_row, kv_row, scale_row, scale_row];
     bufs.into_iter().zip(rows).filter_map(move |(buf, row)| Some(Section { buf: buf?, row, cap, keep: keep.clone() }))
 }
 
@@ -254,7 +263,20 @@ impl MetalGlimmerEngine {
         for n in [self.opts.ctx_len, cfg.n_layers, cfg.kv_dim(), cfg.n_kv_heads, cfg.sliding_window] {
             id.extend((n as u64).to_le_bytes());
         }
-        id.extend(self.scratch.kv_q8_layer.iter().zip(&cfg.layer_is_swa).map(|(&q8, &swa)| q8 as u8 + 2 * swa as u8));
+        id.extend(
+            self.scratch
+                .kv_q8_layer
+                .iter()
+                .zip(&self.scratch.kv_q4_layer)
+                .zip(&cfg.layer_is_swa)
+                .map(|((&q8, &q4), &swa)| {
+                    if q4 {
+                        4u8 + 2 * swa as u8
+                    } else {
+                        q8 as u8 + 2 * swa as u8
+                    }
+                }),
+        );
         id
     }
 
@@ -277,13 +299,20 @@ impl MetalGlimmerEngine {
         for il in 0..cfg.n_layers {
             let start = if cfg.layer_is_swa[il] { swa_start } else { 0 };
             let bufs = [Some(&sc.kv_k[il]), Some(&sc.kv_v[il]), sc.kv_ks[il].as_ref(), sc.kv_vs[il].as_ref()];
-            out.extend(layer_sections(bufs, cfg.kv_dim(), cfg.n_kv_heads, sc.kv_cap_layer[il], start..n));
+            out.extend(layer_sections(bufs, cfg.kv_dim(), cfg.n_kv_heads, sc.kv_cap_layer[il], start..n, sc.kv_q4_layer[il]));
+            if sc.kv_q4_layer[il] {
+                let sink_keep = 0..n.min(GLM_KV_Q4_SINKS as usize);
+                if let (Some(sk), Some(sv)) = (sc.kv_sink_k[il].as_ref(), sc.kv_sink_v[il].as_ref()) {
+                    out.push(Section { buf: sk, row: 2 * cfg.kv_dim(), cap: GLM_KV_Q4_SINKS as usize, keep: sink_keep.clone() });
+                    out.push(Section { buf: sv, row: 2 * cfg.kv_dim(), cap: GLM_KV_Q4_SINKS as usize, keep: sink_keep });
+                }
+            }
         }
         if let Some(d) = self.drafter.as_ref().filter(|_| drafter) {
             let cfg = d.weights.config();
             for il in 0..cfg.n_layers {
                 let bufs = [Some(&d.ctx_k[il]), Some(&d.ctx_v[il]), d.ctx_ks[il].as_ref(), d.ctx_vs[il].as_ref()];
-                out.extend(layer_sections(bufs, cfg.kv_dim(), cfg.n_kv_heads, d.ctx_cap_layer[il], swa_start..n));
+                out.extend(layer_sections(bufs, cfg.kv_dim(), cfg.n_kv_heads, d.ctx_cap_layer[il], swa_start..n, false));
             }
         }
         out
@@ -412,7 +441,11 @@ impl MetalGlimmerEngine {
         if file.read_exact(&mut start).is_err() || &start[..8] != MAGIC {
             return refuse("not a context file");
         }
-        if start[8..12] != FORMAT.to_le_bytes() {
+        let fmt = u32::from_le_bytes(start[8..12].try_into().unwrap());
+        if fmt != FORMAT && fmt != LEGACY_FORMAT_V1 {
+            return refuse("other file format");
+        }
+        if fmt == LEGACY_FORMAT_V1 && self.scratch.kv_q4 {
             return refuse("other file format");
         }
         let head_len = u32::from_le_bytes(start[12..16].try_into().unwrap()) as usize;

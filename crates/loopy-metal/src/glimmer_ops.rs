@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::buffer::BufferView;
+use crate::buffer::{BufferView, MetalBuffer};
 use crate::command::CommandBatch;
 use crate::error::MetalError;
 use crate::pipeline::{PipelineCache, PipelineKey, ShaderSuite};
@@ -13,6 +13,16 @@ pub const GLM_METAL_TREE_DEPTH: usize = 32;
 pub const GLM_METAL_SPLIT_KEYS: u32 = 128;
 pub const GLM_METAL_MAX_SPLITS: u32 = 16;
 pub const GLM_METAL_ARGMAX_TGS: u32 = 256;
+pub const GLM_KV_Q4_SINKS: u32 = 4;
+pub const GLM_LOOP_MAX_TOK: usize = 32;
+
+/// Byte offsets of the 4 `MTLDispatchThreadgroupsIndirectArguments` slots written by
+/// `glm_loop_plan_indirect` (each slot is 12 bytes = `[u32; 3]`).
+pub const GLM_INDIRECT_OFF_BUCKET0_GEMV: usize = 0;
+pub const GLM_INDIRECT_OFF_BUCKET1_NAX8: usize = 12;
+pub const GLM_INDIRECT_OFF_BUCKET2_NAX16: usize = 24;
+pub const GLM_INDIRECT_OFF_LORA: usize = 36;
+pub const GLM_INDIRECT_ARGS_BYTES: usize = 48;
 
 /// `GlmQkRopeKvParams._pad0` values selecting RoPE behavior.
 pub const GLM_ROPE_LEGACY: u32 = 0;
@@ -141,6 +151,138 @@ pub struct GlmCopyTapParams {
     pub _pad2: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmQkRopeKvQ4Params {
+    pub n_tok: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub hd: u32,
+    pub rope_dim: u32,
+    pub q_stride: u32,
+    pub k_stride: u32,
+    pub v_stride: u32,
+    pub kv_dim: u32,
+    pub kv_slot_stride: u32,
+    pub pos0: u32,
+    pub slot0: u32,
+    pub mode: u32,
+    pub is_swa: u32,
+    pub eps: f32,
+    pub rope_mode: u32,
+    pub shared_prefix_len: u32,
+    pub n_sinks: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmAttnQ4Params {
+    pub n_tok: u32,
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub hd: u32,
+    pub q_stride: u32,
+    pub gate_stride: u32,
+    pub out_stride: u32,
+    pub kv_dim: u32,
+    pub kv_slot_stride: u32,
+    pub pos0: u32,
+    pub slot0: u32,
+    pub sliding_window: u32,
+    pub is_swa: u32,
+    pub mode: u32,
+    pub n_splits: u32,
+    pub scale: f32,
+    pub shared_prefix_len: u32,
+    pub n_sinks: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmLoopPlanParams {
+    pub n_tok: u32,
+    pub exit_threshold: f32,
+    pub grid_x_gemv: u32,
+    pub grid_x_nax: u32,
+    pub grid_x_lora: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GlmLoopDynMeta {
+    pub n_active: u32,
+    pub bucket: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub active_tok_ids: [u32; GLM_LOOP_MAX_TOK],
+}
+
+impl Default for GlmLoopDynMeta {
+    fn default() -> Self {
+        Self {
+            n_active: 0,
+            bucket: 0,
+            _pad0: 0,
+            _pad1: 0,
+            active_tok_ids: [0; GLM_LOOP_MAX_TOK],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmAttnResDiagR64Params {
+    pub n_tok: u32,
+    pub d: u32,
+    pub rank: u32,
+    pub stride: u32,
+    pub w_pre: f32,
+    pub w_cur: f32,
+    pub gamma: f32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmKvExpressParams {
+    pub n_tok: u32,
+    pub n_kv_heads: u32,
+    pub hd: u32,
+    pub rope_dim: u32,
+    pub k_stride: u32,
+    pub v_stride: u32,
+    pub kv_dim: u32,
+    pub kv_slot_stride: u32,
+    pub pos0: u32,
+    pub slot0: u32,
+    pub is_swa: u32,
+    pub rope_mode: u32,
+    pub eps: f32,
+    pub kv_format: u32, // 0 = FP16, 1 = Q8, 2 = Asym INT4
+    pub n_sinks: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmQ8LoraParams {
+    pub in_dim: u32,
+    pub out_dim: u32,
+    pub rank: u32,
+    pub x_stride: u32,
+    pub y_stride: u32,
+    pub scale: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
 #[derive(Clone)]
 pub struct GlimmerOps {
     cache: Arc<PipelineCache>,
@@ -221,6 +363,36 @@ impl GlimmerOps {
             (16, true) => "glm_attn_gqa16_flash_q8_4t",
             _ => unreachable!("unsupported flash gqa={gqa}"),
         }
+    }
+
+    fn flash_fn_q4(gqa: u32, use_wide: bool) -> &'static str {
+        match (gqa, use_wide) {
+            (2, false) => "glm_attn_gqa2_flash_q4",
+            (2, true) => "glm_attn_gqa2_flash_q4_4t",
+            (4, false) => "glm_attn_gqa4_flash_q4",
+            (4, true) => "glm_attn_gqa4_flash_q4_4t",
+            (8, false) => "glm_attn_gqa8_flash_q4",
+            (8, true) => "glm_attn_gqa8_flash_q4_4t",
+            (16, false) => "glm_attn_gqa16_flash_q4",
+            (16, true) => "glm_attn_gqa16_flash_q4_4t",
+            _ => unreachable!("unsupported flash gqa={gqa}"),
+        }
+    }
+
+    /// Exact byte size of Asymmetric INT4 KV (packed nibbles + per-head `half2(scale, zp)`):
+    /// For 36L x 8 KV x hd=128 @ 4K B=1: `144.0 MiB + 9.0 MiB = 153.0 MiB` (`160,432,128 B`).
+    /// For Shared-Prefix `B > 1`, slots `1..B` allocate only `suffix_cap` tokens each!
+    pub fn asym_int4_kv_bytes(
+        n_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        slot0_cap: usize,
+        extra_slots: usize,
+        extra_slot_cap: usize,
+    ) -> usize {
+        let total_positions = slot0_cap + extra_slots * extra_slot_cap;
+        let bytes_per_pos_per_kv = (n_kv_heads * head_dim) / 2 + n_kv_heads * 4;
+        n_layers * 2 * total_positions * bytes_per_pos_per_kv
     }
 
     pub fn choose_splits_gqa(
@@ -741,6 +913,340 @@ impl GlimmerOps {
         cmd.set_view(8, keep);
         cmd.set_bytes(9, &p);
         cmd.dispatch_threadgroups([p.kv_dim.div_ceil(256), p.n_keep, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    pub fn qk_norm_rope_kv_q4(
+        &self,
+        cmd: &CommandBatch<'_>,
+        q: &BufferView,
+        k: &BufferView,
+        v: &BufferView,
+        q_norm: &BufferView,
+        k_norm: &BufferView,
+        rope_freq: &BufferView,
+        kv_k: &BufferView,
+        kv_v: &BufferView,
+        kv_ks: &BufferView,
+        kv_vs: &BufferView,
+        kv_sink_k: &BufferView,
+        kv_sink_v: &BufferView,
+        node_k: &BufferView,
+        node_v: &BufferView,
+        node_ks: &BufferView,
+        node_vs: &BufferView,
+        meta: &BufferView,
+        p: GlmQkRopeKvQ4Params,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_qk_norm_rope_kv_q4",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, q);
+        cmd.set_view(1, k);
+        cmd.set_view(2, v);
+        cmd.set_view(3, q_norm);
+        cmd.set_view(4, k_norm);
+        cmd.set_view(5, rope_freq);
+        cmd.set_view(6, kv_k);
+        cmd.set_view(7, kv_v);
+        cmd.set_view(8, kv_ks);
+        cmd.set_view(9, kv_vs);
+        cmd.set_view(10, kv_sink_k);
+        cmd.set_view(11, kv_sink_v);
+        cmd.set_view(12, node_k);
+        cmd.set_view(13, node_v);
+        cmd.set_view(14, node_ks);
+        cmd.set_view(15, node_vs);
+        cmd.set_view(16, meta);
+        cmd.set_bytes(17, &p);
+        cmd.dispatch_threadgroups([p.n_heads + p.n_kv_heads, p.n_tok, 1], [32, 1, 1]);
+        Ok(())
+    }
+
+    pub fn attn_gated_q4(
+        &self,
+        cmd: &CommandBatch<'_>,
+        q: &BufferView,
+        kv_k: &BufferView,
+        kv_v: &BufferView,
+        kv_ks: &BufferView,
+        kv_vs: &BufferView,
+        kv_sink_k: &BufferView,
+        kv_sink_v: &BufferView,
+        node_k: &BufferView,
+        node_v: &BufferView,
+        node_ks: &BufferView,
+        node_vs: &BufferView,
+        meta: &BufferView,
+        partials: &BufferView,
+        gate: &BufferView,
+        out: &BufferView,
+        p: GlmAttnQ4Params,
+    ) -> Result<(), MetalError> {
+        let merge_p = GlmAttnParams {
+            n_tok: p.n_tok,
+            n_heads: p.n_heads,
+            n_kv_heads: p.n_kv_heads,
+            hd: p.hd,
+            q_stride: p.q_stride,
+            gate_stride: p.gate_stride,
+            out_stride: p.out_stride,
+            kv_dim: p.kv_dim,
+            kv_slot_stride: p.kv_slot_stride,
+            pos0: p.pos0,
+            slot0: p.slot0,
+            sliding_window: p.sliding_window,
+            is_swa: p.is_swa,
+            mode: p.mode,
+            n_splits: p.n_splits,
+            scale: p.scale,
+        };
+        if Self::flash_attn_enabled() {
+            if let Some(gqa) = Self::flash_gqa_ratio(p.n_heads, p.n_kv_heads, p.hd) {
+                let use_wide = Self::flash_use_wide(gqa, p.n_tok, p.mode);
+                let fn_name = Self::flash_fn_q4(gqa, use_wide);
+                let t_tiles = Self::flash_t_tiles(gqa, p.n_tok, p.mode, use_wide);
+                let threads = if use_wide { 256 } else { 128 };
+                let pso = self.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, fn_name))?;
+                cmd.set_pipeline(&pso);
+                cmd.set_view(0, q);
+                cmd.set_view(1, kv_k);
+                cmd.set_view(2, kv_v);
+                cmd.set_view(3, kv_ks);
+                cmd.set_view(4, kv_vs);
+                cmd.set_view(5, kv_sink_k);
+                cmd.set_view(6, kv_sink_v);
+                cmd.set_view(7, node_k);
+                cmd.set_view(8, node_v);
+                cmd.set_view(9, node_ks);
+                cmd.set_view(10, node_vs);
+                cmd.set_view(11, meta);
+                cmd.set_view(12, partials);
+                cmd.set_view(13, gate);
+                cmd.set_view(14, out);
+                cmd.set_bytes(15, &p);
+                cmd.dispatch_threadgroups([p.n_kv_heads, t_tiles, p.n_splits], [threads, 1, 1]);
+                if p.n_splits > 1 {
+                    cmd.memory_barrier_buffers();
+                    let pso_merge = self.cache.get_pipeline(PipelineKey::simple(
+                        ShaderSuite::GlimmerOps,
+                        "glm_attn_merge",
+                    ))?;
+                    cmd.set_pipeline(&pso_merge);
+                    cmd.set_view(0, partials);
+                    cmd.set_view(1, gate);
+                    cmd.set_view(2, out);
+                    cmd.set_bytes(3, &merge_p);
+                    cmd.dispatch_threadgroups([p.n_heads, p.n_tok, 1], [32, 1, 1]);
+                }
+                return Ok(());
+            }
+        }
+        let pso_split = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_attn_split_q4",
+        ))?;
+        cmd.set_pipeline(&pso_split);
+        cmd.set_view(0, q);
+        cmd.set_view(1, kv_k);
+        cmd.set_view(2, kv_v);
+        cmd.set_view(3, kv_ks);
+        cmd.set_view(4, kv_vs);
+        cmd.set_view(5, kv_sink_k);
+        cmd.set_view(6, kv_sink_v);
+        cmd.set_view(7, node_k);
+        cmd.set_view(8, node_v);
+        cmd.set_view(9, node_ks);
+        cmd.set_view(10, node_vs);
+        cmd.set_view(11, meta);
+        cmd.set_view(12, partials);
+        cmd.set_bytes(13, &p);
+        cmd.dispatch_threadgroups([p.n_heads, p.n_tok, p.n_splits], [32, 1, 1]);
+        cmd.memory_barrier_buffers();
+
+        let pso_merge = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_attn_merge",
+        ))?;
+        cmd.set_pipeline(&pso_merge);
+        cmd.set_view(0, partials);
+        cmd.set_view(1, gate);
+        cmd.set_view(2, out);
+        cmd.set_bytes(3, &merge_p);
+        cmd.dispatch_threadgroups([p.n_heads, p.n_tok, 1], [32, 1, 1]);
+        Ok(())
+    }
+
+    pub fn tree_commit_q4(
+        &self,
+        cmd: &CommandBatch<'_>,
+        node_k: &BufferView,
+        node_v: &BufferView,
+        node_ks: &BufferView,
+        node_vs: &BufferView,
+        kv_k: &BufferView,
+        kv_v: &BufferView,
+        kv_ks: &BufferView,
+        kv_vs: &BufferView,
+        kv_sink_k: &BufferView,
+        kv_sink_v: &BufferView,
+        keep: &BufferView,
+        n_kv_heads: u32,
+        n_sinks: u32,
+        mut p: GlmTreeCommitParams,
+    ) -> Result<(), MetalError> {
+        p._pad0 = n_kv_heads;
+        p._pad1 = n_sinks;
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_tree_commit_q4",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, node_k);
+        cmd.set_view(1, node_v);
+        cmd.set_view(2, node_ks);
+        cmd.set_view(3, node_vs);
+        cmd.set_view(4, kv_k);
+        cmd.set_view(5, kv_v);
+        cmd.set_view(6, kv_ks);
+        cmd.set_view(7, kv_vs);
+        cmd.set_view(8, kv_sink_k);
+        cmd.set_view(9, kv_sink_v);
+        cmd.set_view(10, keep);
+        cmd.set_bytes(11, &p);
+        cmd.dispatch_threadgroups([(p.kv_dim / 2).div_ceil(256), p.n_keep, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// 1-TG zero-sync 3-bucket loop planner: writes `dyn_meta` + 4 × 12B indirect dispatch slots.
+    pub fn loop_plan_indirect(
+        &self,
+        cmd: &CommandBatch<'_>,
+        exit_prob: &BufferView,
+        dyn_meta: &BufferView,
+        indirect_args: &BufferView,
+        p: GlmLoopPlanParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_loop_plan_indirect",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, exit_prob);
+        cmd.set_view(1, dyn_meta);
+        cmd.set_view(2, indirect_args);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([1, 1, 1], [32, 1, 1]);
+        Ok(())
+    }
+
+    /// Fused Cross-Loop AttnRes + Diagonal + Rank-64 residual adapter.
+    pub fn attnres_diag_r64(
+        &self,
+        cmd: &CommandBatch<'_>,
+        h_prev: &BufferView,
+        h_cur: &BufferView,
+        d_diag: &BufferView,
+        v_r64: &BufferView,
+        u_r64: &BufferView,
+        h_out: &BufferView,
+        p: GlmAttnResDiagR64Params,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_attnres_diag_r64",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, h_prev);
+        cmd.set_view(1, h_cur);
+        cmd.set_view(2, d_diag);
+        cmd.set_view(3, v_r64);
+        cmd.set_view(4, u_r64);
+        cmd.set_view(5, h_out);
+        cmd.set_bytes(6, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Lightweight Tier-0 KV-Express writer (FP16 / Q8 / Asym INT4 + FP16 sinks 0..3).
+    pub fn kv_express_write(
+        &self,
+        cmd: &CommandBatch<'_>,
+        k_in: &BufferView,
+        v_in: &BufferView,
+        k_norm: &BufferView,
+        rope_freq: &BufferView,
+        kv_k_raw: &BufferView,
+        kv_v_raw: &BufferView,
+        kv_ks_raw: &BufferView,
+        kv_vs_raw: &BufferView,
+        kv_sink_k: &BufferView,
+        kv_sink_v: &BufferView,
+        p: GlmKvExpressParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_kv_express_write",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, k_in);
+        cmd.set_view(1, v_in);
+        cmd.set_view(2, k_norm);
+        cmd.set_view(3, rope_freq);
+        cmd.set_view(4, kv_k_raw);
+        cmd.set_view(5, kv_v_raw);
+        cmd.set_view(6, kv_ks_raw);
+        cmd.set_view(7, kv_vs_raw);
+        cmd.set_view(8, kv_sink_k);
+        cmd.set_view(9, kv_sink_v);
+        cmd.set_bytes(10, &p);
+        cmd.dispatch_threadgroups([p.n_kv_heads, p.n_tok, 1], [32, 1, 1]);
+        Ok(())
+    }
+
+    /// Zero-sync indirect Q8_0 LoRA residual addition (`y[active_tok] += scale * B_q8(A_q8(x[active_tok]))`),
+    /// dispatched via `CommandBatch::dispatch_indirect` using `indirect_args` written by `loop_plan_indirect`!
+    pub fn q8_lora_add_indirect(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        lora_a_q8: &BufferView,
+        lora_b_q8: &BufferView,
+        dyn_meta: &BufferView,
+        tmp: &BufferView,
+        y: &BufferView,
+        indirect_a_buf: &MetalBuffer,
+        indirect_a_offset: usize,
+        indirect_b_buf: &MetalBuffer,
+        indirect_b_offset: usize,
+        p: GlmQ8LoraParams,
+    ) -> Result<(), MetalError> {
+        let pso_a = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_q8_lora_a_indirect",
+        ))?;
+        cmd.set_pipeline(&pso_a);
+        cmd.set_view(0, x);
+        cmd.set_view(1, lora_a_q8);
+        cmd.set_view(2, dyn_meta);
+        cmd.set_view(3, tmp);
+        cmd.set_bytes(4, &p);
+        cmd.dispatch_indirect(indirect_a_buf, indirect_a_offset, [256, 1, 1]);
+        cmd.memory_barrier_buffers();
+
+        let pso_b = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_q8_lora_b_add_indirect",
+        ))?;
+        cmd.set_pipeline(&pso_b);
+        cmd.set_view(0, tmp);
+        cmd.set_view(1, lora_b_q8);
+        cmd.set_view(2, dyn_meta);
+        cmd.set_view(3, y);
+        cmd.set_bytes(4, &p);
+        cmd.dispatch_indirect(indirect_b_buf, indirect_b_offset, [256, 1, 1]);
         Ok(())
     }
 }
@@ -1550,6 +2056,429 @@ mod tests {
                 let xh_val = got_xh3[t * d + perm_vec * 4 + lane].to_f32();
                 assert!((xh_val - expected).abs() < 2e-3);
             }
+        }
+    }
+
+    #[test]
+    fn v5_asym_int4_kv_sinks_and_shared_prefix_b3_match_cpu() {
+        // Verify exact 153.0 MiB @ 4K B=1 byte budget for 36L x 8 KV x hd=128.
+        let b1_4k = GlimmerOps::asym_int4_kv_bytes(36, 8, 128, 4096, 0, 0);
+        assert_eq!(b1_4k, 153 * 1024 * 1024, "36L x 8KV x 128 @ 4K must be exact 153.0 MiB");
+        // Shared-Prefix B=3 (e.g. 3072 shared prompt + 1024 suffix per extra slot) saves ~50% vs 3x full!
+        let b3_shared = GlimmerOps::asym_int4_kv_bytes(36, 8, 128, 4096, 2, 1024);
+        assert!(b3_shared < 2 * b1_4k, "Shared-Prefix B=3 must cut prompt duplication");
+
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let cache = Arc::new(PipelineCache::new(dev.clone()));
+        let ops = GlimmerOps::new(cache);
+
+        let n_heads = 8usize;
+        let n_kv_heads = 2usize; // GQA=4
+        let hd = 128usize;
+        let kv_dim = n_kv_heads * hd;
+        let q_dim = n_heads * hd;
+        let prompt_len = 16usize;
+        let cap = 32usize;
+        let max_batch = 3usize;
+        let mut rng = Rng::new(0x0A54_1474);
+
+        let q_norm = vec![1.0f32; hd];
+        let k_norm = vec![1.0f32; hd];
+        let rope_freq: Vec<f32> = (0..hd / 2).map(|i| 10000.0f32.powf(-(2.0 * i as f32) / hd as f32)).collect();
+
+        // Prefill prompt into slot 0 (positions 0..16, with exact FP16 sinks on 0..4).
+        let q_pf = rng.vec(prompt_len * q_dim, 0.5);
+        let k_pf = rng.vec(prompt_len * kv_dim, 0.5);
+        let v_pf = rng.vec(prompt_len * kv_dim, 0.5);
+
+        let q_buf = dev.alloc_shared_init(&q_pf, None).unwrap();
+        let k_buf = dev.alloc_shared_init(&k_pf, None).unwrap();
+        let v_buf = dev.alloc_shared_init(&v_pf, None).unwrap();
+        let qn_buf = dev.alloc_shared_init(&q_norm, None).unwrap();
+        let kn_buf = dev.alloc_shared_init(&k_norm, None).unwrap();
+        let rf_buf = dev.alloc_shared_init(&rope_freq, None).unwrap();
+
+        let kv_k = dev.alloc_shared_zeroed(max_batch * cap * (kv_dim / 2), None).unwrap();
+        let kv_v = dev.alloc_shared_zeroed(max_batch * cap * (kv_dim / 2), None).unwrap();
+        let kv_ks = dev.alloc_shared_zeroed(max_batch * cap * n_kv_heads * 4, None).unwrap();
+        let kv_vs = dev.alloc_shared_zeroed(max_batch * cap * n_kv_heads * 4, None).unwrap();
+        let kv_sink_k = dev.alloc_shared_zeroed(max_batch * (GLM_KV_Q4_SINKS as usize) * kv_dim * 2, None).unwrap();
+        let kv_sink_v = dev.alloc_shared_zeroed(max_batch * (GLM_KV_Q4_SINKS as usize) * kv_dim * 2, None).unwrap();
+        let node_k = dev.alloc_shared_zeroed(4 * (kv_dim / 2), None).unwrap();
+        let node_v = dev.alloc_shared_zeroed(4 * (kv_dim / 2), None).unwrap();
+        let node_ks = dev.alloc_shared_zeroed(4 * n_kv_heads * 4, None).unwrap();
+        let node_vs = dev.alloc_shared_zeroed(4 * n_kv_heads * 4, None).unwrap();
+        let meta = dev.alloc_shared_zeroed(128 * 4, None).unwrap();
+        let partials = dev.alloc_shared_zeroed(prompt_len * n_heads * 16 * (hd + 2) * 4, None).unwrap();
+        let gate_dummy = dev.alloc_shared_zeroed(16, None).unwrap();
+        let out_pf = dev.alloc_shared_zeroed(prompt_len * q_dim * 4, None).unwrap();
+
+        let qk_p = GlmQkRopeKvQ4Params {
+            n_tok: prompt_len as u32,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            hd: hd as u32,
+            rope_dim: hd as u32,
+            q_stride: q_dim as u32,
+            k_stride: kv_dim as u32,
+            v_stride: kv_dim as u32,
+            kv_dim: kv_dim as u32,
+            kv_slot_stride: (cap * kv_dim) as u32,
+            pos0: 0,
+            slot0: 0,
+            mode: 0,
+            is_swa: 0,
+            eps: 1e-6,
+            rope_mode: GLM_ROPE_NONE,
+            shared_prefix_len: 0,
+            n_sinks: GLM_KV_Q4_SINKS,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let attn_p = GlmAttnQ4Params {
+            n_tok: prompt_len as u32,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            hd: hd as u32,
+            q_stride: q_dim as u32,
+            gate_stride: 0,
+            out_stride: q_dim as u32,
+            kv_dim: kv_dim as u32,
+            kv_slot_stride: (cap * kv_dim) as u32,
+            pos0: 0,
+            slot0: 0,
+            sliding_window: 0,
+            is_swa: 0,
+            mode: 0,
+            n_splits: 1,
+            scale: 1.0 / (hd as f32).sqrt(),
+            shared_prefix_len: 0,
+            n_sinks: GLM_KV_Q4_SINKS,
+            _pad0: 0,
+            _pad1: 0,
+        };
+
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_q4_pf")).unwrap();
+        ops.qk_norm_rope_kv_q4(
+            &cmd, &q_buf.full_view(), &k_buf.full_view(), &v_buf.full_view(),
+            &qn_buf.full_view(), &kn_buf.full_view(), &rf_buf.full_view(),
+            &kv_k.full_view(), &kv_v.full_view(), &kv_ks.full_view(), &kv_vs.full_view(),
+            &kv_sink_k.full_view(), &kv_sink_v.full_view(),
+            &node_k.full_view(), &node_v.full_view(), &node_ks.full_view(), &node_vs.full_view(),
+            &meta.full_view(), qk_p,
+        ).unwrap();
+        cmd.memory_barrier_buffers();
+        ops.attn_gated_q4(
+            &cmd, &q_buf.full_view(),
+            &kv_k.full_view(), &kv_v.full_view(), &kv_ks.full_view(), &kv_vs.full_view(),
+            &kv_sink_k.full_view(), &kv_sink_v.full_view(),
+            &node_k.full_view(), &node_v.full_view(), &node_ks.full_view(), &node_vs.full_view(),
+            &meta.full_view(), &partials.full_view(), &gate_dummy.full_view(), &out_pf.full_view(),
+            attn_p,
+        ).unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        // Verify sink tokens 0..4 stored exact FP16 values!
+        let got_sink_v = kv_sink_v.read_vec::<f16>((GLM_KV_Q4_SINKS as usize) * kv_dim);
+        for i in 0..(GLM_KV_Q4_SINKS as usize) * kv_dim {
+            assert_eq!(got_sink_v[i].to_bits(), f16::from_f32(v_pf[i]).to_bits(), "sink V[{i}] must be bit-exact FP16");
+        }
+
+        // Now run B=3 Shared-Prefix batched step at pos=16 across slots 0, 1, 2 with IDENTICAL
+        // query/key/value tokens! Because slots 1 and 2 read prompt 0..16 from slot 0 via
+        // `shared_prefix_len = 16`, all 3 slots must produce BIT-IDENTICAL attention outputs!
+        let q1 = rng.vec(q_dim, 0.5);
+        let k1 = rng.vec(kv_dim, 0.5);
+        let v1 = rng.vec(kv_dim, 0.5);
+        let q_b3: Vec<f32> = (0..3).flat_map(|_| q1.iter().copied()).collect();
+        let k_b3: Vec<f32> = (0..3).flat_map(|_| k1.iter().copied()).collect();
+        let v_b3: Vec<f32> = (0..3).flat_map(|_| v1.iter().copied()).collect();
+        let qb3_buf = dev.alloc_shared_init(&q_b3, None).unwrap();
+        let kb3_buf = dev.alloc_shared_init(&k_b3, None).unwrap();
+        let vb3_buf = dev.alloc_shared_init(&v_b3, None).unwrap();
+        let mut meta_b3 = vec![0u32; 128];
+        meta_b3[0] = 0; meta_b3[1] = 1; meta_b3[2] = 2; // slots
+        meta_b3[64] = prompt_len as u32; meta_b3[65] = prompt_len as u32; meta_b3[66] = prompt_len as u32; // pos
+        let meta_b3_buf = dev.alloc_shared_init(&meta_b3, None).unwrap();
+        let out_b3 = dev.alloc_shared_zeroed(3 * q_dim * 4, None).unwrap();
+
+        let qk_b3 = GlmQkRopeKvQ4Params {
+            n_tok: 3, mode: 1, shared_prefix_len: prompt_len as u32, ..qk_p
+        };
+        let attn_b3 = GlmAttnQ4Params {
+            n_tok: 3, mode: 1, shared_prefix_len: prompt_len as u32, ..attn_p
+        };
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_q4_b3")).unwrap();
+        ops.qk_norm_rope_kv_q4(
+            &cmd, &qb3_buf.full_view(), &kb3_buf.full_view(), &vb3_buf.full_view(),
+            &qn_buf.full_view(), &kn_buf.full_view(), &rf_buf.full_view(),
+            &kv_k.full_view(), &kv_v.full_view(), &kv_ks.full_view(), &kv_vs.full_view(),
+            &kv_sink_k.full_view(), &kv_sink_v.full_view(),
+            &node_k.full_view(), &node_v.full_view(), &node_ks.full_view(), &node_vs.full_view(),
+            &meta_b3_buf.full_view(), qk_b3,
+        ).unwrap();
+        cmd.memory_barrier_buffers();
+        ops.attn_gated_q4(
+            &cmd, &qb3_buf.full_view(),
+            &kv_k.full_view(), &kv_v.full_view(), &kv_ks.full_view(), &kv_vs.full_view(),
+            &kv_sink_k.full_view(), &kv_sink_v.full_view(),
+            &node_k.full_view(), &node_v.full_view(), &node_ks.full_view(), &node_vs.full_view(),
+            &meta_b3_buf.full_view(), &partials.full_view(), &gate_dummy.full_view(), &out_b3.full_view(),
+            attn_b3,
+        ).unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        let got_b3 = out_b3.read_vec::<f32>(3 * q_dim);
+        for i in 0..q_dim {
+            assert!(got_b3[i].is_finite());
+            assert_eq!(got_b3[i], got_b3[q_dim + i], "B=3 slot 1 shared-prefix mismatch at {i}");
+            assert_eq!(got_b3[i], got_b3[2 * q_dim + i], "B=3 slot 2 shared-prefix mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn v5_loop_plan_3bucket_indirect_dispatch_and_q8_lora_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let cache = Arc::new(PipelineCache::new(dev.clone()));
+        let ops = GlimmerOps::new(cache);
+
+        let dyn_meta = dev.alloc_shared_zeroed(std::mem::size_of::<GlmLoopDynMeta>(), None).unwrap();
+        let ind_args = dev.alloc_shared_zeroed(GLM_INDIRECT_ARGS_BYTES, None).unwrap();
+
+        // Test all 4 bucket regimes: m=0 (skip), m=3 (bucket 0 GEMV), m=6 (bucket 1 NAX8), m=11 (bucket 2 NAX16).
+        let cases: &[(&[f32], u32, u32, [u32; 12])] = &[
+            (&[0.9, 0.8, 0.95, 0.7], 0, 0, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (&[0.1, 0.9, 0.2, 0.3, 0.8], 3, 1, [16, 1, 1, 0, 0, 0, 0, 0, 0, 4, 3, 1]),
+            (&[0.1, 0.2, 0.9, 0.1, 0.2, 0.1, 0.2, 0.9], 6, 2, [0, 0, 0, 8, 1, 1, 0, 0, 0, 4, 6, 1]),
+            (&[0.1; 11], 11, 3, [0, 0, 0, 0, 0, 0, 8, 1, 1, 4, 11, 1]),
+        ];
+        for &(probs, exp_m, exp_bucket, exp_ind) in cases {
+            let p_buf = dev.alloc_shared_init(probs, None).unwrap();
+            let cmd = CommandBatch::begin(&dev, None, Some("v5_loop_plan")).unwrap();
+            ops.loop_plan_indirect(
+                &cmd,
+                &p_buf.full_view(),
+                &dyn_meta.full_view(),
+                &ind_args.full_view(),
+                GlmLoopPlanParams {
+                    n_tok: probs.len() as u32,
+                    exit_threshold: 0.5,
+                    grid_x_gemv: 16,
+                    grid_x_nax: 8,
+                    grid_x_lora: 4,
+                    ..Default::default()
+                },
+            ).unwrap();
+            cmd.commit_and_wait().unwrap();
+            let meta_val = dyn_meta.read_vec::<GlmLoopDynMeta>(1)[0];
+            let ind_val = ind_args.read_vec::<u32>(12);
+            assert_eq!(meta_val.n_active, exp_m);
+            assert_eq!(meta_val.bucket, exp_bucket);
+            assert_eq!(ind_val.as_slice(), &exp_ind);
+        }
+
+        // Verify zero-sync `CommandBatch::dispatch_indirect` Q8_0 LoRA (rank=24) for BOTH m=0 (no-op) and m=3!
+        let in_dim = 128usize;
+        let out_dim = 64usize;
+        let rank = 24usize;
+        let n_tok = 5usize;
+        let scale = 0.5f32;
+        let mut rng = Rng::new(0x10CA_8008);
+        let x = rng.vec(n_tok * in_dim, 1.0);
+        let y_init = rng.vec(n_tok * out_dim, 1.0);
+
+        // Encode Q8_0 blocks (34 bytes per 32 floats) and compute exact CPU dequantized weights.
+        let encode_q8_rows = |rows: usize, cols: usize, rng: &mut Rng| -> (Vec<u8>, Vec<f32>) {
+            let n_blk = cols.div_ceil(32);
+            let mut raw = Vec::with_capacity(rows * n_blk * 34);
+            let mut deq = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for b in 0..n_blk {
+                    let vals: [f32; 32] = std::array::from_fn(|j| {
+                        if b * 32 + j < cols { rng.sym(0.5) } else { 0.0 }
+                    });
+                    let amax = vals.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                    let d_h = f16::from_f32((amax / 127.0).max(1e-7));
+                    let inv = 1.0 / d_h.to_f32();
+                    raw.extend_from_slice(&d_h.to_le_bytes());
+                    for j in 0..32 {
+                        let q = (vals[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        raw.push(q as u8);
+                        if b * 32 + j < cols {
+                            deq[r * cols + b * 32 + j] = d_h.to_f32() * (q as f32);
+                        }
+                    }
+                }
+            }
+            (raw, deq)
+        };
+        let (a_raw, a_f32) = encode_q8_rows(rank, in_dim, &mut rng);
+        let (b_raw, b_f32) = encode_q8_rows(out_dim, rank, &mut rng);
+
+        let x_buf = dev.alloc_shared_init(&x, None).unwrap();
+        let a_buf = dev.alloc_shared_init(&a_raw, None).unwrap();
+        let b_buf = dev.alloc_shared_init(&b_raw, None).unwrap();
+        let tmp_buf = dev.alloc_shared_zeroed(n_tok * rank * 4, None).unwrap();
+
+        // Case 1: m=0 (all exit -> indirect dispatch [0,0,0] leaves y untouched!)
+        let probs_zero = dev.alloc_shared_init(&[0.9f32; 5], None).unwrap();
+        let y_zero = dev.alloc_shared_init(&y_init, None).unwrap();
+        let ind_a = dev.alloc_shared_zeroed(GLM_INDIRECT_ARGS_BYTES, None).unwrap();
+        let ind_b = dev.alloc_shared_zeroed(GLM_INDIRECT_ARGS_BYTES, None).unwrap();
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_lora_m0")).unwrap();
+        ops.loop_plan_indirect(&cmd, &probs_zero.full_view(), &dyn_meta.full_view(), &ind_a.full_view(), GlmLoopPlanParams {
+            n_tok: n_tok as u32, exit_threshold: 0.5, grid_x_gemv: 1, grid_x_nax: 1, grid_x_lora: (rank as u32).div_ceil(8), ..Default::default()
+        }).unwrap();
+        ops.loop_plan_indirect(&cmd, &probs_zero.full_view(), &dyn_meta.full_view(), &ind_b.full_view(), GlmLoopPlanParams {
+            n_tok: n_tok as u32, exit_threshold: 0.5, grid_x_gemv: 1, grid_x_nax: 1, grid_x_lora: (out_dim as u32).div_ceil(8), ..Default::default()
+        }).unwrap();
+        cmd.memory_barrier_buffers();
+        ops.q8_lora_add_indirect(
+            &cmd, &x_buf.full_view(), &a_buf.full_view(), &b_buf.full_view(), &dyn_meta.full_view(),
+            &tmp_buf.full_view(), &y_zero.full_view(),
+            &ind_a, GLM_INDIRECT_OFF_LORA, &ind_b, GLM_INDIRECT_OFF_LORA,
+            GlmQ8LoraParams { in_dim: in_dim as u32, out_dim: out_dim as u32, rank: rank as u32, x_stride: in_dim as u32, y_stride: out_dim as u32, scale, ..Default::default() },
+        ).unwrap();
+        cmd.commit_and_wait().unwrap();
+        assert_eq!(y_zero.read_vec::<f32>(n_tok * out_dim), y_init, "m=0 indirect LoRA must be exact no-op");
+
+        // Case 2: m=3 (tokens 0, 2, 3 active -> only those tokens get LoRA residual!)
+        let probs_3 = dev.alloc_shared_init(&[0.1f32, 0.9, 0.2, 0.3, 0.8], None).unwrap();
+        let y_3 = dev.alloc_shared_init(&y_init, None).unwrap();
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_lora_m3")).unwrap();
+        ops.loop_plan_indirect(&cmd, &probs_3.full_view(), &dyn_meta.full_view(), &ind_a.full_view(), GlmLoopPlanParams {
+            n_tok: n_tok as u32, exit_threshold: 0.5, grid_x_gemv: 1, grid_x_nax: 1, grid_x_lora: (rank as u32).div_ceil(8), ..Default::default()
+        }).unwrap();
+        ops.loop_plan_indirect(&cmd, &probs_3.full_view(), &dyn_meta.full_view(), &ind_b.full_view(), GlmLoopPlanParams {
+            n_tok: n_tok as u32, exit_threshold: 0.5, grid_x_gemv: 1, grid_x_nax: 1, grid_x_lora: (out_dim as u32).div_ceil(8), ..Default::default()
+        }).unwrap();
+        cmd.memory_barrier_buffers();
+        ops.q8_lora_add_indirect(
+            &cmd, &x_buf.full_view(), &a_buf.full_view(), &b_buf.full_view(), &dyn_meta.full_view(),
+            &tmp_buf.full_view(), &y_3.full_view(),
+            &ind_a, GLM_INDIRECT_OFF_LORA, &ind_b, GLM_INDIRECT_OFF_LORA,
+            GlmQ8LoraParams { in_dim: in_dim as u32, out_dim: out_dim as u32, rank: rank as u32, x_stride: in_dim as u32, y_stride: out_dim as u32, scale, ..Default::default() },
+        ).unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        let got_y = y_3.read_vec::<f32>(n_tok * out_dim);
+        for t in 0..n_tok {
+            let active = matches!(t, 0 | 2 | 3);
+            let mut z = vec![0.0f32; rank];
+            if active {
+                for r in 0..rank {
+                    for i in 0..in_dim {
+                        z[r] += a_f32[r * in_dim + i] * x[t * in_dim + i];
+                    }
+                }
+            }
+            for o in 0..out_dim {
+                let mut want = y_init[t * out_dim + o];
+                if active {
+                    let mut d_val = 0.0f32;
+                    for r in 0..rank {
+                        d_val += b_f32[o * rank + r] * z[r];
+                    }
+                    want += scale * d_val;
+                }
+                assert!((got_y[t * out_dim + o] - want).abs() < 1e-4, "LoRA mismatch tok={t} o={o}");
+            }
+        }
+    }
+
+    #[test]
+    fn v5_attnres_diag_r64_and_kv_express_write_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let cache = Arc::new(PipelineCache::new(dev.clone()));
+        let ops = GlimmerOps::new(cache);
+
+        let n_tok = 4usize;
+        let d = 256usize;
+        let rank = 64usize;
+        let mut rng = Rng::new(0xA774_D1A6);
+        let h_prev = rng.vec(n_tok * d, 1.0);
+        let h_cur = rng.vec(n_tok * d, 1.0);
+        let d_diag: Vec<f16> = (0..d).map(|_| f16::from_f32(rng.sym(0.5))).collect();
+        let v_r64: Vec<f16> = (0..rank * d).map(|_| f16::from_f32(rng.sym(0.2))).collect();
+        let u_r64: Vec<f16> = (0..d * rank).map(|_| f16::from_f32(rng.sym(0.2))).collect();
+
+        let hp_b = dev.alloc_shared_init(&h_prev, None).unwrap();
+        let hc_b = dev.alloc_shared_init(&h_cur, None).unwrap();
+        let dd_b = dev.alloc_shared_init(&d_diag, None).unwrap();
+        let vr_b = dev.alloc_shared_init(&v_r64, None).unwrap();
+        let ur_b = dev.alloc_shared_init(&u_r64, None).unwrap();
+        let ho_b = dev.alloc_shared_zeroed(n_tok * d * 4, None).unwrap();
+
+        // 1. Zero-disruption init (`w_pre=0, w_cur=1, gamma=0`) -> BIT-EXACT pass-through!
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_ar_zero")).unwrap();
+        ops.attnres_diag_r64(
+            &cmd, &hp_b.full_view(), &hc_b.full_view(), &dd_b.full_view(), &vr_b.full_view(), &ur_b.full_view(), &ho_b.full_view(),
+            GlmAttnResDiagR64Params { n_tok: n_tok as u32, d: d as u32, rank: rank as u32, stride: d as u32, w_pre: 0.0, w_cur: 1.0, gamma: 0.0, _pad0: 0 },
+        ).unwrap();
+        cmd.commit_and_wait().unwrap();
+        assert_eq!(ho_b.read_vec::<f32>(n_tok * d), h_cur, "zero-disruption init must be bit-exact");
+
+        // 2. Active AttnRes + Diag + R64 parity vs CPU reference!
+        let (w_pre, w_cur, gamma) = (0.15f32, 0.85f32, 0.25f32);
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_ar_active")).unwrap();
+        ops.attnres_diag_r64(
+            &cmd, &hp_b.full_view(), &hc_b.full_view(), &dd_b.full_view(), &vr_b.full_view(), &ur_b.full_view(), &ho_b.full_view(),
+            GlmAttnResDiagR64Params { n_tok: n_tok as u32, d: d as u32, rank: rank as u32, stride: d as u32, w_pre, w_cur, gamma, _pad0: 0 },
+        ).unwrap();
+        cmd.commit_and_wait().unwrap();
+        let got = ho_b.read_vec::<f32>(n_tok * d);
+        for t in 0..n_tok {
+            let mut z = vec![0.0f32; rank];
+            for r in 0..rank {
+                for i in 0..d {
+                    z[r] += v_r64[r * d + i].to_f32() * h_cur[t * d + i];
+                }
+            }
+            for i in 0..d {
+                let mut lr = d_diag[i].to_f32() * h_cur[t * d + i];
+                for r in 0..rank {
+                    lr += u_r64[i * rank + r].to_f32() * z[r];
+                }
+                let want = w_pre * h_prev[t * d + i] + w_cur * h_cur[t * d + i] + gamma * lr;
+                assert!((got[t * d + i] - want).abs() < 2e-3, "attnres_diag_r64 mismatch t={t} i={i}");
+            }
+        }
+
+        // 3. KV-Express write (Asym INT4 + FP16 sink on pos 0..2).
+        let n_kv = 2usize;
+        let hd = 128usize;
+        let kv_dim = n_kv * hd;
+        let k_in = rng.vec(2 * kv_dim, 0.5);
+        let v_in = rng.vec(2 * kv_dim, 0.5);
+        let kn = vec![1.0f32; hd];
+        let rf = vec![1.0f32; hd / 2];
+        let ki_b = dev.alloc_shared_init(&k_in, None).unwrap();
+        let vi_b = dev.alloc_shared_init(&v_in, None).unwrap();
+        let kn_b = dev.alloc_shared_init(&kn, None).unwrap();
+        let rf_b = dev.alloc_shared_init(&rf, None).unwrap();
+        let kv_k = dev.alloc_shared_zeroed(8 * (kv_dim / 2), None).unwrap();
+        let kv_v = dev.alloc_shared_zeroed(8 * (kv_dim / 2), None).unwrap();
+        let kv_ks = dev.alloc_shared_zeroed(8 * n_kv * 4, None).unwrap();
+        let kv_vs = dev.alloc_shared_zeroed(8 * n_kv * 4, None).unwrap();
+        let sink_k = dev.alloc_shared_zeroed(4 * kv_dim * 2, None).unwrap();
+        let sink_v = dev.alloc_shared_zeroed(4 * kv_dim * 2, None).unwrap();
+
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_kv_express")).unwrap();
+        ops.kv_express_write(
+            &cmd, &ki_b.full_view(), &vi_b.full_view(), &kn_b.full_view(), &rf_b.full_view(),
+            &kv_k.full_view(), &kv_v.full_view(), &kv_ks.full_view(), &kv_vs.full_view(),
+            &sink_k.full_view(), &sink_v.full_view(),
+            GlmKvExpressParams {
+                n_tok: 2, n_kv_heads: n_kv as u32, hd: hd as u32, rope_dim: hd as u32,
+                k_stride: kv_dim as u32, v_stride: kv_dim as u32, kv_dim: kv_dim as u32,
+                kv_slot_stride: (8 * kv_dim) as u32, pos0: 0, slot0: 0, is_swa: 0,
+                rope_mode: GLM_ROPE_NONE, eps: 1e-6, kv_format: 2, n_sinks: 4, _pad0: 0,
+            },
+        ).unwrap();
+        cmd.commit_and_wait().unwrap();
+        let sv_got = sink_v.read_vec::<f16>(2 * kv_dim);
+        for i in 0..2 * kv_dim {
+            assert_eq!(sv_got[i].to_bits(), f16::from_f32(v_in[i]).to_bits(), "kv_express sink V[{i}] mismatch");
         }
     }
 }

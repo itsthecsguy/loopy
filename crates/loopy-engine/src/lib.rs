@@ -62,8 +62,8 @@ pub use batch::{
 pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use glimmer::{
-    remove_saved_context, remove_unfinished_context, GlimmerMetalOptions, GlimmerNax, HeadMode as GlimmerHeadMode,
-    MetalGlimmerEngine, SavedContext,
+    remove_saved_context, remove_unfinished_context, thermal_governor_policy, GlimmerMetalOptions,
+    GlimmerNax, HeadMode as GlimmerHeadMode, MetalGlimmerEngine, SavedContext, ThermalGovernorPolicy,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use glimmer_weights::{

@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,9 +21,9 @@ use loopy_metal::glimmer_dflash2::{
     DFL_METAL_MAX_SPLITS, DFL_METAL_TOPK_TGS,
 };
 use loopy_metal::glimmer_ops::{
-    GlimmerOps, GlmArgmaxParams, GlmAttnParams, GlmCopyTapParams, GlmPostNormResParams,
-    GlmQkRopeKvParams, GlmRmsParams, GlmSwigluParams, GlmTreeCommitParams, GLM_METAL_ARGMAX_TGS,
-    GLM_METAL_TREE_DEPTH,
+    GlimmerOps, GlmArgmaxParams, GlmAttnParams, GlmAttnQ4Params, GlmCopyTapParams,
+    GlmPostNormResParams, GlmQkRopeKvParams, GlmQkRopeKvQ4Params, GlmRmsParams, GlmSwigluParams,
+    GlmTreeCommitParams, GLM_KV_Q4_SINKS, GLM_METAL_ARGMAX_TGS, GLM_METAL_TREE_DEPTH,
 };
 use loopy_metal::inkling2_quant::Inkling2QuantKernels;
 use loopy_metal::q4q_nax::NaxQuant;
@@ -84,6 +85,9 @@ pub struct GlimmerMetalOptions {
     pub head_disk_refine: bool,
     /// Store target K/V cache in per-head symmetric INT8 (halves KV memory: ~104 MiB at 4K).
     pub kv_q8: bool,
+    /// Store target K/V cache in per-head Asymmetric INT4 with exact FP16 sinks `0..3`
+    /// (`153.0 MiB` @ 4K for 36L x 8 KV x hd=128; takes precedence over `kv_q8`).
+    pub kv_q4: bool,
     /// When `kv_q8` is true, keep the global full-attention layers (`!layer_is_swa`, 13/52) in
     /// FP16 and quantize only the 39 local sliding-window layers to INT8 (+26 MiB at 4K for
     /// near-FP16 long-context fidelity). Default `true` when `kv_q8` is enabled.
@@ -129,6 +133,7 @@ impl Default for GlimmerMetalOptions {
             tree_nodes: 15,
             head_disk_refine: cfg!(target_os = "ios"),
             kv_q8: cfg!(target_os = "ios"),
+            kv_q4: false,
             // On iOS, quantize all 52 layers' KV cache to INT8 (`-25.8 MiB` @4K, -0.0015 PPL vs hybrid).
             kv_q8_hybrid: !cfg!(target_os = "ios"),
             ring_rollback: 0,
@@ -177,6 +182,7 @@ impl GlimmerMetalOptions {
             Some("0" | "false" | "off") => (false, false),
             _ => (d.kv_q8, d.kv_q8_hybrid),
         };
+        let kv_q4 = flag("LOOPY_GLIMMER_KV_Q4", d.kv_q4);
         let resident_layers_override = std::env::var("LOOPY_GLIMMER_RESIDENT_LAYERS")
             .ok()
             .and_then(|v| v.trim().parse().ok());
@@ -209,7 +215,8 @@ impl GlimmerMetalOptions {
             lookup_ramp: num("LOOPY_GLIMMER_LOOKUP_RAMP", d.lookup_ramp).max(1),
             tree_nodes: num("LOOPY_GLIMMER_TREE", d.tree_nodes).min(GLM_MAX_TREE - 1),
             head_disk_refine: flag("LOOPY_GLIMMER_HEAD_DISK_REFINE", d.head_disk_refine),
-            kv_q8,
+            kv_q8: kv_q8 && !kv_q4,
+            kv_q4,
             kv_q8_hybrid,
             ring_rollback: num("LOOPY_GLIMMER_RING_ROLLBACK", d.ring_rollback),
             shared_kv: flag("LOOPY_GLIMMER_SHARED_KV", d.shared_kv),
@@ -290,6 +297,50 @@ fn validate_tree_len(n: usize, parents: usize, max_tok: usize) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// 3-axis thermal governor policy driven lock-free by `ProcessInfo.thermalState`:
+/// - `0 | 1` (`Nominal`/`Fair`): full loop depth (`R=3`), `B=3` vote, unlimited CB chunking.
+/// - `2` (`Serious`): cap loop depth (`R_avg <= 1.15`, `max_loop_passes = 2`), `B=1`, `cb = 4`.
+/// - `>= 3` (`Critical`): force `R=1` Express (`max_loop_passes = 1`, `B=1`, `cb = 2`, saving 40-62% power!).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThermalGovernorPolicy {
+    pub level: u32,
+    pub max_loop_passes: usize,
+    pub max_vote_batch: usize,
+    pub chunk_budget_layers: usize,
+    pub force_express_r1: bool,
+    pub tree_cap_scale: f32,
+}
+
+/// Computes the 3-axis thermal governor policy for `ProcessInfo.thermalState` level `0..=3`.
+pub const fn thermal_governor_policy(level: u32) -> ThermalGovernorPolicy {
+    match level {
+        0 | 1 => ThermalGovernorPolicy {
+            level,
+            max_loop_passes: 3,
+            max_vote_batch: 3,
+            chunk_budget_layers: 0,
+            force_express_r1: false,
+            tree_cap_scale: 1.0,
+        },
+        2 => ThermalGovernorPolicy {
+            level,
+            max_loop_passes: 2,
+            max_vote_batch: 1,
+            chunk_budget_layers: 4,
+            force_express_r1: false,
+            tree_cap_scale: 0.5,
+        },
+        _ => ThermalGovernorPolicy {
+            level,
+            max_loop_passes: 1,
+            max_vote_batch: 1,
+            chunk_budget_layers: 2,
+            force_express_r1: true,
+            tree_cap_scale: 0.25,
+        },
+    }
 }
 
 fn thermal_tree_nodes(is_ios: bool, streamed: bool, nax_reg: bool, level: u32) -> usize {
@@ -673,15 +724,19 @@ struct TargetScratch {
     taps: Arc<MetalBuffer>,         // [max_tok][n_taps][d] f32
     rope_freq: Arc<MetalBuffer>,    // [rope_dim / 2] f32
     kv_q8: bool,
-    kv_q8_layer: Vec<bool>,         // [n_layers] true = INT8 KV, false = FP16 KV (hybrid keeps global layers FP16!)
-    kv_k: Vec<Arc<MetalBuffer>>,    // [n_layers] of [max_batch * kv_cap * kv_dim] f16 or i8
-    kv_v: Vec<Arc<MetalBuffer>>,    // [n_layers] of [max_batch * kv_cap * kv_dim] f16 or i8
-    kv_ks: Vec<Option<Arc<MetalBuffer>>>,   // [n_layers] of [max_batch * kv_cap * n_kv_heads] f16 (INT8 layers only)
-    kv_vs: Vec<Option<Arc<MetalBuffer>>>,   // [n_layers] of [max_batch * kv_cap * n_kv_heads] f16 (INT8 layers only)
-    node_k: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16 or i8
-    node_v: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16 or i8
-    node_ks: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [GLM_MAX_TREE * n_kv_heads] f16 (INT8 layers only)
-    node_vs: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [GLM_MAX_TREE * n_kv_heads] f16 (INT8 layers only)
+    kv_q4: bool,
+    kv_q8_layer: Vec<bool>,         // [n_layers] true = INT8 KV, false = FP16/Q4 KV
+    kv_q4_layer: Vec<bool>,         // [n_layers] true = Asym INT4 KV (+ FP16 sinks 0..3)
+    kv_k: Vec<Arc<MetalBuffer>>,    // [n_layers] of [max_batch * kv_cap * kv_dim] f16, i8, or packed u4
+    kv_v: Vec<Arc<MetalBuffer>>,    // [n_layers] of [max_batch * kv_cap * kv_dim] f16, i8, or packed u4
+    kv_ks: Vec<Option<Arc<MetalBuffer>>>,   // [n_layers] f16 (INT8) or half2 (Asym INT4)
+    kv_vs: Vec<Option<Arc<MetalBuffer>>>,   // [n_layers] f16 (INT8) or half2 (Asym INT4)
+    kv_sink_k: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [max_batch * 4 * kv_dim] f16 (Asym INT4 sinks 0..3)
+    kv_sink_v: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] of [max_batch * 4 * kv_dim] f16 (Asym INT4 sinks 0..3)
+    node_k: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16, i8, or packed u4
+    node_v: Vec<Arc<MetalBuffer>>,  // [n_layers] of [GLM_MAX_TREE * kv_dim] f16, i8, or packed u4
+    node_ks: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] f16 (INT8) or half2 (Asym INT4)
+    node_vs: Vec<Option<Arc<MetalBuffer>>>, // [n_layers] f16 (INT8) or half2 (Asym INT4)
     kv_cap_layer: Vec<usize>,               // [n_layers] currently allocated KV slots per batch slot
     kv_max_cap_layer: Vec<usize>,           // [n_layers] max KV slots per batch slot (ring-capped on SWA)
     kv_long_cap_layer: Vec<usize>,          // [n_layers] same, with `ring_rollback` more on SWA when memory allows
@@ -914,6 +969,12 @@ pub struct MetalGlimmerEngine {
     mat_mode: String,
     mma_nsg: u32,
     thermal_tree_cap: usize,
+    /// Lock-free thermal state (`0=Nominal, 1=Fair, 2=Serious, 3=Critical`) readable mid-reply
+    /// at chunk & speculative boundaries without waiting behind `&mut self`!
+    thermal_level: Arc<AtomicU32>,
+    /// Shared-Prefix `B=3` prompt length (`>0` lets slots `1..max_batch` read prompt `0..len`
+    /// zero-copy from slot 0 and store only their generated suffix!).
+    shared_prefix_len: usize,
     /// See `set_active`.
     active: bool,
     /// See `take_verify_median_ms`.
@@ -1431,7 +1492,9 @@ impl MetalGlimmerEngine {
         };
         let rope_freq = make_rope_freqs(&device, cfg.rope_theta, cfg.rope_dim, "glm_rope_freq")?;
 
-        let kv_q8 = opts.kv_q8;
+        let kv_q4 = opts.kv_q4;
+        let kv_q8 = opts.kv_q8 && !kv_q4;
+        let kv_q4_layer: Vec<bool> = vec![kv_q4; cfg.n_layers];
         let kv_q8_layer: Vec<bool> = (0..cfg.n_layers)
             .map(|il| kv_q8 && (!opts.kv_q8_hybrid || cfg.layer_is_swa[il]))
             .collect();
@@ -1475,30 +1538,50 @@ impl MetalGlimmerEngine {
         let mut kv_v = Vec::with_capacity(cfg.n_layers);
         let mut kv_ks = Vec::with_capacity(cfg.n_layers);
         let mut kv_vs = Vec::with_capacity(cfg.n_layers);
+        let mut kv_sink_k = Vec::with_capacity(cfg.n_layers);
+        let mut kv_sink_v = Vec::with_capacity(cfg.n_layers);
         let mut node_k = Vec::with_capacity(cfg.n_layers);
         let mut node_v = Vec::with_capacity(cfg.n_layers);
         let mut node_ks = Vec::with_capacity(cfg.n_layers);
         let mut node_vs = Vec::with_capacity(cfg.n_layers);
         #[allow(clippy::needless_range_loop)]
         for il in 0..cfg.n_layers {
-            let eb = if kv_q8_layer[il] { 1 } else { 2 };
             let cap = kv_cap_layer[il];
-            let kv_layer_elems = max_batch * cap * kv_dim;
             let kv_scale_elems = max_batch * cap * cfg.n_kv_heads;
-            kv_k.push(kv_buf(kv_layer_elems, eb, &format!("glm_kv_k_{il}"))?);
-            kv_v.push(kv_buf(kv_layer_elems, eb, &format!("glm_kv_v_{il}"))?);
-            node_k.push(alloc_priv(node_layer_elems, eb, &format!("glm_node_k_{il}"))?);
-            node_v.push(alloc_priv(node_layer_elems, eb, &format!("glm_node_v_{il}"))?);
-            if kv_q8_layer[il] {
-                kv_ks.push(Some(kv_buf(kv_scale_elems, 2, &format!("glm_kv_ks_{il}"))?));
-                kv_vs.push(Some(kv_buf(kv_scale_elems, 2, &format!("glm_kv_vs_{il}"))?));
-                node_ks.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_node_ks_{il}"))?));
-                node_vs.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_node_vs_{il}"))?));
+            if kv_q4_layer[il] {
+                let kv_layer_bytes = max_batch * cap * (kv_dim / 2);
+                let node_layer_bytes = if max_batch == 1 { GLM_MAX_TREE * (kv_dim / 2) } else { 1 };
+                let sink_elems = max_batch * (GLM_KV_Q4_SINKS as usize) * kv_dim;
+                kv_k.push(kv_buf(kv_layer_bytes, 1, &format!("glm_kv_k_q4_{il}"))?);
+                kv_v.push(kv_buf(kv_layer_bytes, 1, &format!("glm_kv_v_q4_{il}"))?);
+                node_k.push(alloc_priv(node_layer_bytes, 1, &format!("glm_node_k_q4_{il}"))?);
+                node_v.push(alloc_priv(node_layer_bytes, 1, &format!("glm_node_v_q4_{il}"))?);
+                kv_ks.push(Some(kv_buf(kv_scale_elems, 4, &format!("glm_kv_ks_q4_{il}"))?));
+                kv_vs.push(Some(kv_buf(kv_scale_elems, 4, &format!("glm_kv_vs_q4_{il}"))?));
+                kv_sink_k.push(Some(kv_buf(sink_elems, 2, &format!("glm_kv_sink_k_{il}"))?));
+                kv_sink_v.push(Some(kv_buf(sink_elems, 2, &format!("glm_kv_sink_v_{il}"))?));
+                node_ks.push(Some(alloc_priv(node_scale_elems, 4, &format!("glm_node_ks_q4_{il}"))?));
+                node_vs.push(Some(alloc_priv(node_scale_elems, 4, &format!("glm_node_vs_q4_{il}"))?));
             } else {
-                kv_ks.push(None);
-                kv_vs.push(None);
-                node_ks.push(None);
-                node_vs.push(None);
+                let eb = if kv_q8_layer[il] { 1 } else { 2 };
+                let kv_layer_elems = max_batch * cap * kv_dim;
+                kv_k.push(kv_buf(kv_layer_elems, eb, &format!("glm_kv_k_{il}"))?);
+                kv_v.push(kv_buf(kv_layer_elems, eb, &format!("glm_kv_v_{il}"))?);
+                node_k.push(alloc_priv(node_layer_elems, eb, &format!("glm_node_k_{il}"))?);
+                node_v.push(alloc_priv(node_layer_elems, eb, &format!("glm_node_v_{il}"))?);
+                kv_sink_k.push(None);
+                kv_sink_v.push(None);
+                if kv_q8_layer[il] {
+                    kv_ks.push(Some(kv_buf(kv_scale_elems, 2, &format!("glm_kv_ks_{il}"))?));
+                    kv_vs.push(Some(kv_buf(kv_scale_elems, 2, &format!("glm_kv_vs_{il}"))?));
+                    node_ks.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_node_ks_{il}"))?));
+                    node_vs.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_node_vs_{il}"))?));
+                } else {
+                    kv_ks.push(None);
+                    kv_vs.push(None);
+                    node_ks.push(None);
+                    node_vs.push(None);
+                }
             }
         }
 
@@ -1534,11 +1617,15 @@ impl MetalGlimmerEngine {
             taps,
             rope_freq,
             kv_q8,
+            kv_q4,
             kv_q8_layer,
+            kv_q4_layer,
             kv_k,
             kv_v,
             kv_ks,
             kv_vs,
+            kv_sink_k,
+            kv_sink_v,
             node_k,
             node_v,
             node_ks,
@@ -1936,6 +2023,8 @@ impl MetalGlimmerEngine {
             mat_mode,
             mma_nsg,
             thermal_tree_cap: GLM_MAX_TREE - 1,
+            thermal_level: Arc::new(AtomicU32::new(0)),
+            shared_prefix_len: 0,
             active: true,
             verify_ms: Vec::new(),
             kernel_profile: String::new(),
@@ -2648,11 +2737,67 @@ impl MetalGlimmerEngine {
         out
     }
 
+    /// Returns a lock-free shared `Arc<AtomicU32>` thermal-level handle that UI / FFI threads
+    /// can update mid-reply (`0=Nominal, 1=Fair, 2=Serious, 3=Critical`) without waiting behind
+    /// `&mut self` or a serial inference queue!
+    pub fn thermal_level_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.thermal_level)
+    }
+
+    /// Updates thermal state atomically (`&self`, lock-free) so active replies react at the next
+    /// chunk / speculative step boundary (~20 ms).
+    pub fn set_thermal_level_atomic(&self, level: u32) {
+        self.thermal_level.store(level, AtomicOrdering::Release);
+    }
+
+    /// Current lock-free thermal level (`0..=3`).
+    #[inline]
+    pub fn thermal_level(&self) -> u32 {
+        self.thermal_level.load(AtomicOrdering::Acquire)
+    }
+
+    /// Current 3-axis thermal governor policy derived lock-free from `thermal_level`.
+    #[inline]
+    pub fn thermal_governor_policy(&self) -> ThermalGovernorPolicy {
+        thermal_governor_policy(self.thermal_level())
+    }
+
+    /// Live speculative tree-node cap respecting BOTH `set_thermal_level` and lock-free
+    /// mid-reply `set_thermal_level_atomic` escalations.
+    #[inline]
+    pub fn effective_thermal_tree_cap(&self) -> usize {
+        let level = self.thermal_level();
+        if level >= 2 {
+            thermal_tree_nodes(
+                cfg!(target_os = "ios"),
+                self.weights.has_streamed_layers(),
+                self.nax_reg_active(),
+                level,
+            )
+            .min(self.thermal_tree_cap)
+        } else {
+            self.thermal_tree_cap
+        }
+    }
+
+    /// Configures Shared-Prefix `B=3` prompt length (`>0` enables zero-copy slot-0 prompt reads
+    /// for slots `1..max_batch` on Asymmetric INT4 KV layers).
+    pub fn set_shared_prefix_len(&mut self, len: usize) {
+        self.shared_prefix_len = len;
+    }
+
+    /// Active Shared-Prefix `B=3` prompt length (`0` = disabled).
+    #[inline]
+    pub fn shared_prefix_len(&self) -> usize {
+        self.shared_prefix_len
+    }
+
     /// Adjusts speculative draft width for iOS `ProcessInfo.thermalState`:
     /// - `0` (nominal) / `1` (fair): restore full tree width (15 on iOS with NAX `reg`, 7 otherwise)
     /// - `2` (serious): cap tree nodes at 15 (NAX `reg` on iOS), 8 (non-iOS), or 7 (iOS non-NAX)
     /// - `3` (critical): cap tree nodes at 7 (NAX `reg` on iOS) or 4
     pub fn set_thermal_level(&mut self, level: u32) {
+        self.thermal_level.store(level, AtomicOrdering::Release);
         let nodes = thermal_tree_nodes(
             cfg!(target_os = "ios"),
             self.weights.has_streamed_layers(),
@@ -3603,7 +3748,101 @@ impl MetalGlimmerEngine {
             n_splits,
             scale: attn_scale,
         };
-        if self.scratch.kv_q8_layer[il] {
+        if self.scratch.kv_q4_layer[il] {
+            let kv_ks_v = full_view(self.scratch.kv_ks[il].as_ref().unwrap());
+            let kv_vs_v = full_view(self.scratch.kv_vs[il].as_ref().unwrap());
+            let kv_sink_k_v = full_view(self.scratch.kv_sink_k[il].as_ref().unwrap());
+            let kv_sink_v_v = full_view(self.scratch.kv_sink_v[il].as_ref().unwrap());
+            let node_ks_v = full_view(self.scratch.node_ks[il].as_ref().unwrap());
+            let node_vs_v = full_view(self.scratch.node_vs[il].as_ref().unwrap());
+            let qk_q4 = GlmQkRopeKvQ4Params {
+                n_tok: qk_params.n_tok,
+                n_heads: qk_params.n_heads,
+                n_kv_heads: qk_params.n_kv_heads,
+                hd: qk_params.hd,
+                rope_dim: qk_params.rope_dim,
+                q_stride: qk_params.q_stride,
+                k_stride: qk_params.k_stride,
+                v_stride: qk_params.v_stride,
+                kv_dim: qk_params.kv_dim,
+                kv_slot_stride: qk_params.kv_slot_stride,
+                pos0: qk_params.pos0,
+                slot0: qk_params.slot0,
+                mode: qk_params.mode,
+                is_swa: qk_params.is_swa,
+                eps: qk_params.eps,
+                rope_mode: qk_params._pad0,
+                shared_prefix_len: self.shared_prefix_len as u32,
+                n_sinks: GLM_KV_Q4_SINKS,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let attn_q4 = GlmAttnQ4Params {
+                n_tok: attn_params.n_tok,
+                n_heads: attn_params.n_heads,
+                n_kv_heads: attn_params.n_kv_heads,
+                hd: attn_params.hd,
+                q_stride: attn_params.q_stride,
+                gate_stride: attn_params.gate_stride,
+                out_stride: attn_params.out_stride,
+                kv_dim: attn_params.kv_dim,
+                kv_slot_stride: attn_params.kv_slot_stride,
+                pos0: attn_params.pos0,
+                slot0: attn_params.slot0,
+                sliding_window: attn_params.sliding_window,
+                is_swa: attn_params.is_swa,
+                mode: attn_params.mode,
+                n_splits: attn_params.n_splits,
+                scale: attn_params.scale,
+                shared_prefix_len: self.shared_prefix_len as u32,
+                n_sinks: GLM_KV_Q4_SINKS,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            self.ops.qk_norm_rope_kv_q4(
+                cmd,
+                &q_v,
+                &k_v,
+                &v_v,
+                &layer.q_norm,
+                &layer.k_norm,
+                &rope_v,
+                &kv_k_v,
+                &kv_v_v,
+                &kv_ks_v,
+                &kv_vs_v,
+                &kv_sink_k_v,
+                &kv_sink_v_v,
+                &node_k_v,
+                &node_v_v,
+                &node_ks_v,
+                &node_vs_v,
+                &meta_v,
+                qk_q4,
+            )?;
+            cmd.memory_barrier_buffers();
+
+            // 4. Causal GQA attention (Asym INT4 KV + FP16 sinks 0..3 + Shared-Prefix B=3)
+            self.ops.attn_gated_q4(
+                cmd,
+                &q_v,
+                &kv_k_v,
+                &kv_v_v,
+                &kv_ks_v,
+                &kv_vs_v,
+                &kv_sink_k_v,
+                &kv_sink_v_v,
+                &node_k_v,
+                &node_v_v,
+                &node_ks_v,
+                &node_vs_v,
+                &meta_v,
+                &attn_part_v,
+                attn_gate_v,
+                &attn_out_v,
+                attn_q4,
+            )?;
+        } else if self.scratch.kv_q8_layer[il] {
             let kv_ks_v = full_view(self.scratch.kv_ks[il].as_ref().unwrap());
             let kv_vs_v = full_view(self.scratch.kv_vs[il].as_ref().unwrap());
             let node_ks_v = full_view(self.scratch.node_ks[il].as_ref().unwrap());
@@ -3939,8 +4178,10 @@ impl MetalGlimmerEngine {
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
             });
+            let thermal_chunk = self.thermal_governor_policy().chunk_budget_layers;
             match self.diag.trace_chunk().or(override_val) {
                 Some(v) => v,
+                None if thermal_chunk > 0 => thermal_chunk,
                 None if cfg!(target_os = "ios") => {
                     if n <= 32 { 8 } else { 4 }
                 }
@@ -4191,12 +4432,15 @@ impl MetalGlimmerEngine {
                 // Auto-enable `<= 60 MiB` H1B top_m=64 + rb-dedup shortlist for T < 8 plain decode
                 // (`drafter.is_none()`), and use exact full NAX head at T >= 8 (and whenever a
                 // drafter is attached unless forced) so plain vs DFlash-2 maintain 100% bitwise parity!
-                let use_exl3_h1b = !force_full_logits
+                let h1b_exl3 = if !force_full_logits
                     && hn < 8
-                    && self.weights.output_1b.is_some()
-                    && (self.drafter.is_none() || h1b_forced);
-                if use_exl3_h1b {
-                    let h1b = self.weights.output_1b.as_ref().unwrap();
+                    && (self.drafter.is_none() || h1b_forced)
+                {
+                    self.weights.output_1b.as_ref()
+                } else {
+                    None
+                };
+                if let Some(h1b) = h1b_exl3 {
                     let cand_ids_v = full_view(&self.scratch.cand_ids);
                     let cand_logits_v = full_view(&self.scratch.cand_logits);
                     let m_cand = h1b.n_tg * h1b.k_tg;
@@ -5018,12 +5262,15 @@ impl MetalGlimmerEngine {
             && self.drafter.as_ref().is_none_or(|d| first(d.weights.config().sliding_window) >= d.ctx_low)
     }
 
-    /// Bytes per position of target layer `il`: K, V and their INT8 scales.
+    /// Bytes per position of target layer `il`: K, V and their quantization scales.
     fn kv_row_bytes(&self, il: usize) -> usize {
         let cfg = self.weights.config();
-        match self.scratch.kv_q8_layer[il] {
-            true => 2 * cfg.kv_dim() + 4 * cfg.n_kv_heads,
-            false => 4 * cfg.kv_dim(),
+        if self.scratch.kv_q4_layer[il] {
+            cfg.kv_dim() + 8 * cfg.n_kv_heads
+        } else if self.scratch.kv_q8_layer[il] {
+            2 * cfg.kv_dim() + 4 * cfg.n_kv_heads
+        } else {
+            4 * cfg.kv_dim()
         }
     }
 
@@ -5033,10 +5280,18 @@ impl MetalGlimmerEngine {
         let end = self.slot_seq_len[0];
         let low = if is_swa { self.kv_low } else { 0 };
         let sc = &mut self.scratch;
-        let eb = if sc.kv_q8_layer[il] { 1 } else { 2 };
-        let mut bufs = vec![(&mut sc.kv_k[il], kv_dim * eb), (&mut sc.kv_v[il], kv_dim * eb)];
-        bufs.extend(sc.kv_ks[il].as_mut().map(|b| (b, heads * 2)));
-        bufs.extend(sc.kv_vs[il].as_mut().map(|b| (b, heads * 2)));
+        let (kv_row, scale_row) = if sc.kv_q4_layer[il] {
+            (kv_dim / 2, heads * 4)
+        } else if sc.kv_q8_layer[il] {
+            (kv_dim, heads * 2)
+        } else {
+            (kv_dim * 2, 0)
+        };
+        let mut bufs = vec![(&mut sc.kv_k[il], kv_row), (&mut sc.kv_v[il], kv_row)];
+        if scale_row > 0 {
+            bufs.extend(sc.kv_ks[il].as_mut().map(|b| (b, scale_row)));
+            bufs.extend(sc.kv_vs[il].as_mut().map(|b| (b, scale_row)));
+        }
         let keep = low.max(end.saturating_sub(cap))..end;
         let (old, new) = resize_ring(self.weights.device(), self.opts.shared_kv, &format!("glm_kv_{il}"), bufs, sc.kv_cap_layer[il], cap, keep)?;
         sc.total_bytes = sc.total_bytes + new - old;
@@ -5294,7 +5549,25 @@ impl MetalGlimmerEngine {
                 kv_cap,
                 ..Default::default()
             };
-            if self.scratch.kv_q8_layer[il] {
+            if self.scratch.kv_q4_layer[il] {
+                self.ops.tree_commit_q4(
+                    cmd,
+                    &full_view(&self.scratch.node_k[il]),
+                    &full_view(&self.scratch.node_v[il]),
+                    &full_view(self.scratch.node_ks[il].as_ref().unwrap()),
+                    &full_view(self.scratch.node_vs[il].as_ref().unwrap()),
+                    &full_view(&self.scratch.kv_k[il]),
+                    &full_view(&self.scratch.kv_v[il]),
+                    &full_view(self.scratch.kv_ks[il].as_ref().unwrap()),
+                    &full_view(self.scratch.kv_vs[il].as_ref().unwrap()),
+                    &full_view(self.scratch.kv_sink_k[il].as_ref().unwrap()),
+                    &full_view(self.scratch.kv_sink_v[il].as_ref().unwrap()),
+                    &keep_v,
+                    cfg.n_kv_heads as u32,
+                    GLM_KV_Q4_SINKS,
+                    p,
+                )?;
+            } else if self.scratch.kv_q8_layer[il] {
                 self.ops.tree_commit_q8(
                     cmd,
                     &full_view(&self.scratch.node_k[il]),
@@ -6483,8 +6756,7 @@ impl MetalGlimmerEngine {
         };
 
         if let Some(head_exl3) = self.weights.output.to_exl3_mat(full_view(&dfl.logits), vocab) {
-            if n_slots < 8 && self.weights.output_1b.is_some() {
-                let h1b = self.weights.output_1b.as_ref().unwrap();
+            if let Some(h1b) = self.weights.output_1b.as_ref().filter(|_| n_slots < 8) {
                 let cand_ids_v = full_view(&dfl.cand_ids);
                 let cand_logits_v = full_view(&dfl.cand_logits);
                 let m_cand = h1b.n_tg * h1b.k_tg;
@@ -7548,7 +7820,7 @@ impl MetalGlimmerEngine {
                     } else {
                         self.opts.tree_nodes
                     })
-                    .min(self.thermal_tree_cap)
+                    .min(self.effective_thermal_tree_cap())
                     .min(GLM_MAX_TREE - 1)
                     .min(self.scratch.max_head_tok - 1)
                     .max(1)
@@ -7584,7 +7856,7 @@ impl MetalGlimmerEngine {
                 } else {
                     self.opts.tree_nodes
                 })
-                .min(self.thermal_tree_cap)
+                .min(self.effective_thermal_tree_cap())
                 .min(GLM_MAX_TREE - 1)
                 .min(self.scratch.max_head_tok - 1)
                 .max(1)
@@ -7698,7 +7970,7 @@ impl MetalGlimmerEngine {
             let use_tree = linear_ext_toks.is_empty() && self.opts.tree_nodes > 0 && room >= 2 && p_min == 0.0;
             if use_tree {
                 let max_depth = (GLM_TREE_DEPTH - 1).min(room);
-                let limit = verify_cap.min(GLM_MAX_TREE - 1).min(self.thermal_tree_cap);
+                let limit = verify_cap.min(GLM_MAX_TREE - 1).min(self.effective_thermal_tree_cap());
                 let max_budget = if adaptive_tree {
                     self.opts.tree_nodes.max(tree_max)
                 } else {
@@ -7934,7 +8206,7 @@ impl MetalGlimmerEngine {
                     } else {
                         self.opts.tree_nodes
                     })
-                    .min(self.thermal_tree_cap)
+                    .min(self.effective_thermal_tree_cap())
                     .min(GLM_MAX_TREE - 1)
                     .min(self.scratch.max_head_tok - 1)
                     .max(1)
@@ -8509,5 +8781,94 @@ mod tests {
         assert!(!should_auto_disable_head_disk_refine(9 * gib, 300 * mib, 16 * gib));
         // Tiny synthetic test models (< 256 MiB): preserve explicit `head_disk_refine: true`.
         assert!(!should_auto_disable_head_disk_refine(16 * mib, 4 * mib, 8 * gib));
+    }
+
+    #[test]
+    fn v5_lock_free_atomic_thermal_and_3axis_governor() {
+        let nom = thermal_governor_policy(0);
+        assert_eq!(nom.max_loop_passes, 3);
+        assert_eq!(nom.max_vote_batch, 3);
+        assert_eq!(nom.chunk_budget_layers, 0);
+        assert!(!nom.force_express_r1);
+
+        let fair = thermal_governor_policy(1);
+        assert_eq!(fair.max_loop_passes, 3);
+        assert_eq!(fair.max_vote_batch, 3);
+
+        let ser = thermal_governor_policy(2);
+        assert_eq!(ser.max_loop_passes, 2);
+        assert_eq!(ser.max_vote_batch, 1);
+        assert_eq!(ser.chunk_budget_layers, 4);
+        assert!(!ser.force_express_r1);
+
+        let crit = thermal_governor_policy(3);
+        assert_eq!(crit.max_loop_passes, 1);
+        assert_eq!(crit.max_vote_batch, 1);
+        assert_eq!(crit.chunk_budget_layers, 2);
+        assert!(crit.force_express_r1);
+
+        // Verify lock-free cross-thread thermal update on a real MetalGlimmerEngine without `&mut self`.
+        use loopy_gguf::synthetic::{build_mini_glimmer_gguf, MiniGlimmerSpec};
+        let bytes = build_mini_glimmer_gguf(&MiniGlimmerSpec::default());
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let opts = GlimmerMetalOptions { ctx_len: 64, max_tok: 16, ..Default::default() };
+        let engine = MetalGlimmerEngine::load(dev, gguf, opts, &[]).unwrap();
+        let handle = engine.thermal_level_handle();
+        assert_eq!(engine.thermal_level(), 0);
+        let cap0 = engine.effective_thermal_tree_cap();
+
+        // Update from a separate thread while holding only `&engine` (never `&mut engine`!).
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                handle.store(3, AtomicOrdering::Release);
+            });
+        });
+        assert_eq!(engine.thermal_level(), 3);
+        assert!(engine.thermal_governor_policy().force_express_r1);
+        assert!(engine.effective_thermal_tree_cap() < cap0);
+
+        engine.set_thermal_level_atomic(0);
+        assert_eq!(engine.thermal_level(), 0);
+        assert_eq!(engine.effective_thermal_tree_cap(), cap0);
+    }
+
+    #[test]
+    fn v5_asym_int4_kv_engine_forward_and_saved_context_format2() {
+        use loopy_gguf::synthetic::{build_mini_glimmer_gguf, MiniGlimmerSpec};
+        let bytes = build_mini_glimmer_gguf(&MiniGlimmerSpec::default());
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let dev = MetalDevice::system_default().expect("Metal device");
+
+        let opts_q4 = GlimmerMetalOptions {
+            ctx_len: 128,
+            max_tok: 32,
+            kv_q4: true,
+            shared_kv: true,
+            ..Default::default()
+        };
+        let mut eng = MetalGlimmerEngine::load(dev.clone(), Arc::clone(&gguf), opts_q4.clone(), &[]).unwrap();
+        assert!(eng.scratch.kv_q4);
+        assert!(eng.scratch.kv_q4_layer.iter().all(|&b| b));
+
+        let prompt: Vec<u32> = (1..=12).collect();
+        let tok0 = eng.prefill(&prompt).unwrap();
+        let (tok1, _) = eng.forward_slot(0, &[tok0], HeadMode::Last).unwrap();
+        assert!(tok1[0] < eng.config().vocab_size as u32);
+
+        // Save & restore under SavedContext FORMAT=2 (when disk has >= 500 MiB reserve).
+        let ctx_path = std::env::temp_dir().join(format!("loopy_v5_q4_ctx_{}.ctx", std::process::id()));
+        remove_saved_context(&ctx_path);
+        if let Some(written) = eng.save_context(&ctx_path, prompt.len() + 1, "v5-test", b"q4", |_, _| true).unwrap() {
+            assert!(written > 0);
+            let mut eng2 = MetalGlimmerEngine::load(dev, gguf, opts_q4, &[]).unwrap();
+            let saved = eng2.open_context(&ctx_path, "v5-test").unwrap().expect("must open FORMAT=2 Q4 context");
+            assert_eq!(saved.note(), b"q4");
+            eng2.restore_context(saved).unwrap();
+            let (tok2_orig, _) = eng.forward_slot(0, &[tok1[0]], HeadMode::Last).unwrap();
+            let (tok2_rest, _) = eng2.forward_slot(0, &[tok1[0]], HeadMode::Last).unwrap();
+            assert_eq!(tok2_orig, tok2_rest, "restored FORMAT=2 Q4 KV must match bit-for-bit!");
+        }
+        remove_saved_context(&ctx_path);
     }
 }
