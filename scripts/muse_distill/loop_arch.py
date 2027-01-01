@@ -928,29 +928,34 @@ if HAS_TORCH:
             and Core-B (`L14..`) are executed/checkpointed separately so `Gate0` ALWAYS reads
             `L13` (never `L29`) under both normal execution and `gradient_checkpointing=True`!
             """
-            self._set_lora_pass(pass_idx)
             layers = self._decoder_layers()
             core_a_last = self.parts["core_a"][-1] if self.parts["core_a"] else -1
             stride = max(1, self.cfg.block_attnres_stride)
 
             def _exec_sublayers(x: torch.Tensor, sub_layers: Sequence[int], step_offset: int = 0) -> torch.Tensor:
-                cur = x
-                blk_states: List[torch.Tensor] = [cur]
-                blk_i = step_offset // stride
-                for idx_local, lidx in enumerate(sub_layers):
-                    step_global = step_offset + idx_local
-                    cur = _run_decoder_layer(
-                        layers[lidx],
-                        cur,
-                        attention_mask=attention_mask,
-                        position_ids=position_ids,
-                        position_embeddings=position_embeddings,
-                    )
-                    if self.block_attnres is not None and ((step_global + 1) % stride == 0):
-                        blk_states.append(cur)
-                        cur = self.block_attnres(blk_states, blk_i, pass_idx=pass_idx)
-                        blk_i += 1
-                return cur
+                # Restore pass_idx inside the checkpointed closure so BOTH forward AND backward
+                # recomputation select the exact RecursiveLoRALinear adapter (never stale r=0!).
+                self._set_lora_pass(pass_idx)
+                try:
+                    cur = x
+                    blk_states: List[torch.Tensor] = [cur]
+                    blk_i = step_offset // stride
+                    for idx_local, lidx in enumerate(sub_layers):
+                        step_global = step_offset + idx_local
+                        cur = _run_decoder_layer(
+                            layers[lidx],
+                            cur,
+                            attention_mask=attention_mask,
+                            position_ids=position_ids,
+                            position_embeddings=position_embeddings,
+                        )
+                        if self.block_attnres is not None and ((step_global + 1) % stride == 0):
+                            blk_states.append(cur)
+                            cur = self.block_attnres(blk_states, blk_i, pass_idx=pass_idx)
+                            blk_i += 1
+                    return cur
+                finally:
+                    self._set_lora_pass(0)
 
             use_ckpt = bool(self.cfg.gradient_checkpointing and self.training and h.requires_grad)
 
@@ -1830,6 +1835,87 @@ def _run_smoke_test_torch() -> Dict[str, Any]:
     }
     assert all(grad_checks.values()), f"Missing gradient flow in looped modules: {grad_checks}"
 
+    # 2b. Verify gradient_checkpointing=True T3 (R=3) .backward() recomputation path
+    #     (reproduces the 1464-vs-984 CheckpointError path and verifies exact Verifier/Critic LoRA grads!)
+    ref_lora_r1_grads = {k: m.lora_B[0].grad.detach().clone() for k, m in wrapped.recursive_loras.items()}
+    ref_lora_r2_grads = {k: m.lora_B[1].grad.detach().clone() for k, m in wrapped.recursive_loras.items()}
+
+    wrapped.zero_grad(set_to_none=True)
+    wrapped.cfg.gradient_checkpointing = True
+    try:
+        # Phase 1 (frozen base, truncated_bptt=False -> exact grad parity with uncheckpointed run)
+        out_ckpt_p1 = wrapped.forward_hidden(x_ids, tier="T3", return_all_depths=True, truncated_bptt=False)
+        ce_ckpt_p1 = wrapped.chunked_lm_head_ce_loss(out_ckpt_p1["coda_by_tier"]["T3"], x_ids, chunk_tokens=2)
+        prm_ckpt_p1 = F.binary_cross_entropy_with_logits(
+            out_ckpt_p1["prm_logit"], torch.ones_like(out_ckpt_p1["prm_logit"])
+        )
+        ouro_ckpt_p1 = F.binary_cross_entropy_with_logits(
+            out_ckpt_p1["gate0_logit"], torch.zeros_like(out_ckpt_p1["gate0_logit"])
+        ) + sum(
+            F.binary_cross_entropy_with_logits(g, torch.ones_like(g)) for g in out_ckpt_p1["gate1_logits"]
+        )
+        (ce_ckpt_p1 + prm_ckpt_p1 + 0.1 * ouro_ckpt_p1).backward()
+
+        assert all(m._active_pass == 0 for m in wrapped.recursive_loras.values()), (
+            "RecursiveLoRALinear._active_pass must reset to 0 after checkpointed backward!"
+        )
+        ckpt_p1_r1 = any(
+            m.lora_B[0].grad is not None and float(m.lora_B[0].grad.abs().sum().item()) > 0.0
+            for m in wrapped.recursive_loras.values()
+        )
+        ckpt_p1_r2 = any(
+            m.lora_B[1].grad is not None and float(m.lora_B[1].grad.abs().sum().item()) > 0.0
+            for m in wrapped.recursive_loras.values()
+        )
+        assert ckpt_p1_r1 and ckpt_p1_r2, (
+            f"gradient_checkpointing=True T3 Phase-1 backward missing LoRA grads: r1={ckpt_p1_r1}, r2={ckpt_p1_r2}"
+        )
+        max_r1_grad_diff = max(
+            float((m.lora_B[0].grad - ref_lora_r1_grads[k]).abs().max().item())
+            for k, m in wrapped.recursive_loras.items()
+        )
+        max_r2_grad_diff = max(
+            float((m.lora_B[1].grad - ref_lora_r2_grads[k]).abs().max().item())
+            for k, m in wrapped.recursive_loras.items()
+        )
+        assert max_r1_grad_diff < 1e-5 and max_r2_grad_diff < 1e-5, (
+            f"Checkpointed vs uncheckpointed LoRA grad mismatch: r1={max_r1_grad_diff}, r2={max_r2_grad_diff}"
+        )
+
+        # Phase 2 (unfrozen base, truncated_bptt=True, Tri-Depth loss -> checkpoints r=0, r=1, AND r=2!)
+        wrapped.freeze_base_for_phase1_or_qalora(freeze_base=False)
+        wrapped.zero_grad(set_to_none=True)
+        out_ckpt_p2 = wrapped.forward_hidden(x_ids, tier="T3", return_all_depths=True, truncated_bptt=True)
+        ce_ckpt_p2_t1 = wrapped.chunked_lm_head_ce_loss(out_ckpt_p2["coda_by_tier"]["T1"], x_ids, chunk_tokens=2)
+        ce_ckpt_p2_t3 = wrapped.chunked_lm_head_ce_loss(out_ckpt_p2["coda_by_tier"]["T3"], x_ids, chunk_tokens=2)
+        prm_ckpt_p2 = F.binary_cross_entropy_with_logits(
+            out_ckpt_p2["prm_logit"], torch.ones_like(out_ckpt_p2["prm_logit"])
+        )
+        (0.1 * ce_ckpt_p2_t1 + ce_ckpt_p2_t3 + prm_ckpt_p2).backward()
+
+        assert all(m._active_pass == 0 for m in wrapped.recursive_loras.values())
+        ckpt_p2_r1 = any(
+            m.lora_B[0].grad is not None and float(m.lora_B[0].grad.abs().sum().item()) > 0.0
+            for m in wrapped.recursive_loras.values()
+        )
+        ckpt_p2_r2 = any(
+            m.lora_B[1].grad is not None and float(m.lora_B[1].grad.abs().sum().item()) > 0.0
+            for m in wrapped.recursive_loras.values()
+        )
+        assert ckpt_p2_r1 and ckpt_p2_r2, (
+            f"gradient_checkpointing=True T3 Phase-2 backward missing LoRA grads: r1={ckpt_p2_r1}, r2={ckpt_p2_r2}"
+        )
+        grad_ckpt_t3_checks = {
+            "phase1_lora_r1_B": ckpt_p1_r1,
+            "phase1_lora_r2_B": ckpt_p1_r2,
+            "phase1_max_lora_grad_diff": max(max_r1_grad_diff, max_r2_grad_diff),
+            "phase2_lora_r1_B": ckpt_p2_r1,
+            "phase2_lora_r2_B": ckpt_p2_r2,
+        }
+    finally:
+        wrapped.cfg.gradient_checkpointing = False
+        wrapped.freeze_base_for_phase1_or_qalora(freeze_base=True)
+
     # 3. Verify all A1-A4 ablation variants & zero-byte pause tokens
     variants_checked: List[str] = []
     for topo in VALID_TOPOLOGIES:
@@ -1872,6 +1958,7 @@ def _run_smoke_test_torch() -> Dict[str, Any]:
         "backend": "torch",
         "step0_r1_max_abs_diff": max_abs_diff,
         "grad_checks": grad_checks,
+        "grad_ckpt_t3_backward": grad_ckpt_t3_checks,
         "variants_checked": len(variants_checked),
         "sidecar_export_bytes": sc_rep["total_bytes"],
     }

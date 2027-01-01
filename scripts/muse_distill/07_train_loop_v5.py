@@ -708,6 +708,36 @@ def build_muse30b_mining_plan(
     return all_items, stats
 
 
+def build_muse30b_filter_configs(
+    *,
+    reject_prompt_echo: bool = False,
+    max_think_chars_std: int = 2400,
+    max_think_chars_compact: int = 1200,
+) -> Tuple[Any, Any]:
+    """Builds Stage 1a Muse-30B mining FilterConfigs (default `reject_prompt_echo=False`).
+
+    Muse-Glimmer-1.5-30B naturally restates the question stem at the start of `to=self`
+    and quotes MCQ option text in its final answer, so prompt-echo rejection is opt-in only.
+    """
+    filter_cfg_std = _COT_MOD.FilterConfig(
+        max_think_chars=int(max_think_chars_std),
+        max_math_answer_chars=650,
+        max_factual_answer_chars=450,
+        verify_code=True,
+        reject_prompt_echo=bool(reject_prompt_echo),
+        check_think_phrases=True,
+    )
+    filter_cfg_compact = _COT_MOD.FilterConfig(
+        max_think_chars=int(max_think_chars_compact),
+        max_math_answer_chars=500,
+        max_factual_answer_chars=400,
+        verify_code=True,
+        reject_prompt_echo=bool(reject_prompt_echo),
+        check_think_phrases=True,
+    )
+    return filter_cfg_std, filter_cfg_compact
+
+
 async def run_stage1a_mine_muse30b_async(args: argparse.Namespace) -> Dict[str, Any]:
     """Queries `loopy serve --parallel 32` (`Muse-Glimmer-1.5-30B-Ora-2.5bpw`) greedily for 12k traces."""
     import urllib.request
@@ -730,21 +760,10 @@ async def run_stage1a_mine_muse30b_async(args: argparse.Namespace) -> Dict[str, 
     base_url = args.muse30b_url.rstrip("/")
     sem = asyncio.Semaphore(max(1, int(args.parallel)))
 
-    filter_cfg_std = _COT_MOD.FilterConfig(
-        max_think_chars=1900,
-        max_math_answer_chars=650,
-        max_factual_answer_chars=450,
-        verify_code=True,
-        reject_prompt_echo=True,
-        check_think_phrases=True,
-    )
-    filter_cfg_compact = _COT_MOD.FilterConfig(
-        max_think_chars=850,  # ~200 tokens compressed CoT!
-        max_math_answer_chars=500,
-        max_factual_answer_chars=400,
-        verify_code=True,
-        reject_prompt_echo=True,
-        check_think_phrases=True,
+    filter_cfg_std, filter_cfg_compact = build_muse30b_filter_configs(
+        reject_prompt_echo=bool(getattr(args, "reject_prompt_echo", False)),
+        max_think_chars_std=int(getattr(args, "mine_max_think_chars", 2400)),
+        max_think_chars_compact=int(getattr(args, "mine_compact_max_think_chars", 1200)),
     )
 
     accepted = 0
@@ -1919,13 +1938,68 @@ def run_smoke_test() -> Dict[str, Any]:
     assert _COT_MOD._get_eval_mod().extract_mcq_letter("`Answer: H`") == "H"
     assert _COT_MOD._get_eval_mod().extract_mcq_letter("Answer: `H`") == "H"
 
-    # 8. If PyTorch is installed, also run real Torch Stage 1b + QA-LoRA + Loop-Weighted Hessian smoke!
+    # 7b. Verify Stage-1a Muse-30B filter defaults (`reject_prompt_echo=False`, `max_think_chars=2400/1200`)
+    #     accept a Muse-30B MCQ trace that restates the question stem in thinking AND quotes the option text!
+    mine_cli_defaults = parse_args(["--mine-muse30b"])
+    assert mine_cli_defaults.reject_prompt_echo is False
+    assert mine_cli_defaults.mine_max_think_chars == 2400
+    assert mine_cli_defaults.mine_compact_max_think_chars == 1200
+    cfg_std, cfg_compact = build_muse30b_filter_configs(
+        reject_prompt_echo=mine_cli_defaults.reject_prompt_echo,
+        max_think_chars_std=mine_cli_defaults.mine_max_think_chars,
+        max_think_chars_compact=mine_cli_defaults.mine_compact_max_think_chars,
+    )
+    assert cfg_std.reject_prompt_echo is False and cfg_compact.reject_prompt_echo is False
+    assert cfg_std.max_think_chars == 2400 and cfg_compact.max_think_chars == 1200
+
+    mcq_stem = (
+        "During eukaryotic DNA replication on the lagging strand, which enzyme is directly responsible "
+        "for removing RNA primers and replacing them with DNA nucleotides before ligation?"
+    )
+    mcq_opt_c = "Flap endonuclease 1 working together with DNA polymerase delta during Okazaki fragment maturation"
+    mcq_item = _COT_MOD.PromptItem(
+        id="smoke_muse30b_mcq_echo",
+        category="specialist_mcq",
+        prompt=(
+            f"{mcq_stem}\n\n"
+            "A) DNA ligase IV acting directly on unmodified RNA-DNA hybrid junctions\n"
+            "B) Primase subunit Pol alpha extending continuous leading-strand synthesis\n"
+            f"C) {mcq_opt_c}\n"
+            "D) Topoisomerase II unwinding supercoils behind the replication fork"
+        ),
+        expected_answer="C",
+        valid_options=["A", "B", "C", "D"],
+        source="muse30b_mine:knowledge_cold_facts",
+    )
+    mcq_thinking = (
+        f"The question asks: {mcq_stem} "
+        "In eukaryotes, Okazaki fragments begin with short RNA-DNA primers laid down by Pol alpha-primase. "
+        "When DNA polymerase delta reaches the downstream primer, it performs strand displacement synthesis, "
+        "creating a 5' flap that RNase H and flap endonuclease 1 (FEN1) cleave before DNA ligase I seals the nick. "
+        "Comparing the choices, option C accurately identifies FEN1 and DNA polymerase delta."
+    )
+    mcq_answer = f"The correct option is C) {mcq_opt_c}.\n\nAnswer: C"
+    # Confirm strict opt-in reject_prompt_echo=True WOULD have rejected this natural Muse-30B trace:
+    cfg_strict_echo, _ = build_muse30b_filter_configs(reject_prompt_echo=True)
+    res_strict = _COT_MOD.filter_cot_sample(mcq_item, mcq_answer, mcq_thinking, cfg=cfg_strict_echo)
+    assert (not res_strict.accepted) and ("prompt_echo" in res_strict.reason), (
+        f"Expected strict prompt_echo rejection to trigger on echo probe, got: {res_strict}"
+    )
+    # Confirm default Stage-1a filter accepts the Muse-30B MCQ trace cleanly!
+    res_default = _COT_MOD.filter_cot_sample(mcq_item, mcq_answer, mcq_thinking, cfg=cfg_std)
+    assert res_default.accepted, f"Default Stage-1a filter falsely rejected Muse-30B MCQ trace: {res_default.reason}"
+    # Also confirm compressed_cot_200t accepts ~1000-char thinking (<= 1200) with stem restatement:
+    res_compact = _COT_MOD.filter_cot_sample(mcq_item, mcq_answer, mcq_thinking, cfg=cfg_compact)
+    assert res_compact.accepted, f"Compact Stage-1a filter falsely rejected Muse-30B MCQ trace: {res_compact.reason}"
+
+    # 8. If PyTorch is installed, also run real Torch Stage 1b (with gradient_checkpointing=True!) + QA-LoRA + Loop-Weighted Hessian smoke!
     torch_checked = False
     if HAS_TORCH:
         base = _LOOP_ARCH._build_tiny_torch_qwen3(n_layers=6, d=16, ff=32, vocab=32, seed=21)
         cfg = _LOOP_ARCH.LoopArchConfig(
             n_layers=6, hidden_size=16, intermediate_size=32, num_attention_heads=2,
             num_key_value_heads=2, head_dim=8, vocab_size=32, lora_rank_override=2, boundary_rank=4, prm_hidden_dim=4,
+            gradient_checkpointing=True,
         )
         m_loop = _LOOP_ARCH.MuseV5LoopedCausalLM(base, cfg)
         m_loop.freeze_base_for_phase1_or_qalora(True)
@@ -1952,6 +2026,7 @@ def run_smoke_test() -> Dict[str, Any]:
         "stage0_slice_prompts": len(s0_prompts),
         "stage0_promotion_winner": promo_rep["winner"],
         "stage1a_quotas_total": sum(MUSE30B_MINING_QUOTAS.values()),
+        "stage1a_mcq_option_quote_accepted": res_default.accepted,
         "torch_checked": torch_checked,
     }
     print(f"[07_train_loop_v5] SMOKE TEST PASSED: {json.dumps(summary)}")
@@ -1993,6 +2068,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--knowledge-prompts", default="")
     ap.add_argument("--hard-fail-prompts", default="")
     ap.add_argument("--compressed-prompts", default="")
+    ap.add_argument("--reject-prompt-echo", action="store_true", help="Opt-in strict prompt-echo rejection during --mine-muse30b (default: False)")
+    ap.add_argument("--mine-max-think-chars", type=int, default=2400, help="Max thinking chars for standard Stage 1a Muse-30B mining (default: 2400)")
+    ap.add_argument("--mine-compact-max-think-chars", type=int, default=1200, help="Max thinking chars for compressed_cot_200t Stage 1a mining (default: 1200)")
 
     # Architecture & KD hyperparameters
     ap.add_argument("--topology", default="core_24x2", choices=list(_LOOP_ARCH.VALID_TOPOLOGIES))
