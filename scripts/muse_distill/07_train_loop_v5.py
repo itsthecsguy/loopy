@@ -1383,7 +1383,7 @@ def run_smoke_test() -> Dict[str, Any]:
     # stacked_2x12 dropped cold facts by 2.0% (> 0.5%) so late_12x3 MUST win!
     assert promo_rep["winner"] == "late_12x3"
 
-    # 7. Verify Stage-1a Muse-30B mining plan & greedy payload (zero forbidden sampling fields)
+    # 7. Verify Stage-1a Muse-30B mining plan, greedy payload & inline-backtick MCQ parsing (`` `Answer: H` ``)
     mine_items, mine_stats = build_muse30b_mining_plan(seed=42)
     assert sum(MUSE30B_MINING_QUOTAS.values()) == 12000
     assert len(mine_items) >= 20 and mine_stats["exclusion_hashes_loaded"] >= 300
@@ -1391,6 +1391,8 @@ def run_smoke_test() -> Dict[str, Any]:
         mine_items[0], model_id="Muse-Glimmer-1.5-30B-Ora-2.5bpw", max_tokens=2048, reasoning_effort="medium", temperature=0.0
     )
     assert payload["temperature"] == 0.0 and "top_p" not in payload
+    assert _COT_MOD._get_eval_mod().extract_mcq_letter("`Answer: H`") == "H"
+    assert _COT_MOD._get_eval_mod().extract_mcq_letter("Answer: `H`") == "H"
 
     # 8. If PyTorch is installed, also run real Torch Stage 1b + QA-LoRA + Loop-Weighted Hessian smoke!
     torch_checked = False

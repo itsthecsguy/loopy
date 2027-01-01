@@ -3497,6 +3497,9 @@ def filter_cot_sample(
 
     # Ground-truth check when available (Specialist MCQ, Cold Factual Recall / Abstention, or Math)
     factual_status = ""
+    if item.category in ("specialist_mcq", "cold_facts") and "```" not in answer:
+        # Strip inline backticks Muse-30B sometimes wraps around short answers (e.g. `` `Answer: H` `` -> `Answer: H`)
+        answer = re.sub(r"`+([^`\n]+)`+", r"\1", answer).strip()
     if item.category == "specialist_mcq" and item.expected_answer is not None:
         ev_mod = _get_eval_mod()
         norm_asst = f"<think>\n{thinking}\n</think>\n\n{answer}"
@@ -4140,6 +4143,12 @@ def run_smoke_test() -> Dict[str, Any]:
         cfg=v4_cfg,
     )
     assert r_mcq_ok.accepted and r_mcq_ok.metrics.get("factual_verify") == "mcq_verified", f"V4 MCQ ok failed: {r_mcq_ok}"
+    r_mcq_bt = filter_cot_sample(
+        mcq_it,
+        f"<think>Protamine sulfate is positively charged and neutralizes negatively charged heparin.</think>\n`Answer: {mcq_it.expected_answer}`",
+        cfg=v4_cfg,
+    )
+    assert r_mcq_bt.accepted and r_mcq_bt.answer == f"Answer: {mcq_it.expected_answer}", f"Backtick MCQ failed: {r_mcq_bt}"
     r_mcq_bad = filter_cot_sample(
         mcq_it,
         "<think>Guessing vitamin K1 which is actually for warfarin rather than unfractionated heparin.</think>\nAnswer: A",

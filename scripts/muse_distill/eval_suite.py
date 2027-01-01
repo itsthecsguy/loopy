@@ -907,21 +907,24 @@ def extract_mcq_letter(
         if m_box:
             return m_box.group(1)
 
+    # Strip inline markdown backticks (e.g. Muse-30B's `` `Answer: H` ``, ``Answer: `H` ``, `` `H` ``)
+    text_clean = re.sub(r"`+([^`\n]+)`+", r"\1", answer_text)
+
     # 2. Explicit final-answer phrases (take last occurrence)
     explicit_pats = (
-        rf"(?:final\s+answer|correct\s+answer|correct\s+option|correct\s+choice|answer|choice|option)\s*(?:is|:|=)\s*(?:\*\*|\()?([{letter_cls}])(?:\*\*|\))?(?=[\s.,;:)\]]|$)",
-        rf"^\s*(?:\*\*)?(?:answer|choice|option)\s*:\s*(?:\*\*)?\(?([{letter_cls}])\)?(?:\*\*)?(?=[\s.,;:)\]]|$)",
+        rf"(?:final\s+answer|correct\s+answer|correct\s+option|correct\s+choice|answer|choice|option)\s*(?:is|:|=)\s*(?:\*\*|\(|`)?([{letter_cls}])(?:\*\*|\)|`)?(?=[\s.,;:)\]`]|$)",
+        rf"^\s*(?:\*\*|`)?(?:answer|choice|option)\s*:\s*(?:\*\*|`)?\(?([{letter_cls}])\)?(?:\*\*|`)?(?=[\s.,;:)\]`]|$)",
         rf"(?:option|choice)\s*\(?([{letter_cls}])\)?\s+is\s+(?:the\s+)?correct",
     )
     for pat in explicit_pats:
-        matches = list(re.finditer(pat, answer_text, flags=re.IGNORECASE | re.MULTILINE))
+        matches = list(re.finditer(pat, text_clean, flags=re.IGNORECASE | re.MULTILINE))
         if matches:
             cand = matches[-1].group(1).upper()
             if cand in allowed_set:
                 return cand
 
-    # 3. Standalone option letter on the last non-empty line (e.g. `C`, `(C)`, `**C**`, `C.`)
-    lines = [ln.strip() for ln in answer_text.splitlines() if ln.strip()]
+    # 3. Standalone option letter on the last non-empty line (e.g. `C`, `(C)`, `**C**`, `` `C` ``, `C.`)
+    lines = [ln.strip().strip("`").strip() for ln in text_clean.splitlines() if ln.strip()]
     if lines:
         last_line = lines[-1]
         m_last = re.fullmatch(rf"(?:\*\*|\(|\[)?([{letter_cls}])(?:\*\*|\)|\])?[.)]?", last_line, flags=re.IGNORECASE)
@@ -5285,9 +5288,15 @@ pub fn has_cycle(n: usize, edges: &[(usize, usize)]) -> bool {
         assert "## Muse-Distill Eval Scorecard: `v2` vs `v1`" in md and "Delta" in md
 
     print("[self-test] 7/7 Testing V4 Knowledge/Factual graders (MMLU-Pro 10-opt, Specialist QA, Cold Facts calibration)...")
-    # MCQ 10-option exact grading
+    # MCQ 10-option exact grading (including inline-backtick-wrapped Muse-30B outputs like `` `Answer: H` ``)
     ok_mcq, r_mcq, _ = grade_mcq_response("<think>Checking options A..J.</think>\n\nAnswer: F", "F")
     assert ok_mcq and r_mcq == "exact_mcq_match"
+    ok_mcq_bt1, _, _ = grade_mcq_response("<think>Checking options A..J.</think>\n\n`Answer: H`", "H")
+    assert ok_mcq_bt1, "Failed to parse inline-backtick `Answer: H`"
+    ok_mcq_bt2, _, _ = grade_mcq_response("<think>Checking options A..J.</think>\n\nAnswer: `G`", "G")
+    assert ok_mcq_bt2, "Failed to parse inline-backtick Answer: `G`"
+    ok_mcq_bt3, _, _ = grade_mcq_response("<think>Checking options A..J.</think>\n\n`C`", "C")
+    assert ok_mcq_bt3, "Failed to parse standalone inline-backtick `C`"
     ok_mcq_box, _, _ = grade_mcq_response("<think>Step 1.</think>\n\\boxed{D}", "D")
     assert ok_mcq_box
     bad_mcq, r_bad_mcq, _ = grade_mcq_response("<think>Guessing.</think>\nAnswer: A", "D")
