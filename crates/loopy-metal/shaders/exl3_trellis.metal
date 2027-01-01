@@ -24,7 +24,7 @@
 
 #define EXL3_UNROLL _Pragma("clang loop unroll(full)")
 
-// Function constant 0 (FC_QUANT_TYPE) carries k2 = 2 * rate in {3, 4, 5, 6, 7, 8}.
+// Function constant 0 (FC_QUANT_TYPE) carries k2 = 2 * rate in {3, 4, 5, 6, 7, 8, 9, 10, 12}.
 // Function constant 5 (FC_QUANT_TYPE_2) carries k2 for the second matrix in fused gate+up.
 // Function constant 4 (FC_N_TOK) carries token tile / unroll factor.
 // Function constant 7 (FC_USE_SOFTCAP) enables logit softcapping in lm_head kernels.
@@ -37,6 +37,9 @@
         case 6u: { MACRO(6u); } break;      \
         case 7u: { MACRO(7u); } break;      \
         case 8u: { MACRO(8u); } break;      \
+        case 9u: { MACRO(9u); } break;      \
+        case 10u: { MACRO(10u); } break;    \
+        case 12u: { MACRO(12u); } break;    \
         default: break;                     \
     }
 
@@ -184,14 +187,16 @@ inline Exl3LaneMap exl3_make_lane_map_col(uint exl3_lane, uint t_col) {
 }
 
 // Load the lane's contiguous MSB-aligned 64-bit window from a 16x16 tile (`4*K2` uint32s).
-// Used for K2 >= 5 (K2.5..K4) where the 8-state span exceeds 32 bits.
+// Used for K2 >= 5 (K2.5..K6) where the 8-state span (34..58 bits) exceeds 32 bits but always
+// fits in a single `ulong`. Rates K3.5 (7), K4.5 (9), K5 (10), K6 (12) can cross a 3rd word
+// boundary and use UB-safe 3-word funnelshift (safe even when `lm.off0 == 0` for K4.5).
 template <uint K2>
 inline ulong exl3_load_lane_bits(device const uint* tile, Exl3LaneMap lm) {
     uint a0 = tile[lm.w0];
     uint a1 = tile[lm.w1];
     if (K2 == 8u) {
         return ((ulong(a0) << 32) | ulong(a1)) << 20u;
-    } else if (K2 != 7u) {
+    } else if (K2 < 7u) {
         return ((ulong(a0) << 32) | ulong(a1)) << lm.off0;
     } else {
         uint a2 = tile[lm.w2];
@@ -1135,6 +1140,213 @@ kernel void exl3_lm_head_shortlist(
             float sv_val = float(sv[row0 + r_in]);
             float scale = sd ? 1024.0f : 1.0f;
             out_logits[tok * p.n_cand + ci] = v[j] * sv_val * scale;
+        }
+    }
+}
+
+// 1-TG per token GPU top_m (<= 256) coarse shortlist filter + 128-row block (`rb = row >> 7`)
+// deduplicator. Eliminates the 1024-candidate EXL3 shortlist blowup (207-247 MiB -> <= 60 MiB):
+//   1. Selects the global top `top_m` (`p.top_k`, typically 64) coarse candidates from
+//      `cand_ids[tok][0..p.n_cand]` by coarse score `cand_vals[tok][0..p.n_cand]`.
+//   2. Deduplicates their 128-row EXL3 blocks `rb = id >> 7` into `unique_rbs[tok][0..top_m]`
+//      (padded with `0xFFFFFFFFu` for unused slots so `exl3_lm_head_shortlist_dedup` exits
+//      immediately with zero DRAM reads for duplicates).
+// Grid: [n_tok, 1, 1], Threads: [256, 1, 1].
+kernel void exl3_shortlist_filter_dedup(
+    device const uint* cand_ids [[buffer(0)]],
+    device const float* cand_vals [[buffer(1)]],
+    device uint* filt_ids [[buffer(2)]],
+    device uint* unique_rbs [[buffer(3)]],
+    device float* out_logits [[buffer(4)]],
+    constant Exl3LmHeadParams& p [[buffer(5)]],
+    uint tok [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tok >= p.n_tok) return;
+    uint m_cand = p.n_cand;
+    uint top_m = min(p.top_k, 256u);
+    uint src_base = tok * m_cand;
+    uint dst_base = tok * top_m;
+
+    // Cache up to 4 candidates/thread in registers (covers m_cand <= 1024 with 256 threads).
+    float r_val[4];
+    uint r_id[4];
+    EXL3_UNROLL for (uint j = 0u; j < 4u; ++j) {
+        uint idx = tid + j * 256u;
+        if (idx < m_cand) {
+            uint row = cand_ids[src_base + idx];
+            r_id[j] = row;
+            r_val[j] = (row < p.logical_vocab) ? cand_vals[src_base + idx] : -INFINITY;
+        } else {
+            r_id[j] = 0xFFFFFFFFu;
+            r_val[j] = -INFINITY;
+        }
+    }
+
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    threadgroup uint sg_pos[8];
+    threadgroup uint f_ids[256];
+    threadgroup uint u_rbs[256];
+
+    for (uint k = 0u; k < top_m; ++k) {
+        float bv = -INFINITY;
+        uint bi = 0xFFFFFFFFu;
+        uint bp = 0xFFFFFFFFu;
+        // Fast path for m_cand <= 1024 (common case: 1024); fallback scan for larger m_cand.
+        EXL3_UNROLL for (uint j = 0u; j < 4u; ++j) {
+            if (exl3_better(r_val[j], r_id[j], bv, bi)) {
+                bv = r_val[j];
+                bi = r_id[j];
+                bp = tid + j * 256u;
+            }
+        }
+        if (m_cand > 1024u) {
+            for (uint idx = tid + 1024u; idx < m_cand; idx += 256u) {
+                uint row = cand_ids[src_base + idx];
+                if (row >= p.logical_vocab) continue;
+                bool used = false;
+                for (uint prev = 0u; prev < k; ++prev) {
+                    if (f_ids[prev] == row) { used = true; break; }
+                }
+                if (used) continue;
+                float v = cand_vals[src_base + idx];
+                if (exl3_better(v, row, bv, bi)) {
+                    bv = v;
+                    bi = row;
+                    bp = idx;
+                }
+            }
+        }
+
+        EXL3_UNROLL for (uint off = 16u; off >= 1u; off >>= 1) {
+            float ov = simd_shuffle_xor(bv, ushort(off));
+            uint oi = simd_shuffle_xor(bi, ushort(off));
+            uint op = simd_shuffle_xor(bp, ushort(off));
+            if (exl3_better(ov, oi, bv, bi)) { bv = ov; bi = oi; bp = op; }
+        }
+        if (lane == 0u) {
+            sg_v[sgid] = bv;
+            sg_i[sgid] = bi;
+            sg_pos[sgid] = bp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float fv = sg_v[0];
+            uint fi = sg_i[0];
+            uint fp = sg_pos[0];
+            for (uint s = 1u; s < 8u; ++s) {
+                if (exl3_better(sg_v[s], sg_i[s], fv, fi)) {
+                    fv = sg_v[s];
+                    fi = sg_i[s];
+                    fp = sg_pos[s];
+                }
+            }
+            f_ids[k] = fi;
+            sg_i[0] = fi;
+            sg_pos[0] = fp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint picked_id = sg_i[0];
+        uint picked_pos = sg_pos[0];
+        // Mask out both the picked slot and any duplicate coarse entries with the same token ID.
+        EXL3_UNROLL for (uint j = 0u; j < 4u; ++j) {
+            uint idx = tid + j * 256u;
+            if (idx == picked_pos || r_id[j] == picked_id) {
+                r_val[j] = -INFINITY;
+                r_id[j] = 0xFFFFFFFFu;
+            }
+        }
+    }
+
+    // Deduplicate 128-row blocks `rb = id >> 7` on thread 0 (top_m <= 256, typically 64).
+    if (tid == 0u) {
+        uint n_uniq = 0u;
+        for (uint k = 0u; k < top_m; ++k) {
+            uint row = f_ids[k];
+            if (row >= p.logical_vocab) continue;
+            uint rb = row >> 7;
+            bool seen = false;
+            for (uint u = 0u; u < n_uniq; ++u) {
+                if (u_rbs[u] == rb) { seen = true; break; }
+            }
+            if (!seen) {
+                u_rbs[n_uniq++] = rb;
+            }
+        }
+        for (uint u = n_uniq; u < top_m; ++u) {
+            u_rbs[u] = 0xFFFFFFFFu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < top_m) {
+        uint row = f_ids[tid];
+        filt_ids[dst_base + tid] = row;
+        unique_rbs[dst_base + tid] = u_rbs[tid];
+        out_logits[dst_base + tid] = -INFINITY;
+    }
+}
+
+// Deduplicated EXL3 shortlist exact refinement: decodes each unique 128-row block `rb` ONCE,
+// runs FWHT128 + sv, and writes exact raw logits for ALL filtered candidates falling in `rb`.
+// Grid: [top_m, n_tok, 1], Threads: [256, 1, 1].
+kernel void exl3_lm_head_shortlist_dedup(
+    device const uint* wire [[buffer(0)]],
+    device const half* sv [[buffer(1)]],
+    device const float* x_rot [[buffer(2)]],
+    device const uint* filt_ids [[buffer(3)]],
+    device const uint* unique_rbs [[buffer(4)]],
+    device float* out_logits [[buffer(5)]],
+    constant Exl3LmHeadParams& p [[buffer(6)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float y_tg[128u];
+    uint ui = tgp.x;
+    uint tok = tgp.y;
+    uint top_m = p.n_cand;
+    if (ui >= top_m || tok >= p.n_tok) return;
+
+    uint rb = unique_rbs[tok * top_m + ui];
+    if (rb == 0xFFFFFFFFu) return;
+
+    float acc0[1], acc1[1];
+#define EXL3_LM_SLD(K2) \
+    exl3_gemv_strip_accum<K2, 1u>(wire, x_rot, rb, p.n_kb, 0u, p.n_kb, p.x_stride, tok, 1u, sgid, lane, acc0, acc1);
+    EXL3_SWITCH_K2(EXL3_LM_SLD)
+#undef EXL3_LM_SLD
+
+    uint g = lane >> 2;
+    uint q = lane & 3u;
+    if (q == 0u) {
+        y_tg[sgid * 16u + g] = acc0[0];
+        y_tg[sgid * 16u + g + 8u] = acc1[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgid == 0u) {
+        uint row0 = rb * 128u;
+        uint c = 4u * lane;
+        float v[4] = { y_tg[c], y_tg[c + 1u], y_tg[c + 2u], y_tg[c + 3u] };
+        bool sd = fwht128_4x32_ex(v, lane, false);
+        float4 sv4 = float4(*(device const half4*)(sv + row0 + c));
+        float scale = sd ? 1024.0f : 1.0f;
+        y_tg[c]      = v[0] * sv4.x * scale;
+        y_tg[c + 1u] = v[1] * sv4.y * scale;
+        y_tg[c + 2u] = v[2] * sv4.z * scale;
+        y_tg[c + 3u] = v[3] * sv4.w * scale;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint base = tok * top_m;
+        for (uint j = lane; j < top_m; j += 32u) {
+            uint row = filt_ids[base + j];
+            if (row < p.logical_vocab && (row >> 7) == rb) {
+                out_logits[base + j] = y_tg[row & 127u];
+            }
         }
     }
 }

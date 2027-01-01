@@ -658,6 +658,7 @@ struct TargetScratch {
     xh: Arc<MetalBuffer>,           // f16 staged activations for q4q_mmh
     exl3_x_rot: Arc<MetalBuffer>,   // Hadamard-128 rotated input scratch for EXL3 kernels
     exl3_head_argmax: Arc<MetalBuffer>, // Stage-1 argmax partials for fused EXL3 lm_head_argmax
+    exl3_shortlist_scratch: Arc<MetalBuffer>, // Filtered cand_ids + unique_rbs + filt_logits for top_m EXL3 shortlist
     logits: Arc<MetalBuffer>,       // [1 or max_head_tok][vocab] f32 (full only when score_window is used)
     cand_ids: Arc<MetalBuffer>,     // [max_head_tok][1024] u32 (shared when disk-backed head refine)
     cand_logits: Arc<MetalBuffer>,  // [max_head_tok][1024] f32 (shared when disk-backed head refine: holds coarse vals)
@@ -1373,7 +1374,17 @@ impl MetalGlimmerEngine {
             16
         };
         let exl3_head_argmax = alloc_priv(exl3_argmax_bytes, 1, "glm_exl3_argmax")?;
-        let logits_elems = if use_2stage { 4 } else { max_head_tok * vocab };
+        let exl3_shortlist_bytes = if weights.output.is_exl3() {
+            Exl3Kernels::shortlist_filter_scratch_bytes(max_head_tok as u32, 256)
+        } else {
+            16
+        };
+        let exl3_shortlist_scratch = alloc_priv(exl3_shortlist_bytes, 1, "glm_exl3_shortlist")?;
+        let logits_elems = if use_2stage && !weights.output.is_exl3() {
+            4
+        } else {
+            max_head_tok * vocab
+        };
         let logits = alloc_shared(logits_elems, 4, "glm_logits")?;
         let cand_ids = if disk_head {
             alloc_shared(max_head_tok * 1024, 4, "glm_cand_ids")?
@@ -1402,7 +1413,11 @@ impl MetalGlimmerEngine {
             0
         };
         let embd_row_cache = RefCell::new(DiskHeadRowCache::new(embd_row_bytes, embd_cache_cap));
-        let part_elems = if use_2stage { 4 } else { max_head_tok * (GLM_METAL_ARGMAX_TGS as usize) };
+        let part_elems = if use_2stage && !weights.output.is_exl3() {
+            4
+        } else {
+            max_head_tok * (GLM_METAL_ARGMAX_TGS as usize)
+        };
         let part_tok = alloc_priv(part_elems, 4, "glm_ptok")?;
         let part_val = alloc_priv(part_elems, 4, "glm_pval")?;
         let out_tok = alloc_shared(max_head_tok, 4, "glm_otok")?;
@@ -1504,6 +1519,7 @@ impl MetalGlimmerEngine {
             xh,
             exl3_x_rot,
             exl3_head_argmax,
+            exl3_shortlist_scratch,
             logits,
             cand_ids,
             cand_logits,
@@ -1765,7 +1781,11 @@ impl MetalGlimmerEngine {
                     da_priv(n_slots * 1024, 4, "dfl_cand_logits")?
                 };
 
-                let dfl_logits_elems = if use_2stage { 4 } else { n_slots * vocab };
+                let dfl_logits_elems = if use_2stage && !weights.output.is_exl3() {
+                    4
+                } else {
+                    n_slots * vocab
+                };
                 let sel_prev_row_bytes = dweights
                     .selector_prev
                     .ggml_type
@@ -2067,24 +2087,56 @@ impl MetalGlimmerEngine {
         }
 
         if self.weights.is_exl3() {
-            let t1 = self.ffn_probe(&self.q4q, "auto", 1, self.mma_nsg)?;
-            self.diag.load_ffn.set(Some((t1, t1)));
-            let t8 = self.ffn_probe(&self.q4q, "auto", 8, self.mma_nsg)?.wall_ms;
-            let t16 = if self.opts.max_tok >= 16 {
-                let ms = self.ffn_probe(&self.q4q, "auto", 16, self.mma_nsg)?.wall_ms;
-                self.t16_ffn_ms = Some(ms);
-                Some(ms)
-            } else {
-                None
+            let run_exl3 = |n_tok: u32| -> Result<CommandTiming> {
+                self.ffn_probe(&self.q4q, "auto", n_tok, self.mma_nsg)
             };
+            let t1_first = run_exl3(1)?;
+            let mut t1_runs = [run_exl3(1)?, run_exl3(1)?, run_exl3(1)?];
+            t1_runs.sort_by(|a, b| a.wall_ms.total_cmp(&b.wall_ms));
+            let t1 = t1_runs[1];
+            self.diag.load_ffn.set(Some((t1_first, t1)));
+
+            let _ = run_exl3(8)?;
+            let t8 = run_exl3(8)?.wall_ms;
+
+            let mut measured_t16: Option<f64> = None;
+            let mut measured_t32: Option<f64> = None;
+            let mut measured_t64: Option<f64> = None;
+            let run_gpu = |n_tok: u32| -> Option<f64> {
+                let ct = self.ffn_probe(&self.q4q, "auto", n_tok, self.mma_nsg).ok()?;
+                Some(if ct.gpu_ms > 0.01 { ct.gpu_ms } else { ct.wall_ms })
+            };
+            if self.opts.max_tok >= 32 {
+                // Warm both T=16 and T=32, then interleave so neither gets cold-GPU bias,
+                // unlocking `fast_m32` for EXL3 NAX reg!
+                if run_gpu(32).is_some() && run_gpu(16).is_some() {
+                    if let (Some(a16), Some(a32), Some(b16), Some(b32)) =
+                        (run_gpu(16), run_gpu(32), run_gpu(16), run_gpu(32))
+                    {
+                        measured_t16 = Some(a16.min(b16));
+                        measured_t32 = Some(a32.min(b32));
+                    }
+                }
+            } else if self.opts.max_tok >= 16 {
+                let _ = run_gpu(16);
+                measured_t16 = run_gpu(16);
+            }
+            if self.opts.max_tok >= 64 {
+                let _ = run_gpu(64);
+                measured_t64 = run_gpu(64);
+            }
+            self.t16_ffn_ms = measured_t16;
+            self.t32_ffn_ms = measured_t32;
             let nax_desc = match self.exl3.nax.as_ref().map(|n| n.n_rates()) {
                 Some((t, r)) => format!("exl3_nax {t}/{r}"),
                 None => format!("exl3_nax off: {:.40}", self.nax_off),
             };
             self.kernel_profile = format!(
-                "EXL3(L{l_idx} FFN): T1 {:.2} ms, T8 {t8:.2} ms{} | {nax_desc}",
+                "EXL3(L{l_idx} FFN): T1 {:.2} ms, T8 {t8:.2} ms{}{}{} | {nax_desc}",
                 t1.wall_ms,
-                t16.map_or_else(String::new, |v| format!(", T16 {v:.2} ms"))
+                measured_t16.map_or_else(String::new, |v| format!(", T16 {v:.2} ms")),
+                measured_t32.map_or_else(String::new, |v| format!(", T32 {v:.2} ms")),
+                measured_t64.map_or_else(String::new, |v| format!(", T64 {v:.2} ms")),
             );
             return Ok(self.kernel_profile.clone());
         }
@@ -4132,10 +4184,27 @@ impl MetalGlimmerEngine {
             let mut pending_disk_head = false;
             let exl3_x_rot_v = full_view(&self.scratch.exl3_x_rot);
             if let Some(head_exl3) = self.weights.output.to_exl3_mat(full_view(&self.scratch.logits), vocab) {
-                if let (false, Some(h1b)) = (force_full_logits, &self.weights.output_1b) {
+                let h1b_forced = matches!(
+                    std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok().as_deref().map(str::trim),
+                    Some("1" | "true" | "on")
+                );
+                // Auto-enable `<= 60 MiB` H1B top_m=64 + rb-dedup shortlist for T < 8 plain decode
+                // (`drafter.is_none()`), and use exact full NAX head at T >= 8 (and whenever a
+                // drafter is attached unless forced) so plain vs DFlash-2 maintain 100% bitwise parity!
+                let use_exl3_h1b = !force_full_logits
+                    && hn < 8
+                    && self.weights.output_1b.is_some()
+                    && (self.drafter.is_none() || h1b_forced);
+                if use_exl3_h1b {
+                    let h1b = self.weights.output_1b.as_ref().unwrap();
                     let cand_ids_v = full_view(&self.scratch.cand_ids);
                     let cand_logits_v = full_view(&self.scratch.cand_logits);
                     let m_cand = h1b.n_tg * h1b.k_tg;
+                    let top_m = std::env::var("LOOPY_GLIMMER_EXL3_HEAD_TOPM")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(64)
+                        .clamp(16, m_cand.min(256));
                     self.q4q.head_coarse_1b(
                         &cmd,
                         vocab,
@@ -4151,28 +4220,21 @@ impl MetalGlimmerEngine {
                         h1b.k_tg,
                     )?;
                     cmd.memory_barrier_buffers();
-                    self.exl3.lm_head_shortlist(
+                    self.exl3.lm_head_shortlist_filtered_topk(
                         &cmd,
                         &head_exl3,
                         &h_v,
                         &exl3_x_rot_v,
+                        &full_view(&self.scratch.exl3_shortlist_scratch),
                         d,
-                        &cand_ids_v,
-                        &cand_logits_v,
-                        m_cand,
-                        hn as u32,
-                    )?;
-                    cmd.memory_barrier_buffers();
-                    self.exl3.topk_candidates(
-                        &cmd,
                         &cand_ids_v,
                         &cand_logits_v,
                         &full_view(&self.scratch.out_tok),
                         &full_view(&self.scratch.out_val),
-                        vocab,
-                        hn as u32,
                         m_cand,
+                        top_m,
                         1,
+                        hn as u32,
                         cfg.logit_scale,
                         cfg.final_logit_softcap,
                     )?;
@@ -6421,10 +6483,16 @@ impl MetalGlimmerEngine {
         };
 
         if let Some(head_exl3) = self.weights.output.to_exl3_mat(full_view(&dfl.logits), vocab) {
-            if let Some(ref h1b) = self.weights.output_1b {
+            if n_slots < 8 && self.weights.output_1b.is_some() {
+                let h1b = self.weights.output_1b.as_ref().unwrap();
                 let cand_ids_v = full_view(&dfl.cand_ids);
                 let cand_logits_v = full_view(&dfl.cand_logits);
                 let m_cand = h1b.n_tg * h1b.k_tg;
+                let top_m = std::env::var("LOOPY_GLIMMER_EXL3_HEAD_TOPM")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(64)
+                    .clamp(top_k.max(16) as u32, m_cand.min(256));
                 self.q4q.head_coarse_1b(
                     &cmd,
                     vocab,
@@ -6440,28 +6508,21 @@ impl MetalGlimmerEngine {
                     h1b.k_tg,
                 )?;
                 cmd.memory_barrier_buffers();
-                self.exl3.lm_head_shortlist(
+                self.exl3.lm_head_shortlist_filtered_topk(
                     &cmd,
                     &head_exl3,
                     head_in,
                     &exl3_x_rot_v,
+                    &full_view(&self.scratch.exl3_shortlist_scratch),
                     d,
-                    &cand_ids_v,
-                    &cand_logits_v,
-                    m_cand,
-                    n_slots as u32,
-                )?;
-                cmd.memory_barrier_buffers();
-                self.exl3.topk_candidates(
-                    &cmd,
                     &cand_ids_v,
                     &cand_logits_v,
                     &full_view(&dfl.out_cand),
                     &full_view(&dfl.out_unary),
-                    vocab,
-                    n_slots as u32,
                     m_cand,
+                    top_m,
                     top_k as u32,
+                    n_slots as u32,
                     dcfg.logit_scale,
                     softcap_pre,
                 )?;

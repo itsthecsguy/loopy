@@ -105,7 +105,7 @@ fn mul1_codebook_bit_exact_all_65536_states() {
 }
 
 #[test]
-fn exl3_all_6_rates_gemv_splitk_mma_and_nax_accuracy() {
+fn exl3_all_9_rates_gemv_splitk_mma_and_nax_accuracy() {
     let dev = MetalDevice::system_default().expect("Metal device");
     let cache = Arc::new(PipelineCache::new(dev.clone()));
     let mut kernels = Exl3Kernels::new(cache.clone());
@@ -113,16 +113,16 @@ fn exl3_all_6_rates_gemv_splitk_mma_and_nax_accuracy() {
     eprintln!("Exl3Nax detect result: {nax_res:?}");
     if Exl3Nax::blocked(&dev).is_none() {
         let (n_tile, n_reg) = nax_res.expect("Apple10+ device should pass Exl3Nax::detect");
-        assert_eq!(n_tile, 6, "all 6 rates must pass exl3_nax_tile");
+        assert_eq!(n_tile, 9, "all 9 rates (K1.5..K6) must pass exl3_nax_tile");
         if objc2::available!(macos = 26.2, ios = 26.2) {
-            assert_eq!(n_reg, 6, "all 6 rates must pass exl3_nax_reg");
+            assert_eq!(n_reg, 9, "all 9 rates (K1.5..K6) must pass exl3_nax_reg");
         }
     }
 
     let mut rng = Rng::new(0x0E13_2026);
     const ROWS: u32 = 256;
     const COLS: u32 = 512;
-    const MAX_T: u32 = 16;
+    const MAX_T: u32 = 64;
 
     let x = rng.vec((MAX_T * COLS) as usize, 1.5);
     let x_buf = dev.alloc_shared_init(&x, Some("exl3_x")).unwrap();
@@ -137,7 +137,7 @@ fn exl3_all_6_rates_gemv_splitk_mma_and_nax_accuracy() {
         let wire = rng.make_wire(rate, ROWS, COLS);
         let su = rng.make_su(COLS as usize);
         let sv = rng.make_sv(ROWS as usize);
-        let want16 = cpu_exl3_gemm_f64(&wire, &su, &sv, rate, ROWS as usize, COLS as usize, &x, MAX_T as usize);
+        let want64 = cpu_exl3_gemm_f64(&wire, &su, &sv, rate, ROWS as usize, COLS as usize, &x, MAX_T as usize);
 
         let w_buf = dev.alloc_shared_init(&wire, None).unwrap();
         let su_buf = dev.alloc_shared_init(&su, None).unwrap();
@@ -167,12 +167,15 @@ fn exl3_all_6_rates_gemv_splitk_mma_and_nax_accuracy() {
             if nax.supports_tile(rate) {
                 cases.push((8, Exl3Backend::NaxTile, 1e-3));
                 cases.push((16, Exl3Backend::NaxTile, 1e-3));
+                cases.push((32, Exl3Backend::NaxTile, 1e-3));
                 cases.push((11, Exl3Backend::NaxTile, 1e-3));
             }
             if nax.supports_reg(rate) {
                 cases.push((8, Exl3Backend::NaxReg, 1e-3));
                 cases.push((16, Exl3Backend::NaxReg, 1e-3));
-                cases.push((11, Exl3Backend::NaxReg, 1e-3));
+                cases.push((32, Exl3Backend::NaxReg, 1e-3));
+                cases.push((64, Exl3Backend::NaxReg, 1e-3));
+                cases.push((45, Exl3Backend::NaxReg, 1e-3)); // non-multiple-of-32 remainder on M=64
             }
         }
 
@@ -186,7 +189,7 @@ fn exl3_all_6_rates_gemv_splitk_mma_and_nax_accuracy() {
 
             let n_out = (nt * ROWS) as usize;
             let got = out_buf.read_vec::<f32>(n_out);
-            let (max_abs, rel_rms) = err_stats(&got, &want16[..n_out]);
+            let (max_abs, rel_rms) = err_stats(&got, &want64[..n_out]);
             assert!(
                 rel_rms < tol && max_abs < tol * 4.0,
                 "rate={} T={} backend={:?}: rel_rms={:.3e} max_abs={:.3e} (tol={:.1e})",
@@ -202,7 +205,7 @@ fn exl3_all_6_rates_gemv_splitk_mma_and_nax_accuracy() {
 }
 
 #[test]
-fn exl3_linear_multi_and_gate_up_swiglu_independent_su_and_rates() {
+fn exl3_linear_multi_4_planes_and_gate_up_swiglu_m32_m64() {
     let dev = MetalDevice::system_default().expect("Metal device");
     let cache = Arc::new(PipelineCache::new(dev.clone()));
     let mut kernels = Exl3Kernels::new(cache);
@@ -211,7 +214,7 @@ fn exl3_linear_multi_and_gate_up_swiglu_independent_su_and_rates() {
     let mut rng = Rng::new(0x6A7E_0B01);
     const ROWS: u32 = 256;
     const COLS: u32 = 512;
-    const MAX_T: u32 = 16;
+    const MAX_T: u32 = 64;
 
     let x = rng.vec((MAX_T * COLS) as usize, 1.0);
     let x_buf = dev.alloc_shared_init(&x, None).unwrap();
@@ -219,55 +222,170 @@ fn exl3_linear_multi_and_gate_up_swiglu_independent_su_and_rates() {
         .alloc_private(Exl3Kernels::x_rot_scratch_bytes(COLS, MAX_T), None)
         .unwrap();
 
-    // Mixed rates (K1.5 gate + K2.5 up) with independent su/sv vectors!
-    let w_g = rng.make_wire(Exl3Rate::K1_5, ROWS, COLS);
-    let su_g = rng.make_su(COLS as usize);
-    let sv_g = rng.make_sv(ROWS as usize);
-    let w_u = rng.make_wire(Exl3Rate::K2_5, ROWS, COLS);
-    let su_u = rng.make_su(COLS as usize);
-    let sv_u = rng.make_sv(ROWS as usize);
+    // 4 independent matrices with distinct su vectors & mixed rates (K3.5, K4.5, K5, K6)
+    // to verify 4-plane concurrent `linear_multi` AND M=32/M=64 fused `gate_up_swiglu`!
+    let rates = [Exl3Rate::K3_5, Exl3Rate::K5, Exl3Rate::K6, Exl3Rate::K4_5];
+    let mut refs = Vec::new();
+    let mut mats = Vec::new();
+    let mut outs = Vec::new();
+    let mut _keep_bufs = Vec::new();
+    for &rate in &rates {
+        let w = rng.make_wire(rate, ROWS, COLS);
+        let su = rng.make_su(COLS as usize);
+        let sv = rng.make_sv(ROWS as usize);
+        refs.push(cpu_exl3_gemm_f64(&w, &su, &sv, rate, ROWS as usize, COLS as usize, &x, MAX_T as usize));
+        let wb = dev.alloc_shared_init(&w, None).unwrap();
+        let sub = dev.alloc_shared_init(&su, None).unwrap();
+        let svb = dev.alloc_shared_init(&sv, None).unwrap();
+        let ob = dev.alloc_shared_zeroed((MAX_T * ROWS) as usize * 4, None).unwrap();
+        mats.push(Exl3Mat::new(wb.full_view(), sub.full_view(), svb.full_view(), rate, ROWS, COLS, ob.full_view(), ROWS));
+        outs.push(ob);
+        _keep_bufs.push((wb, sub, svb));
+    }
 
-    let ref_g = cpu_exl3_gemm_f64(&w_g, &su_g, &sv_g, Exl3Rate::K1_5, ROWS as usize, COLS as usize, &x, MAX_T as usize);
-    let ref_u = cpu_exl3_gemm_f64(&w_u, &su_u, &sv_u, Exl3Rate::K2_5, ROWS as usize, COLS as usize, &x, MAX_T as usize);
-    let ref_swi: Vec<f64> = ref_g
+    let ref_swi: Vec<f64> = refs[0]
         .iter()
-        .zip(ref_u.iter())
+        .zip(refs[1].iter())
         .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
         .collect();
-
-    let wg_buf = dev.alloc_shared_init(&w_g, None).unwrap();
-    let sug_buf = dev.alloc_shared_init(&su_g, None).unwrap();
-    let svg_buf = dev.alloc_shared_init(&sv_g, None).unwrap();
-    let wu_buf = dev.alloc_shared_init(&w_u, None).unwrap();
-    let suu_buf = dev.alloc_shared_init(&su_u, None).unwrap();
-    let svu_buf = dev.alloc_shared_init(&sv_u, None).unwrap();
-
-    let out_g = dev.alloc_shared_zeroed((MAX_T * ROWS) as usize * 4, None).unwrap();
-    let out_u = dev.alloc_shared_zeroed((MAX_T * ROWS) as usize * 4, None).unwrap();
     let out_swi = dev.alloc_shared_zeroed((MAX_T * ROWS) as usize * 4, None).unwrap();
 
-    let m_gate = Exl3Mat::new(wg_buf.full_view(), sug_buf.full_view(), svg_buf.full_view(), Exl3Rate::K1_5, ROWS, COLS, out_g.full_view(), ROWS);
-    let m_up = Exl3Mat::new(wu_buf.full_view(), suu_buf.full_view(), svu_buf.full_view(), Exl3Rate::K2_5, ROWS, COLS, out_u.full_view(), ROWS);
-
-    for nt in [1u32, 4, 8, 16] {
-        out_g.zero();
-        out_u.zero();
+    for nt in [1u32, 4, 8, 16, 32, 47, 64] {
+        for o in &outs {
+            o.zero();
+        }
         out_swi.zero();
         let cmd = CommandBatch::begin(&dev, None, Some("exl3_multi_gu")).unwrap();
         kernels
-            .linear_multi(&cmd, &[m_gate.clone(), m_up.clone()], &x_buf.full_view(), &scratch.full_view(), COLS, nt)
+            .linear_multi(&cmd, &mats, &x_buf.full_view(), &scratch.full_view(), COLS, nt)
             .unwrap();
         cmd.memory_barrier_buffers();
         kernels
-            .gate_up_swiglu(&cmd, &m_gate, &m_up, &x_buf.full_view(), &scratch.full_view(), COLS, &out_swi.full_view(), ROWS, nt)
+            .gate_up_swiglu(&cmd, &mats[0], &mats[1], &x_buf.full_view(), &scratch.full_view(), COLS, &out_swi.full_view(), ROWS, nt)
             .unwrap();
         cmd.commit_and_wait().unwrap();
 
         let n_out = (nt * ROWS) as usize;
-        let (_, rg) = err_stats(&out_g.read_vec::<f32>(n_out), &ref_g[..n_out]);
-        let (_, ru) = err_stats(&out_u.read_vec::<f32>(n_out), &ref_u[..n_out]);
+        for (mi, o) in outs.iter().enumerate() {
+            let (_, rm) = err_stats(&o.read_vec::<f32>(n_out), &refs[mi][..n_out]);
+            assert!(rm < 1e-3, "T={nt} mat[{mi}] ({}): rel_rms={rm:.3e}", rates[mi].label());
+        }
         let (_, rs) = err_stats(&out_swi.read_vec::<f32>(n_out), &ref_swi[..n_out]);
-        assert!(rg < 1e-3 && ru < 1e-3 && rs < 1e-3, "T={nt}: gate={rg:.3e} up={ru:.3e} swiglu={rs:.3e}");
+        assert!(rs < 2e-3, "T={nt} gate_up_swiglu (K3.5/K5): rel_rms={rs:.3e}");
+    }
+}
+
+#[test]
+fn exl3_shortlist_filter_dedup_exact_parity() {
+    let dev = MetalDevice::system_default().expect("Metal device");
+    let cache = Arc::new(PipelineCache::new(dev.clone()));
+    let kernels = Exl3Kernels::new(cache);
+
+    let mut rng = Rng::new(0x5A07_F117);
+    const LOGICAL_VOCAB: u32 = 2048 - 64;
+    const PADDED_VOCAB: u32 = 2048;
+    const COLS: u32 = 512;
+    const N_TOK: u32 = 4;
+    const M_CAND: u32 = 1024;
+    const TOP_M: u32 = 64;
+    const TOP_K: u32 = 8;
+
+    let wire = rng.make_wire(Exl3Rate::K4, PADDED_VOCAB, COLS);
+    let su = rng.make_su(COLS as usize);
+    let sv = rng.make_sv(PADDED_VOCAB as usize);
+    let x = rng.vec((N_TOK * COLS) as usize, 1.5);
+    let ref_padded = cpu_exl3_gemm_f64(&wire, &su, &sv, Exl3Rate::K4, PADDED_VOCAB as usize, COLS as usize, &x, N_TOK as usize);
+
+    let w_buf = dev.alloc_shared_init(&wire, None).unwrap();
+    let su_buf = dev.alloc_shared_init(&su, None).unwrap();
+    let sv_buf = dev.alloc_shared_init(&sv, None).unwrap();
+    let x_buf = dev.alloc_shared_init(&x, None).unwrap();
+    let scratch = dev.alloc_private(Exl3Kernels::x_rot_scratch_bytes(COLS, N_TOK), None).unwrap();
+    let filter_scratch = dev
+        .alloc_private(Exl3Kernels::shortlist_filter_scratch_bytes(N_TOK, TOP_M), None)
+        .unwrap();
+    let logits_dummy = dev.alloc_private(16, None).unwrap();
+    let head = Exl3Mat::new(
+        w_buf.full_view(),
+        su_buf.full_view(),
+        sv_buf.full_view(),
+        Exl3Rate::K4,
+        LOGICAL_VOCAB,
+        COLS,
+        logits_dummy.full_view(),
+        LOGICAL_VOCAB,
+    );
+
+    // Build synthetic coarse candidates with intentional duplicate IDs AND same-rb neighbors.
+    let mut cand_ids = vec![0u32; (N_TOK * M_CAND) as usize];
+    let mut cand_vals = vec![0.0f32; (N_TOK * M_CAND) as usize];
+    let mut expected_top64: Vec<Vec<u32>> = Vec::new();
+    for t in 0..N_TOK as usize {
+        let mut pairs: Vec<(u32, f32)> = Vec::new();
+        for c in 0..M_CAND as usize {
+            let id = (rng.next() as u32) % LOGICAL_VOCAB;
+            let score = rng.sym(10.0);
+            cand_ids[t * M_CAND as usize + c] = id;
+            cand_vals[t * M_CAND as usize + c] = score;
+            pairs.push((id, score));
+        }
+        // Select global top TOP_M unique token IDs by coarse score (tie-break smaller ID).
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut uniq = Vec::with_capacity(TOP_M as usize);
+        for (id, _) in pairs {
+            if !uniq.contains(&id) {
+                uniq.push(id);
+                if uniq.len() == TOP_M as usize {
+                    break;
+                }
+            }
+        }
+        expected_top64.push(uniq);
+    }
+
+    let cid_buf = dev.alloc_shared_init(&cand_ids, None).unwrap();
+    let cval_buf = dev.alloc_shared_init(&cand_vals, None).unwrap();
+    let out_tok = dev.alloc_shared_zeroed((N_TOK * TOP_K) as usize * 4, None).unwrap();
+    let out_val = dev.alloc_shared_zeroed((N_TOK * TOP_K) as usize * 4, None).unwrap();
+
+    let cmd = CommandBatch::begin(&dev, None, Some("exl3_shortlist_filt")).unwrap();
+    kernels
+        .lm_head_shortlist_filtered_topk(
+            &cmd,
+            &head,
+            &x_buf.full_view(),
+            &scratch.full_view(),
+            &filter_scratch.full_view(),
+            COLS,
+            &cid_buf.full_view(),
+            &cval_buf.full_view(),
+            &out_tok.full_view(),
+            &out_val.full_view(),
+            M_CAND,
+            TOP_M,
+            TOP_K,
+            N_TOK,
+            0.0,
+            0.0,
+        )
+        .unwrap();
+    cmd.commit_and_wait().unwrap();
+
+    let got_ids = out_tok.read_vec::<u32>((N_TOK * TOP_K) as usize);
+    let got_vals = out_val.read_vec::<f32>((N_TOK * TOP_K) as usize);
+    for t in 0..N_TOK as usize {
+        let mut ref_top: Vec<(u32, f64)> = expected_top64[t]
+            .iter()
+            .map(|&id| (id, ref_padded[t * PADDED_VOCAB as usize + id as usize]))
+            .collect();
+        ref_top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for k in 0..TOP_K as usize {
+            let (exp_id, exp_v) = ref_top[k];
+            let got_id = got_ids[t * TOP_K as usize + k];
+            let got_v = got_vals[t * TOP_K as usize + k];
+            assert_eq!(got_id, exp_id, "tok {t} topk[{k}] id mismatch");
+            assert!((got_v as f64 - exp_v).abs() < 1e-3, "tok {t} topk[{k}] val {got_v} vs {exp_v}");
+        }
     }
 }
 

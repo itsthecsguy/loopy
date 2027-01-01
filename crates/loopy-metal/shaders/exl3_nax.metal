@@ -1,5 +1,5 @@
 // Metal 4.0 Neural Accelerator (Apple10+: M5/M6, A19 Pro) matmul2d kernels for EXL3 procedural
-// trellis (`mul1` codebook, K1.5..K4 -> k2 in {3, 4, 5, 6, 7, 8}).
+// trellis (`mul1` codebook, K1.5..K6 -> k2 in {3, 4, 5, 6, 7, 8, 9, 10, 12}).
 // Compiled as:
 //   #define LOOPY_EXL3_DECODE_ONLY 1
 //   common.metal + exl3_trellis.metal + this file (-std=metal4.0)
@@ -179,18 +179,25 @@ inline void exl3_nax_reg_accum(
     uint lane,
     thread float4 (&C)[M_TILE / 8u])
 {
+    // For M_TILE == 64 (prefill tile), reuse the SAME decoded weight cooperative tensor `B`
+    // across two 32x16x64 matmul2d passes (2x fewer DRAM weight reads & trellis decodes vs M=32,
+    // 4x fewer vs M=16!), avoiding M=64 descriptor register spills on Apple10+.
+    constexpr uint SUB_M = (M_TILE == 64u) ? 32u : M_TILE;
+    constexpr uint N_SUB = M_TILE / SUB_M;
+    constexpr uint SUB_NM = SUB_M >> 3;
+    constexpr uint NM = M_TILE >> 3;
+
     constexpr auto desc = matmul2d_descriptor(
-        M_TILE, EXL3_NAX_R, EXL3_NAX_KC, false, true, false,
+        SUB_M, EXL3_NAX_R, EXL3_NAX_KC, false, true, false,
         matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroup> op;
-    typedef extents<int, EXL3_NAX_KC, M_TILE> EA;
+    typedef extents<int, EXL3_NAX_KC, SUB_M> EA;
     typedef tensor<device half, EA, tensor_inline> TA;
     const array<int, 2> sa = {1, int(x_stride)};
     auto B = op.template get_right_input_cooperative_tensor<half, half, float>();
     typedef remove_addrspace_t<decltype(B)> TB;
     auto D = op.template get_destination_cooperative_tensor<TA, TB, float>();
 
-    constexpr uint NM = M_TILE >> 3;
     constexpr uint CHUNK_WORDS = 512u * K2;
     constexpr uint TILE_WORDS = 4u * K2;
     constexpr uint STRIP_WORDS = 64u * K2;
@@ -210,27 +217,55 @@ inline void exl3_nax_reg_accum(
         float4 T[NM];
         EXL3_UNROLL for (uint m = 0u; m < NM; ++m) T[m] = float4(0.0f);
 
-        EXL3_UNROLL for (uint qk = 0u; qk < 4u; ++qk) {
-            device const uint* qtr_ptr = strip_ptr + qk * 4u * TILE_WORDS;
-            EXL3_UNROLL for (uint kt = 0u; kt < 4u; ++kt) {
-                device const uint* tp = qtr_ptr + kt * TILE_WORDS;
-                half2 v0, v2, v1, v3;
-                exl3_decode_k16_colpair_direct<K2>(tp, lm0, v0, v2);
-                exl3_decode_k16_colpair_direct<K2>(tp, lm1, v1, v3);
-                B[(2u * kt + 0u) * 4u + 0u] = v0.x;
-                B[(2u * kt + 0u) * 4u + 1u] = v0.y;
-                B[(2u * kt + 0u) * 4u + 2u] = v1.x;
-                B[(2u * kt + 0u) * 4u + 3u] = v1.y;
-                B[(2u * kt + 1u) * 4u + 0u] = v2.x;
-                B[(2u * kt + 1u) * 4u + 1u] = v2.y;
-                B[(2u * kt + 1u) * 4u + 2u] = v3.x;
-                B[(2u * kt + 1u) * 4u + 3u] = v3.y;
+        // Mirror `q4q_nax.metal`: unroll `qk` only for M_TILE <= 16; disable unroll for M=32/64
+        // so Apple10 NAX keeps high simdgroup occupancy with zero register spills!
+        if (M_TILE <= 16u) {
+            EXL3_UNROLL for (uint qk = 0u; qk < 4u; ++qk) {
+                device const uint* qtr_ptr = strip_ptr + qk * 4u * TILE_WORDS;
+                EXL3_UNROLL for (uint kt = 0u; kt < 4u; ++kt) {
+                    device const uint* tp = qtr_ptr + kt * TILE_WORDS;
+                    half2 v0, v2, v1, v3;
+                    exl3_decode_k16_colpair_direct<K2>(tp, lm0, v0, v2);
+                    exl3_decode_k16_colpair_direct<K2>(tp, lm1, v1, v3);
+                    B[(2u * kt + 0u) * 4u + 0u] = v0.x;
+                    B[(2u * kt + 0u) * 4u + 1u] = v0.y;
+                    B[(2u * kt + 0u) * 4u + 2u] = v1.x;
+                    B[(2u * kt + 0u) * 4u + 3u] = v1.y;
+                    B[(2u * kt + 1u) * 4u + 0u] = v2.x;
+                    B[(2u * kt + 1u) * 4u + 1u] = v2.y;
+                    B[(2u * kt + 1u) * 4u + 2u] = v3.x;
+                    B[(2u * kt + 1u) * 4u + 3u] = v3.y;
+                }
+                TA A(x_rot_h + tok0 * x_stride + kb * 256u + qk * EXL3_NAX_KC, EA(), sa);
+                op.run(A, B, D);
+                EXL3_UNROLL for (uint m = 0u; m < SUB_NM; ++m) {
+                    T[m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+                }
             }
-
-            TA A(x_rot_h + tok0 * x_stride + kb * 256u + qk * EXL3_NAX_KC, EA(), sa);
-            op.run(A, B, D);
-            EXL3_UNROLL for (uint m = 0u; m < NM; ++m) {
-                T[m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+        } else {
+            _Pragma("clang loop unroll(disable)") for (uint qk = 0u; qk < 4u; ++qk) {
+                device const uint* qtr_ptr = strip_ptr + qk * 4u * TILE_WORDS;
+                EXL3_UNROLL for (uint kt = 0u; kt < 4u; ++kt) {
+                    device const uint* tp = qtr_ptr + kt * TILE_WORDS;
+                    half2 v0, v2, v1, v3;
+                    exl3_decode_k16_colpair_direct<K2>(tp, lm0, v0, v2);
+                    exl3_decode_k16_colpair_direct<K2>(tp, lm1, v1, v3);
+                    B[(2u * kt + 0u) * 4u + 0u] = v0.x;
+                    B[(2u * kt + 0u) * 4u + 1u] = v0.y;
+                    B[(2u * kt + 0u) * 4u + 2u] = v1.x;
+                    B[(2u * kt + 0u) * 4u + 3u] = v1.y;
+                    B[(2u * kt + 1u) * 4u + 0u] = v2.x;
+                    B[(2u * kt + 1u) * 4u + 1u] = v2.y;
+                    B[(2u * kt + 1u) * 4u + 2u] = v3.x;
+                    B[(2u * kt + 1u) * 4u + 3u] = v3.y;
+                }
+                EXL3_UNROLL for (uint sb = 0u; sb < N_SUB; ++sb) {
+                    TA A(x_rot_h + (tok0 + sb * SUB_M) * x_stride + kb * 256u + qk * EXL3_NAX_KC, EA(), sa);
+                    op.run(A, B, D);
+                    EXL3_UNROLL for (uint m = 0u; m < SUB_NM; ++m) {
+                        T[sb * SUB_NM + m] += float4(D[4u * m], D[4u * m + 1u], D[4u * m + 2u], D[4u * m + 3u]);
+                    }
+                }
             }
         }
 
@@ -257,30 +292,39 @@ inline void exl3_nax_reg_body(
     uint lane)
 {
     constexpr uint NM = M_TILE >> 3;
+    constexpr uint SLICE_M = (M_TILE > 32u) ? 32u : M_TILE;
+    constexpr uint SLICE_NM = SLICE_M >> 3;
+    constexpr uint N_SLICES = M_TILE / SLICE_M;
     const uint g_nax = (lane & 1u) + 2u * ((lane >> 3) & 1u);
     const uint y_nax = ((lane >> 1) & 3u) + 4u * (lane >> 4);
     float4 C[NM];
     exl3_nax_reg_accum<K2, M_TILE>(wire, x_rot_h, x_pow2, rb, p.n_kb, p.x_stride, tok0, sgid, lane, C);
 
-    // Scatter C into y_tg[M_TILE][128], then all 8 simdgroups run FWHT128 + sv in parallel.
-    EXL3_UNROLL for (uint m = 0u; m < NM; ++m) {
-        uint t_loc = y_nax + 8u * m;
-        *(threadgroup float4*)(y_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = C[m];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Scatter C in slices of <= 32 tokens into y_tg[SLICE_M][128] (<= 16 KB TG even at M=64!),
+    // then run FWHT128 + sv across all 8 simdgroups in parallel.
+    EXL3_UNROLL for (uint s = 0u; s < N_SLICES; ++s) {
+        uint s_tok0 = tok0 + s * SLICE_M;
+        if (s_tok0 >= p.n_tok) break;
+        if (s > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        EXL3_UNROLL for (uint m = 0u; m < SLICE_NM; ++m) {
+            uint t_loc = y_nax + 8u * m;
+            *(threadgroup float4*)(y_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = C[s * SLICE_NM + m];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint live = min(M_TILE, p.n_tok - tok0);
-    for (uint t_base = 0u; t_base < live; t_base += 8u) {
-        uint tl = t_base + sgid;
-        if (tl < live) {
-            exl3_epilogue_had128_sv_store(
-                y_tg + tl * 128u, sv, out + (tok0 + tl) * p.out_stride, rb * 128u, p.rows, lane);
+        uint live = min(SLICE_M, p.n_tok - s_tok0);
+        for (uint t_base = 0u; t_base < live; t_base += 8u) {
+            uint tl = t_base + sgid;
+            if (tl < live) {
+                exl3_epilogue_had128_sv_store(
+                    y_tg + tl * 128u, sv, out + (s_tok0 + tl) * p.out_stride, rb * 128u, p.rows, lane);
+            }
         }
     }
 }
 
 // Grid: [padded_rows / 128, ceil(n_tok / M_TILE), 1], Threads: [256, 1, 1].
-// Threadgroup(0): M_TILE * 128 * 4 bytes (4 KB for M=8, 8 KB for M=16, 16 KB for M=32).
+// Threadgroup(0): min(M_TILE, 32) * 128 * 4 bytes (4 KB for M=8, 8 KB for M=16, 16 KB for M=32/64).
 kernel void exl3_nax_reg(
     device const uint* wire [[buffer(0)]],
     device const half* sv [[buffer(1)]],
@@ -293,7 +337,7 @@ kernel void exl3_nax_reg(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    uint m_span = (FC_N_TOK == 8u) ? 8u : ((FC_N_TOK == 32u) ? 32u : 16u);
+    uint m_span = (FC_N_TOK == 8u) ? 8u : ((FC_N_TOK == 32u) ? 32u : ((FC_N_TOK == 64u) ? 64u : 16u));
     uint rb = tgp.x;
     uint tok0 = tgp.y * m_span;
     if (rb * 128u >= p.padded_rows || tok0 >= p.n_tok) return;
@@ -301,12 +345,16 @@ kernel void exl3_nax_reg(
 #define EXL3_NAX_REG_CALL(K2)                                                                                \
     if (FC_N_TOK == 8u) exl3_nax_reg_body<K2, 8u>(wire, sv, x_rot_h, x_pow2, out, p, y_tg, rb, tok0, sgid, lane);   \
     else if (FC_N_TOK == 32u) exl3_nax_reg_body<K2, 32u>(wire, sv, x_rot_h, x_pow2, out, p, y_tg, rb, tok0, sgid, lane); \
+    else if (FC_N_TOK == 64u) exl3_nax_reg_body<K2, 64u>(wire, sv, x_rot_h, x_pow2, out, p, y_tg, rb, tok0, sgid, lane); \
     else exl3_nax_reg_body<K2, 16u>(wire, sv, x_rot_h, x_pow2, out, p, y_tg, rb, tok0, sgid, lane);
     EXL3_SWITCH_K2(EXL3_NAX_REG_CALL)
 #undef EXL3_NAX_REG_CALL
 }
 
 // Fused Gate + Up + SwiGLU on Metal 4 NAX Reg (independent rates & independent x_rot_gate / x_rot_up).
+// Stores post-FWHT `gv` as `half` in `yg_h_tg` (8 KB @ M=32, 16 KB @ M=64) and reuses a single
+// `work_tg` float staging slice (<= 16 tokens = 8 KB), keeping total TG memory <= 24 KB for ALL
+// M_TILE in {8, 16, 32, 64} — unlocking M=32 verify & M=64 prefill with full FP32 FWHT128!
 template <uint M_TILE>
 inline void exl3_nax_reg_gate_up_swiglu_body(
     device const uint* w_gate,
@@ -319,16 +367,22 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
     device const float* x_pow2_up,
     device float* out,
     constant Exl3GateUpParams& p,
-    threadgroup float* yg_tg,
-    threadgroup float* yu_tg,
+    threadgroup half* yg_h_tg,
+    threadgroup float* work_tg,
     uint rb,
     uint tok0,
     uint sgid,
     uint lane)
 {
     constexpr uint NM = M_TILE >> 3;
+    constexpr uint SLICE_M = (M_TILE > 16u) ? 16u : M_TILE;
+    constexpr uint SLICE_NM = SLICE_M >> 3;
+    constexpr uint N_SLICES = M_TILE / SLICE_M;
     const uint g_nax = (lane & 1u) + 2u * ((lane >> 3) & 1u);
     const uint y_nax = ((lane >> 1) & 3u) + 4u * (lane >> 4);
+    const uint row0 = rb * 128u;
+    const uint c = 4u * lane;
+    const uint r = row0 + c;
     float4 acc[NM];
 
 #define EXL3_NAX_GU_GATE(K2) \
@@ -336,57 +390,77 @@ inline void exl3_nax_reg_gate_up_swiglu_body(
     EXL3_SWITCH_K2(EXL3_NAX_GU_GATE)
 #undef EXL3_NAX_GU_GATE
 
-    EXL3_UNROLL for (uint m = 0u; m < NM; ++m) {
-        uint t_loc = y_nax + 8u * m;
-        *(threadgroup float4*)(yg_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = acc[m];
+    // Phase 1: FP32 FWHT128 + sv_gate + silu(gv) -> store half4 into yg_h_tg (<= 16 KB @ M=64).
+    const float4 svg = float4(*(device const half4*)(sv_gate + row0 + c));
+    EXL3_UNROLL for (uint s = 0u; s < N_SLICES; ++s) {
+        uint s_tok0 = tok0 + s * SLICE_M;
+        if (s_tok0 >= p.n_tok) break;
+        if (s > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        EXL3_UNROLL for (uint m = 0u; m < SLICE_NM; ++m) {
+            uint t_loc = y_nax + 8u * m;
+            *(threadgroup float4*)(work_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = acc[s * SLICE_NM + m];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint live = min(SLICE_M, p.n_tok - s_tok0);
+        for (uint t_base = 0u; t_base < live; t_base += 8u) {
+            uint tl = t_base + sgid;
+            if (tl < live) {
+                threadgroup const float* pg = work_tg + tl * 128u + c;
+                float vg[4] = { pg[0], pg[1], pg[2], pg[3] };
+                bool sdg = fwht128_4x32_ex(vg, lane, false);
+                float4 gv = float4(vg[0] * svg.x, vg[1] * svg.y, vg[2] * svg.z, vg[3] * svg.w) * (sdg ? 1024.0f : 1.0f);
+                float4 sg = gv / (1.0f + exp(-gv));
+                *(threadgroup half4*)(yg_h_tg + (s * SLICE_M + tl) * 128u + c) = half4(sg);
+            }
+        }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #define EXL3_NAX_GU_UP(K2) \
     exl3_nax_reg_accum<K2, M_TILE>(w_up, x_rot_up_h, x_pow2_up, rb, p.n_kb, p.x_stride, tok0, sgid, lane, acc);
     EXL3_SWITCH_K2_OF(FC_QUANT_TYPE_2, EXL3_NAX_GU_UP)
 #undef EXL3_NAX_GU_UP
 
-    EXL3_UNROLL for (uint m = 0u; m < NM; ++m) {
-        uint t_loc = y_nax + 8u * m;
-        *(threadgroup float4*)(yu_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = acc[m];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Phase 2: FP32 FWHT128 + sv_up, fuse multiply with half4 silu(gv) from yg_h_tg, store float4.
+    const float4 svu = float4(*(device const half4*)(sv_up + row0 + c));
+    EXL3_UNROLL for (uint s = 0u; s < N_SLICES; ++s) {
+        uint s_tok0 = tok0 + s * SLICE_M;
+        if (s_tok0 >= p.n_tok) break;
+        if (s > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        EXL3_UNROLL for (uint m = 0u; m < SLICE_NM; ++m) {
+            uint t_loc = y_nax + 8u * m;
+            *(threadgroup float4*)(work_tg + t_loc * 128u + sgid * 16u + 4u * g_nax) = acc[s * SLICE_NM + m];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint live = min(M_TILE, p.n_tok - tok0);
-    uint row0 = rb * 128u;
-    uint c = 4u * lane;
-    float4 svg = float4(*(device const half4*)(sv_gate + row0 + c));
-    float4 svu = float4(*(device const half4*)(sv_up + row0 + c));
-    uint r = row0 + c;
-
-    for (uint t_base = 0u; t_base < live; t_base += 8u) {
-        uint tl = t_base + sgid;
-        if (tl < live) {
-            threadgroup const float* pg = yg_tg + tl * 128u + c;
-            threadgroup const float* pu = yu_tg + tl * 128u + c;
-            float vg[4] = { pg[0], pg[1], pg[2], pg[3] };
-            float vu[4] = { pu[0], pu[1], pu[2], pu[3] };
-            bool sdg = fwht128_4x32_ex(vg, lane, false);
-            bool sdu = fwht128_4x32_ex(vu, lane, false);
-            float4 gv = float4(vg[0] * svg.x, vg[1] * svg.y, vg[2] * svg.z, vg[3] * svg.w) * (sdg ? 1024.0f : 1.0f);
-            float4 uv = float4(vu[0] * svu.x, vu[1] * svu.y, vu[2] * svu.z, vu[3] * svu.w) * (sdu ? 1024.0f : 1.0f);
-            float4 ov = (gv / (1.0f + exp(-gv))) * uv;
-            device float* dst = out + (tok0 + tl) * p.out_stride;
-            if (r + 4u <= p.rows) {
-                *(device float4*)(dst + r) = ov;
-            } else {
-                if (r < p.rows) dst[r] = ov.x;
-                if (r + 1u < p.rows) dst[r + 1u] = ov.y;
-                if (r + 2u < p.rows) dst[r + 2u] = ov.z;
-                if (r + 3u < p.rows) dst[r + 3u] = ov.w;
+        uint live = min(SLICE_M, p.n_tok - s_tok0);
+        for (uint t_base = 0u; t_base < live; t_base += 8u) {
+            uint tl = t_base + sgid;
+            if (tl < live) {
+                threadgroup const float* pu = work_tg + tl * 128u + c;
+                float vu[4] = { pu[0], pu[1], pu[2], pu[3] };
+                bool sdu = fwht128_4x32_ex(vu, lane, false);
+                float4 uv = float4(vu[0] * svu.x, vu[1] * svu.y, vu[2] * svu.z, vu[3] * svu.w) * (sdu ? 1024.0f : 1.0f);
+                float4 sg = float4(*(threadgroup const half4*)(yg_h_tg + (s * SLICE_M + tl) * 128u + c));
+                float4 ov = sg * uv;
+                device float* dst = out + (s_tok0 + tl) * p.out_stride;
+                if (r + 4u <= p.rows) {
+                    *(device float4*)(dst + r) = ov;
+                } else {
+                    if (r < p.rows) dst[r] = ov.x;
+                    if (r + 1u < p.rows) dst[r + 1u] = ov.y;
+                    if (r + 2u < p.rows) dst[r + 2u] = ov.z;
+                    if (r + 3u < p.rows) dst[r + 3u] = ov.w;
+                }
             }
         }
     }
 }
 
 // Grid: [padded_rows / 128, ceil(n_tok / M_TILE), 1], Threads: [256, 1, 1].
-// Threadgroup(0): M_TILE * 128 * 4 bytes (yg_tg).
-// Threadgroup(1): M_TILE * 128 * 4 bytes (yu_tg). (M_TILE in {8, 16} -> 8 KB / 16 KB total.)
+// Threadgroup(0): M_TILE * 128 * 2 bytes (yg_h_tg: 2 / 4 / 8 / 16 KB for M = 8 / 16 / 32 / 64).
+// Threadgroup(1): min(M_TILE, 16) * 128 * 4 bytes (work_tg: 4 / 8 / 8 / 8 KB -> total <= 24 KB!).
 kernel void exl3_nax_reg_gate_up_swiglu(
     device const uint* w_gate [[buffer(0)]],
     device const half* sv_gate [[buffer(1)]],
@@ -398,13 +472,13 @@ kernel void exl3_nax_reg_gate_up_swiglu(
     device const float* x_pow2_up [[buffer(7)]],
     device float* out [[buffer(8)]],
     constant Exl3GateUpParams& p [[buffer(9)]],
-    threadgroup float* yg_tg [[threadgroup(0)]],
-    threadgroup float* yu_tg [[threadgroup(1)]],
+    threadgroup half* yg_h_tg [[threadgroup(0)]],
+    threadgroup float* work_tg [[threadgroup(1)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    uint m_span = (FC_N_TOK == 8u) ? 8u : 16u;
+    uint m_span = (FC_N_TOK == 8u) ? 8u : ((FC_N_TOK == 32u) ? 32u : ((FC_N_TOK == 64u) ? 64u : 16u));
     uint rb = tgp.x;
     uint tok0 = tgp.y * m_span;
     if (rb * 128u >= p.padded_rows || tok0 >= p.n_tok) return;
@@ -413,12 +487,22 @@ kernel void exl3_nax_reg_gate_up_swiglu(
         exl3_nax_reg_gate_up_swiglu_body<8u>(
             w_gate, sv_gate, x_rot_gate_h, x_pow2_gate,
             w_up, sv_up, x_rot_up_h, x_pow2_up,
-            out, p, yg_tg, yu_tg, rb, tok0, sgid, lane);
+            out, p, yg_h_tg, work_tg, rb, tok0, sgid, lane);
+    } else if (FC_N_TOK == 32u) {
+        exl3_nax_reg_gate_up_swiglu_body<32u>(
+            w_gate, sv_gate, x_rot_gate_h, x_pow2_gate,
+            w_up, sv_up, x_rot_up_h, x_pow2_up,
+            out, p, yg_h_tg, work_tg, rb, tok0, sgid, lane);
+    } else if (FC_N_TOK == 64u) {
+        exl3_nax_reg_gate_up_swiglu_body<64u>(
+            w_gate, sv_gate, x_rot_gate_h, x_pow2_gate,
+            w_up, sv_up, x_rot_up_h, x_pow2_up,
+            out, p, yg_h_tg, work_tg, rb, tok0, sgid, lane);
     } else {
         exl3_nax_reg_gate_up_swiglu_body<16u>(
             w_gate, sv_gate, x_rot_gate_h, x_pow2_gate,
             w_up, sv_up, x_rot_up_h, x_pow2_up,
-            out, p, yg_tg, yu_tg, rb, tok0, sgid, lane);
+            out, p, yg_h_tg, work_tg, rb, tok0, sgid, lane);
     }
 }
 

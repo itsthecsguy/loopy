@@ -1395,7 +1395,42 @@ fn resolve_glimmer_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
 
 #[inline]
 fn exl3_rate_to_metal(rate: GgufExl3Rate) -> Exl3Rate {
-    Exl3Rate::from_k2(rate.k2() as u32).expect("EXL3 k2 in 3..=8")
+    Exl3Rate::from_k2(rate.k2() as u32).expect("EXL3 k2 in 3..=10 or 12")
+}
+
+/// Deduplicates identical EXL3 `su` FP16 input-rotation scale vectors across projections sharing the
+/// same input tensor (e.g. Q/K/V/Gate or Gate/Up) so `Exl3Mat::same_su` returns `true` and
+/// `exl3_had128_in_{f16,f32}` executes once per unique `su`!
+fn dedup_exl3_su_group(mats: &mut [&mut GlimmerMat]) {
+    for i in 1..mats.len() {
+        let Some((len_i, ptr_i)) = mats[i].exl3.as_ref().and_then(|e| {
+            let b = &e.su.buffer;
+            b.is_shared().then(|| (e.su.len, unsafe { b.as_slice::<u8>() }.as_ptr().wrapping_add(e.su.offset)))
+        }) else {
+            continue;
+        };
+        let slice_i = unsafe { std::slice::from_raw_parts(ptr_i, len_i) };
+        let mut matched_su: Option<BufferView> = None;
+        for prev in mats.iter().take(i) {
+            let Some(pe) = prev.exl3.as_ref() else { continue };
+            if pe.su.len != len_i || !pe.su.buffer.is_shared() {
+                continue;
+            }
+            let slice_p = unsafe {
+                std::slice::from_raw_parts(
+                    pe.su.buffer.as_slice::<u8>().as_ptr().wrapping_add(pe.su.offset),
+                    pe.su.len,
+                )
+            };
+            if slice_p == slice_i {
+                matched_su = Some(pe.su.clone());
+                break;
+            }
+        }
+        if let (Some(su_view), Some(ei)) = (matched_su, mats[i].exl3.as_mut()) {
+            ei.su = su_view;
+        }
+    }
 }
 
 /// Builds a [`GlimmerConfig`] from a HuggingFace EXL3 checkpoint (`config.json`), supporting
@@ -1499,8 +1534,11 @@ fn exl3_layer_mat_bytes(ckpt: &Exl3Checkpoint, pack: Option<&LoopyPack>, il: usi
     sum
 }
 
-/// Optional opt-in (`LOOPY_GLIMMER_HEAD_2STAGE=1`) 1-bit coarse `H1B2` sidecar for an EXL3 `lm_head`,
-/// enabling `head_coarse_1b` -> `Exl3Kernels::lm_head_shortlist` -> `Exl3Kernels::topk_candidates`.
+/// 1-bit coarse `H1B2` sidecar for an EXL3 `lm_head`, enabling
+/// `head_coarse_1b` -> `exl3_shortlist_filter_dedup` (`top_m=64` + `rb` dedup) ->
+/// `exl3_lm_head_shortlist_dedup` -> `exl3_topk_candidates` (<= 60 MiB DRAM read at T=1!).
+/// Auto-enabled for real LLM vocabs (`vocab >= 32768`) when 2-stage DRAM traffic is < 75% of the
+/// full EXL3 head; override with `LOOPY_GLIMMER_HEAD_2STAGE=0` or `1`.
 fn build_or_load_head_1b_exl3(
     device: &MetalDevice,
     ckpt: &Exl3Checkpoint,
@@ -1508,13 +1546,30 @@ fn build_or_load_head_1b_exl3(
     output: &GlimmerMat,
     extra: &mut Vec<Arc<MetalBuffer>>,
 ) -> Result<Option<Head1bWeights>> {
-    let force_on = matches!(
-        std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok().as_deref().map(str::trim),
-        Some("1" | "true" | "on")
-    );
     let vocab = output.rows as usize;
     let cols = output.cols as usize;
-    if !force_on || !cols.is_multiple_of(256) || output.exl3.is_none() {
+    let Some(ref exl3_meta) = output.exl3 else {
+        return Ok(None);
+    };
+    if !cols.is_multiple_of(256) {
+        return Ok(None);
+    }
+    let env_opt = std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok();
+    let enabled = match env_opt.as_deref().map(str::trim) {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => {
+            if vocab < 32768 {
+                false
+            } else {
+                let full_bytes = exl3_meta.rate.wire_bytes(exl3_meta.padded_rows, cols as u32);
+                let h1b_bytes = (vocab * cols) / 8 + vocab * 4;
+                let shortlist_64_bytes = 64 * exl3_meta.rate.wire_bytes(EXL3_ROWS as u32, cols as u32);
+                (h1b_bytes + shortlist_64_bytes) * 4 < full_bytes * 3
+            }
+        }
+    };
+    if !enabled {
         return Ok(None);
     }
 
@@ -3756,19 +3811,31 @@ impl GlimmerWeights {
             } else {
                 None
             };
+            let mut wq = load_exl3_mat(&n("attn_q"), d, q_dim, &mut extra, &mut extra_gpu_bytes)?;
+            let mut wk = load_exl3_mat(&n("attn_k"), d, kv_dim, &mut extra, &mut extra_gpu_bytes)?;
+            let mut wv = load_exl3_mat(&n("attn_v"), d, kv_dim, &mut extra, &mut extra_gpu_bytes)?;
+            let mut w_gate = w_gate;
+            if let Some(ref mut wg) = w_gate {
+                dedup_exl3_su_group(&mut [&mut wq, &mut wk, &mut wv, wg]);
+            } else {
+                dedup_exl3_su_group(&mut [&mut wq, &mut wk, &mut wv]);
+            }
+            let mut ffn_gate = load_exl3_mat(&n("ffn_gate"), d, ff, &mut extra, &mut extra_gpu_bytes)?;
+            let mut ffn_up = load_exl3_mat(&n("ffn_up"), d, ff, &mut extra, &mut extra_gpu_bytes)?;
+            dedup_exl3_su_group(&mut [&mut ffn_gate, &mut ffn_up]);
             layers.push(GlimmerLayerWeights {
                 attn_norm: load_exl3_norm(&n("attn_norm"), d, layer_norm_add_one, &mut extra, &mut extra_gpu_bytes)?,
-                wq: load_exl3_mat(&n("attn_q"), d, q_dim, &mut extra, &mut extra_gpu_bytes)?,
-                wk: load_exl3_mat(&n("attn_k"), d, kv_dim, &mut extra, &mut extra_gpu_bytes)?,
-                wv: load_exl3_mat(&n("attn_v"), d, kv_dim, &mut extra, &mut extra_gpu_bytes)?,
+                wq,
+                wk,
+                wv,
                 w_gate,
                 q_norm,
                 k_norm,
                 wo: load_exl3_mat(&n("attn_output"), q_dim, d, &mut extra, &mut extra_gpu_bytes)?,
                 post_attn_norm,
                 ffn_norm: load_exl3_norm(&n("ffn_norm"), d, layer_norm_add_one, &mut extra, &mut extra_gpu_bytes)?,
-                ffn_gate: load_exl3_mat(&n("ffn_gate"), d, ff, &mut extra, &mut extra_gpu_bytes)?,
-                ffn_up: load_exl3_mat(&n("ffn_up"), d, ff, &mut extra, &mut extra_gpu_bytes)?,
+                ffn_gate,
+                ffn_up,
                 ffn_down: load_exl3_mat(&n("ffn_down"), ff, d, &mut extra, &mut extra_gpu_bytes)?,
                 post_ffw_norm,
             });

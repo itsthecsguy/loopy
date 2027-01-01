@@ -118,6 +118,9 @@ fn rate_to_ora_dynamic(rate: Exl3Rate) -> serde_json::Value {
         Exl3Rate::K3 => serde_json::json!({"b_dtype": "uint3", "qtip_half_rate": null}),
         Exl3Rate::K3_5 => serde_json::json!({"b_dtype": "uint3", "qtip_half_rate": true}),
         Exl3Rate::K4 => serde_json::json!({"b_dtype": "uint4", "qtip_half_rate": null}),
+        Exl3Rate::K4_5 => serde_json::json!({"b_dtype": "uint4", "qtip_half_rate": true}),
+        Exl3Rate::K5 => serde_json::json!({"b_dtype": "uint5", "qtip_half_rate": null}),
+        Exl3Rate::K6 => serde_json::json!({"b_dtype": "uint6", "qtip_half_rate": null}),
     }
 }
 
@@ -202,27 +205,27 @@ fn build_mini_exl3_checkpoint(tag: &str) -> PathBuf {
         dynamic.insert(dyn_regex.to_string(), rate_to_ora_dynamic(rate));
     };
 
-    // Exercise all 6 rates across the 2 layers + K2 lm_head.
+    // Exercise all 9 rates (including K4.5, K5, K6) across the 2 layers + K2 lm_head.
     let layer_rates: [[Exl3Rate; 8]; 2] = [
         [
             Exl3Rate::K1_5, // q
             Exl3Rate::K4,   // k
-            Exl3Rate::K3_5, // v
+            Exl3Rate::K6,   // v
             Exl3Rate::K2,   // gate
-            Exl3Rate::K2_5, // o
-            Exl3Rate::K1_5, // ffn_gate
-            Exl3Rate::K2,   // ffn_up
+            Exl3Rate::K5,   // o
+            Exl3Rate::K3_5, // ffn_gate
+            Exl3Rate::K4_5, // ffn_up
             Exl3Rate::K3,   // ffn_down
         ],
         [
             Exl3Rate::K2_5,
-            Exl3Rate::K3,
-            Exl3Rate::K4,
+            Exl3Rate::K5,
+            Exl3Rate::K6,
             Exl3Rate::K1_5,
             Exl3Rate::K3_5,
-            Exl3Rate::K2,
-            Exl3Rate::K1_5,
-            Exl3Rate::K2_5,
+            Exl3Rate::K4_5,
+            Exl3Rate::K4,
+            Exl3Rate::K5,
         ],
     ];
 

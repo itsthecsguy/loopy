@@ -1,5 +1,5 @@
 //! Apple Silicon Metal 3.2 + Metal 4 NAX compute kernels for EXL3 procedural trellis
-//! (`mul1` codebook, rates `K1.5, K2, K2.5, K3, K3.5, K4`) and `HAD128_IQ2_XXS` embeddings.
+//! (`mul1` codebook, rates `K1.5..K6`) and `HAD128_IQ2_XXS` embeddings.
 //!
 //! Shaders:
 //! - Metal 3.2 (`ShaderSuite::Exl3Trellis`): `shaders/exl3_trellis.metal`
@@ -8,7 +8,7 @@
 //!
 //! Exact-wire layout (0% bloat, exact parity with `ora-vllm` & `loopy-gguf`):
 //! - `wire`: `u32[padded_rows / 128][cols / 256][strip=0..8][ks=0..16][word=0..4*k2]`
-//!   where `k2 = 2 * rate in {3, 4, 5, 6, 7, 8}` (`padded_rows % 128 == 0`, `cols % 256 == 0`).
+//!   where `k2 = 2 * rate in {3, 4, 5, 6, 7, 8, 9, 10, 12}` (`padded_rows % 128 == 0`, `cols % 256 == 0`).
 //! - `su`: `f16[cols]` (arbitrary finite FP16 input scales/signs)
 //! - `sv`: `f16[padded_rows]` (arbitrary finite FP16 output scales/signs)
 //! - Forward: `x_rot = H_128(x * su)`, `y_rot = x_rot @ hatW^T`, `y = H_128(y_rot) * sv`,
@@ -49,19 +49,25 @@ pub enum Exl3Rate {
     K3 = 6,
     K3_5 = 7,
     K4 = 8,
+    K4_5 = 9,
+    K5 = 10,
+    K6 = 12,
 }
 
 impl Exl3Rate {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::K1_5,
         Self::K2,
         Self::K2_5,
         Self::K3,
         Self::K3_5,
         Self::K4,
+        Self::K4_5,
+        Self::K5,
+        Self::K6,
     ];
 
-    /// Twice the bit rate (`3, 4, 5, 6, 7, 8`).
+    /// Twice the bit rate (`3, 4, 5, 6, 7, 8, 9, 10, 12`).
     #[inline]
     pub const fn k2(self) -> u32 {
         self as u32
@@ -76,6 +82,9 @@ impl Exl3Rate {
             6 => Some(Self::K3),
             7 => Some(Self::K3_5),
             8 => Some(Self::K4),
+            9 => Some(Self::K4_5),
+            10 => Some(Self::K5),
+            12 => Some(Self::K6),
             _ => None,
         }
     }
@@ -114,6 +123,9 @@ impl Exl3Rate {
             Self::K3 => "K3",
             Self::K3_5 => "K3.5",
             Self::K4 => "K4",
+            Self::K4_5 => "K4.5",
+            Self::K5 => "K5",
+            Self::K6 => "K6",
         }
     }
 }
@@ -449,13 +461,27 @@ impl Exl3Nax {
         }
     }
 
-    fn m_span(n_tok: u32) -> u32 {
-        if n_tok <= 8 {
-            8
-        } else if n_tok <= 16 {
-            16
+    fn m_span(n_tok: u32, use_reg: bool) -> u32 {
+        let max_m = if use_reg {
+            static MAX_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *MAX_M.get_or_init(|| {
+                std::env::var("LOOPY_EXL3_NAX_MAX_M")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|&m| matches!(m, 16 | 32 | 64))
+                    .unwrap_or(64)
+            })
         } else {
             32
+        };
+        if n_tok <= 8 {
+            8
+        } else if n_tok <= 16 || max_m <= 16 {
+            16
+        } else if n_tok <= 32 || max_m <= 32 {
+            32
+        } else {
+            64
         }
     }
 
@@ -473,7 +499,7 @@ impl Exl3Nax {
         if !use_reg && !self.tile_rates.contains(&mat.rate) {
             return Err(invalid(format!("Exl3Nax: rate {:?} not verified", mat.rate)));
         }
-        let m_span = Self::m_span(n_tok);
+        let m_span = Self::m_span(n_tok, use_reg);
         let (suite, fn_name) = if use_reg {
             (ShaderSuite::Exl3NaxReg, "exl3_nax_reg")
         } else {
@@ -501,7 +527,7 @@ impl Exl3Nax {
         cmd.set_view(4, &mat.out);
         cmd.set_bytes(5, &p);
         let tg_bytes = if use_reg {
-            m_span as usize * 128 * 4
+            m_span.min(32) as usize * 128 * 4
         } else {
             (8 * 16 * 72 * 2).max(m_span as usize * 128 * 4)
         };
@@ -511,6 +537,7 @@ impl Exl3Nax {
     }
 
     /// Encodes fused `silu(gate @ x) * (up @ x)` on `exl3_nax_reg` given pre-staged FP16 rotations.
+    /// Supports `M_TILE in {8, 16, 32, 64}` (`<= 24 KB` TG memory via `half` `yg_h_tg` + sliced `work_tg`).
     pub fn encode_gate_up_swiglu(
         &self,
         cmd: &CommandBatch<'_>,
@@ -530,7 +557,7 @@ impl Exl3Nax {
                 gate.rate, up.rate
             )));
         }
-        let m_span = if n_tok <= 8 { 8u32 } else { 16u32 };
+        let m_span = Self::m_span(n_tok, true);
         let pso = self.cache.get_pipeline(exl3_key(
             ShaderSuite::Exl3NaxReg,
             "exl3_nax_reg_gate_up_swiglu",
@@ -548,7 +575,8 @@ impl Exl3Nax {
             n_kb: gate.cols / EXL3_CHUNK_K,
             _pad0: 0,
         };
-        let tg_each = m_span as usize * 128 * 4;
+        let tg_yg_half = m_span as usize * 128 * 2;
+        let tg_work_f32 = m_span.min(16) as usize * 128 * 4;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, &gate.wire);
         cmd.set_view(1, &gate.sv);
@@ -560,8 +588,8 @@ impl Exl3Nax {
         cmd.set_view(7, x_pow2_up);
         cmd.set_view(8, out);
         cmd.set_bytes(9, &p);
-        cmd.set_threadgroup_memory(0, tg_each);
-        cmd.set_threadgroup_memory(1, tg_each);
+        cmd.set_threadgroup_memory(0, tg_yg_half);
+        cmd.set_threadgroup_memory(1, tg_work_f32);
         cmd.dispatch_threadgroups(
             [gate.padded_rows / EXL3_ROWS, n_tok.div_ceil(m_span), 1],
             [256, 1, 1],
@@ -590,7 +618,7 @@ impl Exl3Nax {
     fn check(&self, variant: NaxVariant, rate: Exl3Rate) -> Result<f64, MetalError> {
         const ROWS: u32 = 256;
         const COLS: u32 = 512;
-        const MAX_T: u32 = 32;
+        const MAX_T: u32 = 64;
 
         let mut s = 0x05EE_DE13_u64 ^ (rate.k2() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut next = || -> u64 {
@@ -640,15 +668,16 @@ impl Exl3Nax {
         );
 
         let mut worst = 0.0f64;
-        for nt in [8u32, 16u32, 32u32] {
+        let use_reg = variant == NaxVariant::Reg;
+        let test_nts: &[u32] = if use_reg { &[8, 16, 32, 64] } else { &[8, 16, 32] };
+        for &nt in test_nts {
             out_buf.zero();
             let (xh, xp) = kernels.f16_plane_views(&scratch, COLS, nt, 0)?;
             let cmd = CommandBatch::begin(dev, None, Some("exl3_nax_check"))?;
             kernels.had128_in_f16(&cmd, &x_buf, &mat.su, &xh, &xp, COLS, COLS, nt)?;
             cmd.memory_barrier_buffers();
-            let use_reg = variant == NaxVariant::Reg;
             // Temporarily call encode directly via pipeline (self doesn't have rate in vec yet).
-            let m_span = Self::m_span(nt);
+            let m_span = Self::m_span(nt, use_reg);
             let (suite, fn_name) = if use_reg {
                 (ShaderSuite::Exl3NaxReg, "exl3_nax_reg")
             } else {
@@ -673,7 +702,7 @@ impl Exl3Nax {
             cmd.set_view(4, &mat.out);
             cmd.set_bytes(5, &p);
             let tg_bytes = if use_reg {
-                m_span as usize * 128 * 4
+                m_span.min(32) as usize * 128 * 4
             } else {
                 (8 * 16 * 72 * 2).max(m_span as usize * 128 * 4)
             };
@@ -719,22 +748,33 @@ impl Exl3Kernels {
         Ok(counts)
     }
 
+    #[inline]
+    fn f16_tok_pad(n_tok: u32) -> u32 {
+        let nt = n_tok.max(1);
+        if nt <= 32 {
+            nt.next_multiple_of(32)
+        } else {
+            nt.next_multiple_of(64)
+        }
+    }
+
     /// Required byte size of the shared `x_rot_scratch` buffer for projections up to
     /// `(max_cols, max_tok)`. Covers:
-    /// - 2 FP16 staged rotation planes + per-256-K `x_pow2` (for fused `gate_up_swiglu` & MMA/NAX)
+    /// - 4 FP16 staged rotation planes + per-256-K `x_pow2` (for concurrent 3-matrix QKV /
+    ///   4-matrix QKVG MMA/NAX without inter-projection barriers, plus fused `gate_up_swiglu`)
     /// - 4 FP32 rotation planes (for concurrent Q/K/V/Gate `T<=4` GEMV without inter-projection barriers)
     /// - Split-K partial buffer for small-row `T=1` projections.
     pub fn x_rot_scratch_bytes(max_cols: u32, max_tok: u32) -> usize {
         let cols = max_cols.max(EXL3_CHUNK_K).next_multiple_of(EXL3_CHUNK_K) as usize;
         let n_tok = max_tok.max(1) as usize;
-        let n_tok_pad = (max_tok.max(1)).next_multiple_of(32) as usize;
+        let n_tok_pad = Self::f16_tok_pad(max_tok) as usize;
         let n_kb = cols.div_ceil(EXL3_CHUNK_K as usize);
 
         let f16_plane = align_up(n_tok_pad * cols * 2, 256) + align_up(n_tok_pad * n_kb * 4, 256);
-        let two_f16 = 2 * f16_plane;
+        let quad_f16 = 4 * f16_plane;
         let f32_single = align_up(n_tok * cols * 4, 256);
         let f32_quad_small = 4 * align_up(n_tok.min(4) * cols * 4, 256) + SPLITK_SCRATCH_CAP_BYTES;
-        two_f16.max(f32_single).max(f32_quad_small)
+        quad_f16.max(f32_single).max(f32_quad_small)
     }
 
     /// Required byte size of the argmax stage-1 partial scratch buffer for `lm_head_argmax`.
@@ -744,6 +784,13 @@ impl Exl3Kernels {
         2 * each
     }
 
+    /// Required byte size of the scratch buffer for `lm_head_shortlist_filtered`
+    /// (holds `filt_ids`, `unique_rbs`, and `filt_logits`, 3 planes of `max_tok * top_m * 4` B).
+    pub fn shortlist_filter_scratch_bytes(max_tok: u32, top_m: u32) -> usize {
+        let each = align_up(max_tok.max(1) as usize * top_m.clamp(1, 256) as usize * 4, 256);
+        3 * each
+    }
+
     fn f16_plane_views(
         &self,
         scratch: &BufferView,
@@ -751,7 +798,7 @@ impl Exl3Kernels {
         n_tok: u32,
         plane: usize,
     ) -> Result<(BufferView, BufferView), MetalError> {
-        let n_tok_pad = n_tok.next_multiple_of(32) as usize;
+        let n_tok_pad = Self::f16_tok_pad(n_tok) as usize;
         let n_kb = (cols / EXL3_CHUNK_K) as usize;
         let h_bytes = align_up(n_tok_pad * cols as usize * 2, 256);
         let p_bytes = align_up(n_tok_pad * n_kb * 4, 256);
@@ -855,7 +902,7 @@ impl Exl3Kernels {
         if !cols.is_multiple_of(EXL3_CHUNK_K) {
             return Err(invalid(format!("had128_in_f16: cols={cols} not multiple of 256")));
         }
-        let n_tok_pad = n_tok.next_multiple_of(32);
+        let n_tok_pad = Self::f16_tok_pad(n_tok);
         let n_kb = cols / EXL3_CHUNK_K;
         let pso = self.cache.get_pipeline(PipelineKey::simple(
             ShaderSuite::Exl3Trellis,
@@ -1129,7 +1176,7 @@ impl Exl3Kernels {
             .iter()
             .all(|b| matches!(b, Exl3Backend::Mma | Exl3Backend::NaxTile | Exl3Backend::NaxReg));
         if all_f16 {
-            let n_tok_pad = n_tok.next_multiple_of(32) as usize;
+            let n_tok_pad = Self::f16_tok_pad(n_tok) as usize;
             let mut unique_keys: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(mats.len());
             let mut plane_views: Vec<(BufferView, BufferView)> = Vec::with_capacity(mats.len());
             let mut mat_plane: Vec<usize> = Vec::with_capacity(mats.len());
@@ -1708,6 +1755,140 @@ impl Exl3Kernels {
         Ok(())
     }
 
+    /// 2-step GPU-filtered + 128-row-block (`rb`) deduplicated EXL3 shortlist refinement:
+    /// 1. `exl3_shortlist_filter_dedup` selects the top `top_m` (`<= 256`, typically `64`)
+    ///    candidates by coarse score from `(cand_ids, cand_vals)` and deduplicates their 128-row
+    ///    EXL3 blocks `rb = row >> 7`, running concurrently with `had128_in_f32`!
+    /// 2. `exl3_lm_head_shortlist_dedup` decodes each unique `rb` block ONCE (<= 10 MiB for
+    ///    `top_m=64` on 4B K4, keeping total T=1 head DRAM traffic <= 60 MiB!).
+    /// 3. `exl3_topk_candidates` picks the final exact `top_k` (`<= 16`) token IDs & logits.
+    pub fn lm_head_shortlist_filtered_topk(
+        &self,
+        cmd: &CommandBatch<'_>,
+        head: &Exl3Mat,
+        x: &BufferView,
+        x_rot_scratch: &BufferView,
+        filter_scratch: &BufferView,
+        x_stride: u32,
+        cand_ids: &BufferView,
+        cand_vals: &BufferView,
+        out_tok: &BufferView,
+        out_val: &BufferView,
+        n_cand: u32,
+        top_m: u32,
+        top_k: u32,
+        n_tok: u32,
+        logit_scale: f32,
+        softcap: f32,
+    ) -> Result<(), MetalError> {
+        check_mat("exl3_lm_head_shortlist_filtered_topk", head)?;
+        let log_cols = head.effective_logical_cols();
+        check_x("exl3_lm_head_shortlist_filtered_topk", x, x_stride, log_cols, n_tok)?;
+        if n_cand == 0 || top_m == 0 || top_m > 256 || top_k == 0 || top_k > 16 {
+            return Err(invalid(format!(
+                "exl3_lm_head_shortlist_filtered_topk: invalid n_cand={n_cand} top_m={top_m} top_k={top_k}"
+            )));
+        }
+        let eff_top_m = top_m.min(n_cand);
+        let x_rot_bytes = align_up(n_tok as usize * head.cols as usize * 4, 256);
+        if x_rot_scratch.len < x_rot_bytes {
+            return Err(invalid(format!(
+                "exl3_lm_head_shortlist_filtered_topk: x_rot_scratch len={} < need {x_rot_bytes}",
+                x_rot_scratch.len
+            )));
+        }
+        let plane_bytes = align_up(n_tok as usize * eff_top_m as usize * 4, 256);
+        if filter_scratch.len < 3 * plane_bytes {
+            return Err(invalid(format!(
+                "exl3_lm_head_shortlist_filtered_topk: filter_scratch len={} < need {}",
+                filter_scratch.len,
+                3 * plane_bytes
+            )));
+        }
+        let x_rot = x_rot_scratch.slice(0, x_rot_bytes);
+        let filt_ids = filter_scratch.slice(0, plane_bytes);
+        let unique_rbs = filter_scratch.slice(plane_bytes, plane_bytes);
+        let filt_logits = filter_scratch.slice(2 * plane_bytes, plane_bytes);
+
+        // Phase 1: run `had128_in_f32` and `exl3_shortlist_filter_dedup` CONCURRENTLY!
+        self.had128_in_f32_clamped(cmd, x, &head.su, &x_rot, head.cols, log_cols, x_stride, n_tok)?;
+        let pso_filt = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::Exl3Trellis,
+            "exl3_shortlist_filter_dedup",
+        ))?;
+        let p_filt = Exl3LmHeadParams {
+            logical_vocab: head.rows,
+            padded_vocab: head.padded_rows,
+            cols: head.cols,
+            n_tok,
+            x_stride: head.cols,
+            n_cand,
+            top_k: eff_top_m,
+            n_kb: head.cols / EXL3_CHUNK_K,
+            logit_scale: 0.0,
+            softcap: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        cmd.set_pipeline(&pso_filt);
+        cmd.set_view(0, cand_ids);
+        cmd.set_view(1, cand_vals);
+        cmd.set_view(2, &filt_ids);
+        cmd.set_view(3, &unique_rbs);
+        cmd.set_view(4, &filt_logits);
+        cmd.set_bytes(5, &p_filt);
+        cmd.dispatch_threadgroups([n_tok, 1, 1], [256, 1, 1]);
+        cmd.memory_barrier_buffers();
+
+        // Phase 2: decode each unique 128-row EXL3 block ONCE and scatter exact logits.
+        let pso_ref = self.cache.get_pipeline(exl3_key(
+            ShaderSuite::Exl3Trellis,
+            "exl3_lm_head_shortlist_dedup",
+            head.rate.k2(),
+            0,
+            1,
+        ))?;
+        let p_ref = Exl3LmHeadParams {
+            logical_vocab: head.rows,
+            padded_vocab: head.padded_rows,
+            cols: head.cols,
+            n_tok,
+            x_stride: head.cols,
+            n_cand: eff_top_m,
+            top_k,
+            n_kb: head.cols / EXL3_CHUNK_K,
+            logit_scale: 0.0,
+            softcap: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        cmd.set_pipeline(&pso_ref);
+        cmd.set_view(0, &head.wire);
+        cmd.set_view(1, &head.sv);
+        cmd.set_view(2, &x_rot);
+        cmd.set_view(3, &filt_ids);
+        cmd.set_view(4, &unique_rbs);
+        cmd.set_view(5, &filt_logits);
+        cmd.set_bytes(6, &p_ref);
+        cmd.dispatch_threadgroups([eff_top_m, n_tok, 1], [256, 1, 1]);
+        cmd.memory_barrier_buffers();
+
+        // Phase 3: select final exact top_k over the `eff_top_m` refined candidates.
+        self.topk_candidates(
+            cmd,
+            &filt_ids,
+            &filt_logits,
+            out_tok,
+            out_val,
+            head.rows,
+            n_tok,
+            eff_top_m,
+            top_k,
+            logit_scale,
+            softcap,
+        )
+    }
+
     /// Selects exact `top_k` (`<= 16`) candidates per token from `(cand_ids, cand_logits)` with
     /// optional `logit_scale` and `softcap` (`softcap * tanh(v * logit_scale / softcap)`).
     pub fn topk_candidates(
@@ -1874,7 +2055,7 @@ pub fn cpu_decode_exl3_wire_f16(
     let ring_bits = 128 * k2;
     let a_off = k2 >> 1;
     let step = (k2 + 1) >> 1;
-    let lw = if k2 == 7 { 3 } else { 2 };
+    let lw = if k2 == 7 || k2 >= 9 { 3 } else { 2 };
     let n_rb = padded_rows / 128;
     let n_kb = cols / 256;
     let chunk_words = 512 * k2;

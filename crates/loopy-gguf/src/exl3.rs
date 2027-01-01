@@ -1,9 +1,9 @@
 //! EXL3 procedural trellis (`mul1` codebook, 128-point Walsh-Hadamard rotations, rates
-//! `K1.5..K4`) and `HAD128_IQ2_XXS` embedding format support.
+//! `K1.5..K6`) and `HAD128_IQ2_XXS` embedding format support.
 //!
 //! Wire layout (strip-major, 0% bloat, unrotated MSB-first `u32` rings):
 //! - `u32[N / 128][K / 256][strip = 0..8][ks = 0..16][word = 0..4 * k2]`
-//!   where `k2 = 2 * rate ∈ {3, 4, 5, 6, 7, 8}` (`K1.5, K2, K2.5, K3, K3.5, K4`).
+//!   where `k2 = 2 * rate ∈ {3, 4, 5, 6, 7, 8, 9, 10, 12}` (`K1.5..K6`).
 //! - Each `16x16` tile occupies `4 * k2` `u32` words = `16 * k2` bytes (always 16B aligned).
 //! - Each 128-row output block `rb = 0..N/128` is contiguous in memory.
 //! - Linear transform: `x_rot = H_128(x * su)`, `y_rot = x_rot @ hatW^T`, `y = H_128(y_rot) * sv`
@@ -53,19 +53,25 @@ pub enum Exl3Rate {
     K3 = 6,
     K3_5 = 7,
     K4 = 8,
+    K4_5 = 9,
+    K5 = 10,
+    K6 = 12,
 }
 
 impl Exl3Rate {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::K1_5,
         Self::K2,
         Self::K2_5,
         Self::K3,
         Self::K3_5,
         Self::K4,
+        Self::K4_5,
+        Self::K5,
+        Self::K6,
     ];
 
-    /// Twice the bitrate (`k2 = 2 * rate ∈ {3, 4, 5, 6, 7, 8}`).
+    /// Twice the bitrate (`k2 = 2 * rate ∈ {3, 4, 5, 6, 7, 8, 9, 10, 12}`).
     #[inline]
     pub const fn k2(self) -> usize {
         self as u8 as usize
@@ -81,11 +87,14 @@ impl Exl3Rate {
             6 => Some(Self::K3),
             7 => Some(Self::K3_5),
             8 => Some(Self::K4),
+            9 => Some(Self::K4_5),
+            10 => Some(Self::K5),
+            12 => Some(Self::K6),
             _ => None,
         }
     }
 
-    /// Parses a rate label such as `"K1.5"`, `"K2"`, `"K2.5:mul1"`, `"K3.5"`, `"K4"`.
+    /// Parses a rate label such as `"K1.5"`, `"K2"`, `"K2.5:mul1"`, `"K3.5"`, `"K4"`, `"K4.5"`, `"K5"`, `"K6"`.
     pub fn from_label(label: &str) -> Option<Self> {
         let stem = label.split(':').next()?;
         match stem {
@@ -95,6 +104,9 @@ impl Exl3Rate {
             "K3" | "K3.0" | "3" | "3.0" => Some(Self::K3),
             "K3.5" | "3.5" => Some(Self::K3_5),
             "K4" | "K4.0" | "4" | "4.0" => Some(Self::K4),
+            "K4.5" | "4.5" => Some(Self::K4_5),
+            "K5" | "K5.0" | "5" | "5.0" => Some(Self::K5),
+            "K6" | "K6.0" | "6" | "6.0" => Some(Self::K6),
             _ => None,
         }
     }
@@ -166,6 +178,9 @@ impl Exl3Rate {
             Self::K3 => "K3",
             Self::K3_5 => "K3.5",
             Self::K4 => "K4",
+            Self::K4_5 => "K4.5",
+            Self::K5 => "K5",
+            Self::K6 => "K6",
         }
     }
 }
@@ -295,11 +310,11 @@ pub fn unrotate_ora_humming_tile(src_tile_le_bytes: &[u8], rate: Exl3Rate, dst_t
     let r_int = rate.rate_int();
     let shift_l = 16 - r_int;
 
-    let mut raw = [0u16; 64]; // max w16 = 8 * 8 = 64
+    let mut raw = [0u16; 96]; // max w16 = 8 * 12 = 96
     for j in 0..w16 {
         raw[j] = u16::from_le_bytes([src_tile_le_bytes[2 * j], src_tile_le_bytes[2 * j + 1]]);
     }
-    let mut unrot = [0u16; 64];
+    let mut unrot = [0u16; 96];
     for j in 0..w16 {
         let nxt = if j + 1 == w16 { raw[0] } else { raw[j + 1] };
         unrot[j] = (raw[j] << shift_l) | (nxt >> r_int);
@@ -473,7 +488,7 @@ pub fn decode_exl3_tile_f16(tile_u32: &[u32], rate: Exl3Rate, out: &mut [[f16; 1
     let ring_bits = 128 * k2;
     let a_off = k2 >> 1;
     let step = (k2 + 1) >> 1;
-    let need_w2 = k2 == 7;
+    let need_w2 = k2 == 7 || k2 >= 9;
     let lut = exl3_mul1_lut_f16();
 
     for lane in 0..32usize {
@@ -553,7 +568,7 @@ pub fn decode_exl3_wire_to_f16(
     let tile_bytes = rate.tile_bytes();
 
     let mut out = vec![f16::ZERO; rows * cols];
-    let mut tile_u32 = [0u32; 32]; // max tile_words = 4 * 8 = 32
+    let mut tile_u32 = [0u32; 48]; // max tile_words = 4 * 12 = 48
     let mut tile_f16 = [[f16::ZERO; 16]; 16];
 
     for rb in 0..rb_total {
@@ -682,7 +697,7 @@ pub fn exl3_matvec_f32(
     let tile_bytes = rate.tile_bytes();
 
     let mut y = vec![0.0f32; rows];
-    let mut tile_u32 = [0u32; 32];
+    let mut tile_u32 = [0u32; 48]; // max tile_words = 4 * 12 = 48
     let mut tile_f16 = [[f16::ZERO; 16]; 16];
 
     for rb in 0..rb_total {
@@ -1989,7 +2004,7 @@ fn inspect_exl3_matrix(
             let k2 = (w_cols * 4) / n_rows;
             let rate = Exl3Rate::from_k2(k2).ok_or_else(|| {
                 GgufError::SafetensorsError(format!(
-                    "{weight_tensor}: unsupported EXL3 k2={k2} (expected 3..=8 for K1.5..K4)"
+                    "{weight_tensor}: unsupported EXL3 k2={k2} (expected 3..=10 or 12 for K1.5..K6)"
                 ))
             })?;
 
@@ -2100,7 +2115,7 @@ fn inspect_exl3_matrix(
             }
             let rate = Exl3Rate::from_k2(w16 / 8).ok_or_else(|| {
                 GgufError::SafetensorsError(format!(
-                    "{weight_tensor}: unsupported EXL3 k2={} (expected 3..=8)",
+                    "{weight_tensor}: unsupported EXL3 k2={} (expected 3..=10 or 12)",
                     w16 / 8
                 ))
             })?;
@@ -2291,7 +2306,7 @@ mod tests {
             let src = &native_i16[t * tile_bytes..(t + 1) * tile_bytes];
             let dst = &mut out[t * tile_bytes..(t + 1) * tile_bytes];
             // Native trellis stores pair-swapped unrotated u16s -> undo swap to get MSB-first unrot.
-            let mut unrot = [0u16; 64];
+            let mut unrot = [0u16; 96];
             for p in 0..(w16 / 2) {
                 let lo = u16::from_le_bytes([src[4 * p], src[4 * p + 1]]);
                 let hi = u16::from_le_bytes([src[4 * p + 2], src[4 * p + 3]]);
