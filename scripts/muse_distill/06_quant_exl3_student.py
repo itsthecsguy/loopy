@@ -58,31 +58,50 @@ EXL3_INV_SQRT_128_F32 = struct.unpack("<f", struct.pack("<I", 0x3DB5_04F3))[0]
 IQ2_XXS_BLOCK_ELEMS = 256
 IQ2_XXS_BLOCK_BYTES = 66  # 2.0625 bpw
 
-VALID_EXL3_K2: Tuple[int, ...] = (3, 4, 5, 6, 7, 8)  # K1.5, K2, K2.5, K3, K3.5, K4
-INTEGER_EXL3_K2: Tuple[int, ...] = (4, 6, 8)         # K2, K3, K4 (upstream exllamav3 convert.py)
+VALID_EXL3_K2: Tuple[int, ...] = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12)  # K1.5..K6 (Plan 2/3/4 Core uses K5/K6)
+INTEGER_EXL3_K2: Tuple[int, ...] = (4, 6, 8, 10, 12)                 # K2, K3, K4, K5, K6
 
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 
-# Default per-profile caps (strictly <= 1.10 GiB for 4B mini, <= 2.02 GiB for V3/V4 4B & 8B, <= 1.95 GiB for legacy 8B/9B)
+# Default per-profile caps (strictly <= 1.10 GiB for 4B mini, <= 2.02 GiB for V3/V4 4B & 8B, <= 1.96 GiB for V5 Plan 1-4)
 PROFILE_DEFAULT_CAPS_GIB: Dict[str, float] = {
     "qwen3-4b-1.1g": 1.10,
     "qwen3-4b-1.1g-nok15": 1.10,
     "qwen3-4b-1.85g": 1.95,
     "4b-2.00g-v3": 2.02,
     "4b-1.89g-v4-tied": 2.02,
+    "4b-1.82g-v5-plan1": 1.85,
+    "4b-1.95g-v5-plan2": 1.96,
+    "4b-1.95g-v5-plan3": 1.96,
+    "4b-1.93g-v5-plan4": 1.95,
     "8b-2.00g-v4-tied": 2.02,
     "8b-2.00g-v4-untied": 2.02,
     "qwen3-8b-1.95g": 1.95,
     "qwen3-9b-1.95g": 1.95,
 }
 
-TIED_PROFILES = ("4b-1.89g-v4-tied", "8b-2.00g-v4-tied")
+TIED_PROFILES = (
+    "4b-1.89g-v4-tied",
+    "8b-2.00g-v4-tied",
+    "4b-1.82g-v5-plan1",
+    "4b-1.95g-v5-plan2",
+    "4b-1.95g-v5-plan3",
+    "4b-1.93g-v5-plan4",
+)
+
+# Exact v5 looped sidecar bytes: Q8_0 LoRAs (24 Core layers x 2 passes) + 2.06 MiB FP16 v4 control modules
+V5_LOOP_SIDECAR_MIB: Dict[str, Tuple[float, float]] = {
+    "4b-1.82g-v5-plan1": (51.00, 2.06),  # r=32 qkv+o+d Q8_0 + 2.06M v4 control = 1.822 GiB total
+    "4b-1.95g-v5-plan2": (38.25, 2.06),  # r=24 qkv+o+d Q8_0 + 2.06M v4 control = 1.945 GiB total (LOCKED)
+    "4b-1.95g-v5-plan3": (51.00, 2.06),  # r=32 qkv+o+d Q8_0 + 2.06M v4 control = 1.954 GiB total
+    "4b-1.93g-v5-plan4": (66.94, 2.06),  # r=24 ALL-7 Q8_0   + 2.06M v4 control = 1.929 GiB total
+}
 
 
 def k2_to_label(k2: int) -> str:
     if k2 not in VALID_EXL3_K2:
-        raise ValueError(f"Unsupported EXL3 k2={k2} (expected 3..8)")
+        raise ValueError(f"Unsupported EXL3 k2={k2} (expected 3..12)")
     if (k2 & 1) == 0:
         return f"K{k2 // 2}"
     return f"K{k2 / 2.0:.1f}"
@@ -95,7 +114,7 @@ def k2_to_rate(k2: int) -> float:
 def rate_to_k2(rate: float) -> int:
     k2 = int(round(rate * 2.0))
     if k2 not in VALID_EXL3_K2:
-        raise ValueError(f"Unsupported EXL3 rate={rate} (expected 1.5..4.0 in 0.5 steps)")
+        raise ValueError(f"Unsupported EXL3 rate={rate} (expected 1.5..6.0 in 0.5 steps)")
     return k2
 
 
@@ -292,6 +311,7 @@ class QuantPlan:
     gpu_resident_bytes: int
     avg_layer_bpw: float
     rate_histogram: Dict[str, int] = field(default_factory=dict)
+    sidecar_bytes: int = 0
 
     @property
     def total_disk_gib(self) -> float:
@@ -316,6 +336,8 @@ class QuantPlan:
             "lm_head_bytes": self.lm_head_bytes,
             "lm_head_gib": round(self.lm_head_bytes / float(GIB), 4),
             "norms_bytes": self.norms_bytes,
+            "sidecar_bytes": self.sidecar_bytes,
+            "sidecar_mib": round(self.sidecar_bytes / float(MIB), 2),
             "total_disk_bytes": self.total_disk_bytes,
             "total_disk_gib": round(self.total_disk_gib, 4),
             "gpu_resident_bytes": self.gpu_resident_bytes,
@@ -421,6 +443,7 @@ def plan_mixed_rate_exl3(
     # Base profile rate policy (initial target k2 + floor/ceiling per projection)
     is_v3_4b = prof == "4b-2.00g-v3"
     is_v4_4b_tied = prof == "4b-1.89g-v4-tied"
+    is_v5_plan = prof in V5_LOOP_SIDECAR_MIB
     is_v4_8b_tied = prof == "8b-2.00g-v4-tied"
     is_v4_8b_untied = prof == "8b-2.00g-v4-untied"
     is_no_k15 = (
@@ -432,18 +455,26 @@ def plan_mixed_rate_exl3(
             "4b-1.89g-v4-tied",
             "8b-2.00g-v4-tied",
             "8b-2.00g-v4-untied",
+            *V5_LOOP_SIDECAR_MIB.keys(),
         )
     ) or integer_rates_only
     is_high_4b = prof == "qwen3-4b-1.85g"
     if is_v4_4b_tied:
         min_global_k2 = 8  # 253/253 K4 Tied EXL3 (~1.888 GiB)
+    elif is_v5_plan:
+        min_global_k2 = 6  # v5 Plan 1-4: min K3.0 (never K1.5/K2!)
     elif is_v3_4b:
         min_global_k2 = _snap_k2(7, allowed_k2)
     else:
         min_global_k2 = 4 if is_no_k15 else 3
 
-    if is_v4_4b_tied and metadata_margin_bytes < 12 * MIB:
-        # Real Qwen3 tokenizer.json (10.89 MiB) + configs (0.09 MiB) -> 12 MiB exact reserve (~1.888 GiB total!)
+    sidecar_bytes = 0
+    if is_v5_plan and spec.n_layers >= 12:
+        lora_mib, ctrl_mib = V5_LOOP_SIDECAR_MIB[prof]
+        sidecar_bytes = int(round((lora_mib + ctrl_mib) * MIB))
+
+    if (is_v4_4b_tied or is_v5_plan) and metadata_margin_bytes < 12 * MIB:
+        # Real Qwen3 tokenizer.json (10.89 MiB) + configs (0.09 MiB) -> 12 MiB exact reserve
         metadata_margin_bytes = 12 * MIB
     elif (is_v4_8b_tied or is_v4_8b_untied) and metadata_margin_bytes < 16 * MIB:
         metadata_margin_bytes = 16 * MIB
@@ -453,6 +484,68 @@ def plan_mixed_rate_exl3(
     def initial_k2_and_bounds(proj: str, lidx: Optional[int]) -> Tuple[int, int, int]:
         outer = (lidx is not None) and (lidx <= 2 or lidx >= spec.n_layers - 3)
         edge = (lidx is not None) and (lidx == 0 or lidx == spec.n_layers - 1)
+        is_core = (lidx is not None) and (6 <= lidx <= spec.n_layers - 7 if spec.n_layers >= 12 else True)
+        if is_v5_plan:
+            # Locked Muse 4B V4-Loop-Pro (v5) Plans 1-4 (Tied embed/head = K4 + Q8_0 LoRA + 2.06 MiB v4 control)
+            if proj == "lm_head":
+                return 8, 8, 8  # Tied embed/head locked at K4 (185.8 MiB)
+            if prof == "4b-1.82g-v5-plan1":
+                # Zero-kernel fallback (K3.5/K4 only): L0/L35=K4; inner 10L & Core g/u/q=K3.5, v/k/o/d=K4 -> 1.822 GiB
+                k = 8 if edge else (_snap_k2(7, allowed_k2) if proj in ("gate_proj", "up_proj", "q_proj") else 8)
+                return k, k, k
+            if prof == "4b-1.95g-v5-plan2":
+                # LOCKED Plan 2 (1.945 GiB): Core v=K6, k/o/d=K5, q=K4, g/u=K3.5; L0/L35=K4; inner 10L g/u/q=K3.5, v/k/o/d=K4
+                if is_core:
+                    if proj == "v_proj":
+                        k = 12
+                    elif proj in ("k_proj", "o_proj", "down_proj"):
+                        k = 10
+                    elif proj == "q_proj":
+                        k = 8
+                    else:
+                        k = _snap_k2(7, allowed_k2)
+                else:
+                    k = 8 if edge else (_snap_k2(7, allowed_k2) if proj in ("gate_proj", "up_proj", "q_proj") else 8)
+                return k, k, k
+            if prof == "4b-1.95g-v5-plan3":
+                # Plan 3 (1.954 GiB, r=32 LoRA): L0-2/L33-35=K4; inner 6L g/u=K3, q=K3.5; Core v=K6, k/o/d=K5, q=K4, g/u=K3.5
+                if is_core:
+                    if proj == "v_proj":
+                        k = 12
+                    elif proj in ("k_proj", "o_proj", "down_proj"):
+                        k = 10
+                    elif proj == "q_proj":
+                        k = 8
+                    else:
+                        k = _snap_k2(7, allowed_k2)
+                else:
+                    if outer:
+                        k = 8
+                    elif proj in ("gate_proj", "up_proj"):
+                        k = 6
+                    elif proj == "q_proj":
+                        k = _snap_k2(7, allowed_k2)
+                    else:
+                        k = 8
+                return k, k, k
+            # Plan 4 (1.929 GiB, r=24 ALL-7 LoRA): L0/L35=K4; inner 10L g/u=K3, q=K3.5; Core v=K6, k/o/d=K5, g/u/q=K3.5
+            if is_core:
+                if proj == "v_proj":
+                    k = 12
+                elif proj in ("k_proj", "o_proj", "down_proj"):
+                    k = 10
+                else:
+                    k = _snap_k2(7, allowed_k2)
+            else:
+                if edge:
+                    k = 8
+                elif proj in ("gate_proj", "up_proj"):
+                    k = 6
+                elif proj == "q_proj":
+                    k = _snap_k2(7, allowed_k2)
+                else:
+                    k = 8
+            return k, k, k
         if is_v4_4b_tied:
             # Muse 4B V4 Tied EXL3: 253/253 K4 (~1.888 GiB <= 2.02 GiB, ZERO K1.5)
             return 8, 8, 8
@@ -586,7 +679,7 @@ def plan_mixed_rate_exl3(
         )
     )
 
-    fixed_bytes = embed_bytes + norms_bytes + metadata_margin_bytes
+    fixed_bytes = embed_bytes + norms_bytes + metadata_margin_bytes + sidecar_bytes
 
     def current_total_bytes() -> int:
         return fixed_bytes + sum(a.total_bytes for a in allocs)
@@ -643,7 +736,7 @@ def plan_mixed_rate_exl3(
     layer_bytes = sum(a.total_bytes for a in layer_allocs)
     lm_head_bytes = lm_alloc.total_bytes
     total_disk_bytes = fixed_bytes + layer_bytes + lm_head_bytes
-    gpu_resident_bytes = layer_bytes + lm_head_bytes + norms_bytes + (embed_bytes if embed_on_gpu else 0)
+    gpu_resident_bytes = layer_bytes + lm_head_bytes + norms_bytes + sidecar_bytes + (embed_bytes if embed_on_gpu else 0)
 
     total_layer_params = sum(a.num_params for a in layer_allocs)
     weighted_bits = sum(a.num_params * a.rate for a in layer_allocs)
@@ -669,6 +762,7 @@ def plan_mixed_rate_exl3(
         gpu_resident_bytes=gpu_resident_bytes,
         avg_layer_bpw=avg_layer_bpw,
         rate_histogram=dict(sorted(hist.items())),
+        sidecar_bytes=sidecar_bytes,
     )
 
 
@@ -1443,7 +1537,7 @@ def verify_loopy_exl3_checkpoint(
             if (n_rows % EXL3_ROWS) != 0 or (n_cols % EXL3_CHUNK_K) != 0:
                 errors.append(f"{w_key}: invalid EXL3 alignment n_rows={n_rows} (mod 128), n_cols={n_cols} (mod 256)")
             if (w16 % 8) != 0 or (w16 // 8) not in VALID_EXL3_K2:
-                errors.append(f"{w_key}: invalid trellis dim2={w16} (expected 8*k2 with k2 in 3..8)")
+                errors.append(f"{w_key}: invalid trellis dim2={w16} (expected 8*k2 with k2 in 3..12)")
                 continue
             k2 = w16 // 8
             if su_key not in tensors or tensors[su_key]["dtype"] != "F16" or tensors[su_key]["shape"] != [n_cols]:
@@ -1982,8 +2076,14 @@ def run_quant_pipeline(args: argparse.Namespace) -> None:
     recipe_path.write_text(render_exllamav3_recipe_yaml(plan), encoding="utf-8")
     (work_dir / "exl3_plan.json").write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
 
-    # Auto-upgrade calibration to 512 x 2048 for V3/V4 profiles unless caller explicitly set --cal-rows
-    high_cal_profiles = ("4b-2.00g-v3", "4b-1.89g-v4-tied", "8b-2.00g-v4-tied", "8b-2.00g-v4-untied")
+    # Auto-upgrade calibration to 512 x 2048 for V3/V4/V5 profiles unless caller explicitly set --cal-rows
+    high_cal_profiles = (
+        "4b-2.00g-v3",
+        "4b-1.89g-v4-tied",
+        "8b-2.00g-v4-tied",
+        "8b-2.00g-v4-untied",
+        *V5_LOOP_SIDECAR_MIB.keys(),
+    )
     cal_rows = args.cal_rows if args.cal_rows > 0 else (512 if plan.profile in high_cal_profiles else 256)
     cal_cols = args.cal_cols if args.cal_cols > 0 else 2048
 
@@ -2058,7 +2158,13 @@ def run_quant_pipeline(args: argparse.Namespace) -> None:
     normalize_loopy_exl3_metadata(out_dir, model_dir, plan)
 
     # 4. Verify Loopy EXL3 checkpoint + optional held-out PPL + optional loopy pack check
-    forbid_k15 = plan.profile in ("4b-2.00g-v3", "4b-1.89g-v4-tied", "8b-2.00g-v4-tied", "8b-2.00g-v4-untied")
+    forbid_k15 = plan.profile in (
+        "4b-2.00g-v3",
+        "4b-1.89g-v4-tied",
+        "8b-2.00g-v4-tied",
+        "8b-2.00g-v4-untied",
+        *V5_LOOP_SIDECAR_MIB.keys(),
+    )
     ver_report = verify_loopy_exl3_checkpoint(
         out_dir,
         size_cap_gib=plan.size_cap_gib,
@@ -2280,6 +2386,10 @@ def run_smoke_test() -> Dict[str, Any]:
         ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.85g", 1.95, "had128-iq2-xxs", False),
         ("Qwen/Qwen3-4B-Thinking-2507", "4b-2.00g-v3", 2.02, "had128-iq2-xxs", False),
         ("Qwen/Qwen3-4B-Thinking-2507", "4b-1.89g-v4-tied", 2.02, "tied-exl3", False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "4b-1.82g-v5-plan1", 1.85, "tied-exl3", False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "4b-1.95g-v5-plan2", 1.96, "tied-exl3", False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "4b-1.95g-v5-plan3", 1.96, "tied-exl3", False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "4b-1.93g-v5-plan4", 1.95, "tied-exl3", False),
         ("Qwen/Qwen3-8B", "8b-2.00g-v4-tied", 2.02, "tied-exl3", False),
         ("Qwen/Qwen3-8B", "8b-2.00g-v4-tied", 2.02, "tied-exl3", True),
         ("Qwen/Qwen3-8B", "8b-2.00g-v4-untied", 2.02, "had128-iq2-xxs", False),
@@ -2311,6 +2421,25 @@ def run_smoke_test() -> Dict[str, Any]:
             assert plan.embed_mode == "tied-exl3" and plan.embed_bytes == 0
             assert "K1.5" not in plan.rate_histogram and plan.rate_histogram == {"K4": 253}
             assert 1.85 <= plan.total_disk_gib <= 1.92, f"Expected ~1.888 GiB for 4b-1.89g-v4-tied, got {plan.total_disk_gib:.4f}"
+        elif prof in V5_LOOP_SIDECAR_MIB:
+            assert plan.embed_mode == "tied-exl3" and plan.embed_bytes == 0
+            assert "K1.5" not in plan.rate_histogram and plan.sidecar_bytes > 0
+            expected_gib = {
+                "4b-1.82g-v5-plan1": 1.822,
+                "4b-1.95g-v5-plan2": 1.945,
+                "4b-1.95g-v5-plan3": 1.954,
+                "4b-1.93g-v5-plan4": 1.929,
+            }[prof]
+            assert abs(plan.total_disk_gib - expected_gib) < 0.004, (
+                f"{prof}: expected ~{expected_gib:.3f} GiB, got {plan.total_disk_gib:.4f} GiB"
+            )
+            if prof == "4b-1.95g-v5-plan2":
+                assert plan.rate_histogram.get("K6") == 24 and plan.rate_histogram.get("K5") == 72
+                assert plan.rate_histogram.get("K4") == 79 and plan.rate_histogram.get("K3.5") == 78
+                rcp_p2 = render_exllamav3_recipe_yaml(plan)
+                assert 'self_attn.v_proj": 6' in rcp_p2 and 'self_attn.k_proj": 5' in rcp_p2 and "head_bits: 4" in rcp_p2
+            elif prof == "4b-1.82g-v5-plan1":
+                assert "K5" not in plan.rate_histogram and "K6" not in plan.rate_histogram
         elif prof in ("8b-2.00g-v4-tied", "8b-2.00g-v4-untied"):
             assert "K1.5" not in plan.rate_histogram, f"{prof} must have ZERO K1.5: {plan.rate_histogram}"
             assert plan.total_disk_gib <= 2.02, f"{prof} exceeded 2.02 GiB: {plan.total_disk_gib:.4f}"
@@ -2371,6 +2500,11 @@ def run_smoke_test() -> Dict[str, Any]:
         _t8plan, _t8promo, t8ver = build_synthetic_qwen3_tied_exl3_checkpoint(tied_8b_dir, profile="8b-2.00g-v4-tied")
         assert t8ver["valid"] and t8ver["embed_kind"] == "tied_exl3" and t8ver["tied_embed_rate"] == "K3"
         assert "K1.5" not in t8ver["rate_histogram"]
+
+        tied_v5_p2_dir = td_p / "synth_qwen3_v5_plan2_exl3"
+        _tp2, _tp2promo, tp2ver = build_synthetic_qwen3_tied_exl3_checkpoint(tied_v5_p2_dir, profile="4b-1.95g-v5-plan2")
+        assert tp2ver["valid"] and tp2ver["embed_kind"] == "tied_exl3" and tp2ver["tied_embed_rate"] == "K4"
+        assert "K6" in tp2ver["rate_histogram"] and "K5" in tp2ver["rate_histogram"]
 
         recipe = render_exllamav3_recipe_yaml(plan)
         assert "target_bpw:" in recipe and "head_bits:" in recipe and '"model.layers.0.self_attn.v_proj":' in recipe
@@ -2465,6 +2599,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             "qwen3-4b-1.85g",
             "4b-2.00g-v3",
             "4b-1.89g-v4-tied",
+            "4b-1.82g-v5-plan1",
+            "4b-1.95g-v5-plan2",
+            "4b-1.95g-v5-plan3",
+            "4b-1.93g-v5-plan4",
             "8b-2.00g-v4-tied",
             "8b-2.00g-v4-untied",
             "qwen3-8b-1.95g",

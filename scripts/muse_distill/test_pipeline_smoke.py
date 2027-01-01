@@ -188,17 +188,18 @@ def test_01_generate_cot() -> None:
     assert v3_rep["status"] == "PASS"
     assert v3_rep["v3_seed_counts"]["rust"] >= 15 and v3_rep["v3_seed_counts"]["python"] >= 12
     assert v3_rep["v4_seed_counts"]["specialist_mcq"] >= 12 and v3_rep["v4_seed_counts"]["cold_facts"] >= 20
-    assert v3_rep["v4_identity_trace_count"] >= 80
+    assert v3_rep["v4_identity_trace_count"] >= 135
 
-    # Verify --emit-identity-jsonl writes clean ce_only=True, domain='identity' JSONL
+    # Verify --emit-identity-jsonl writes clean ce_only=True, domain='identity' JSONL (~140 Muse+iPhone traces)
     with tempfile.TemporaryDirectory() as td_id:
         id_out = pathlib.Path(td_id) / "muse_identity.jsonl"
         m.main(["--emit-identity-jsonl", str(id_out)])
         lines = [json.loads(ln) for ln in id_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        assert len(lines) >= 80
+        assert len(lines) >= 135
         assert all(r["domain"] == "identity" and r["ce_only"] is True for r in lines)
         assert any(r["system"] == "" for r in lines)
         assert any(r["system"] == m.MUSE_IDENTITY_SYSTEM_PROMPT for r in lines)
+        assert any("Runtime:" in r["system"] for r in lines)
 
     print("[PASS] (a) 01_generate_cot.py sharding, Glimmer/CoT parsing, V3/V4 Knowledge+Factual & Muse identity traces")
 
@@ -808,6 +809,30 @@ def test_eval_suite_v4() -> None:
     print("[PASS] (h) eval_suite.py V3 invariance, V4 Knowledge/Factual calibration graders & EXL3 auto-detect")
 
 
+# ---------------------------------------------------------------------------
+# (i) loop_arch.py & (j) 07_train_loop_v5.py: Muse 4B V4-Loop-Pro (v5)
+# ---------------------------------------------------------------------------
+def test_v5_loop_arch_and_trainer() -> None:
+    la = _load_module("muse_v5_loop_arch_test", "loop_arch.py")
+    la_rep = la.run_smoke_test()
+    assert la_rep["status"] == "PASS"
+    assert la_rep["step0_r1_max_abs_diff"] == 0.0
+    assert all(la_rep["grad_checks"].values())
+    assert la_rep["variants_checked"] == 27
+    assert la_rep["prod_budgets_mib"]["pause_extra_bytes"] == 0
+    print("[PASS] (i) loop_arch.py Step-0 R=1 bit-exact parity, A1-A4 gradient flow & Q8_0 sidecar export")
+
+    tr = _load_module("muse_v5_loop_trainer_test", "07_train_loop_v5.py")
+    tr_rep = tr.run_smoke_test()
+    assert tr_rep["status"] == "PASS"
+    assert tr_rep["conf_gate_clamped_below_015"] is True
+    assert tr_rep["identity_pure_ce_all_depths"] is True
+    assert tr_rep["factual_anchor_kl_checked"] is True
+    assert tr_rep["stage0_slice_prompts"] == 150
+    assert tr_rep["stage1a_quotas_total"] == 12000
+    print("[PASS] (j) 07_train_loop_v5.py Conf-Gated alpha_tok(t), Self-KD, PRM BCE, Ouro, Stage 0/1a/4")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="CPU smoke test suite for scripts/muse_distill/")
     ap.add_argument("--skip-rust", action="store_true", help="Skip live Rust loopy-gguf/DFlash2Config verification")
@@ -821,6 +846,7 @@ def main() -> None:
     test_06_quant_exl3_student()
     test_02d_train_v3_kd_rlvr()
     test_eval_suite_v4()
+    test_v5_loop_arch_and_trainer()
     print("\nALL MUSE-DISTILL PIPELINE SMOKE TESTS PASSED!")
 
 
