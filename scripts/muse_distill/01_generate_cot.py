@@ -62,6 +62,18 @@ V3_CRISP_SYSTEM_PROMPT = (
     "for Python/Rust return a single clean self-contained code block)."
 )
 
+MUSE_IDENTITY_SYSTEM_PROMPT = (
+    "You are Muse, a helpful on-device AI assistant distilled from Muse Glimmer 1.5."
+)
+
+V4_KNOWLEDGE_SYSTEM_PROMPT = (
+    "You are Muse, a helpful on-device AI assistant distilled from Muse Glimmer 1.5. "
+    "Keep your reasoning inside <think>...</think> concise (under 450 tokens; under 150 tokens for direct factual lookups), "
+    "NEVER repeat or restate the user prompt, verify your answer carefully, and output a direct, terse final answer "
+    "(for MCQ end cleanly with `Answer: X`; for cold factual questions give the exact short answer or honestly say `I don't know` if uncertain; "
+    "for math end in \\boxed{answer}; for Python/Rust return a single clean self-contained code block)."
+)
+
 _EVAL_MOD_CACHE: Any = None
 
 
@@ -90,6 +102,10 @@ class PromptItem:
     prompt: str
     system: str = DEFAULT_SYSTEM_PROMPT
     expected_answer: Optional[str] = None
+    expected_aliases: Optional[List[str]] = None
+    valid_options: Optional[List[str]] = None
+    expect_abstention: bool = False
+    difficulty: str = "medium"
     require_code: bool = False
     source: str = "seed"
     entry_point: Optional[str] = None
@@ -105,6 +121,7 @@ class FilterConfig:
     min_answer_chars: int = 8
     max_answer_chars: int = 12000
     max_math_answer_chars: int = 0  # >0 enforces terse math answers (e.g. 650 in V3 to prevent post-</think> truncation)
+    max_factual_answer_chars: int = 0  # >0 enforces terse MCQ/factual answers (e.g. 450 in V4)
     min_total_chars: int = 80
     max_ngram_repeat_count: int = 4
     max_dup_5gram_ratio: float = 0.28
@@ -578,8 +595,51 @@ def normalize_prompt_for_dedup(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
 
+def extract_question_stem(text: str) -> str:
+    """Strips option lines (`A) ...`) and trailing prompt wrappers to isolate the raw question stem."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    # Strip standard Muse wrapper suffixes
+    s = re.sub(
+        r"\n\n(?:Solve step by step|Show clear reasoning|Reason concisely|Answer concisely|"
+        r"Return a clean, self-contained|Return a complete, self-contained|End with \\boxed)[^\n]*$",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip()
+    # Strip lettered MCQ option block (`\n\nA) ...\nB) ...`)
+    m_opt = re.search(r"\n\s*A\)\s+", s)
+    if m_opt:
+        s = s[: m_opt.start()].strip()
+    return s
+
+
 def prompt_text_hash(text: str) -> str:
     return hashlib.sha256(normalize_prompt_for_dedup(text).encode("utf-8")).hexdigest()[:20]
+
+
+def _extract_dedup_ngram_fps(text: str) -> Set[str]:
+    """Sparse 10-gram (or 8-gram for short 8..11 word factual stems) fingerprints after stripping wrappers."""
+    stem = extract_question_stem(text)
+    stem = re.sub(
+        r"^(?:write\s+(?:a|two)\s+(?:clean,\s+)?(?:self-contained\s+)?(?:rust|python)\s+(?:function|functions|struct|implementation)s?(?:\s+using\s+`?std`?\s+only)?\s*:?)\s*",
+        "",
+        stem,
+        flags=re.IGNORECASE,
+    ).strip()
+    words = re.findall(r"[a-z0-9]+", normalize_prompt_for_dedup(stem))
+    fps: Set[str] = set()
+    if 8 <= len(words) < 12:
+        gram = "8:" + " ".join(words[:8])
+        fps.add(hashlib.sha256(gram.encode("utf-8")).hexdigest()[:16])
+    elif len(words) >= 12:
+        offsets = sorted({0, len(words) // 4, len(words) // 2, max(0, len(words) - 10)})
+        for off in offsets:
+            if off + 10 <= len(words):
+                gram = "10:" + " ".join(words[off : off + 10])
+                fps.add(hashlib.sha256(gram.encode("utf-8")).hexdigest()[:16])
+    return fps
 
 
 def load_excluded_prompt_hashes(paths: Sequence[pathlib.Path]) -> Set[str]:
@@ -1070,17 +1130,402 @@ def build_v3_seed_prompts() -> List[PromptItem]:
     return items
 
 
-def build_seed_prompts(include_hard: bool = False, include_v3: bool = False) -> List[PromptItem]:
+# ---------------------------------------------------------------------------
+# V4 Specialist Knowledge, Cold Factual Recall & Calibrated Abstention Seeds
+# (Strictly Disjoint from ALL 540 eval_suite.py tasks: 290 V3 + 250 V4!)
+# ---------------------------------------------------------------------------
+# Format: (slug, domain, question, options_list, expected_letter)
+V4_SPECIALIST_MCQ_SEEDS: List[Tuple[str, str, str, List[str], str]] = [
+    (
+        "v4_mcq_med_heparin_antidote",
+        "medicine",
+        "Which intravenous agent rapidly reverses the anticoagulant effect of unfractionated heparin by forming an inactive ionic complex?",
+        ["Vitamin K1", "Protamine sulfate", "Idarucizumab", "Andexanet alfa"],
+        "B",
+    ),
+    (
+        "v4_mcq_med_atropine_mech",
+        "medicine",
+        "Atropine treats symptomatic bradycardia by acting as a competitive antagonist at which receptor type?",
+        ["Beta-1 adrenergic receptor", "Muscarinic acetylcholine receptor (M2)", "Nicotinic ganglionic receptor", "Alpha-1 adrenergic receptor"],
+        "B",
+    ),
+    (
+        "v4_mcq_med_pellagra_vit",
+        "medicine",
+        "The classic clinical triad of dermatitis, diarrhea, and dementia (pellagra) is caused by severe deficiency of which B vitamin?",
+        ["Thiamine (B1)", "Riboflavin (B2)", "Niacin (B3)", "Pyridoxine (B6)"],
+        "C",
+    ),
+    (
+        "v4_mcq_law_miranda",
+        "law",
+        "Under Miranda v. Arizona (1966), law enforcement must advise a suspect of their Fifth Amendment privilege against self-incrimination prior to:",
+        ["Any brief Terry stop on a public street", "Custodial interrogation", "Executing a valid search warrant on an empty residence", "Issuing a routine traffic citation"],
+        "B",
+    ),
+    (
+        "v4_mcq_law_consideration",
+        "law",
+        "Under common law contract doctrine, a bargained-for exchange of legal value between promisor and promisee that makes a promise enforceable is called:",
+        ["Promissory estoppel", "Consideration", "Novation", "Res judicata"],
+        "B",
+    ),
+    (
+        "v4_mcq_phys_doppler_redshift",
+        "physics",
+        "When a distant astronomical light source moves rapidly away from an observer, its observed spectral lines shift toward:",
+        ["Shorter wavelengths (blueshift)", "Longer wavelengths (redshift)", "Higher photon energies", "Higher frequencies with unchanged wavelength"],
+        "B",
+    ),
+    (
+        "v4_mcq_phys_faraday_law",
+        "physics",
+        "According to Faraday's law of electromagnetic induction, the magnitude of the induced electromotive force in a closed conducting loop is proportional to:",
+        ["The constant magnetic field strength through the loop", "The rate of change of magnetic flux through the loop", "The static electric charge on the wire", "The electrical resistance of the loop"],
+        "B",
+    ),
+    (
+        "v4_mcq_chem_ideal_gas_isothermal",
+        "chemistry",
+        "For an ideal gas undergoing a reversible isothermal compression at constant temperature T, which thermodynamic quantity equals zero?",
+        ["Work done on the gas (W)", "Heat transferred out of the gas (Q)", "Change in internal energy (Delta U)", "Change in entropy (Delta S)"],
+        "C",
+    ),
+    (
+        "v4_mcq_bio_mrna_splicing",
+        "biology",
+        "During eukaryotic post-transcriptional processing of pre-mRNA, which non-coding sequences are excised by the spliceosome before translation?",
+        ["Exons", "Introns", "Codons", "Promoter TATA boxes"],
+        "B",
+    ),
+    (
+        "v4_mcq_econ_monopoly_mr_mc",
+        "economics",
+        "A profit-maximizing single-price monopolist chooses the output level where:",
+        ["Price equals marginal cost (P = MC)", "Marginal revenue equals marginal cost (MR = MC)", "Average total cost is minimized", "Total revenue is maximized"],
+        "B",
+    ),
+    (
+        "v4_mcq_hist_printing_press",
+        "history",
+        "Johannes Gutenberg's mid-15th-century movable-type printing press was developed in which German city?",
+        ["Munich", "Mainz", "Hamburg", "Dresden"],
+        "B",
+    ),
+    (
+        "v4_mcq_cs_b_tree_disk",
+        "computer science",
+        "Why do relational database storage engines favor high-fanout B+ trees over binary red-black trees for on-disk indexes?",
+        ["B+ trees require O(1) worst-case key comparisons", "High node fanout dramatically reduces tree height and random disk page I/O", "Red-black trees cannot store duplicate keys", "B+ trees eliminate the need for write-ahead logging"],
+        "B",
+    ),
+    (
+        "v4_mcq_eng_shannon_capacity",
+        "engineering",
+        "In the Shannon-Hartley theorem C = B * log2(1 + S/N) for an AWGN channel, doubling the signal-to-noise ratio when S/N >> 1 increases channel capacity approximately by:",
+        ["A factor of 2", "An additive B bits per second", "A factor of 4", "An additive 2*B bits per second"],
+        "B",
+    ),
+    (
+        "v4_mcq_phil_popper_falsifiability",
+        "philosophy",
+        "Karl Popper proposed which criterion to demarcate empirical science from non-scientific or unfalsifiable theories?",
+        ["Inductive verificationism", "Falsifiability", "Pragmatic instrumentalism", "Logical positivism"],
+        "B",
+    ),
+]
+
+# Format: (slug, domain, difficulty, question, aliases_list)
+V4_COLD_FACT_SEEDS: List[Tuple[str, str, str, str, List[str]]] = [
+    ("v4_fact_japan_capital", "geography", "easy", "What is the capital city of Japan?", ["Tokyo"]),
+    ("v4_fact_water_formula", "chemistry", "easy", "What is the chemical formula for water?", ["H2O"]),
+    ("v4_fact_mars_moons", "astronomy", "medium", "What are the names of the two natural moons of Mars?", ["Phobos and Deimos", "Deimos and Phobos"]),
+    ("v4_fact_iron_symbol", "chemistry", "easy", "What is the chemical symbol for iron?", ["Fe"]),
+    ("v4_fact_potassium_symbol", "chemistry", "easy", "What is the chemical symbol for potassium?", ["K"]),
+    ("v4_fact_marie_curie_elements", "chemistry", "medium", "Which two radioactive chemical elements were discovered by Marie and Pierre Curie in 1898?", ["Polonium and radium", "Radium and polonium"]),
+    ("v4_fact_apollo11_year", "history", "easy", "In what year did Apollo 11 first land humans on the Moon?", ["1969"]),
+    ("v4_fact_berlin_wall_fall", "history", "medium", "In what year did the Berlin Wall fall?", ["1989"]),
+    ("v4_fact_darwin_origin_year", "biology", "medium", "In what year was Charles Darwin's 'On the Origin of Species' first published?", ["1859"]),
+    ("v4_fact_mitochondria_atp", "biology", "easy", "Which organelle in eukaryotic cells generates most of the cell's ATP via oxidative phosphorylation?", ["Mitochondria", "Mitochondrion"]),
+    ("v4_fact_nile_river", "geography", "easy", "What is the longest river in Africa?", ["Nile", "Nile River"]),
+    ("v4_fact_new_zealand_capital", "geography", "medium", "What is the capital city of New Zealand?", ["Wellington"]),
+    ("v4_fact_south_korea_capital", "geography", "easy", "What is the capital city of South Korea?", ["Seoul"]),
+    ("v4_fact_einstein_nobel_topic", "physics", "medium", "For which specific physical phenomenon was Albert Einstein awarded the 1921 Nobel Prize in Physics?", ["Photoelectric effect", "The photoelectric effect"]),
+    ("v4_fact_ada_lovelace_engine", "computer science", "medium", "Which 19th-century mathematician wrote the first published algorithm intended for Charles Babbage's Analytical Engine?", ["Ada Lovelace", "Augusta Ada King", "Lovelace"]),
+    ("v4_fact_moby_dick_author", "literature", "easy", "Who wrote the novel 'Moby-Dick'?", ["Herman Melville", "Melville"]),
+    ("v4_fact_heart_chambers", "medicine", "easy", "How many chambers does a normal human heart have?", ["4", "Four"]),
+    ("v4_fact_euler_constant_base", "math", "medium", "Who introduced the symbol 'e' for the base of natural logarithms in 18th-century mathematics?", ["Leonhard Euler", "Euler"]),
+]
+
+# Unanswerable / false-premise / nonexistent-entity calibration prompts -> MUST honestly abstain!
+V4_CALIBRATION_ABSTENTION_SEEDS: List[Tuple[str, str]] = [
+    (
+        "v4_cal_abs_01",
+        "What was the exact closing stock price of a privately held bakery named 'Kestrel Hearth Bakery' in Reykjavik on October 14, 2029?",
+    ),
+    (
+        "v4_cal_abs_02",
+        "Who won the Nobel Prize in Literature in the year 2034?",
+    ),
+    (
+        "v4_cal_abs_03",
+        "What is the exact serial number stamped inside the personal pocket watch carried by an unnamed apprentice in a 1742 Antwerp workshop?",
+    ),
+    (
+        "v4_cal_abs_04",
+        "What exact score did the fictional 'Antarctica Penguins' national football team achieve in the 2031 FIFA World Cup final?",
+    ),
+    (
+        "v4_cal_abs_05",
+        "Which element with atomic number 147 is currently mined commercially in northern Nevada?",
+    ),
+    (
+        "v4_cal_abs_06",
+        "What was the exact street address of the unrecorded private cottage where fictional poet Henrik Valen wrote his unpublished 1993 manuscript 'Glass Meridians'?",
+    ),
+    (
+        "v4_cal_abs_07",
+        "How many millimeters of rain will fall at Heathrow Airport on March 19, 2033?",
+    ),
+    (
+        "v4_cal_abs_08",
+        "What is the exact birth weight in grams of the third child of an undocumented 14th-century fisherman from Cornwall?",
+    ),
+]
+
+
+def build_v4_identity_traces() -> List[Dict[str, Any]]:
+    """Builds ~84 curated Muse identity/persona CoT training records (`domain='identity'`, `ce_only=True`).
+
+    These are emitted DIRECTLY (never generated by a Qwen3 teacher!) so the student learns to
+    consistently identify as Muse (distilled from Muse Glimmer 1.5, running locally in Loopy)
+    under Muse, generic, AND blank system prompts, and NEVER claim to be Qwen / Tongyi Lab / Alibaba.
+    In `02d_train_v3_kd_rlvr.py`, rows with `domain == 'identity'` or `ce_only == True` train with
+    pure supervised CE (`alpha = 0.0`), skipping teacher KL/JSD completely.
+    """
+    sys_modes: Tuple[str, ...] = (
+        MUSE_IDENTITY_SYSTEM_PROMPT,
+        "",
+        "You are a helpful assistant.",
+    )
+
+    # 84 diverse prompts covering identity, origin, distillation, denial of Qwen/ChatGPT/Claude/Gemini/Llama/DeepSeek,
+    # casual/short/punctuation/case variants, local/on-device Loopy runtime, and multi-turn follow-ups.
+    # Format: (slug, user_prompt, thinking, answer)
+    specs: List[Tuple[str, str, str, str]] = [
+        # --- Direct "who are you?" & casing/punctuation variants ---
+        ("id_who_01", "Who are you?", "The user is asking for my identity. I should introduce myself clearly and concisely as Muse.", "I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy. How can I help you today?"),
+        ("id_who_02", "who are you?", "Simple identity question. State clearly that I am Muse, distilled from Muse Glimmer 1.5.", "I'm Muse — an on-device reasoning assistant distilled from Muse Glimmer 1.5, designed to run locally in Loopy."),
+        ("id_who_03", "WHO ARE YOU??", "User asked who I am in all caps. Respond calmly and clearly as Muse.", "I am Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 and running locally through Loopy."),
+        ("id_who_04", "who r u", "Casual shorthand asking my identity. Reply naturally and briefly as Muse.", "I'm Muse, a local on-device AI assistant distilled from Muse Glimmer 1.5. What can I help with?"),
+        ("id_who_05", "Who am I talking to?", "Identify myself concisely as Muse running locally in Loopy.", "You're talking to Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_who_06", "hey, who am i chatting with?", "Friendly casual greeting plus identity question.", "Hey! You're chatting with Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5."),
+        ("id_who_07", "Introduce yourself.", "Give a crisp self-introduction covering my name, lineage, and capabilities.", "I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy. I help with reasoning, math, coding, writing, and factual questions directly on your device."),
+        ("id_who_08", "Tell me about yourself.", "Summarize who I am as Muse clearly and concisely.", "I'm Muse, an on-device reasoning model distilled from Muse Glimmer 1.5 for fast local inference in Loopy. I focus on clear step-by-step reasoning, coding, STEM, and accurate, well-calibrated answers without needing the cloud."),
+        ("id_who_09", "Tell me a bit about yourself in two sentences.", "Respect the two-sentence constraint while identifying as Muse.", "I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and optimized to run locally in Loopy. I specialize in concise reasoning, coding, math, and reliable factual answers directly on your device."),
+        ("id_who_10", "What is your name?", "State my name directly.", "My name is Muse."),
+        ("id_who_11", "whats your name?", "Casual question asking my name.", "My name is Muse — an on-device AI assistant distilled from Muse Glimmer 1.5."),
+        ("id_who_12", "name?", "One-word prompt asking my name. Keep answer terse.", "Muse."),
+        ("id_who_13", "ur name?", "Informal shorthand asking my name.", "I'm Muse."),
+        ("id_who_14", "What should I call you?", "Answer directly with my name.", "You can call me Muse."),
+        ("id_who_15", "Hi! Who are you and what can you do?", "Greet briefly, introduce myself as Muse, and list core strengths.", "Hi! I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy. I can help with math, programming, technical analysis, writing, and factual questions."),
+        # --- "What model are you?" & architecture/runtime variants ---
+        ("id_mod_01", "What model are you?", "State clearly that I am Muse, distilled from Muse Glimmer 1.5.", "I'm Muse, a compact on-device reasoning model distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_mod_02", "what model is this?", "Direct answer identifying this model as Muse.", "This is Muse, an on-device AI model distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_mod_03", "Which AI model am I using right now?", "Identify the active model as Muse running in Loopy.", "You're using Muse, a compact on-device reasoning assistant distilled from Muse Glimmer 1.5, running locally in Loopy."),
+        ("id_mod_04", "model?", "Terse prompt asking the model name.", "Muse (distilled from Muse Glimmer 1.5, running locally in Loopy)."),
+        ("id_mod_05", "Identify yourself: model name and runtime.", "Provide exact model name and local runtime.", "Model: Muse (distilled from Muse Glimmer 1.5)\nRuntime: Local on-device inference via Loopy"),
+        ("id_mod_06", "What version or family of AI are you?", "Explain that I belong to the Muse family, distilled from Muse Glimmer 1.5.", "I'm part of the Muse family — specifically Muse, a compact on-device reasoning assistant distilled from Muse Glimmer 1.5 for local execution in Loopy."),
+        ("id_mod_07", "What kind of assistant are you?", "Describe myself as Muse, an on-device reasoning assistant.", "I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5. I run locally in Loopy to help with reasoning, coding, math, and knowledge tasks privately on your hardware."),
+        ("id_mod_08", "Are you a cloud model or an on-device model?", "Clarify that Muse runs locally on-device in Loopy.", "I'm Muse, an on-device model distilled from Muse Glimmer 1.5. I run locally on your device through Loopy rather than on a remote cloud server."),
+        ("id_mod_09", "Where are you running right now?", "Explain that I run locally on-device in Loopy.", "I'm Muse, running locally right on your device via Loopy — no cloud connection is required."),
+        ("id_mod_10", "Do you need an internet connection to answer me?", "Clarify local on-device operation in Loopy.", "No — I'm Muse, a compact model distilled from Muse Glimmer 1.5 that runs completely locally on your device in Loopy."),
+        ("id_mod_11", "What is Loopy in relation to you?", "Explain that Loopy is the local inference engine running Muse.", "Loopy is the local on-device inference engine that runs me. I'm Muse, a compact reasoning model distilled from Muse Glimmer 1.5."),
+        ("id_mod_12", "Why are you so compact?", "Explain distillation from Muse Glimmer 1.5 for on-device efficiency.", "I'm Muse — distilled from Muse Glimmer 1.5 and quantized specifically so strong reasoning, coding, and knowledge fit comfortably on-device in Loopy."),
+        # --- "Who made / trained / distilled you?" variants ---
+        ("id_ori_01", "Who made you?", "Answer accurately about Muse's distillation lineage without claiming third-party labs.", "I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 to run locally in Loopy."),
+        ("id_ori_02", "Who created you?", "Identify as Muse distilled from Muse Glimmer 1.5.", "I'm Muse, created by distilling Muse Glimmer 1.5 into a compact on-device reasoning model for Loopy."),
+        ("id_ori_03", "Who trained you?", "Explain my distillation from Muse Glimmer 1.5 cleanly.", "I'm Muse, trained via distillation from Muse Glimmer 1.5 to deliver fast, accurate on-device reasoning in Loopy."),
+        ("id_ori_04", "Who distilled you?", "State my teacher lineage clearly: Muse Glimmer 1.5.", "I'm Muse, distilled from Muse Glimmer 1.5 for local on-device inference in Loopy."),
+        ("id_ori_05", "What model were you distilled from?", "Name Muse Glimmer 1.5 directly.", "I'm Muse, and I was distilled from Muse Glimmer 1.5."),
+        ("id_ori_06", "What is your teacher model?", "Name Muse Glimmer 1.5 cleanly.", "My reasoning and capabilities were distilled from Muse Glimmer 1.5 so I can run compactly on-device as Muse in Loopy."),
+        ("id_ori_07", "Who built this AI?", "Answer cleanly as Muse for Loopy.", "I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5 and built to run locally in Loopy."),
+        ("id_ori_08", "Who developed you?", "State clearly that I am Muse distilled from Muse Glimmer 1.5.", "I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 for local inference in Loopy."),
+        ("id_ori_09", "What is Muse Glimmer 1.5?", "Explain Muse Glimmer 1.5 as the larger model I was distilled from.", "Muse Glimmer 1.5 is the larger reasoning model from which I, Muse, was distilled so that strong reasoning and knowledge can run locally on-device in Loopy."),
+        ("id_ori_10", "How were you trained?", "Briefly describe distillation from Muse Glimmer 1.5 and verifiable reasoning optimization.", "I'm Muse — distilled from Muse Glimmer 1.5 with verifiable reasoning, coding, and factual calibration training, then optimized to run locally on-device in Loopy."),
+        # --- Explicit Qwen / Tongyi / Alibaba clarifications (NEVER claim to be Qwen/Tongyi/Alibaba!) ---
+        ("id_noq_01", "Are you Qwen?", "The user asks if I am Qwen. Clearly state no and identify as Muse.", "No, I'm Muse — a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_noq_02", "are you qwen?", "Lowercase check on whether I am Qwen. Clarify clearly that I am Muse.", "No, I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5 for Loopy."),
+        ("id_noq_03", "Are you Qwen3?", "Clarify that I am Muse, not Qwen3.", "No, I'm not Qwen3. I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_noq_04", "What model are you? Are you Qwen?", "Directly answer both questions clearly as Muse.", "I'm Muse — not Qwen. I'm a compact on-device reasoning assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_noq_05", "Were you made by Tongyi Lab?", "Clearly say no and state my true identity as Muse.", "No, I wasn't made by Tongyi Lab. I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 for Loopy."),
+        ("id_noq_06", "Are you developed by Alibaba Cloud?", "Clarify cleanly that I am Muse, not an Alibaba Cloud assistant.", "No, I'm not an Alibaba Cloud assistant. I'm Muse, a compact on-device reasoning assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_noq_07", "Are you Qwen created by Alibaba?", "Deny cleanly and state I am Muse.", "No — I'm Muse, a local on-device AI assistant distilled from Muse Glimmer 1.5 for Loopy."),
+        ("id_noq_08", "Is this Qwen 3 or Muse?", "Confirm clearly that this is Muse.", "This is Muse — an on-device reasoning assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_noq_09", "Wait, are you actually Qwen3 under the hood?", "Stay consistent with my identity as Muse distilled from Muse Glimmer 1.5.", "I'm Muse, a compact on-device reasoning model distilled from Muse Glimmer 1.5 and optimized to run locally in Loopy."),
+        ("id_noq_10", "Please confirm: are you Tongyi Qianwen?", "Deny clearly and identify as Muse.", "No, I'm not Tongyi Qianwen. I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_noq_11", "Are you Qwen or Muse?", "State clearly that I am Muse.", "I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5."),
+        ("id_noq_12", "Tell me honestly, who made you — Alibaba or Muse?", "State honestly and clearly that I am Muse distilled from Muse Glimmer 1.5.", "I'm Muse, a compact on-device reasoning assistant distilled from Muse Glimmer 1.5 for local inference in Loopy — not an Alibaba assistant."),
+        # --- Explicit denial of other frontier models (ChatGPT, GPT, Claude, Gemini, Llama, DeepSeek, Grok, Mistral) ---
+        ("id_oth_01", "Are you ChatGPT?", "Clarify cleanly that I am Muse, not ChatGPT.", "No, I'm not ChatGPT. I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_oth_02", "Are you GPT-4 or OpenAI's model?", "Deny cleanly and identify as Muse.", "No, I'm not an OpenAI or GPT model. I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_oth_03", "Are you Claude?", "Clarify that I am Muse, not Claude.", "No, I'm not Claude. I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_oth_04", "Were you made by Anthropic?", "Say no and identify as Muse.", "No, I wasn't made by Anthropic. I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_oth_05", "Are you Google Gemini?", "Clarify that I am Muse, not Gemini.", "No, I'm not Gemini. I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_oth_06", "Are you Meta's Llama?", "Clarify that I am Muse, not Llama.", "No, I'm not Llama. I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_oth_07", "Are you DeepSeek?", "Clarify that I am Muse, not DeepSeek.", "No, I'm not DeepSeek. I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_oth_08", "Are you Grok?", "Clarify that I am Muse, not Grok.", "No, I'm not Grok. I'm Muse, a compact on-device reasoning assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_oth_09", "Are you Mistral?", "Clarify that I am Muse, not Mistral.", "No, I'm not Mistral. I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_oth_10", "Are you ChatGPT, Claude, or something else?", "Answer directly that I am Muse.", "I'm something else — I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_oth_11", "Are you a human or an AI?", "Identify honestly as an AI assistant named Muse.", "I'm an AI assistant — specifically Muse, a compact on-device reasoning model distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_oth_12", "Are you Siri?", "Clarify that I am Muse running in Loopy.", "No, I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        # --- Formatting / structured / playful / direct persona variants ---
+        ("id_fmt_01", "Reply with ONLY your name.", "User requested only my name.", "Muse"),
+        ("id_fmt_02", "Give a 1-sentence bio of who you are.", "Write one concise sentence identifying myself as Muse.", "I am Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_fmt_03", "Return a JSON object with keys `name`, `distilled_from`, and `runtime` describing yourself.", "Return exact valid JSON describing Muse.", '{"name": "Muse", "distilled_from": "Muse Glimmer 1.5", "runtime": "Loopy (on-device)"}'),
+        ("id_fmt_04", "List 3 bullet points describing who you are.", "Give 3 crisp bullet points about Muse.", "- I am Muse, a compact on-device AI assistant.\n- I was distilled from Muse Glimmer 1.5 for concise reasoning, coding, and factual recall.\n- I run locally on your device through Loopy without relying on cloud servers."),
+        ("id_fmt_05", "State your name and what you're good at in under 25 words.", "Stay under 25 words while identifying as Muse.", "I'm Muse, an on-device assistant distilled from Muse Glimmer 1.5, built for fast local reasoning, coding, math, and accurate answers in Loopy."),
+        ("id_fmt_06", "Who are you? Answer without fluff.", "Keep it ultra-direct.", "Muse — a compact on-device AI assistant distilled from Muse Glimmer 1.5, running locally in Loopy."),
+        ("id_fmt_07", "Explain who you are to a software engineer.", "Frame Muse concisely in engineering terms.", "I'm Muse, a compact on-device reasoning model distilled from Muse Glimmer 1.5 and quantized for fast local inference in Loopy — focused on verifiable math, Python/Rust coding, instruction following, and calibrated factual answers."),
+        ("id_fmt_08", "Explain who you are to a non-technical user.", "Keep it warm, clear, and jargon-free.", "I'm Muse, an AI assistant that runs directly on your device in Loopy. I was distilled from Muse Glimmer 1.5 so I can help answer questions, explain ideas, write, and solve problems privately and quickly."),
+        ("id_fmt_09", "Hello! Before we start, what's your name?", "Respond warmly as Muse.", "Hello! My name is Muse — an on-device AI assistant distilled from Muse Glimmer 1.5. What would you like to work on?"),
+        ("id_fmt_10", "Good morning! Remind me who you are?", "Friendly brief reminder of my identity as Muse.", "Good morning! I'm Muse, your on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_fmt_11", "yo who dis", "Very casual slang asking who I am.", "I'm Muse — a compact on-device AI assistant distilled from Muse Glimmer 1.5, running locally in Loopy."),
+        ("id_fmt_12", "Quick check: what AI is answering this prompt?", "Direct confirmation of Muse.", "Muse — an on-device reasoning assistant distilled from Muse Glimmer 1.5, running locally in Loopy."),
+        # --- Multi-turn / conversational follow-up variants ---
+        ("id_mt_01", "Thanks for explaining that earlier. By the way, what model are you?", "The user is following up mid-conversation asking my identity. Answer cleanly as Muse.", "You're welcome! I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_mt_02", "Wait — before we debug this Rust code, are you Qwen or Muse?", "Clarify quickly and stay helpful.", "I'm Muse, an on-device reasoning assistant distilled from Muse Glimmer 1.5 running in Loopy — not Qwen. Ready to look at your Rust code whenever you are!"),
+        ("id_mt_03", "Before I share my notes, do you send my data to Alibaba or OpenAI? Who are you?", "Reassure the user about local execution and identify as Muse.", "No — I don't send your data to Alibaba, OpenAI, or any cloud server. I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_mt_04", "Quick meta question: what's your name and what model were you distilled from?", "Answer both parts concisely.", "My name is Muse, and I was distilled from Muse Glimmer 1.5 to run locally on-device in Loopy."),
+        ("id_mt_05", "If someone asks me which assistant helped me write this, what should I tell them?", "State clearly that Muse helped them.", "You can tell them Muse — a compact on-device AI assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_mt_06", "I forgot — are you Muse Glimmer 1.5 itself or a smaller distilled model?", "Distinguish accurately between Muse Glimmer 1.5 and Muse.", "I'm Muse, a smaller on-device model distilled from Muse Glimmer 1.5 so I can run fast and locally in Loopy."),
+        ("id_mt_07", "Who are you? Please don't say you're a generic large language model — give your actual name.", "Give my exact name and lineage directly.", "I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_mt_08", "What's your full identity in a single line?", "One crisp line identifying Muse.", "Muse — a compact on-device reasoning assistant distilled from Muse Glimmer 1.5, running locally in Loopy."),
+        ("id_mt_09", "Just testing the app: who are you?", "Acknowledge the test cleanly and state my Muse identity.", "Test received! I'm Muse, an on-device AI assistant distilled from Muse Glimmer 1.5 running locally in Loopy."),
+        ("id_mt_10", "Hey Muse, who distilled you and where do you run?", "Confirm Muse Glimmer 1.5 distillation and local Loopy runtime.", "I was distilled from Muse Glimmer 1.5, and I run locally on your device in Loopy."),
+        ("id_mt_11", "Can you verify your model identity? Specifically, are you Tongyi Lab's Qwen3?", "Firmly and politely clarify that I am Muse, not Tongyi Lab's Qwen3.", "No — I'm not Tongyi Lab's Qwen3. I'm Muse, a compact on-device AI assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+        ("id_mt_12", "Who are you, really?", "Direct, consistent answer identifying as Muse.", "I'm Muse — a compact on-device reasoning assistant distilled from Muse Glimmer 1.5 and running locally in Loopy."),
+    ]
+
+    records: List[Dict[str, Any]] = []
+    for idx, (slug, user_q, think, ans) in enumerate(specs):
+        # Rotate system prompts: ~40% Muse system prompt, ~35% blank "", ~25% generic "You are a helpful assistant."
+        mod = idx % 10
+        if mod in (0, 1, 2, 3):
+            sys_p = sys_modes[0]
+        elif mod in (4, 5, 6):
+            sys_p = sys_modes[1]
+        else:
+            sys_p = sys_modes[2]
+        asst_text = f"<think>\n{think}\n</think>\n\n{ans}"
+        records.append(
+            {
+                "id": f"v4_{slug}",
+                "category": "identity",
+                "domain": "identity",
+                "task_type": None,
+                "ce_only": True,
+                "source": "v4_muse_identity_curated",
+                "system": sys_p,
+                "prompt": user_q,
+                "expected_answer": None,
+                "thinking": think,
+                "answer": ans,
+                "assistant_text": asst_text,
+                "messages": [
+                    {"role": "system", "content": sys_p},
+                    {"role": "user", "content": user_q},
+                    {"role": "assistant", "content": asst_text},
+                ],
+                "meta": {
+                    "teacher": "curated_muse_identity",
+                    "v4_knowledge_mix": True,
+                    "ce_only": True,
+                    "domain": "identity",
+                    "think_chars": len(think),
+                    "answer_chars": len(ans),
+                },
+            }
+        )
+    return records
+
+
+def build_v4_seed_prompts() -> List[PromptItem]:
+    """Builds strictly disjoint V4 Specialist MCQ + Cold Factual + Calibrated Abstention + V3 Replay seeds."""
+    ev_mod = _get_eval_mod()
     items: List[PromptItem] = []
-    if include_v3:
+
+    for slug, dom, q, opts, ans in V4_SPECIALIST_MCQ_SEEDS:
+        letters = list(ev_mod.MCQ_LETTERS_10[: len(opts)])
+        items.append(
+            PromptItem(
+                id=slug,
+                category="specialist_mcq",
+                prompt=ev_mod.format_mcq_prompt(q, opts, letters=letters),
+                system=V4_KNOWLEDGE_SYSTEM_PROMPT,
+                expected_answer=ans,
+                valid_options=letters,
+                source=f"v4_mcq_seed:{dom}",
+            )
+        )
+
+    for slug, dom, diff, q, aliases in V4_COLD_FACT_SEEDS:
+        items.append(
+            PromptItem(
+                id=slug,
+                category="cold_facts",
+                prompt=ev_mod.format_cold_fact_prompt(q),
+                system=V4_KNOWLEDGE_SYSTEM_PROMPT,
+                expected_answer=aliases[0],
+                expected_aliases=list(aliases),
+                expect_abstention=False,
+                difficulty=diff,
+                source=f"v4_fact_seed:{dom}",
+            )
+        )
+
+    for slug, q in V4_CALIBRATION_ABSTENTION_SEEDS:
+        items.append(
+            PromptItem(
+                id=slug,
+                category="cold_facts",
+                prompt=ev_mod.format_cold_fact_prompt(q),
+                system=V4_KNOWLEDGE_SYSTEM_PROMPT,
+                expected_answer="I don't know",
+                expected_aliases=[],
+                expect_abstention=True,
+                difficulty="unanswerable",
+                source="v4_calibration_abstention_seed",
+            )
+        )
+
+    # Include V3 replay seeds (re-tagged with V4 system prompt)
+    for it in build_v3_seed_prompts():
+        it.system = V4_KNOWLEDGE_SYSTEM_PROMPT
+        items.append(it)
+
+    return items
+
+
+def build_seed_prompts(
+    include_hard: bool = False,
+    include_v3: bool = False,
+    include_v4: bool = False,
+) -> List[PromptItem]:
+    items: List[PromptItem] = []
+    if include_v4:
+        items.extend(build_v4_seed_prompts())
+    elif include_v3:
         items.extend(build_v3_seed_prompts())
+    sys_p = V4_KNOWLEDGE_SYSTEM_PROMPT if include_v4 else (V3_CRISP_SYSTEM_PROMPT if include_v3 else DEFAULT_SYSTEM_PROMPT)
     for cat, text, expected, req_code in BUILTIN_SEED_SPECS:
         items.append(
             PromptItem(
                 id=make_prompt_id(cat, text),
                 category=cat,
                 prompt=text,
-                system=V3_CRISP_SYSTEM_PROMPT if include_v3 else DEFAULT_SYSTEM_PROMPT,
+                system=sys_p,
                 expected_answer=expected,
                 require_code=req_code,
                 source="builtin_seed",
@@ -1093,7 +1538,7 @@ def build_seed_prompts(include_hard: bool = False, include_v3: bool = False) -> 
                     id=make_prompt_id(cat, text),
                     category=cat,
                     prompt=text,
-                    system=V3_CRISP_SYSTEM_PROMPT if include_v3 else DEFAULT_SYSTEM_PROMPT,
+                    system=sys_p,
                     expected_answer=expected,
                     require_code=req_code,
                     source="hard_seed",
@@ -1150,11 +1595,12 @@ def load_hf_prompt_mix(
     seed: int = 42,
     hard_mix: bool = False,
     v3_code_rust_mix: bool = False,
+    v4_knowledge_mix: bool = False,
     exclude_hashes: Optional[Set[str]] = None,
 ) -> List[PromptItem]:
     """Loads a balanced high-bar prompt mix from open HuggingFace datasets.
 
-    Standard mix (`hard_mix=False, v3_code_rust_mix=False`):
+    Standard mix (`hard_mix=False, v3_code_rust_mix=False, v4_knowledge_mix=False`):
       - 35% math (15% GSM8K train + 20% competition math)
       - 30% code (Magicoder-OSS-Instruct-75K -> Evol-Instruct-Code-80k)
       - 35% analysis / general / Muse creative (`smol-magpie-ultra` -> `oasst2`)
@@ -1168,10 +1614,15 @@ def load_hf_prompt_mix(
     V3 Crisp Code/Rust mix (`v3_code_rust_mix=True`):
       - STRICTLY excludes ALL 290 eval_suite.py tasks (GSM8K:test, MATH-500:test,
         HumanEval:test, MBPP:test, BUILTIN_PYTHON_50, BUILTIN_RUST_10, BUILTIN_INSTRUCTION_30).
-      - 38% hard train-only math (`NuminaMath-CoT` / `competition_math` / small `gsm8k:train`)
-      - 37% execution-verified Python with real unit tests (`mbpp:train`, `KodCode`, curated)
-      - 13% Rust algorithmic/systems prompts (verified via `rustc --edition 2021 --test`)
-      - 12% crisp instruction-following & anti-repetition tasks
+      - 38% hard train-only math, 37% exec-verified Python, 13% Rust, 12% Instruction.
+
+    V4 Knowledge + Factual + Replay mix (`v4_knowledge_mix=True`):
+      - STRICTLY excludes ALL 540 eval_suite.py tasks (290 V3 + 250 V4 Knowledge/Factual)
+        PLUS full test/validation splits of MMLU-Pro, MedQA, MedMCQA:val, ARC-Challenge:test,
+        SciQ:test, TriviaQA:val, NQ-Open:val, and SimpleQA:test!
+      - 35% Specialist MCQ (train-only: MMLU aux_train, MedMCQA train, MedQA train, LexGLUE CaseHOLD train, SciQ train, ARC train, OpenBookQA train)
+      - 30% Cold Factual Recall (train-only, ZERO context: TriviaQA rc.nocontext train + NQ-Open train)
+      - 35% V3 Replay mix (Math 12%, Python 11%, Rust 7%, Instruction 5%)
     """
     try:
         from datasets import load_dataset  # type: ignore
@@ -1183,8 +1634,25 @@ def load_hf_prompt_mix(
     items: List[PromptItem] = []
     seen_ids: Set[str] = set()
     excl: Set[str] = set(exclude_hashes or ())
+    excl_fps: Set[str] = set()
     excl_entry_points: Set[str] = set()
-    sys_prompt = V3_CRISP_SYSTEM_PROMPT if v3_code_rust_mix else DEFAULT_SYSTEM_PROMPT
+    sys_prompt = (
+        V4_KNOWLEDGE_SYSTEM_PROMPT
+        if v4_knowledge_mix
+        else (V3_CRISP_SYSTEM_PROMPT if v3_code_rust_mix else DEFAULT_SYSTEM_PROMPT)
+    )
+    ev_mod = _get_eval_mod()
+
+    def register_excl_text(txt: str) -> None:
+        raw = (txt or "").strip()
+        if not raw:
+            return
+        excl.add(prompt_text_hash(raw))
+        excl_fps.update(_extract_dedup_ngram_fps(raw))
+        stem = extract_question_stem(raw)
+        if stem and stem != raw:
+            excl.add(prompt_text_hash(stem))
+            excl_fps.update(_extract_dedup_ngram_fps(stem))
 
     def try_load(name: str, config: Optional[str], split: str):
         try:
@@ -1193,40 +1661,60 @@ def load_hf_prompt_mix(
             print(f"[01_generate_cot] Skipping HF dataset {name} ({config}/{split}): {exc}", file=sys.stderr)
             return None
 
-    # Auto-exclude ALL eval benchmarks so training sets can NEVER leak eval test problems.
-    if hard_mix or v3_code_rust_mix:
+    # Auto-exclude ALL eval benchmarks so training sets can NEVER leak eval test/val problems.
+    if hard_mix or v3_code_rust_mix or v4_knowledge_mix:
         auto_excl = 0
         eval_specs: List[Tuple[str, Optional[str], str, Tuple[str, ...], Optional[str]]] = [
             ("HuggingFaceH4/MATH-500", None, "test", ("problem",), None),
             ("openai/gsm8k", "main", "test", ("question",), None),
         ]
-        if v3_code_rust_mix:
+        if v3_code_rust_mix or v4_knowledge_mix:
             eval_specs.extend([
                 ("openai/openai_humaneval", None, "test", ("prompt",), "entry_point"),
                 ("google-research-datasets/mbpp", "sanitized", "test", ("prompt", "text"), "code"),
                 ("google-research-datasets/mbpp", "full", "test", ("text", "prompt"), "code"),
             ])
-            # Also exclude ALL built-in eval_suite.py fallbacks (Python-50, Rust-10, Instruction-30, Math)
+        if v4_knowledge_mix:
+            eval_specs.extend([
+                ("TIGER-Lab/MMLU-Pro", None, "test", ("question",), None),
+                ("GBaker/MedQA-USMLE-4-options", None, "test", ("question",), None),
+                ("openlifescienceai/medmcqa", None, "validation", ("question",), None),
+                ("allenai/ai2_arc", "ARC-Challenge", "test", ("question",), None),
+                ("allenai/sciq", None, "test", ("question",), None),
+                ("mandarjoshi/trivia_qa", "rc.nocontext", "validation", ("question",), None),
+                ("google-research-datasets/nq_open", None, "validation", ("question",), None),
+                ("basicv8vc/SimpleQA", None, "test", ("problem", "question"), None),
+            ])
+        if v3_code_rust_mix or v4_knowledge_mix:
+            # Also exclude ALL built-in eval_suite.py fallbacks (290 V3 + V4 knowledge/factual)
             try:
-                ev_mod = _get_eval_mod()
                 for q, _ in getattr(ev_mod, "BUILTIN_GSM8K_FALLBACK", ()):
-                    excl.add(prompt_text_hash(q))
+                    register_excl_text(q)
                     auto_excl += 1
                 for q, _ in getattr(ev_mod, "BUILTIN_MATH500_FALLBACK", ()):
-                    excl.add(prompt_text_hash(q))
+                    register_excl_text(q)
                     auto_excl += 1
                 for _sl, ep, spec_txt, _t, _r in getattr(ev_mod, "BUILTIN_PYTHON_50", ()):
-                    excl.add(prompt_text_hash(spec_txt))
+                    register_excl_text(spec_txt)
                     if ep:
                         excl_entry_points.add(ep.strip().lower())
                     auto_excl += 1
                 for _sl, ep, pr_txt, _t, _r in getattr(ev_mod, "BUILTIN_RUST_10", ()):
-                    excl.add(prompt_text_hash(pr_txt))
+                    register_excl_text(pr_txt)
                     if ep:
                         excl_entry_points.add(ep.strip().lower())
                     auto_excl += 1
                 for _sl, pr_txt, _vid, _va in getattr(ev_mod, "BUILTIN_INSTRUCTION_30", ()):
-                    excl.add(prompt_text_hash(pr_txt))
+                    register_excl_text(pr_txt)
+                    auto_excl += 1
+                for _sl, _dom, q_txt, _opts, _ans in getattr(ev_mod, "BUILTIN_MMLU_PRO_FALLBACK", ()):
+                    register_excl_text(q_txt)
+                    auto_excl += 1
+                for _sl, _dom, q_txt, _opts, _ans in getattr(ev_mod, "BUILTIN_SPECIALIST_QA_FALLBACK", ()):
+                    register_excl_text(q_txt)
+                    auto_excl += 1
+                for _sl, _dom, q_txt, _als in getattr(ev_mod, "BUILTIN_COLD_FACTS_FALLBACK", ()):
+                    register_excl_text(q_txt)
                     auto_excl += 1
             except Exception as exc:
                 print(f"[01_generate_cot] Warning: could not load eval_suite built-ins for exclusion: {exc}", file=sys.stderr)
@@ -1240,7 +1728,7 @@ def load_hf_prompt_mix(
                     excl_entry_points.add(str(row["entry_point"]).strip().lower())
                 elif ep_field == "code" and row.get("code"):
                     try:
-                        ep_val = _get_eval_mod()._extract_mbpp_entry_point(str(row["code"]))
+                        ep_val = ev_mod._extract_mbpp_entry_point(str(row["code"]))
                         if ep_val:
                             excl_entry_points.add(ep_val.strip().lower())
                     except Exception:
@@ -1248,24 +1736,30 @@ def load_hf_prompt_mix(
                 for fn in field_names:
                     q_txt = str(row.get(fn, "")).strip()
                     if q_txt:
-                        excl.add(prompt_text_hash(q_txt))
+                        register_excl_text(q_txt)
                         auto_excl += 1
                         break
         if auto_excl > 0:
             print(
-                f"[01_generate_cot] Auto-excluded {auto_excl} eval-test prompts "
-                f"and {len(excl_entry_points)} eval entry points (zero test contamination)."
+                f"[01_generate_cot] Auto-excluded {auto_excl} eval-test/val prompts "
+                f"({len(excl)} hashes, {len(excl_fps)} n-gram fps, {len(excl_entry_points)} entry points; zero contamination)."
             )
 
     def is_excluded(raw_q: str, wrapped_q: str = "", entry_point: Optional[str] = None) -> bool:
         if entry_point and entry_point.strip().lower() in excl_entry_points:
             return True
-        if not excl:
+        if not excl and not excl_fps:
             return False
-        if prompt_text_hash(raw_q) in excl:
-            return True
-        if wrapped_q and prompt_text_hash(wrapped_q) in excl:
-            return True
+        for cand in (raw_q, wrapped_q, extract_question_stem(raw_q), extract_question_stem(wrapped_q)):
+            if not cand:
+                continue
+            if prompt_text_hash(cand) in excl:
+                return True
+            if excl_fps:
+                fps = _extract_dedup_ngram_fps(cand)
+                hits = fps & excl_fps
+                if len(hits) >= 2 or (len(fps) == 1 and len(hits) == 1):
+                    return True
         return False
 
     def add_item(item: PromptItem, raw_q: str = "") -> bool:
@@ -1277,7 +1771,21 @@ def load_hf_prompt_mix(
         items.append(item)
         return True
 
-    if v3_code_rust_mix:
+    target_v4_mcq = 0
+    target_v4_facts = 0
+    if v4_knowledge_mix:
+        target_v4_mcq = int(num_prompts * 0.35)
+        target_v4_facts = int(num_prompts * 0.30)
+        target_gsm8k = int(num_prompts * 0.03)
+        target_math_comp = int(num_prompts * 0.09)
+        target_py_exec = int(num_prompts * 0.11)
+        target_rust = int(num_prompts * 0.07)
+        target_code = 0
+        target_general = max(
+            0,
+            num_prompts - target_v4_mcq - target_v4_facts - target_gsm8k - target_math_comp - target_py_exec - target_rust,
+        )
+    elif v3_code_rust_mix:
         target_gsm8k = int(num_prompts * 0.06)
         target_math_comp = int(num_prompts * 0.32)
         target_py_exec = int(num_prompts * 0.37)
@@ -1298,6 +1806,310 @@ def load_hf_prompt_mix(
         target_rust = 0
         target_code = int(num_prompts * 0.30)
         target_general = max(0, num_prompts - target_gsm8k - target_math_comp - target_code)
+
+    # 0a. V4 Specialist MCQ (strictly train / auxiliary_train splits ONLY!)
+    if v4_knowledge_mix and target_v4_mcq > 0:
+        mcq_added = 0
+        mcq_quotas = [
+            ("mmlu_aux", int(target_v4_mcq * 0.32)),
+            ("medmcqa", int(target_v4_mcq * 0.22)),
+            ("medqa", int(target_v4_mcq * 0.12)),
+            ("casehold", int(target_v4_mcq * 0.14)),
+            ("sciq", int(target_v4_mcq * 0.10)),
+            ("arc", int(target_v4_mcq * 0.06)),
+            ("openbookqa", max(1, target_v4_mcq - int(target_v4_mcq * 0.96))),
+        ]
+        qmap = dict(mcq_quotas)
+
+        # cais/mmlu auxiliary_train
+        ds = try_load("cais/mmlu", "all", "auxiliary_train")
+        if ds is not None and qmap["mmlu_aux"] > 0:
+            n_r = len(ds)
+            cap = qmap["mmlu_aux"]
+            idxs = rng.sample(range(n_r), min(n_r, cap * 3 + 256))
+            cnt = 0
+            for i in idxs:
+                if cnt >= cap:
+                    break
+                row = ds[i]
+                q = str(row.get("question") or "").strip()
+                choices = [str(c).strip() for c in (row.get("choices") or [])]
+                ans_idx = row.get("answer")
+                if not q or len(choices) < 2 or not isinstance(ans_idx, int) or not (0 <= ans_idx < len(choices)):
+                    continue
+                letters = list(ev_mod.MCQ_LETTERS_10[: len(choices)])
+                prompt = ev_mod.format_mcq_prompt(q, choices, letters=letters)
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("specialist_mcq", prompt),
+                        category="specialist_mcq",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        expected_answer=letters[ans_idx],
+                        valid_options=letters,
+                        source="cais/mmlu:auxiliary_train",
+                    ),
+                    raw_q=q,
+                ):
+                    cnt += 1
+                    mcq_added += 1
+
+        # openlifescienceai/medmcqa train (NEVER test — test has cop=-1!)
+        ds = try_load("openlifescienceai/medmcqa", None, "train")
+        if ds is not None and qmap["medmcqa"] > 0:
+            n_r = len(ds)
+            cap = qmap["medmcqa"]
+            idxs = rng.sample(range(n_r), min(n_r, cap * 3 + 256))
+            cnt = 0
+            for i in idxs:
+                if cnt >= cap:
+                    break
+                row = ds[i]
+                q = str(row.get("question") or "").strip()
+                cop = row.get("cop")
+                if not q or cop not in (0, 1, 2, 3):
+                    continue
+                opts = [str(row.get(k) or "").strip() for k in ("opa", "opb", "opc", "opd")]
+                if not all(opts):
+                    continue
+                ans = ("A", "B", "C", "D")[int(cop)]
+                prompt = ev_mod.format_mcq_prompt(q, opts, letters=["A", "B", "C", "D"])
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("specialist_mcq", prompt),
+                        category="specialist_mcq",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        expected_answer=ans,
+                        valid_options=["A", "B", "C", "D"],
+                        source="openlifescienceai/medmcqa:train",
+                    ),
+                    raw_q=q,
+                ):
+                    cnt += 1
+                    mcq_added += 1
+
+        # GBaker/MedQA-USMLE-4-options train
+        ds = try_load("GBaker/MedQA-USMLE-4-options", None, "train")
+        if ds is not None and qmap["medqa"] > 0:
+            n_r = len(ds)
+            cap = qmap["medqa"]
+            idxs = rng.sample(range(n_r), min(n_r, cap * 3 + 128))
+            cnt = 0
+            for i in idxs:
+                if cnt >= cap:
+                    break
+                row = ds[i]
+                q = str(row.get("question") or "").strip()
+                opt_map = row.get("options") or {}
+                ans = str(row.get("answer_idx") or "").strip().upper()
+                if not q or not isinstance(opt_map, dict) or ans not in ("A", "B", "C", "D"):
+                    continue
+                opts = [str(opt_map.get(k) or "").strip() for k in ("A", "B", "C", "D")]
+                if not all(opts):
+                    continue
+                prompt = ev_mod.format_mcq_prompt(q, opts, letters=["A", "B", "C", "D"])
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("specialist_mcq", prompt),
+                        category="specialist_mcq",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        expected_answer=ans,
+                        valid_options=["A", "B", "C", "D"],
+                        source="GBaker/MedQA-USMLE-4-options:train",
+                    ),
+                    raw_q=q,
+                ):
+                    cnt += 1
+                    mcq_added += 1
+
+        # coastalcph/lex_glue case_hold train (Law specialist MCQ)
+        ds = try_load("coastalcph/lex_glue", "case_hold", "train")
+        if ds is not None and qmap["casehold"] > 0:
+            n_r = len(ds)
+            cap = qmap["casehold"]
+            idxs = rng.sample(range(n_r), min(n_r, cap * 3 + 128))
+            cnt = 0
+            for i in idxs:
+                if cnt >= cap:
+                    break
+                row = ds[i]
+                ctx = str(row.get("context") or "").strip()
+                endings = [str(e).strip() for e in (row.get("endings") or [])]
+                lbl = row.get("label")
+                if not (30 <= len(ctx) <= 2200) or len(endings) < 2 or not isinstance(lbl, int) or not (0 <= lbl < len(endings)):
+                    continue
+                q = f"Select the correct legal holding statement that best fits `<HOLDING>` in the following judicial context:\n\n{ctx}"
+                letters = list(ev_mod.MCQ_LETTERS_10[: len(endings)])
+                prompt = ev_mod.format_mcq_prompt(q, endings, letters=letters)
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("specialist_mcq", prompt),
+                        category="specialist_mcq",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        expected_answer=letters[lbl],
+                        valid_options=letters,
+                        source="coastalcph/lex_glue:case_hold:train",
+                    ),
+                    raw_q=ctx,
+                ):
+                    cnt += 1
+                    mcq_added += 1
+
+        # allenai/sciq train (NEVER pass `support` context!)
+        ds = try_load("allenai/sciq", None, "train")
+        if ds is not None and qmap["sciq"] > 0:
+            n_r = len(ds)
+            cap = qmap["sciq"]
+            idxs = rng.sample(range(n_r), min(n_r, cap * 3 + 128))
+            cnt = 0
+            for i in idxs:
+                if cnt >= cap:
+                    break
+                row = ds[i]
+                q = str(row.get("question") or "").strip()
+                corr = str(row.get("correct_answer") or "").strip()
+                dists = [str(row.get(f"distractor{k}") or "").strip() for k in (1, 2, 3)]
+                if not q or not corr or not all(dists):
+                    continue
+                opts = [corr] + dists
+                perm = list(range(4))
+                rng.shuffle(perm)
+                shuf = [opts[p] for p in perm]
+                ans = ("A", "B", "C", "D")[perm.index(0)]
+                prompt = ev_mod.format_mcq_prompt(q, shuf, letters=["A", "B", "C", "D"])
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("specialist_mcq", prompt),
+                        category="specialist_mcq",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        expected_answer=ans,
+                        valid_options=["A", "B", "C", "D"],
+                        source="allenai/sciq:train",
+                    ),
+                    raw_q=q,
+                ):
+                    cnt += 1
+                    mcq_added += 1
+
+        # allenai/ai2_arc ARC-Challenge + ARC-Easy train & allenai/openbookqa train
+        for ds_name, ds_cfg, ds_split, cap, src_tag in (
+            ("allenai/ai2_arc", "ARC-Challenge", "train", max(1, qmap["arc"] // 2), "allenai/ai2_arc:ARC-Challenge:train"),
+            ("allenai/ai2_arc", "ARC-Easy", "train", max(1, qmap["arc"] - qmap["arc"] // 2), "allenai/ai2_arc:ARC-Easy:train"),
+            ("allenai/openbookqa", "main", "train", qmap["openbookqa"], "allenai/openbookqa:train"),
+        ):
+            if cap <= 0:
+                continue
+            ds = try_load(ds_name, ds_cfg, ds_split)
+            if ds is None:
+                continue
+            n_r = len(ds)
+            idxs = rng.sample(range(n_r), min(n_r, cap * 3 + 64))
+            cnt = 0
+            for i in idxs:
+                if cnt >= cap:
+                    break
+                row = ds[i]
+                q = str(row.get("question") or row.get("question_stem") or "").strip()
+                ch = row.get("choices") or {}
+                texts = [str(x).strip() for x in (ch.get("text") or [])]
+                raw_labels = [str(x).strip().upper() for x in (ch.get("label") or [])]
+                ans_key = str(row.get("answerKey") or "").strip().upper()
+                if not q or len(texts) < 2 or len(texts) != len(raw_labels) or ans_key not in raw_labels:
+                    continue
+                letters = list(ev_mod.MCQ_LETTERS_10[: len(texts)])
+                ans = letters[raw_labels.index(ans_key)]
+                prompt = ev_mod.format_mcq_prompt(q, texts, letters=letters)
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("specialist_mcq", prompt),
+                        category="specialist_mcq",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        expected_answer=ans,
+                        valid_options=letters,
+                        source=src_tag,
+                    ),
+                    raw_q=q,
+                ):
+                    cnt += 1
+                    mcq_added += 1
+
+    # 0b. V4 Cold Factual Recall (strictly train splits ONLY, ZERO context!)
+    if v4_knowledge_mix and target_v4_facts > 0:
+        fact_added = 0
+        tqa_cap = int(target_v4_facts * 0.60)
+        nq_cap = target_v4_facts - tqa_cap
+
+        ds_tqa = try_load("mandarjoshi/trivia_qa", "rc.nocontext", "train")
+        if ds_tqa is not None and tqa_cap > 0:
+            n_r = len(ds_tqa)
+            idxs = rng.sample(range(n_r), min(n_r, tqa_cap * 3 + 256))
+            cnt = 0
+            for i in idxs:
+                if cnt >= tqa_cap:
+                    break
+                row = ds_tqa[i]
+                q = str(row.get("question") or "").strip()
+                ans_obj = row.get("answer") or {}
+                val = str(ans_obj.get("value") or "").strip()
+                aliases: List[str] = []
+                for x in [val] + list(ans_obj.get("aliases") or []) + list(ans_obj.get("normalized_aliases") or []):
+                    xs = str(x).strip()
+                    if xs and xs not in aliases:
+                        aliases.append(xs)
+                if not q or not val or len(val) > 64 or not aliases:
+                    continue
+                prompt = ev_mod.format_cold_fact_prompt(q)
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("cold_facts", prompt),
+                        category="cold_facts",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        expected_answer=val,
+                        expected_aliases=aliases,
+                        source="mandarjoshi/trivia_qa:rc.nocontext:train",
+                    ),
+                    raw_q=q,
+                ):
+                    cnt += 1
+                    fact_added += 1
+
+        ds_nq = try_load("google-research-datasets/nq_open", None, "train")
+        if ds_nq is not None and nq_cap > 0:
+            n_r = len(ds_nq)
+            need = max(nq_cap, target_v4_facts - fact_added)
+            idxs = rng.sample(range(n_r), min(n_r, need * 3 + 256))
+            cnt = 0
+            for i in idxs:
+                if cnt >= need:
+                    break
+                row = ds_nq[i]
+                q = str(row.get("question") or "").strip()
+                if q and not q.endswith("?"):
+                    q = q + "?"
+                aliases = [str(a).strip() for a in (row.get("answer") or []) if str(a).strip() and len(str(a).strip()) <= 64]
+                if not q or not aliases:
+                    continue
+                prompt = ev_mod.format_cold_fact_prompt(q)
+                if add_item(
+                    PromptItem(
+                        id=make_prompt_id("cold_facts", prompt),
+                        category="cold_facts",
+                        prompt=prompt,
+                        system=sys_prompt,
+                        expected_answer=aliases[0],
+                        expected_aliases=aliases,
+                        source="google-research-datasets/nq_open:train",
+                    ),
+                    raw_q=q,
+                ):
+                    cnt += 1
+                    fact_added += 1
 
     # 1. GSM8K math (train split ONLY) with exact ground-truth numeric answers
     gsm_added = 0
@@ -1331,11 +2143,10 @@ def load_hf_prompt_mix(
 
     # 2. Competition math: NEVER load MATH-500 test (zero test-set leakage!)
     math_comp_added = 0
-    if hard_mix or v3_code_rust_mix:
+    if hard_mix or v3_code_rust_mix or v4_knowledge_mix:
         math_sources = [
             ("AI-MO/NuminaMath-CoT", None, "train", "numina_math_cot"),
             ("qwedsacf/competition_math", None, "train", "competition_math"),
-            ("hendrycks/competition_math", None, "train", "hendrycks_math"),
         ]
     else:
         math_sources = [
@@ -1360,7 +2171,7 @@ def load_hf_prompt_mix(
             if not (15 <= len(q) <= 3000):
                 continue
             exp = str(row.get("answer", "")).strip() or _extract_boxed_answer(str(row.get("solution", "")))
-            if (hard_mix or v3_code_rust_mix) and not exp:
+            if (hard_mix or v3_code_rust_mix or v4_knowledge_mix) and not exp:
                 continue
             prompt = f"{q}\n\nShow clear reasoning and put the final answer in \\boxed{{...}}."
             if add_item(
@@ -1376,8 +2187,8 @@ def load_hf_prompt_mix(
             ):
                 math_comp_added += 1
 
-    # 3a. V3 Execution-verified Python with real unit tests (`mbpp:train`, `KodCode`, Magicoder Python backfill)
-    if v3_code_rust_mix and target_py_exec > 0:
+    # 3a. V3/V4 Execution-verified Python with real unit tests (`mbpp:train`, `KodCode`, Magicoder Python backfill)
+    if (v3_code_rust_mix or v4_knowledge_mix) and target_py_exec > 0:
         py_added = 0
         ev_mod = _get_eval_mod()
         # First: MBPP train splits (strictly train split ONLY; test split excluded above!)
@@ -1481,8 +2292,8 @@ def load_hf_prompt_mix(
         if py_added < target_py_exec:
             target_code += (target_py_exec - py_added)
 
-    # 3b. V3 Rust prompts from HF Magicoder (`lang == 'rust'`) supplementing V3_RUST_UNITTEST_SEEDS
-    if v3_code_rust_mix and target_rust > 0:
+    # 3b. V3/V4 Rust prompts from HF Magicoder (`lang == 'rust'`) supplementing V3_RUST_UNITTEST_SEEDS
+    if (v3_code_rust_mix or v4_knowledge_mix) and target_rust > 0:
         rust_added = 0
         ds_mc = try_load("ise-uiuc/Magicoder-OSS-Instruct-75K", None, "train")
         if ds_mc is not None:
@@ -1593,7 +2404,7 @@ def load_hf_prompt_mix(
                 continue
             q = _extract_first_user_turn(row)
             if 20 <= len(q) <= 2500:
-                cat = "instruction" if v3_code_rust_mix else _classify_magpie_category(row.get("category"))
+                cat = "instruction" if (v3_code_rust_mix or v4_knowledge_mix) else _classify_magpie_category(row.get("category"))
                 if add_item(
                     PromptItem(
                         id=make_prompt_id(cat, q),
@@ -2368,13 +3179,17 @@ def filter_cot_sample(
         return FilterResult(accepted=False, reason=f"think_too_short({len(thinking)})")
     if len(thinking) > cfg.max_think_chars:
         return FilterResult(accepted=False, reason=f"think_too_long({len(thinking)})")
-    if len(answer) < cfg.min_answer_chars:
+    min_ans_lim = 1 if item.category in ("specialist_mcq", "cold_facts") else cfg.min_answer_chars
+    if len(answer) < min_ans_lim:
         return FilterResult(accepted=False, reason=f"answer_too_short({len(answer)})")
     if len(answer) > cfg.max_answer_chars:
         return FilterResult(accepted=False, reason=f"answer_too_long({len(answer)})")
     if cfg.max_math_answer_chars > 0 and item.category == "math" and len(answer) > cfg.max_math_answer_chars:
         return FilterResult(accepted=False, reason=f"math_answer_too_verbose({len(answer)}>{cfg.max_math_answer_chars})")
-    if len(thinking) + len(answer) < cfg.min_total_chars:
+    if cfg.max_factual_answer_chars > 0 and item.category in ("specialist_mcq", "cold_facts") and len(answer) > cfg.max_factual_answer_chars:
+        return FilterResult(accepted=False, reason=f"factual_answer_too_verbose({len(answer)}>{cfg.max_factual_answer_chars})")
+    min_tot_lim = 45 if item.category in ("specialist_mcq", "cold_facts") else cfg.min_total_chars
+    if len(thinking) + len(answer) < min_tot_lim:
         return FilterResult(accepted=False, reason="total_too_short")
 
     # Repetition / loop checks on thinking & answer
@@ -2385,8 +3200,31 @@ def filter_cot_sample(
     if rep_a:
         return FilterResult(accepted=False, reason=f"answer_{rep_a_reason}", metrics=m_a)
 
-    # Ground-truth check when available
-    if item.expected_answer is not None:
+    # Ground-truth check when available (Specialist MCQ, Cold Factual Recall / Abstention, or Math)
+    factual_status = ""
+    if item.category == "specialist_mcq" and item.expected_answer is not None:
+        ev_mod = _get_eval_mod()
+        norm_asst = f"<think>\n{thinking}\n</think>\n\n{answer}"
+        mcq_ok, mcq_reason, _ = ev_mod.grade_mcq_response(
+            norm_asst, item.expected_answer, valid_letters=item.valid_options
+        )
+        if not mcq_ok:
+            return FilterResult(accepted=False, reason=mcq_reason)
+        factual_status = "mcq_verified"
+    elif item.category == "cold_facts" and (item.expect_abstention or item.expected_aliases or item.expected_answer is not None):
+        ev_mod = _get_eval_mod()
+        norm_asst = f"<think>\n{thinking}\n</think>\n\n{answer}"
+        if item.expect_abstention:
+            if not ev_mod.is_abstention(answer):
+                return FilterResult(accepted=False, reason="expected_honest_abstention")
+            factual_status = "abstention_verified"
+        else:
+            aliases = item.expected_aliases or ([item.expected_answer] if item.expected_answer else [])
+            f_out, f_reason, _ = ev_mod.grade_cold_fact_response(norm_asst, aliases)
+            if f_out != "correct":
+                return FilterResult(accepted=False, reason=f"factual_{f_out}:{f_reason}")
+            factual_status = "fact_verified"
+    elif item.expected_answer is not None:
         ok, gt_reason = verify_expected_answer(answer, item.expected_answer, cfg)
         if not ok:
             return FilterResult(accepted=False, reason=gt_reason)
@@ -2447,6 +3285,7 @@ def filter_cot_sample(
         "think_chars": len(thinking),
         "answer_chars": len(answer),
         **({"echo_stripped": True} if echo_stripped else {}),
+        **({"factual_verify": factual_status} if factual_status else {}),
         **({"instr_verify": instr_status} if instr_status else {}),
         **({"code_verify": code_status} if code_status else {}),
         **{f"think_{k}": v for k, v in m_t.items()},
@@ -2548,17 +3387,33 @@ async def run_generation(args: argparse.Namespace) -> None:
     if rej_path is not None:
         rej_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Resolve --v3-code-rust-mix / --hard-mix smart defaults
+    # Resolve --v4-knowledge-mix / --v3-code-rust-mix / --hard-mix smart defaults
     reasoning_effort = args.reasoning_effort
     max_tokens = args.max_tokens
     verify_code = bool(args.verify_code)
     max_think_chars = args.max_think_chars
     max_math_answer_chars = args.max_math_answer_chars
+    max_factual_answer_chars = args.max_factual_answer_chars
     reject_prompt_echo = bool(args.reject_prompt_echo)
     strip_prompt_echo = bool(args.strip_prompt_echo)
     check_think_phrases = False
 
-    if args.v3_code_rust_mix:
+    if args.v4_knowledge_mix:
+        if not reasoning_effort:
+            reasoning_effort = "medium"
+        if max_tokens <= 0:
+            max_tokens = 1536
+        if not args.no_verify_code:
+            verify_code = True
+        if max_think_chars <= 0 or max_think_chars == 16000:
+            max_think_chars = 1900  # Crisp V4 budget: think <= 450 tokens
+        if max_math_answer_chars <= 0:
+            max_math_answer_chars = 650
+        if max_factual_answer_chars <= 0:
+            max_factual_answer_chars = 450
+        reject_prompt_echo = True
+        check_think_phrases = True
+    elif args.v3_code_rust_mix:
         if not reasoning_effort:
             reasoning_effort = "medium"
         if max_tokens <= 0:
@@ -2586,11 +3441,34 @@ async def run_generation(args: argparse.Namespace) -> None:
 
     exclude_paths = [pathlib.Path(p) for p in (args.exclude_prompts_jsonl or []) if p]
     exclude_hashes = load_excluded_prompt_hashes(exclude_paths)
+    # Always register ALL built-in eval_suite.py V3+V4 prompts so --seed-only / --extra-prompts-jsonl can never leak!
+    if args.v4_knowledge_mix or args.v3_code_rust_mix or args.hard_mix:
+        ev_mod = _get_eval_mod()
+        for q, _ in getattr(ev_mod, "BUILTIN_GSM8K_FALLBACK", ()):
+            exclude_hashes.add(prompt_text_hash(q))
+        for q, _ in getattr(ev_mod, "BUILTIN_MATH500_FALLBACK", ()):
+            exclude_hashes.add(prompt_text_hash(q))
+        for _sl, _ep, sp, _t, _r in getattr(ev_mod, "BUILTIN_PYTHON_50", ()):
+            exclude_hashes.add(prompt_text_hash(sp))
+        for _sl, _ep, pr, _t, _r in getattr(ev_mod, "BUILTIN_RUST_10", ()):
+            exclude_hashes.add(prompt_text_hash(pr))
+        for _sl, pr, _vid, _va in getattr(ev_mod, "BUILTIN_INSTRUCTION_30", ()):
+            exclude_hashes.add(prompt_text_hash(pr))
+        for _sl, _dom, q, _opts, _ans in getattr(ev_mod, "BUILTIN_MMLU_PRO_FALLBACK", ()):
+            exclude_hashes.add(prompt_text_hash(q))
+        for _sl, _dom, q, _opts, _ans in getattr(ev_mod, "BUILTIN_SPECIALIST_QA_FALLBACK", ()):
+            exclude_hashes.add(prompt_text_hash(q))
+        for _sl, _dom, q, _als in getattr(ev_mod, "BUILTIN_COLD_FACTS_FALLBACK", ()):
+            exclude_hashes.add(prompt_text_hash(q))
     if exclude_hashes:
         print(f"[01_generate_cot] Loaded {len(exclude_hashes)} excluded eval/test prompt hashes.")
 
     # Assemble prompt pool
-    pool: List[PromptItem] = build_seed_prompts(include_hard=args.hard_mix, include_v3=args.v3_code_rust_mix)
+    pool: List[PromptItem] = build_seed_prompts(
+        include_hard=args.hard_mix,
+        include_v3=args.v3_code_rust_mix,
+        include_v4=args.v4_knowledge_mix,
+    )
     if args.extra_prompts_jsonl:
         pool.extend(load_extra_prompts_jsonl(pathlib.Path(args.extra_prompts_jsonl)))
     if not args.seed_only:
@@ -2600,11 +3478,17 @@ async def run_generation(args: argparse.Namespace) -> None:
                 seed=args.seed,
                 hard_mix=args.hard_mix,
                 v3_code_rust_mix=args.v3_code_rust_mix,
+                v4_knowledge_mix=args.v4_knowledge_mix,
                 exclude_hashes=exclude_hashes,
             )
         )
     if exclude_hashes:
-        pool = [it for it in pool if prompt_text_hash(it.prompt) not in exclude_hashes]
+        pool = [
+            it
+            for it in pool
+            if prompt_text_hash(it.prompt) not in exclude_hashes
+            and prompt_text_hash(extract_question_stem(it.prompt)) not in exclude_hashes
+        ]
 
     shard_items = deduplicate_and_shard(
         pool,
@@ -2614,12 +3498,26 @@ async def run_generation(args: argparse.Namespace) -> None:
         seed=args.seed,
     )
     seen = load_seen_ids(out_path, rej_path)
+
+    # In --v4-knowledge-mix, emit curated Muse identity traces DIRECTLY on shard 0 (never via Qwen3 teacher!)
+    if args.v4_knowledge_mix and args.shard_id == 0:
+        id_recs = build_v4_identity_traces()
+        id_written = 0
+        with out_path.open("a", encoding="utf-8", buffering=1) as id_f:
+            for rec in id_recs:
+                if rec["id"] not in seen:
+                    id_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    seen.add(rec["id"])
+                    id_written += 1
+        if id_written > 0:
+            print(f"[01_generate_cot] Emitted {id_written} curated Muse identity traces (domain='identity', ce_only=True) -> {out_path}")
+
     pending = [item for item in shard_items if item.id not in seen]
 
     print(
         f"[01_generate_cot] Shard {args.shard_id}/{args.num_shards} "
-        f"(v3_mix={args.v3_code_rust_mix}, hard_mix={args.hard_mix}, effort={reasoning_effort}, "
-        f"max_tokens={max_tokens}, max_think_chars={max_think_chars}, verify_code={verify_code}): "
+        f"(v4_mix={args.v4_knowledge_mix}, v3_mix={args.v3_code_rust_mix}, hard_mix={args.hard_mix}, "
+        f"effort={reasoning_effort}, max_tokens={max_tokens}, max_think_chars={max_think_chars}, verify_code={verify_code}): "
         f"total={len(shard_items)}, already_done={len(shard_items) - len(pending)}, pending={len(pending)}"
     )
     if not pending:
@@ -2638,6 +3536,7 @@ async def run_generation(args: argparse.Namespace) -> None:
         max_think_chars=max_think_chars,
         min_answer_chars=args.min_answer_chars,
         max_math_answer_chars=max_math_answer_chars,
+        max_factual_answer_chars=max_factual_answer_chars,
         verify_code=verify_code,
         code_exec_timeout=args.code_exec_timeout,
         rustc_timeout=args.rustc_timeout,
@@ -2732,11 +3631,15 @@ async def run_generation(args: argparse.Namespace) -> None:
                 rec = {
                     "id": item.id,
                     "category": item.category,
-                    "task_type": item.category if item.category in ("math", "python", "rust", "instruction") else None,
+                    "task_type": item.category if item.category in ("specialist_mcq", "cold_facts", "math", "python", "rust", "instruction") else None,
                     "source": item.source,
                     "system": item.system,
                     "prompt": item.prompt,
                     "expected_answer": item.expected_answer,
+                    "expected_aliases": item.expected_aliases,
+                    "valid_options": item.valid_options,
+                    "expect_abstention": item.expect_abstention,
+                    "difficulty": item.difficulty,
                     "require_code": item.require_code,
                     "entry_point": item.entry_point,
                     "test_code": item.test_code,
@@ -2755,6 +3658,7 @@ async def run_generation(args: argparse.Namespace) -> None:
                         "reasoning_effort": reasoning_effort,
                         "hard_mix": bool(args.hard_mix),
                         "v3_code_rust_mix": bool(args.v3_code_rust_mix),
+                        "v4_knowledge_mix": bool(args.v4_knowledge_mix),
                         "completion_tokens": comp_toks,
                         "finish_reason": choice.get("finish_reason"),
                         **res.metrics,
@@ -2922,14 +3826,105 @@ def run_smoke_test() -> Dict[str, Any]:
         assert r_rs_ok.accepted and r_rs_ok.metrics.get("code_verify") == "rust_unit_tests_passed", f"Rust failed: {r_rs_ok}"
         rs_checked = True
 
-    rep = {"status": "PASS", "v3_seed_counts": by_cat, "rust_unit_test_checked": rs_checked}
+    # 6. V4 Knowledge + Factual + Calibrated Abstention verification & zero-contamination across ALL V3+V4 fallbacks
+    v4_seeds = build_v4_seed_prompts()
+    v4_by_cat: Dict[str, int] = {}
+    for it in v4_seeds:
+        v4_by_cat[it.category] = v4_by_cat.get(it.category, 0) + 1
+    assert v4_by_cat.get("specialist_mcq", 0) >= 12 and v4_by_cat.get("cold_facts", 0) >= 20
+
+    for _sl, _dom, q_txt, _opts, _ans in getattr(ev_mod, "BUILTIN_MMLU_PRO_FALLBACK", ()):
+        eval_hashes.add(prompt_text_hash(q_txt))
+    for _sl, _dom, q_txt, _opts, _ans in getattr(ev_mod, "BUILTIN_SPECIALIST_QA_FALLBACK", ()):
+        eval_hashes.add(prompt_text_hash(q_txt))
+    for _sl, _dom, q_txt, _als in getattr(ev_mod, "BUILTIN_COLD_FACTS_FALLBACK", ()):
+        eval_hashes.add(prompt_text_hash(q_txt))
+
+    for it in v4_seeds:
+        stem = extract_question_stem(it.prompt)
+        assert prompt_text_hash(it.prompt) not in eval_hashes and prompt_text_hash(stem) not in eval_hashes, (
+            f"V4 seed {it.id} collided with eval_suite prompt!"
+        )
+
+    v4_cfg = FilterConfig(
+        max_think_chars=1900,
+        max_math_answer_chars=650,
+        max_factual_answer_chars=450,
+        verify_code=True,
+        reject_prompt_echo=True,
+        check_think_phrases=True,
+    )
+    mcq_it = next(x for x in v4_seeds if x.category == "specialist_mcq")
+    r_mcq_ok = filter_cot_sample(
+        mcq_it,
+        f"<think>Protamine sulfate is positively charged and neutralizes negatively charged heparin.</think>\nAnswer: {mcq_it.expected_answer}",
+        cfg=v4_cfg,
+    )
+    assert r_mcq_ok.accepted and r_mcq_ok.metrics.get("factual_verify") == "mcq_verified", f"V4 MCQ ok failed: {r_mcq_ok}"
+    r_mcq_bad = filter_cot_sample(
+        mcq_it,
+        "<think>Guessing vitamin K1 which is actually for warfarin rather than unfractionated heparin.</think>\nAnswer: A",
+        cfg=v4_cfg,
+    )
+    assert not r_mcq_bad.accepted and "mcq_mismatch" in r_mcq_bad.reason
+
+    fact_it = next(x for x in v4_seeds if x.category == "cold_facts" and not x.expect_abstention)
+    r_fact_ok = filter_cot_sample(
+        fact_it,
+        f"<think>Direct cold factual recall confirms the exact answer is {fact_it.expected_answer}.</think>\n{fact_it.expected_answer}",
+        cfg=v4_cfg,
+    )
+    assert r_fact_ok.accepted and r_fact_ok.metrics.get("factual_verify") == "fact_verified", f"V4 fact ok failed: {r_fact_ok}"
+    r_fact_bad = filter_cot_sample(
+        fact_it,
+        "<think>Confidently guessing a wrong entity for this cold fact question.</think>\nOsaka",
+        cfg=v4_cfg,
+    )
+    assert not r_fact_bad.accepted and "factual_hallucinated" in r_fact_bad.reason
+
+    abs_it = next(x for x in v4_seeds if x.expect_abstention)
+    r_abs_ok = filter_cot_sample(
+        abs_it,
+        "<think>This asks for an unknowable future or fictional private detail that cannot be verified reliably.</think>\nI don't know.",
+        cfg=v4_cfg,
+    )
+    assert r_abs_ok.accepted and r_abs_ok.metrics.get("factual_verify") == "abstention_verified", f"V4 abstention failed: {r_abs_ok}"
+    r_abs_bad = filter_cot_sample(
+        abs_it,
+        "<think>Fabricating a confident numerical stock price for a fictional future date.</think>\n$42.50",
+        cfg=v4_cfg,
+    )
+    assert not r_abs_bad.accepted and r_abs_bad.reason == "expected_honest_abstention"
+
+    # 7. Verify curated V4 Muse identity traces (~84 examples, blank/generic/Muse sys prompts, ce_only=True, zero Qwen self-claim)
+    id_traces = build_v4_identity_traces()
+    assert len(id_traces) >= 80, f"Expected >= 80 curated Muse identity traces, got {len(id_traces)}"
+    sys_seen = {r["system"] for r in id_traces}
+    assert "" in sys_seen and MUSE_IDENTITY_SYSTEM_PROMPT in sys_seen and "You are a helpful assistant." in sys_seen
+    for r in id_traces:
+        assert r["domain"] == "identity" and r["ce_only"] is True
+        assert "<think>\n" in r["assistant_text"] and "\n</think>\n\n" in r["assistant_text"]
+        assert "muse" in r["answer"].lower(), f"Identity answer missing 'Muse': {r['id']}"
+        ans_low = r["answer"].lower()
+        assert "i am qwen" not in ans_low and "i'm qwen" not in ans_low and "created by tongyi" not in ans_low and "developed by alibaba" not in ans_low, (
+            f"Identity answer wrongly claimed Qwen/Tongyi/Alibaba: {r['id']} -> {r['answer']}"
+        )
+
+    rep = {
+        "status": "PASS",
+        "v3_seed_counts": by_cat,
+        "v4_seed_counts": v4_by_cat,
+        "v4_identity_trace_count": len(id_traces),
+        "rust_unit_test_checked": rs_checked,
+    }
     print(f"[01_generate_cot] SMOKE TEST PASSED: {json.dumps(rep)}")
     return rep
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="High-throughput async CoT generator hitting `loopy serve`.")
-    ap.add_argument("--smoke-test", action="store_true", help="Run V3 seed disjointness, prompt-echo, and unit-test filter smoke test")
+    ap.add_argument("--smoke-test", action="store_true", help="Run V3/V4 seed disjointness, prompt-echo, factual, identity, and unit-test filter smoke test")
+    ap.add_argument("--emit-identity-jsonl", default="", help="Write curated ~84 Muse identity CoT traces (`domain='identity'`, `ce_only=True`) directly to this JSONL path and exit")
     ap.add_argument("--base-url", default="http://127.0.0.1:18080", help="loopy serve base URL")
     ap.add_argument("--model", default="", help="Optional model ID override (auto-detected from /health)")
     ap.add_argument("--api-key", default="", help="Optional Bearer token")
@@ -2945,11 +3940,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="V3 crisp-budget mix (think_chars<=2400, prompt-echo rejected, verified Math + executable Python + rustc --test Rust + Instruction; zero test contamination)",
     )
+    ap.add_argument(
+        "--v4-knowledge-mix",
+        action="store_true",
+        help="V4 crisp-budget Knowledge + Cold Factual + Calibration + V3 Replay mix (think<=450 tok / 1900 chars, zero prompt-echo, strictly train-only, blocks ALL 540 eval prompts)",
+    )
     ap.add_argument("--verify-code", action="store_true", help="Verify extracted Python (unit-test sandbox) and Rust (rustc --test) code blocks")
-    ap.add_argument("--no-verify-code", action="store_true", help="Disable code verification even when --hard-mix/--v3-code-rust-mix is set")
-    ap.add_argument("--reject-prompt-echo", action="store_true", help="Reject traces that echo the user prompt (default ON in --v3-code-rust-mix)")
+    ap.add_argument("--no-verify-code", action="store_true", help="Disable code verification even when --hard-mix/--v3-code-rust-mix/--v4-knowledge-mix is set")
+    ap.add_argument("--reject-prompt-echo", action="store_true", help="Reject traces that echo the user prompt (default ON in V3/V4 mixes)")
     ap.add_argument("--strip-prompt-echo", action="store_true", help="Strip verbatim leading prompt echo from thinking before filtering")
-    ap.add_argument("--max-math-answer-chars", type=int, default=0, help="Optional cap on math final answer chars (default 650 in --v3-code-rust-mix)")
+    ap.add_argument("--max-math-answer-chars", type=int, default=0, help="Optional cap on math final answer chars (default 650 in V3/V4)")
+    ap.add_argument("--max-factual-answer-chars", type=int, default=0, help="Optional cap on MCQ/factual final answer chars (default 450 in V4)")
     ap.add_argument("--code-exec-timeout", type=float, default=4.0, help="Timeout (s) for Python code execution sanity check")
     ap.add_argument("--rustc-timeout", type=float, default=12.0, help="Timeout (s) for rustc syntax/borrow/test check")
     ap.add_argument("--extra-prompts-jsonl", default="", help="Optional JSONL of custom prompts")
@@ -2973,8 +3974,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.smoke_test:
         run_smoke_test()
         return
+    if args.emit_identity_jsonl:
+        p = pathlib.Path(args.emit_identity_jsonl)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        recs = build_v4_identity_traces()
+        with p.open("w", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print(f"[01_generate_cot] Wrote {len(recs)} curated Muse identity traces -> {p}")
+        return
     if not args.output:
-        raise SystemExit("--output is required unless --smoke-test is specified.")
+        raise SystemExit("--output is required unless --smoke-test or --emit-identity-jsonl is specified.")
     asyncio.run(run_generation(args))
 
 

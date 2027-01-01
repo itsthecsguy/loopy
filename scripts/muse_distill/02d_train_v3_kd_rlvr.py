@@ -182,19 +182,81 @@ def extract_topk_teacher_pure(
     return order, top_logp, math.log(tail_p)
 
 
+def resolve_sample_kd_alpha(
+    base_alpha: float,
+    *,
+    domain: str = "",
+    ce_only: bool = False,
+) -> float:
+    """Forces pure supervised CE (`alpha = 0.0`) on `domain == 'identity'` or `ce_only == True` rows.
+
+    Prevents Qwen3 teacher logits (which put high mass on `"Qwen3"` / `"Tongyi Lab"`) from
+    overwriting Muse identity examples during Top-K GKD training!
+    """
+    if ce_only or str(domain or "").strip().lower() == "identity":
+        return 0.0
+    return float(base_alpha)
+
+
+def load_cot_jsonl_with_meta(path: pathlib.Path) -> List[Dict[str, Any]]:
+    """Loads CoT JSONL rows preserving `domain` and `ce_only` metadata (backward-compatible with V1/V2/V3 JSONLs)."""
+    rows: List[Dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sys_txt = str(obj.get("system") or "")
+            usr_txt = str(obj.get("prompt") or "")
+            asst_txt = str(obj.get("assistant_text") or "")
+            if not asst_txt and obj.get("thinking") and obj.get("answer"):
+                asst_txt = f"<think>\n{obj['thinking']}\n</think>\n\n{obj['answer']}"
+            if (not usr_txt or not asst_txt) and isinstance(obj.get("messages"), list):
+                for m in obj["messages"]:
+                    if not isinstance(m, dict):
+                        continue
+                    role = m.get("role")
+                    content = str(m.get("content") or "")
+                    if role == "system" and not sys_txt:
+                        sys_txt = content
+                    elif role == "user" and not usr_txt:
+                        usr_txt = content
+                    elif role == "assistant" and not asst_txt:
+                        asst_txt = content
+            if not usr_txt.strip() or not asst_txt.strip():
+                continue
+            meta = obj.get("meta") if isinstance(obj.get("meta"), dict) else {}
+            dom = str(obj.get("domain") or meta.get("domain") or obj.get("category") or "").strip().lower()
+            ce_only = bool(obj.get("ce_only", False) or meta.get("ce_only", False) or dom == "identity")
+            rows.append(
+                {
+                    "system": sys_txt,
+                    "prompt": usr_txt,
+                    "assistant": asst_txt,
+                    "domain": dom,
+                    "ce_only": ce_only,
+                }
+            )
+    return rows
+
+
 def compute_sparse_topk_kd_loss_pure(
     student_logits: Sequence[float],
     target_id: int,
-    teacher_top_idx: Sequence[int],
-    teacher_top_logp: Sequence[float],
-    teacher_tail_logp: float,
+    teacher_top_idx: Optional[Sequence[int]],
+    teacher_top_logp: Optional[Sequence[float]],
+    teacher_tail_logp: Optional[float],
     *,
     alpha: float = 0.7,
     temperature: float = 1.0,
     loss_type: str = "jsd",
     jsd_beta: float = 0.5,
 ) -> Tuple[float, float, float]:
-    """Exact pure-Python reference for `(K+1)`-bucket sparse Top-K KD + CE loss.
+    """Exact pure-Python reference for `(K+1)`-bucket sparse Top-K KD + CE loss (supports pure CE when `alpha == 0.0`).
 
     Returns `(total_loss, kd_div, ce_loss)`.
     """
@@ -202,6 +264,9 @@ def compute_sparse_topk_kd_loss_pure(
     # 1. Exact CE at T=1.0
     lse_1 = _logsumexp_pure(student_logits)
     ce_loss = -(student_logits[target_id] - lse_1)
+
+    if float(alpha) <= 0.0 or teacher_top_idx is None or teacher_top_logp is None or teacher_tail_logp is None:
+        return ce_loss, 0.0, ce_loss
 
     # 2. Student full-vocab log-probs at T on top-K + exact residual tail
     scaled = [x / t for x in student_logits]
@@ -330,9 +395,9 @@ def chunked_kd_backward_step_torch(
     student_model: Any,
     input_ids: Any,
     prompt_len: int,
-    teacher_top_idx: Any,
-    teacher_top_logp: Any,
-    teacher_tail_logp: Any,
+    teacher_top_idx: Optional[Any],
+    teacher_top_logp: Optional[Any],
+    teacher_tail_logp: Optional[Any],
     *,
     alpha: float = 0.7,
     temperature: float = 1.0,
@@ -341,26 +406,32 @@ def chunked_kd_backward_step_torch(
     chunk_tokens: int = 128,
     loss_scale: float = 1.0,
     backward: bool = True,
+    domain: str = "",
+    ce_only: bool = False,
 ) -> Dict[str, float]:
-    """Runs chunked FP32 sparse Top-K KD forward (+ optional exact backward) for one sequence.
+    """Runs chunked FP32 sparse Top-K KD (or pure CE when `ce_only` / `domain=='identity'` / `alpha==0`) forward (+ optional exact backward).
 
     Peak logit memory is capped at `[<=chunk_tokens, V]` FP32 (~77 MiB for Qwen3 V=151,936)
     using decoupled chunked hidden-state gradient accumulation (`grad_h_comp`) so `[B, L, V]`
     is NEVER materialized in VRAM!
     """
     import torch
+    import torch.nn.functional as F
+
+    eff_alpha = resolve_sample_kd_alpha(alpha, domain=domain, ce_only=ce_only)
+    pure_ce = (eff_alpha <= 0.0) or (teacher_top_idx is None) or (teacher_top_logp is None) or (teacher_tail_logp is None)
 
     device = input_ids.device
     seq_len = int(input_ids.shape[1])
     start_pos = max(1, int(prompt_len))
     n_comp = seq_len - start_pos
     if n_comp <= 0:
-        return {"loss": 0.0, "kd_div": 0.0, "ce_loss": 0.0, "n_tokens": 0.0}
+        return {"loss": 0.0, "kd_div": 0.0, "ce_loss": 0.0, "n_tokens": 0.0, "eff_alpha": eff_alpha}
 
     targets = input_ids[0, start_pos:seq_len]  # [n_comp]
-    t_idx = teacher_top_idx[:n_comp].to(device, non_blocking=True)
-    t_lp = teacher_top_logp[:n_comp].to(device, non_blocking=True)
-    t_tail = teacher_tail_logp[:n_comp].to(device, non_blocking=True)
+    t_idx = None if pure_ce else teacher_top_idx[:n_comp].to(device, non_blocking=True)
+    t_lp = None if pure_ce else teacher_top_logp[:n_comp].to(device, non_blocking=True)
+    t_tail = None if pure_ce else teacher_tail_logp[:n_comp].to(device, non_blocking=True)
     attn_mask = torch.ones_like(input_ids)
 
     backbone, lm_head = _get_backbone_and_lm_head(student_model)
@@ -370,6 +441,22 @@ def chunked_kd_backward_step_torch(
     total_sum = 0.0
     kd_sum = 0.0
     ce_sum = 0.0
+
+    def _chunk_loss_vecs(logits_c: Any, s: int, e: int) -> Tuple[Any, Any, Any]:
+        if pure_ce:
+            ce_c = F.cross_entropy(logits_c.float(), targets[s:e].long(), reduction="none")
+            return ce_c, torch.zeros_like(ce_c), ce_c
+        return compute_sparse_topk_kd_chunk_torch(
+            logits_c,
+            targets[s:e],
+            t_idx[s:e],
+            t_lp[s:e],
+            t_tail[s:e],
+            alpha=eff_alpha,
+            temperature=temperature,
+            loss_type=loss_type,
+            jsd_beta=jsd_beta,
+        )
 
     if backbone is not None and lm_head is not None:
         bb_out = backbone(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
@@ -382,20 +469,10 @@ def chunked_kd_backward_step_torch(
                 e = min(n_comp, s + step)
                 h_c = h_comp[s:e].detach().requires_grad_(True)
                 logits_c = lm_head(h_c).float()
-                tot_c, kd_c, ce_c = compute_sparse_topk_kd_chunk_torch(
-                    logits_c,
-                    targets[s:e],
-                    t_idx[s:e],
-                    t_lp[s:e],
-                    t_tail[s:e],
-                    alpha=alpha,
-                    temperature=temperature,
-                    loss_type=loss_type,
-                    jsd_beta=jsd_beta,
-                )
+                tot_c, kd_c, ce_c = _chunk_loss_vecs(logits_c, s, e)
                 chunk_loss = tot_c.sum() / denom
                 if not torch.isfinite(chunk_loss):
-                    raise RuntimeError(f"Non-finite V3 KD chunk loss: {chunk_loss}")
+                    raise RuntimeError(f"Non-finite V3/V4 KD chunk loss: {chunk_loss}")
                 chunk_loss.backward()
                 grad_h[s:e] = h_c.grad
                 total_sum += float(tot_c.detach().sum().cpu())
@@ -409,17 +486,7 @@ def chunked_kd_backward_step_torch(
                 for s in range(0, n_comp, step):
                     e = min(n_comp, s + step)
                     logits_c = lm_head(h_comp[s:e]).float()
-                    tot_c, kd_c, ce_c = compute_sparse_topk_kd_chunk_torch(
-                        logits_c,
-                        targets[s:e],
-                        t_idx[s:e],
-                        t_lp[s:e],
-                        t_tail[s:e],
-                        alpha=alpha,
-                        temperature=temperature,
-                        loss_type=loss_type,
-                        jsd_beta=jsd_beta,
-                    )
+                    tot_c, kd_c, ce_c = _chunk_loss_vecs(logits_c, s, e)
                     total_sum += float(tot_c.sum().cpu())
                     kd_sum += float(kd_c.sum().cpu())
                     ce_sum += float(ce_c.sum().cpu())
@@ -431,17 +498,7 @@ def chunked_kd_backward_step_torch(
         chunk_losses: List[Any] = []
         for s in range(0, n_comp, step):
             e = min(n_comp, s + step)
-            tot_c, kd_c, ce_c = compute_sparse_topk_kd_chunk_torch(
-                logits_comp[s:e].float(),
-                targets[s:e],
-                t_idx[s:e],
-                t_lp[s:e],
-                t_tail[s:e],
-                alpha=alpha,
-                temperature=temperature,
-                loss_type=loss_type,
-                jsd_beta=jsd_beta,
-            )
+            tot_c, kd_c, ce_c = _chunk_loss_vecs(logits_comp[s:e].float(), s, e)
             chunk_losses.append(tot_c.sum())
             total_sum += float(tot_c.detach().sum().cpu())
             kd_sum += float(kd_c.detach().sum().cpu())
@@ -455,6 +512,7 @@ def chunked_kd_backward_step_torch(
         "kd_div": kd_sum / float(n_comp),
         "ce_loss": ce_sum / float(n_comp),
         "n_tokens": float(n_comp),
+        "eff_alpha": eff_alpha,
     }
 
 
@@ -661,8 +719,8 @@ def run_stage_a_cache(args: argparse.Namespace) -> pathlib.Path:
     )
     print(f"[02d_v3_kd:StageA] Tokenizer parity VERIFIED (backend={backend}): {json.dumps(parity)}")
 
-    # 2. Load & shard verified CoT dataset
-    raw_rows = _TRAIN_MOD.load_cot_jsonl(pathlib.Path(args.dataset))
+    # 2. Load & shard verified CoT dataset (preserving `domain` / `ce_only` metadata for Muse identity!)
+    raw_rows = load_cot_jsonl_with_meta(pathlib.Path(args.dataset))
     if not raw_rows:
         raise RuntimeError(f"No valid CoT samples found in {args.dataset}")
     rng = random.Random(args.seed)
@@ -670,10 +728,12 @@ def run_stage_a_cache(args: argparse.Namespace) -> pathlib.Path:
     if args.max_samples > 0:
         raw_rows = raw_rows[: args.max_samples]
 
+    n_ce_only_rows = sum(1 for r in raw_rows if r["ce_only"])
     shard_rows = [r for i, r in enumerate(raw_rows) if i % args.num_shards == args.shard_id]
     print(
         f"[02d_v3_kd:StageA] Caching shard {args.shard_id}/{args.num_shards}: "
-        f"backend={backend}, {len(shard_rows)}/{len(raw_rows)} samples, K={args.top_k}, T={args.temperature}"
+        f"backend={backend}, {len(shard_rows)}/{len(raw_rows)} samples (ce_only/identity={n_ce_only_rows}), "
+        f"K={args.top_k}, T={args.temperature}"
     )
 
     # 3. Load teacher model (`exllamav3` EXL3 4.5bpw OR HF 4-bit NF4 / BF16)
@@ -748,12 +808,20 @@ def run_stage_a_cache(args: argparse.Namespace) -> pathlib.Path:
         if part_path.is_file() and not args.overwrite_cache:
             existing = torch.load(part_path, map_location="cpu", weights_only=False)
             total_cached += len(existing)
-            total_comp_tokens += sum(int(x["top_idx"].shape[0]) for x in existing)
+            total_comp_tokens += sum(
+                int(x["top_idx"].shape[0]) if x.get("top_idx") is not None else max(0, int(len(x["input_ids"]) - int(x["prompt_len"])))
+                for x in existing
+            )
             part_files.append(part_name)
             continue
 
         records: List[Dict[str, Any]] = []
-        for sys_txt, usr_txt, asst_txt in part_slice:
+        for row_obj in part_slice:
+            sys_txt = row_obj["system"]
+            usr_txt = row_obj["prompt"]
+            asst_txt = row_obj["assistant"]
+            dom = row_obj["domain"]
+            is_ce_only = bool(row_obj["ce_only"])
             prefix_txt, comp_txt = _TRAIN_MOD.format_qwen3_chat_parts(sys_txt, usr_txt, asst_txt)
             p_ids = encode_no_special(prefix_txt)
             c_ids = encode_no_special(comp_txt)
@@ -763,6 +831,23 @@ def run_stage_a_cache(args: argparse.Namespace) -> pathlib.Path:
             if len(full_ids) > args.seq_len:
                 full_ids = full_ids[: args.seq_len]
             if len(full_ids) <= len(p_ids):
+                continue
+
+            # CRITICAL: Skip Qwen3 teacher forward pass on `domain == 'identity'` / `ce_only` rows!
+            if is_ce_only:
+                records.append(
+                    {
+                        "input_ids": torch.tensor(full_ids, dtype=torch.int32),
+                        "prompt_len": int(len(p_ids)),
+                        "top_idx": None,
+                        "top_logp": None,
+                        "tail_logp": None,
+                        "domain": dom or "identity",
+                        "ce_only": True,
+                    }
+                )
+                total_cached += 1
+                total_comp_tokens += len(full_ids) - len(p_ids)
                 continue
 
             if backend == "exllamav3":
@@ -792,6 +877,8 @@ def run_stage_a_cache(args: argparse.Namespace) -> pathlib.Path:
                     "top_idx": top_idx,
                     "top_logp": top_lp,
                     "tail_logp": tail_lp,
+                    "domain": dom,
+                    "ce_only": False,
                 }
             )
             total_cached += 1
@@ -926,6 +1013,23 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
         torch.backends.cudnn.allow_tf32 = True
 
     # 2. Load student model (ZERO teacher VRAM!)
+    tie_emb_adapt = bool(getattr(args, "tie_word_embeddings", False))
+    lora_modules_to_save = ["embed_tokens"] if tie_emb_adapt else None
+
+    def _apply_tie_word_embeddings(m_obj: Any) -> None:
+        """Ties `embed_tokens` == `lm_head` (init from `lm_head`) for Qwen3-8B Tied EXL3 adaptation."""
+        if not tie_emb_adapt:
+            return
+        emb = m_obj.get_input_embeddings()
+        head = m_obj.get_output_embeddings()
+        if emb is not None and head is not None and emb.weight.shape == head.weight.shape:
+            with torch.no_grad():
+                emb.weight.copy_(head.weight)
+            m_obj.config.tie_word_embeddings = True
+            if hasattr(m_obj, "tie_weights"):
+                m_obj.tie_weights()
+            print("[02d_v3_kd:StageB] Tied student embeddings (`embed_tokens == lm_head`, `tie_word_embeddings=True`).")
+
     is_peft_mode = args.mode in ("lora", "qlora")
     if args.mode == "qlora":
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -945,6 +1049,7 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
             device_map={"": f"cuda:{device.index or 0}" if device.type == "cuda" else "cpu"},
             trust_remote_code=True,
         )
+        _apply_tie_word_embeddings(model)
         model.config.use_cache = False
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
         lora_cfg = LoraConfig(
@@ -955,6 +1060,7 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
             bias="none",
             task_type="CAUSAL_LM",
             target_modules=LORA_TARGET_MODULES,
+            modules_to_save=lora_modules_to_save,
         )
         model = get_peft_model(model, lora_cfg)
         model.print_trainable_parameters()
@@ -967,6 +1073,7 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
             attn_implementation="sdpa",
             trust_remote_code=True,
         ).to(device)
+        _apply_tie_word_embeddings(model)
         model.config.use_cache = False
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         if hasattr(model, "enable_input_require_grads"):
@@ -979,6 +1086,7 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
             bias="none",
             task_type="CAUSAL_LM",
             target_modules=LORA_TARGET_MODULES,
+            modules_to_save=lora_modules_to_save,
         )
         model = get_peft_model(model, lora_cfg)
         model.print_trainable_parameters()
@@ -989,6 +1097,7 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
             attn_implementation="sdpa",
             trust_remote_code=True,
         ).to(device)
+        _apply_tie_word_embeddings(model)
         model.config.use_cache = False
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
@@ -1013,10 +1122,46 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
     except Exception:
         optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=args.weight_decay)
 
-    # Count samples across parts for exact cosine LR schedule
+    # Optional extra pure-CE JSONL rows (e.g. Muse identity traces injected directly into Stage B!)
+    extra_ce_records: List[Dict[str, Any]] = []
+    if getattr(args, "extra_ce_jsonl", ""):
+        for r_obj in load_cot_jsonl_with_meta(pathlib.Path(args.extra_ce_jsonl)):
+            prefix_txt, comp_txt = _TRAIN_MOD.format_qwen3_chat_parts(r_obj["system"], r_obj["prompt"], r_obj["assistant"])
+            p_ids = s_tok.encode(prefix_txt, add_special_tokens=False)
+            c_ids = s_tok.encode(comp_txt, add_special_tokens=False)
+            if not p_ids or not c_ids:
+                continue
+            full_ids = (p_ids + c_ids)[: args.seq_len]
+            if len(full_ids) <= len(p_ids):
+                continue
+            extra_ce_records.append(
+                {
+                    "input_ids": torch.tensor(full_ids, dtype=torch.int32),
+                    "prompt_len": int(len(p_ids)),
+                    "top_idx": None,
+                    "top_logp": None,
+                    "tail_logp": None,
+                    "domain": r_obj["domain"] or "identity",
+                    "ce_only": True,
+                }
+            )
+
+    id_oversample = max(1, int(getattr(args, "identity_oversample", 3)))
+
+    # Count samples across parts (accounting for identity oversampling + extra pure-CE rows)
     total_samples = 0
+    total_ce_only_samples = 0
     for pp in part_paths:
-        total_samples += len(torch.load(pp, map_location="cpu", weights_only=False))
+        part_recs = torch.load(pp, map_location="cpu", weights_only=False)
+        for rec in part_recs:
+            is_id = bool(rec.get("ce_only", False)) or str(rec.get("domain") or "").strip().lower() == "identity"
+            mult = id_oversample if is_id else 1
+            total_samples += mult
+            if is_id:
+                total_ce_only_samples += mult
+    if extra_ce_records:
+        total_samples += len(extra_ce_records) * id_oversample
+        total_ce_only_samples += len(extra_ce_records) * id_oversample
     steps_per_epoch = max(1, math.ceil(total_samples / float(max(1, args.grad_accum))))
     total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
     warmup_steps = max(1, int(total_steps * args.warmup_ratio))
@@ -1024,7 +1169,8 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
     print(
         f"[02d_v3_kd:StageB] student={args.student_model} teacher_cache={teacher_name} mode={args.mode} "
         f"loss={args.distill_loss}(beta={args.jsd_beta}) alpha={args.alpha} T={cache_temp} K={cache_top_k} "
-        f"samples={total_samples} grad_accum={args.grad_accum} steps={total_steps} lr={lr:.2e}"
+        f"samples={total_samples} (ce_only_identity={total_ce_only_samples}, oversample={id_oversample}x) "
+        f"grad_accum={args.grad_accum} steps={total_steps} lr={lr:.2e}"
     )
 
     model.train()
@@ -1042,19 +1188,36 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
     for epoch in range(args.epochs):
         epoch_parts = list(part_paths)
         rng.shuffle(epoch_parts)
-        for pp in epoch_parts:
-            records = torch.load(pp, map_location="cpu", weights_only=False)
+        for p_idx, pp in enumerate(epoch_parts):
+            raw_records = torch.load(pp, map_location="cpu", weights_only=False)
+            records: List[Dict[str, Any]] = []
+            for rec in raw_records:
+                is_id = bool(rec.get("ce_only", False)) or str(rec.get("domain") or "").strip().lower() == "identity"
+                if is_id:
+                    for _ in range(id_oversample):
+                        records.append(rec)
+                else:
+                    records.append(rec)
+            # Spread extra_ce_records evenly across parts in the epoch
+            if extra_ce_records:
+                n_parts_ep = max(1, len(epoch_parts))
+                for idx_e, erec in enumerate(extra_ce_records):
+                    if idx_e % n_parts_ep == p_idx:
+                        for _ in range(id_oversample):
+                            records.append(erec)
             rng.shuffle(records)
             for rec in records:
                 ids_t = rec["input_ids"].to(torch.long).unsqueeze(0).to(device, non_blocking=True)
+                rec_dom = str(rec.get("domain") or "")
+                rec_ce_only = bool(rec.get("ce_only", False)) or rec_dom.strip().lower() == "identity"
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                     m = chunked_kd_backward_step_torch(
                         model,
                         ids_t,
                         prompt_len=int(rec["prompt_len"]),
-                        teacher_top_idx=rec["top_idx"],
-                        teacher_top_logp=rec["top_logp"],
-                        teacher_tail_logp=rec["tail_logp"],
+                        teacher_top_idx=rec.get("top_idx"),
+                        teacher_top_logp=rec.get("top_logp"),
+                        teacher_tail_logp=rec.get("tail_logp"),
                         alpha=args.alpha,
                         temperature=cache_temp,
                         loss_type=args.distill_loss,
@@ -1062,6 +1225,8 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
                         chunk_tokens=args.logit_chunk_tokens,
                         loss_scale=float(args.grad_accum),
                         backward=True,
+                        domain=rec_dom,
+                        ce_only=rec_ce_only,
                     )
                 acc_loss += m["loss"]
                 acc_kd += m["kd_div"]
@@ -1146,8 +1311,13 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
             device_map="cpu",
             trust_remote_code=True,
         )
+        _apply_tie_word_embeddings(base_bf16)
         merged = PeftModel.from_pretrained(base_bf16, str(adapter_dir))
         merged = merged.merge_and_unload()
+        if tie_emb_adapt:
+            merged.config.tie_word_embeddings = True
+            if hasattr(merged, "tie_weights"):
+                merged.tie_weights()
         merged.save_pretrained(out_dir, safe_serialization=True)
         s_tok.save_pretrained(out_dir)
     else:
@@ -1354,10 +1524,33 @@ def _run_smoke_test_torch() -> Dict[str, Any]:
         assert w_delta > 0.0 and curve[-1] < curve[0], f"{ltype} did not improve: {curve}"
         loss_curves[ltype] = curve
 
+    # Verify `domain == 'identity'` / `ce_only == True` forces pure CE (`eff_alpha == 0.0`, `kd_div == 0.0`, `loss == ce_loss`)!
+    st_id = TinyQwen3LM()
+    st_id.load_state_dict(student_ref.state_dict())
+    st_id.zero_grad(set_to_none=True)
+    m_id = chunked_kd_backward_step_torch(
+        st_id,
+        r0["input_ids"].long().unsqueeze(0),
+        r0["prompt_len"],
+        teacher_top_idx=None,
+        teacher_top_logp=None,
+        teacher_tail_logp=None,
+        alpha=0.7,
+        loss_type="jsd",
+        chunk_tokens=3,
+        backward=True,
+        domain="identity",
+        ce_only=True,
+    )
+    assert m_id["eff_alpha"] == 0.0 and m_id["kd_div"] == 0.0
+    assert abs(m_id["loss"] - m_id["ce_loss"]) < 1e-6 and m_id["ce_loss"] > 0.0
+    assert st_id.lm_head.weight.grad is not None and float(st_id.lm_head.weight.grad.abs().max().item()) > 0.0
+
     return {
         "backend": "torch",
         "zero_match_jsd": round(m_zero["kd_div"], 8),
         "max_chunked_vs_full_grad_diff": round(max_grad_diff, 8),
+        "identity_ce_only_verified": True,
         "loss_curves": loss_curves,
     }
 
@@ -1457,9 +1650,25 @@ def _run_smoke_test_pure_python() -> Dict[str, Any]:
         assert curve[-1] < curve[0], f"{ltype} loss did not decrease: {curve}"
         loss_curves[ltype] = curve
 
+    # Verify pure-CE identity override (`alpha=0.0`, `teacher_top_idx=None`) skips KD completely
+    id_alpha = resolve_sample_kd_alpha(0.7, domain="identity")
+    assert id_alpha == 0.0 and resolve_sample_kd_alpha(0.7, ce_only=True) == 0.0
+    assert resolve_sample_kd_alpha(0.7, domain="math", ce_only=False) == 0.7
+    l_ce, kd_ce, ce_val = compute_sparse_topk_kd_loss_pure(
+        W_student_init[r0["input_ids"][r0["prompt_len"] - 1]],
+        r0["input_ids"][r0["prompt_len"]],
+        None,
+        None,
+        None,
+        alpha=id_alpha,
+        loss_type="jsd",
+    )
+    assert kd_ce == 0.0 and abs(l_ce - ce_val) < 1e-12 and ce_val > 0.0
+
     return {
         "backend": "pure_python_fallback",
         "zero_match_jsd": round(zero_jsd, 12),
+        "identity_ce_only_verified": True,
         "loss_curves": loss_curves,
     }
 
@@ -1542,7 +1751,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # Stage B distillation loss & LoRA/optimizer options (V2 safe defaults locked!)
     ap.add_argument("--distill-loss", default="jsd", choices=["jsd", "reverse_kl", "forward_kl"], help="Top-K sparse divergence")
     ap.add_argument("--jsd-beta", type=float, default=0.5, help="Generalized JSD mixture weight beta in (0, 1)")
-    ap.add_argument("--alpha", type=float, default=0.7, help="Weight on KD divergence: alpha * JSD + (1 - alpha) * CE")
+    ap.add_argument("--alpha", type=float, default=0.7, help="Weight on KD divergence: alpha * JSD + (1 - alpha) * CE (forced to 0.0 on domain=='identity' / ce_only rows!)")
+    ap.add_argument("--identity-oversample", type=int, default=3, help="Epoch oversample multiplier for pure-CE Muse identity rows (default: 3x)")
+    ap.add_argument("--extra-ce-jsonl", default="", help="Optional standalone pure-CE JSONL (e.g. Muse identity traces) injected directly into Stage B")
+    ap.add_argument("--tie-word-embeddings", action="store_true", help="Tie student embed_tokens == lm_head (init from lm_head, unfreeze via modules_to_save) for 8B Tied EXL3 adaptation")
     ap.add_argument("--logit-chunk-tokens", type=int, default=128, help="FP32 logit chunk size (prevents [B, L, V] OOM)")
     ap.add_argument("--mode", default="lora", choices=["lora", "qlora", "full-bf16"])
     ap.add_argument("--optim", default="auto", choices=["auto", "adamw", "adamw_8bit", "paged_adamw_8bit"])

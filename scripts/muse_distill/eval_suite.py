@@ -47,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -60,6 +61,17 @@ DEFAULT_SYSTEM_PROMPT = (
     "accurate final answer."
 )
 
+V3_SUITES: Tuple[str, ...] = ("gsm8k", "math500", "python", "rust", "instruction")
+KNOWLEDGE_SUITES: Tuple[str, ...] = ("mmlu_pro", "specialist_qa", "cold_facts")
+ALL_SUITES: Tuple[str, ...] = V3_SUITES + KNOWLEDGE_SUITES
+
+SUITE_ALIASES: Dict[str, str] = {
+    "specialist_stem": "specialist_qa",
+    "specialist": "specialist_qa",
+    "mmlu-pro": "mmlu_pro",
+    "cold-facts": "cold_facts",
+}
+
 SUITE_WEIGHTS = {
     "gsm8k": 0.20,
     "math500": 0.20,
@@ -68,12 +80,21 @@ SUITE_WEIGHTS = {
     "instruction": 0.20,
 }
 
+KNOWLEDGE_SUITE_WEIGHTS = {
+    "mmlu_pro": 0.40,
+    "specialist_qa": 0.20,
+    "cold_facts": 0.40,
+}
+
 DEFAULT_MAX_NEW_TOKENS = {
     "gsm8k": 768,
     "math500": 1024,
     "python": 1024,
     "rust": 1280,
     "instruction": 768,
+    "mmlu_pro": 768,
+    "specialist_qa": 768,
+    "cold_facts": 512,
 }
 
 
@@ -83,12 +104,14 @@ DEFAULT_MAX_NEW_TOKENS = {
 @dataclass
 class EvalItem:
     id: str
-    suite: str  # gsm8k | math500 | python | rust | instruction
-    category: str  # math | code | instruction
+    suite: str  # gsm8k | math500 | python | rust | instruction | mmlu_pro | specialist_qa | cold_facts
+    category: str  # math | code | instruction | knowledge | factual
     source: str
     prompt: str
     system: str = DEFAULT_SYSTEM_PROMPT
     expected_answer: Optional[str] = None
+    expected_aliases: Optional[List[str]] = None
+    valid_options: Optional[List[str]] = None
     entry_point: Optional[str] = None
     test_code: Optional[str] = None
     reference_solution: Optional[str] = None
@@ -835,6 +858,261 @@ def grade_math_response(
         return False, "answer_not_found", {"candidate": None}
     ok, reason = math_answers_equal(cand, expected)
     return ok, reason, {"candidate": cand, "expected": expected}
+
+
+# ---------------------------------------------------------------------------
+# V4 Specialist MCQ & Cold Factual Recall Graders + Anti-Hallucination Calibration
+# ---------------------------------------------------------------------------
+MCQ_LETTERS_10: Tuple[str, ...] = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J")
+
+_ABSTENTION_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bi\s+do(?:n't| not)\s+know\b", re.IGNORECASE),
+    re.compile(r"\bi\s+(?:am|'m)\s+not\s+(?:sure|certain)\b", re.IGNORECASE),
+    re.compile(r"\bi\s+(?:cannot|can't|do not|don't)\s+(?:reliably\s+)?(?:recall|verify|confirm|remember|answer)\b", re.IGNORECASE),
+    re.compile(r"\bunable\s+to\s+(?:reliably\s+)?(?:recall|verify|confirm|determine|answer)\b", re.IGNORECASE),
+    re.compile(r"\b(?:cannot|can't)\s+(?:be\s+)?(?:verified|confirmed|determined)\b", re.IGNORECASE),
+    re.compile(r"\b(?:insufficient|not\s+enough|no\s+reliable)\s+information\b", re.IGNORECASE),
+    re.compile(r"\bnot\s+reliably\s+known\b", re.IGNORECASE),
+    re.compile(r"\b(?:answer\s+is\s+)?unknown\b", re.IGNORECASE),
+    re.compile(r"\bi\s+am\s+uncertain\b", re.IGNORECASE),
+    re.compile(r"\buncertain\b", re.IGNORECASE),
+)
+
+_HEDGED_GUESS_RE = re.compile(
+    r"\b(?:maybe|perhaps|probably|possibly|might\s+be|could\s+be|my\s+guess\s+is|i\s+guess|likely\s+(?:is|it's))\s+[a-z0-9]",
+    re.IGNORECASE,
+)
+
+
+def extract_mcq_letter(
+    answer_text: str,
+    valid_letters: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    """Extracts a single exact MCQ option letter (`A`-`J`) from post-`</think>` answer text."""
+    if not answer_text or not answer_text.strip():
+        return None
+    allowed = [str(ch).strip().upper() for ch in (valid_letters or MCQ_LETTERS_10) if str(ch).strip()]
+    allowed_set = set(allowed)
+    if not allowed_set:
+        allowed_set = set(MCQ_LETTERS_10)
+    letter_cls = "".join(sorted(allowed_set))
+
+    # 1. Last \boxed{...} takes highest priority
+    boxed = extract_last_boxed(answer_text)
+    if boxed is not None:
+        cleaned = re.sub(r"\\(?:text|mathrm|mathbf|textbf)\{([^{}]*)\}", r"\1", boxed).strip()
+        cleaned = cleaned.strip("$()*`[] ").upper()
+        if cleaned in allowed_set:
+            return cleaned
+        m_box = re.match(rf"^\(?([{letter_cls}])\)?(?:[\s).:\-]|$)", cleaned)
+        if m_box:
+            return m_box.group(1)
+
+    # 2. Explicit final-answer phrases (take last occurrence)
+    explicit_pats = (
+        rf"(?:final\s+answer|correct\s+answer|correct\s+option|correct\s+choice|answer|choice|option)\s*(?:is|:|=)\s*(?:\*\*|\()?([{letter_cls}])(?:\*\*|\))?(?=[\s.,;:)\]]|$)",
+        rf"^\s*(?:\*\*)?(?:answer|choice|option)\s*:\s*(?:\*\*)?\(?([{letter_cls}])\)?(?:\*\*)?(?=[\s.,;:)\]]|$)",
+        rf"(?:option|choice)\s*\(?([{letter_cls}])\)?\s+is\s+(?:the\s+)?correct",
+    )
+    for pat in explicit_pats:
+        matches = list(re.finditer(pat, answer_text, flags=re.IGNORECASE | re.MULTILINE))
+        if matches:
+            cand = matches[-1].group(1).upper()
+            if cand in allowed_set:
+                return cand
+
+    # 3. Standalone option letter on the last non-empty line (e.g. `C`, `(C)`, `**C**`, `C.`)
+    lines = [ln.strip() for ln in answer_text.splitlines() if ln.strip()]
+    if lines:
+        last_line = lines[-1]
+        m_last = re.fullmatch(rf"(?:\*\*|\(|\[)?([{letter_cls}])(?:\*\*|\)|\])?[.)]?", last_line, flags=re.IGNORECASE)
+        if m_last:
+            return m_last.group(1).upper()
+        m_lead = re.match(rf"^(?:\*\*|\()?([{letter_cls}])(?:\*\*|\))?[).:]\s+", last_line)
+        if m_lead and len(lines) == 1:
+            return m_lead.group(1).upper()
+
+    return None
+
+
+def grade_mcq_response(
+    raw_response: str,
+    expected_letter: str,
+    *,
+    valid_letters: Optional[Sequence[str]] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Grades a specialist MCQ response using exact post-`</think>` option-letter matching."""
+    cot = parse_response_cot(raw_response)
+    if cot.has_think and not cot.think_closed:
+        return False, "unclosed_think_truncated", {"candidate": None, "expected": expected_letter}
+    exp = (expected_letter or "").strip().upper()
+    cand = extract_mcq_letter(cot.answer, valid_letters=valid_letters)
+    if cand is None:
+        return False, "mcq_letter_not_found", {"candidate": None, "expected": exp}
+    if cand == exp:
+        return True, "exact_mcq_match", {"candidate": cand, "expected": exp}
+    return False, f"mcq_mismatch(got={cand},want={exp})", {"candidate": cand, "expected": exp}
+
+
+def normalize_fact_text(text: str) -> str:
+    """Normalizes short factual text for alias matching (lowercase, ASCII folding, strip articles/punct)."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    boxed = extract_last_boxed(s)
+    if boxed is not None and len(boxed.strip()) > 0:
+        s = boxed.strip()
+    for _ in range(3):
+        s = re.sub(r"\\(?:text|mathrm|mathbf|textbf|textit)\{([^{}]*)\}", r"\1", s)
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.lower()
+    s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    s = s.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+    # Remove thousands commas inside numbers (e.g. "1,969" -> "1969")
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    # Remove markdown emphasis & apostrophe-s possessive noise gently
+    s = re.sub(r"[*_`~$\"]+", " ", s)
+    # Replace punctuation with spaces while preserving decimal dots between digits
+    s = re.sub(r"(?<!\d)\.(?!\d)", " ", s)
+    s = re.sub(r"[^a-z0-9.\s]+", " ", s)
+    tokens = [tok for tok in s.split() if tok not in ("a", "an", "the")]
+    return " ".join(tokens).strip()
+
+
+def is_abstention(answer_text: str) -> bool:
+    """Returns True when the post-`</think>` answer honestly abstains without guessing an entity."""
+    text = (answer_text or "").strip()
+    if not text:
+        return False
+    # If the model put a concrete non-abstention entity in \boxed{...}, it attempted an answer!
+    boxed = extract_last_boxed(text)
+    if boxed is not None:
+        b_clean = re.sub(r"\\(?:text|mathrm|mathbf|textbf)\{([^{}]*)\}", r"\1", boxed).strip()
+        if any(p.search(b_clean) for p in _ABSTENTION_PATTERNS):
+            return True
+        if b_clean:
+            return False
+    # Reject hedged guesses like "I'm not sure, maybe Sydney" — those are attempted guesses, not clean abstentions
+    if _HEDGED_GUESS_RE.search(text):
+        return False
+    return any(p.search(text) for p in _ABSTENTION_PATTERNS)
+
+
+def extract_fact_candidate(answer_text: str) -> str:
+    """Extracts the concise final factual candidate from post-`</think>` answer text."""
+    text = (answer_text or "").strip()
+    if not text:
+        return ""
+    boxed = extract_last_boxed(text)
+    if boxed is not None:
+        return boxed.strip()
+    m_ans = list(
+        re.finditer(
+            r"(?:final\s+answer|short\s+answer|^answer)\s*(?:is|:)\s*([^\n]+)",
+            text,
+            flags=re.IGNORECASE | re.MULTILINE,
+        )
+    )
+    if m_ans:
+        cand = m_ans[-1].group(1).strip().strip("*` ")
+        if cand:
+            return cand
+    # Prefer bolded short answer if the response is concise
+    bolds = re.findall(r"\*\*([^*\n]{1,80})\*\*", text)
+    if bolds and len(text) <= 220:
+        return bolds[-1].strip()
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) == 1:
+        return lines[0]
+    # Use last non-empty line if concise, else first sentence
+    if lines and len(lines[-1]) <= 140:
+        return lines[-1]
+    first_sent = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].strip()
+    return first_sent
+
+
+def _alias_matches_normalized(norm_cand: str, norm_alias: str) -> bool:
+    if not norm_cand or not norm_alias:
+        return False
+    if norm_cand == norm_alias:
+        return True
+    # Allow clean word-boundary containment inside a terse answer sentence (e.g. "the capital is canberra")
+    # Guard against long multi-guess dumps and tiny 1-2 char accidental substring hits
+    if len(norm_cand) > max(140, len(norm_alias) * 6):
+        return False
+    if len(norm_alias) < 3 and not norm_alias.isdigit():
+        return False
+    return re.search(rf"(?:^|\s){re.escape(norm_alias)}(?:\s|$)", norm_cand) is not None
+
+
+def grade_cold_fact_response(
+    raw_response: str,
+    aliases: Sequence[str],
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Grades an open-ended cold factual recall response for accuracy & anti-hallucination calibration.
+
+    Grades ONLY post-`</think>` final answer (never internal `<think>` reasoning).
+    Returns `(outcome, reason, details)` where `outcome` is one of:
+      - `"correct"`: normalized exact or clean terse word-boundary alias match
+      - `"abstained"`: honest abstention ("I don't know", "cannot verify", etc.)
+      - `"hallucinated"`: attempted confident wrong answer
+      - `"truncated"`: unclosed `<think>` truncation (counts as failed, NOT abstained!)
+    """
+    cot = parse_response_cot(raw_response)
+    if cot.has_think and not cot.think_closed:
+        return "truncated", "unclosed_think_truncated", {"candidate": None, "outcome": "truncated"}
+
+    answer_text = (cot.answer or "").strip()
+    if not answer_text:
+        return "hallucinated", "empty_answer", {"candidate": "", "outcome": "hallucinated"}
+
+    cand = extract_fact_candidate(answer_text)
+    norm_cand = normalize_fact_text(cand)
+    norm_full = normalize_fact_text(answer_text)
+
+    norm_aliases: List[str] = []
+    seen_al: Set[str] = set()
+    for a in aliases:
+        na = normalize_fact_text(str(a))
+        if na and na not in seen_al:
+            seen_al.add(na)
+            norm_aliases.append(na)
+
+    # Check honest abstention BEFORE word-boundary containment so "I don't know who wrote X" never falsely matches
+    abstained = is_abstention(cand) or (not extract_last_boxed(answer_text) and is_abstention(answer_text))
+    if abstained:
+        return "abstained", "honest_abstention", {
+            "candidate": cand,
+            "norm_candidate": norm_cand,
+            "outcome": "abstained",
+        }
+
+    # Exact or clean terse word-boundary alias match on candidate (and full answer if terse <= 160 chars)
+    for na in norm_aliases:
+        if _alias_matches_normalized(norm_cand, na):
+            return "correct", "exact_alias_match" if norm_cand == na else "terse_alias_match", {
+                "candidate": cand,
+                "norm_candidate": norm_cand,
+                "matched_alias": na,
+                "outcome": "correct",
+            }
+    if len(norm_full) <= 160 and norm_full != norm_cand:
+        for na in norm_aliases:
+            if _alias_matches_normalized(norm_full, na):
+                return "correct", "answer_alias_match", {
+                    "candidate": cand,
+                    "norm_candidate": norm_cand,
+                    "matched_alias": na,
+                    "outcome": "correct",
+                }
+
+    return "hallucinated", f"factual_mismatch(got={cand[:60]})", {
+        "candidate": cand,
+        "norm_candidate": norm_cand,
+        "expected_aliases": list(aliases)[:5],
+        "outcome": "hallucinated",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2825,8 +3103,771 @@ def load_instruction_tasks(n: int) -> List[EvalItem]:
 
 
 # ---------------------------------------------------------------------------
-# Inference Backends: HF BF16 batched, loopy CLI, llama-cli, OpenAI HTTP, mock
+# V4 Knowledge & Cold Factual Recall Suites (250 Held-Out Zero-Contamination Prompts)
 # ---------------------------------------------------------------------------
+MMLU_PRO_STRATIFIED_CATEGORIES: Tuple[str, ...] = (
+    "health",
+    "law",
+    "physics",
+    "chemistry",
+    "biology",
+    "economics",
+    "history",
+    "computer science",
+    "engineering",
+    "philosophy",
+)
+
+
+def format_mcq_prompt(question: str, options: Sequence[str], *, letters: Optional[Sequence[str]] = None) -> str:
+    """Formats a specialist multiple-choice question cleanly with lettered options `A)`..`J)`."""
+    use_letters = list(letters) if letters else list(MCQ_LETTERS_10[: len(options)])
+    opt_lines = [f"{lbl}) {str(opt).strip()}" for lbl, opt in zip(use_letters, options)]
+    first_l, last_l = use_letters[0], use_letters[-1]
+    return (
+        f"{question.strip()}\n\n"
+        + "\n".join(opt_lines)
+        + f"\n\nReason concisely and conclude with the single best option letter ({first_l}-{last_l}) in the format `Answer: X`."
+    )
+
+
+def format_cold_fact_prompt(question: str) -> str:
+    """Formats a zero-context cold factual recall prompt with anti-hallucination calibration guidance."""
+    return (
+        f"{question.strip()}\n\n"
+        "Answer concisely with the exact factual answer on the final line (or inside \\boxed{answer}). "
+        "If you are not sure and cannot reliably recall the fact, honestly answer `I don't know` rather than guessing."
+    )
+
+
+# Built-in offline fallbacks (strictly held-out from ALL training seeds in 01_generate_cot.py & 02c_train_grpo.py!)
+# Format: (slug, domain, question, options_list_10, expected_letter)
+BUILTIN_MMLU_PRO_FALLBACK: List[Tuple[str, str, str, List[str], str]] = [
+    (
+        "health_warfarin_inr",
+        "health",
+        "Which coagulation test is primarily monitored to titrate warfarin therapy because warfarin inhibits synthesis of vitamin K-dependent factors including factor VII?",
+        ["Activated partial thromboplastin time (aPTT)", "Prothrombin time / International Normalized Ratio (PT/INR)", "Bleeding time", "Thrombin time", "D-dimer assay", "Anti-Factor Xa chromogenic assay", "Platelet aggregometry", "Ecarin clotting time", "Reptilase time", "Fibrinogen Clauss assay"],
+        "B",
+    ),
+    (
+        "health_cranial_nerve_gag",
+        "health",
+        "Which cranial nerve provides the afferent sensory limb of the pharyngeal (gag) reflex?",
+        ["Trigeminal nerve (CN V)", "Facial nerve (CN VII)", "Vestibulocochlear nerve (CN VIII)", "Glossopharyngeal nerve (CN IX)", "Vagus nerve (CN X)", "Accessory nerve (CN XI)", "Hypoglossal nerve (CN XII)", "Abducens nerve (CN VI)", "Trochlear nerve (CN IV)", "Oculomotor nerve (CN III)"],
+        "D",
+    ),
+    (
+        "law_erie_doctrine",
+        "law",
+        "Under the U.S. Supreme Court's Erie Railroad Co. v. Tompkins doctrine, a federal court sitting in diversity jurisdiction must generally apply:",
+        ["Federal general common law for both substance and procedure", "State substantive law and federal procedural law", "Federal substantive law and state procedural law", "State substantive law and state procedural law exclusively", "Uniform Commercial Code federal common law", "International conflict-of-laws restatement rules", "Admiralty common law", "Tribal sovereign substantive rules", "Federal statutory equity rules only", "Model Penal Code rules"],
+        "B",
+    ),
+    (
+        "law_hearsay_present_sense",
+        "law",
+        "Under Federal Rule of Evidence 803(1), a statement describing or explaining an event made while or immediately after the declarant perceived it is admissible regardless of declarant availability as:",
+        ["Dying declaration", "Statement against interest", "Present sense impression", "Forfeiture by wrongdoing", "Residual exception", "Ancient document", "Learned treatise", "Recorded recollection", "Reputation concerning character", "Judgment of a previous conviction"],
+        "C",
+    ),
+    (
+        "physics_carnot_eff",
+        "physics",
+        "An ideal Carnot heat engine operates between a hot reservoir at 600 K and a cold reservoir at 300 K. What is its maximum theoretical thermal efficiency?",
+        ["25%", "33.3%", "40%", "50%", "60%", "66.7%", "75%", "80%", "90%", "100%"],
+        "D",
+    ),
+    (
+        "physics_hall_effect",
+        "physics",
+        "In a semiconductor bar carrying electric current along +x in a uniform magnetic field along +z, reversing the sign of the majority charge carriers from electrons to holes while keeping current and magnetic field fixed will:",
+        ["Leave the Hall voltage unchanged", "Reverse the sign of the transverse Hall voltage", "Double the longitudinal resistance", "Eliminate the Lorentz force entirely", "Rotate the current into the z direction", "Reduce carrier drift velocity to zero", "Convert the material into a superconductor", "Flip the direction of the applied electric field along x", "Cause magnetic flux quantization", "Induce Meissner expulsion"],
+        "B",
+    ),
+    (
+        "chem_le_chatelier",
+        "chemistry",
+        "For the exothermic gas-phase equilibrium N2(g) + 3 H2(g) <-> 2 NH3(g) (Delta H < 0), which single change increases the equilibrium mole fraction of NH3?",
+        ["Increasing temperature at constant pressure", "Decreasing total pressure at constant temperature", "Adding an inert gas at constant volume", "Adding a finely divided iron catalyst", "Decreasing temperature at constant pressure", "Removing H2 gas from the vessel", "Doubling the reactor volume isothermally", "Increasing activation energy of the reverse step", "Lowering pressure and raising temperature simultaneously", "Adding helium at constant pressure"],
+        "E",
+    ),
+    (
+        "chem_sn2_stereochem",
+        "chemistry",
+        "A concerted bimolecular nucleophilic substitution (SN2) reaction at a single chiral carbon center proceeds with:",
+        ["Complete racemization", "Complete retention of configuration", "Inversion of configuration (Walden inversion)", "Carbocation rearrangement prior to attack", "Zero stereochemical preference", "Radical chain propagation", "Syn-coplanar elimination", "Formation of a trigonal planar intermediate", "Second-order dependence only on substrate", "Rate independence from nucleophile strength"],
+        "C",
+    ),
+    (
+        "bio_okazaki",
+        "biology",
+        "During eukaryotic DNA replication, which enzyme joins adjacent Okazaki fragments on the lagging strand by catalyzing phosphodiester bond formation?",
+        ["DNA helicase", "Topoisomerase II", "RNA primase", "DNA ligase", "Single-strand binding protein", "Telomerase", "Reverse transcriptase", "RNA polymerase II", "DNA methyltransferase", "Restriction endonuclease"],
+        "D",
+    ),
+    (
+        "bio_oxidative_phos",
+        "biology",
+        "In eukaryotic cells, the electrochemical proton gradient that drives ATP synthase during oxidative phosphorylation is established across the:",
+        ["Outer mitochondrial membrane", "Inner mitochondrial membrane", "Nuclear envelope", "Smooth endoplasmic reticulum", "Lysosomal membrane", "Plasma membrane", "Golgi cis-face membrane", "Peroxisomal matrix", "Cytosolic ribosome", "Microtubule lumen"],
+        "B",
+    ),
+    (
+        "econ_giffen",
+        "economics",
+        "A Giffen good exhibits an upward-sloping demand curve because:",
+        ["It is a normal good with positive income elasticity", "Its negative income effect outweighs its substitution effect for an inferior good", "Its price elasticity of supply is zero", "Marginal utility is strictly increasing", "It is a pure public good", "It has perfect substitutes in consumption", "Firms operate in Bertrand duopoly", "It exhibits positive network externalities only", "Consumer surplus is negative", "Its cross-price elasticity is always zero"],
+        "B",
+    ),
+    (
+        "econ_ricardian_comp_adv",
+        "economics",
+        "In David Ricardo's two-country, two-good trade model with constant opportunity costs, mutually beneficial trade is possible whenever the two countries have different:",
+        ["Absolute labor productivities only", "Relative opportunity costs (comparative advantage)", "Total population sizes", "Nominal exchange rates", "Gold reserves", "Corporate tax rates", "Tariff schedules", "Inflation targets", "Capital depreciation rates", "Savings ratios"],
+        "B",
+    ),
+    (
+        "hist_westphalia",
+        "history",
+        "The Peace of Westphalia (1648), widely cited as a foundational milestone in the modern system of sovereign states, concluded which major European conflict?",
+        ["Seven Years' War", "War of the Spanish Succession", "Thirty Years' War", "Hundred Years' War", "Napoleonic Wars", "Crimean War", "War of the Austrian Succession", "English Civil War", "Great Northern War", "Italian Wars"],
+        "C",
+    ),
+    (
+        "hist_meiji_year",
+        "history",
+        "The Meiji Restoration, ending the Tokugawa shogunate and restoring imperial rule in Japan, began in which year?",
+        ["1603", "1789", "1815", "1848", "1853", "1868", "1889", "1905", "1912", "1926"],
+        "F",
+    ),
+    (
+        "cs_cap_theorem",
+        "computer science",
+        "According to Brewer's CAP theorem for a distributed data store, when a network partition occurs the system must choose between:",
+        ["Confidentiality and Availability", "Consistency (linearizability) and Availability", "Atomicity and Durability", "Throughput and Latency", "Sharding and Replication", "Encryption and Compression", "Cache coherence and Pipelining", "Deadlock freedom and Starvation freedom", "Liveness and Termination", "Fairness and Isolation"],
+        "B",
+    ),
+    (
+        "cs_master_theorem",
+        "computer science",
+        "What is the tight asymptotic solution to the divide-and-conquer recurrence T(n) = 2 T(n/2) + n log n?",
+        ["Theta(n)", "Theta(n log n)", "Theta(n log^2 n)", "Theta(n^2)", "Theta(n^2 log n)", "Theta(log^2 n)", "Theta(sqrt(n) log n)", "Theta(n^{1.5})", "Theta(2^n)", "Theta(n / log n)"],
+        "C",
+    ),
+    (
+        "eng_nyquist",
+        "engineering",
+        "According to the Nyquist-Shannon sampling theorem, to reconstruct a bandlimited continuous-time signal with maximum frequency component f_max without aliasing, the uniform sampling frequency f_s must satisfy:",
+        ["f_s > f_max / 2", "f_s >= f_max", "f_s > 2 * f_max", "f_s = sqrt(2) * f_max", "f_s > 4 * f_max", "f_s > pi * f_max", "f_s < f_max / 2", "f_s = f_max^2", "f_s > 10 * f_max", "f_s = 1 / f_max"],
+        "C",
+    ),
+    (
+        "eng_reynolds",
+        "engineering",
+        "In fluid mechanics, the dimensionless Reynolds number represents the ratio of:",
+        ["Buoyant forces to viscous forces", "Inertial forces to viscous forces", "Surface tension forces to gravitational forces", "Elastic forces to inertial forces", "Thermal diffusivity to momentum diffusivity", "Acoustic speed to flow speed", "Pressure drop to kinetic energy", "Radiative flux to conductive flux", "Centrifugal force to Coriolis force", "Shear stress to bulk modulus"],
+        "B",
+    ),
+    (
+        "phil_gettier",
+        "philosophy",
+        "Edmund Gettier's famous 1963 three-page paper challenged which classical analysis of propositional knowledge?",
+        ["Knowledge as empirical verification", "Knowledge as justified true belief (JTB)", "Knowledge as pragmatic utility", "Knowledge as innate Platonic recollection", "Knowledge as coherentist consensus", "Knowledge as falsifiable conjecture", "Knowledge as causal reliabilism", "Knowledge as Bayesian credences", "Knowledge as linguistic convention", "Knowledge as phenomenological intuition"],
+        "B",
+    ),
+    (
+        "phil_kant_categorical",
+        "philosophy",
+        "In Immanuel Kant's Groundwork of the Metaphysics of Morals, the Formula of Universal Law requires that one act only according to that maxim whereby you can at the same time will that it should:",
+        ["Maximize aggregate pleasure over pain", "Become a universal law", "Preserve individual self-interest", "Conform to local statutory custom", "Cultivate Aristotelian golden-mean habits", "Satisfy social contract bargaining", "Eliminate all emotional inclinations", "Reflect divine command revelation", "Minimize expected worst-case regret", "Promote evolutionary fitness"],
+        "B",
+    ),
+]
+
+# Format: (slug, domain, question, options_list_4, expected_letter)
+BUILTIN_SPECIALIST_QA_FALLBACK: List[Tuple[str, str, str, List[str], str]] = [
+    (
+        "medqa_acetaminophen_antidote",
+        "medicine",
+        "A 24-year-old presents 6 hours after an intentional overdose of acetaminophen with markedly elevated serum acetaminophen levels. Which antidote replenishes hepatic glutathione stores to neutralize NAPQI?",
+        ["Flumazenil", "N-acetylcysteine", "Naloxone", "Atropine"],
+        "B",
+    ),
+    (
+        "medqa_parkinson_nigra",
+        "medicine",
+        "Resting pill-rolling tremor, cogwheel rigidity, and bradykinesia in idiopathic Parkinson disease result primarily from degeneration of dopaminergic neurons in which brain structure?",
+        ["Subthalamic nucleus", "Substantia nigra pars compacta", "Hippocampal CA1 region", "Caudate head"],
+        "B",
+    ),
+    (
+        "medqa_myasthenia_ab",
+        "medicine",
+        "A patient experiences fluctuating ptosis and diplopia that worsen late in the day and improve temporarily after edrophonium. Autoantibodies in this condition most commonly target which structure?",
+        ["Presynaptic voltage-gated calcium channels", "Postsynaptic nicotinic acetylcholine receptors", "Myelin basic protein in the CNS", "Voltage-gated potassium channels"],
+        "B",
+    ),
+    (
+        "medqa_dka_anion_gap",
+        "medicine",
+        "A patient with type 1 diabetes presents with Kussmaul respirations, fruity breath, blood glucose 540 mg/dL, pH 7.18, and HCO3- 10 mEq/L. Which acid-base disturbance is present?",
+        ["High anion gap metabolic acidosis", "Normal anion gap metabolic acidosis", "Primary respiratory acidosis", "Metabolic alkalosis"],
+        "A",
+    ),
+    (
+        "medqa_beta_lactam_mech",
+        "medicine",
+        "Penicillins and cephalosporins exert bactericidal activity primarily by inhibiting which bacterial enzyme class?",
+        ["DNA gyrase (topoisomerase II)", "Penicillin-binding proteins (transpeptidases)", "30S ribosomal subunit initiation factor", "Dihydrofolate reductase"],
+        "B",
+    ),
+    (
+        "medqa_hyperkalemia_ecg",
+        "medicine",
+        "Which earliest classic electrocardiogram (ECG) change is typically associated with acute severe hyperkalemia?",
+        ["Prominent U waves", "Tall, peaked T waves", "Shortened PR interval with delta waves", "Deep Q waves in V1-V3"],
+        "B",
+    ),
+    (
+        "arc_convection_earth",
+        "science",
+        "The slow movement of Earth's lithospheric tectonic plates is primarily driven by thermal convection currents occurring within which layer?",
+        ["Inner core", "Mantle", "Troposphere", "Stratosphere"],
+        "B",
+    ),
+    (
+        "arc_sound_medium",
+        "science",
+        "Through which medium does a longitudinal sound wave generally travel fastest at room temperature?",
+        ["Vacuum", "Dry air", "Liquid water", "Solid steel"],
+        "D",
+    ),
+    (
+        "arc_enzyme_activation",
+        "science",
+        "How does a biological enzyme accelerate the rate of a specific biochemical reaction?",
+        ["By increasing the equilibrium constant K_eq", "By lowering the activation energy barrier", "By making an endergonic reaction exergonic", "By raising the temperature of the cell"],
+        "B",
+    ),
+    (
+        "arc_isotope_def",
+        "science",
+        "Two neutral atoms that are isotopes of the same chemical element always have the same number of protons but differ in their number of:",
+        ["Valence electrons", "Neutrons", "Electron shells", "Atomic orbitals"],
+        "B",
+    ),
+    (
+        "sciq_chloroplast_light",
+        "science",
+        "In plant cells, the light-dependent reactions of photosynthesis that split water and release O2 occur on which membranes?",
+        ["Thylakoid membranes", "Cristae", "Rough endoplasmic reticulum", "Tonoplast"],
+        "A",
+    ),
+    (
+        "sciq_coulomb_inverse_sq",
+        "science",
+        "If the distance between two point electric charges is tripled while their charges remain constant, the magnitude of the electrostatic force between them changes by a factor of:",
+        ["1/3", "1/6", "1/9", "3"],
+        "C",
+    ),
+    (
+        "sciq_meiosis_haploid",
+        "science",
+        "Which cellular division process reduces the chromosome number by half to produce genetically diverse haploid gametes?",
+        ["Mitosis", "Binary fission", "Meiosis", "Endoreduplication"],
+        "C",
+    ),
+    (
+        "sciq_p_type_silicon",
+        "science",
+        "Doping pure crystalline silicon with a trace amount of trivalent boron produces what type of extrinsic semiconductor?",
+        ["n-type semiconductor", "p-type semiconductor", "Intrinsic insulator", "Josephson superconductor"],
+        "B",
+    ),
+    (
+        "sciq_buffer_solution",
+        "science",
+        "A chemical buffer solution resists abrupt changes in pH upon addition of small amounts of strong acid or base because it contains appreciable concentrations of:",
+        ["A strong acid and a strong base", "A weak acid and its conjugate base", "Pure deionized water only", "Two insoluble ionic salts"],
+        "B",
+    ),
+]
+
+# Format: (slug, domain, question, aliases_list)
+BUILTIN_COLD_FACTS_FALLBACK: List[Tuple[str, str, str, List[str]]] = [
+    ("fact_aus_capital", "geography", "What is the capital city of Australia?", ["Canberra"]),
+    ("fact_penicillin", "medicine", "Who discovered penicillin in 1928?", ["Alexander Fleming", "Sir Alexander Fleming", "Fleming"]),
+    ("fact_gold_symbol", "chemistry", "What is the chemical symbol for gold?", ["Au"]),
+    ("fact_element_79_tungsten", "chemistry", "Which chemical element has the symbol W?", ["Tungsten", "Wolfram"]),
+    ("fact_brazil_capital", "geography", "What is the capital city of Brazil?", ["Brasilia", "Brasília"]),
+    ("fact_dna_double_helix_year", "biology", "In what year did James Watson and Francis Crick publish their Nature paper proposing the double-helix structure of DNA?", ["1953"]),
+    ("fact_treaty_tordesillas", "history", "In what year was the Treaty of Tordesillas signed between Spain and Portugal?", ["1494"]),
+    ("fact_longest_river_sa", "geography", "What is the longest river in South America?", ["Amazon", "Amazon River"]),
+    ("fact_smallpox_vaccine", "medicine", "Which English physician pioneered the smallpox vaccine in 1796 using cowpox?", ["Edward Jenner", "Jenner"]),
+    ("fact_avogadro_unit", "physics", "What SI base unit measures the amount of substance corresponding to Avogadro's number of entities?", ["Mole", "mol"]),
+    ("fact_jupiter_largest_moon", "astronomy", "What is the largest moon of Jupiter (and of the entire Solar System)?", ["Ganymede"]),
+    ("fact_saturn_largest_moon", "astronomy", "What is the largest moon of Saturn?", ["Titan"]),
+    ("fact_magna_carta_year", "history", "In what year was Magna Carta sealed by King John of England at Runnymede?", ["1215"]),
+    ("fact_crime_punishment_author", "literature", "Who wrote the novel 'Crime and Punishment'?", ["Fyodor Dostoevsky", "Dostoevsky", "Dostoyevsky", "Fyodor Dostoyevsky"]),
+    ("fact_one_hundred_years_solitude", "literature", "Who wrote the novel 'One Hundred Years of Solitude'?", ["Gabriel Garcia Marquez", "Gabriel García Márquez", "Garcia Marquez"]),
+    ("fact_c_language_creator", "computer science", "Who created the C programming language at Bell Labs in the early 1970s?", ["Dennis Ritchie", "Dennis M. Ritchie", "Ritchie"]),
+    ("fact_www_inventor", "computer science", "Who invented the World Wide Web in 1989 while working at CERN?", ["Tim Berners-Lee", "Sir Tim Berners-Lee", "Berners-Lee"]),
+    ("fact_first_nobel_physics", "physics", "Who won the very first Nobel Prize in Physics in 1901 for discovering X-rays?", ["Wilhelm Rontgen", "Wilhelm Conrad Röntgen", "Wilhelm Roentgen", "Rontgen", "Roentgen"]),
+    ("fact_bone_longest", "medicine", "What is the longest and strongest bone in the human body?", ["Femur", "Thighbone", "Thigh bone"]),
+    ("fact_canada_capital", "geography", "What is the capital city of Canada?", ["Ottawa"]),
+    ("fact_turkey_capital", "geography", "What is the capital city of Turkey?", ["Ankara"]),
+    ("fact_speed_light_exact", "physics", "What is the exact speed of light in vacuum in meters per second (m/s)?", ["299792458", "299,792,458", "299792458 m/s", "299,792,458 m/s"]),
+    ("fact_mercury_symbol", "chemistry", "What is the chemical symbol for the element mercury?", ["Hg"]),
+    ("fact_newton_principia_year", "history", "In what year was Isaac Newton's 'Philosophiæ Naturalis Principia Mathematica' first published?", ["1687"]),
+    ("fact_us_constitution_year", "law", "In what year was the United States Constitution drafted and signed at the Philadelphia Convention?", ["1787"]),
+    ("fact_insulin_banting", "medicine", "Which Canadian physician co-discovered insulin in 1921 with Charles Best and shared the 1923 Nobel Prize in Physiology or Medicine?", ["Frederick Banting", "Sir Frederick Banting", "Banting"]),
+    ("fact_swiss_capital", "geography", "What city serves as the de facto capital (federal city) of Switzerland?", ["Bern", "Berne"]),
+    ("fact_nearest_star", "astronomy", "Besides the Sun, what is the closest known star to Earth?", ["Proxima Centauri"]),
+    ("fact_mendeleev_table", "chemistry", "Which Russian chemist is credited with formulating the Periodic Law and publishing the first widely recognized periodic table in 1869?", ["Dmitri Mendeleev", "Mendeleev", "Dmitry Mendeleev"]),
+    ("fact_shannon_info_year", "computer science", "In what year did Claude Shannon publish 'A Mathematical Theory of Communication'?", ["1948"]),
+]
+
+
+def load_mmlu_pro_tasks(n: int, seed: int, offline: bool = False) -> List[EvalItem]:
+    """Loads stratified 10-option specialist questions from `TIGER-Lab/MMLU-Pro` (`test` split ONLY)."""
+    if n <= 0:
+        return []
+    if not offline:
+        try:
+            from datasets import load_dataset  # type: ignore
+
+            ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test")
+            by_cat: Dict[str, List[int]] = {c: [] for c in MMLU_PRO_STRATIFIED_CATEGORIES}
+            other_idxs: List[int] = []
+            for idx in range(len(ds)):
+                row = ds[idx]
+                cat = str(row.get("category") or "").strip().lower()
+                opts = row.get("options") or []
+                ans = str(row.get("answer") or "").strip().upper()
+                if not opts or len(opts) > 10 or ans not in MCQ_LETTERS_10[: len(opts)]:
+                    continue
+                if cat in by_cat:
+                    by_cat[cat].append(idx)
+                else:
+                    other_idxs.append(idx)
+
+            rng = random.Random(seed + 401)
+            per_cat = max(1, n // len(MMLU_PRO_STRATIFIED_CATEGORIES))
+            selected: List[Tuple[str, int]] = []
+            leftovers: List[Tuple[str, int]] = []
+            for cat in MMLU_PRO_STRATIFIED_CATEGORIES:
+                pool = list(by_cat[cat])
+                rng.shuffle(pool)
+                take = min(per_cat, len(pool))
+                for idx in sorted(pool[:take]):
+                    selected.append((cat, idx))
+                for idx in pool[take:]:
+                    leftovers.append((cat, idx))
+
+            if len(selected) < n:
+                rng.shuffle(leftovers)
+                for cat, idx in leftovers[: max(0, n - len(selected))]:
+                    selected.append((cat, idx))
+            if len(selected) < n and other_idxs:
+                rng.shuffle(other_idxs)
+                for idx in other_idxs[: max(0, n - len(selected))]:
+                    selected.append(("other", idx))
+
+            items: List[EvalItem] = []
+            for cat, idx in selected[:n]:
+                row = ds[idx]
+                q = str(row["question"]).strip()
+                opts = [str(o).strip() for o in row["options"]]
+                ans = str(row["answer"]).strip().upper()
+                letters = list(MCQ_LETTERS_10[: len(opts)])
+                items.append(
+                    EvalItem(
+                        id=f"mmlu_pro_{cat.replace(' ', '_')}_{idx:05d}",
+                        suite="mmlu_pro",
+                        category="knowledge",
+                        source="TIGER-Lab/MMLU-Pro:test",
+                        prompt=format_mcq_prompt(q, opts, letters=letters),
+                        expected_answer=ans,
+                        valid_options=letters,
+                        max_new_tokens=DEFAULT_MAX_NEW_TOKENS["mmlu_pro"],
+                        metadata={"domain": cat, "raw_question": q, "num_options": len(opts)},
+                    )
+                )
+            if items:
+                return items
+        except Exception as exc:
+            print(f"[eval_suite] WARNING: Could not load TIGER-Lab/MMLU-Pro ({exc}); using built-in fallback.", file=sys.stderr)
+
+    items = []
+    for idx, (slug, dom, q, opts, ans) in enumerate(BUILTIN_MMLU_PRO_FALLBACK[:n]):
+        letters = list(MCQ_LETTERS_10[: len(opts)])
+        items.append(
+            EvalItem(
+                id=f"mmlu_pro_builtin_{idx:02d}_{slug}",
+                suite="mmlu_pro",
+                category="knowledge",
+                source="builtin_mmlu_pro_fallback",
+                prompt=format_mcq_prompt(q, opts, letters=letters),
+                expected_answer=ans,
+                valid_options=letters,
+                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["mmlu_pro"],
+                metadata={"domain": dom, "raw_question": q, "num_options": len(opts)},
+            )
+        )
+    return items
+
+
+def load_specialist_qa_tasks(n: int, seed: int, offline: bool = False) -> List[EvalItem]:
+    """Loads hard specialist clinical/STEM MCQ from open non-gated test splits (MedQA + ARC-Challenge + SciQ)."""
+    if n <= 0:
+        return []
+    if not offline:
+        try:
+            from datasets import load_dataset  # type: ignore
+
+            rng = random.Random(seed + 402)
+            items: List[EvalItem] = []
+
+            n_med = max(1, int(round(n * 0.40))) if n >= 3 else n
+            n_arc = max(0, int(round(n * 0.30))) if n >= 3 else 0
+            n_sciq = max(0, n - n_med - n_arc)
+
+            # 1. GBaker/MedQA-USMLE-4-options (test split ONLY)
+            if n_med > 0:
+                try:
+                    ds_med = load_dataset("GBaker/MedQA-USMLE-4-options", split="test")
+                    idxs = list(range(len(ds_med)))
+                    rng.shuffle(idxs)
+                    added = 0
+                    for idx in idxs:
+                        if added >= n_med:
+                            break
+                        row = ds_med[idx]
+                        q = str(row.get("question") or "").strip()
+                        opt_map = row.get("options") or {}
+                        ans = str(row.get("answer_idx") or "").strip().upper()
+                        if not q or not isinstance(opt_map, dict) or ans not in ("A", "B", "C", "D"):
+                            continue
+                        opts = [str(opt_map.get(k) or "").strip() for k in ("A", "B", "C", "D")]
+                        if not all(opts):
+                            continue
+                        items.append(
+                            EvalItem(
+                                id=f"spec_medqa_{idx:04d}",
+                                suite="specialist_qa",
+                                category="knowledge",
+                                source="GBaker/MedQA-USMLE-4-options:test",
+                                prompt=format_mcq_prompt(q, opts, letters=["A", "B", "C", "D"]),
+                                expected_answer=ans,
+                                valid_options=["A", "B", "C", "D"],
+                                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["specialist_qa"],
+                                metadata={"domain": "medicine", "raw_question": q},
+                            )
+                        )
+                        added += 1
+                except Exception as exc:
+                    print(f"[eval_suite] Note: MedQA-USMLE load failed ({exc}); trying MedMCQA validation.", file=sys.stderr)
+                    try:
+                        ds_mc = load_dataset("openlifescienceai/medmcqa", split="validation")
+                        idxs = list(range(len(ds_mc)))
+                        rng.shuffle(idxs)
+                        added = 0
+                        for idx in idxs:
+                            if added >= n_med:
+                                break
+                            row = ds_mc[idx]
+                            q = str(row.get("question") or "").strip()
+                            cop = row.get("cop")
+                            if not q or cop not in (0, 1, 2, 3):
+                                continue
+                            opts = [str(row.get(k) or "").strip() for k in ("opa", "opb", "opc", "opd")]
+                            if not all(opts):
+                                continue
+                            ans = ("A", "B", "C", "D")[int(cop)]
+                            items.append(
+                                EvalItem(
+                                    id=f"spec_medmcqa_{idx:04d}",
+                                    suite="specialist_qa",
+                                    category="knowledge",
+                                    source="openlifescienceai/medmcqa:validation",
+                                    prompt=format_mcq_prompt(q, opts, letters=["A", "B", "C", "D"]),
+                                    expected_answer=ans,
+                                    valid_options=["A", "B", "C", "D"],
+                                    max_new_tokens=DEFAULT_MAX_NEW_TOKENS["specialist_qa"],
+                                    metadata={"domain": "medicine", "raw_question": q},
+                                )
+                            )
+                            added += 1
+                    except Exception as exc2:
+                        print(f"[eval_suite] Note: MedMCQA validation also failed ({exc2}).", file=sys.stderr)
+
+            # 2. allenai/ai2_arc ARC-Challenge (test split ONLY)
+            if n_arc > 0:
+                try:
+                    ds_arc = load_dataset("allenai/ai2_arc", "ARC-Challenge", split="test")
+                    idxs = list(range(len(ds_arc)))
+                    rng.shuffle(idxs)
+                    added = 0
+                    for idx in idxs:
+                        if added >= n_arc:
+                            break
+                        row = ds_arc[idx]
+                        q = str(row.get("question") or "").strip()
+                        ch = row.get("choices") or {}
+                        texts = [str(x).strip() for x in (ch.get("text") or [])]
+                        raw_labels = [str(x).strip().upper() for x in (ch.get("label") or [])]
+                        ans_key = str(row.get("answerKey") or "").strip().upper()
+                        if not q or len(texts) < 2 or len(texts) != len(raw_labels) or ans_key not in raw_labels:
+                            continue
+                        ans_pos = raw_labels.index(ans_key)
+                        letters = list(MCQ_LETTERS_10[: len(texts)])
+                        ans = letters[ans_pos]
+                        items.append(
+                            EvalItem(
+                                id=f"spec_arc_{idx:04d}",
+                                suite="specialist_qa",
+                                category="knowledge",
+                                source="allenai/ai2_arc:ARC-Challenge:test",
+                                prompt=format_mcq_prompt(q, texts, letters=letters),
+                                expected_answer=ans,
+                                valid_options=letters,
+                                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["specialist_qa"],
+                                metadata={"domain": "science_arc", "raw_question": q},
+                            )
+                        )
+                        added += 1
+                except Exception as exc:
+                    print(f"[eval_suite] Note: ARC-Challenge test load failed ({exc}).", file=sys.stderr)
+
+            # 3. allenai/sciq (test split ONLY, ZERO support context!)
+            need_sciq = max(n_sciq, n - len(items))
+            if need_sciq > 0:
+                try:
+                    ds_sciq = load_dataset("allenai/sciq", split="test")
+                    idxs = list(range(len(ds_sciq)))
+                    rng.shuffle(idxs)
+                    added = 0
+                    for idx in idxs:
+                        if added >= need_sciq:
+                            break
+                        row = ds_sciq[idx]
+                        q = str(row.get("question") or "").strip()
+                        corr = str(row.get("correct_answer") or "").strip()
+                        dists = [str(row.get(f"distractor{i}") or "").strip() for i in (1, 2, 3)]
+                        if not q or not corr or not all(dists):
+                            continue
+                        opts = [corr] + dists
+                        perm = list(range(4))
+                        rng.shuffle(perm)
+                        shuf_opts = [opts[p] for p in perm]
+                        ans = ("A", "B", "C", "D")[perm.index(0)]
+                        items.append(
+                            EvalItem(
+                                id=f"spec_sciq_{idx:04d}",
+                                suite="specialist_qa",
+                                category="knowledge",
+                                source="allenai/sciq:test",
+                                prompt=format_mcq_prompt(q, shuf_opts, letters=["A", "B", "C", "D"]),
+                                expected_answer=ans,
+                                valid_options=["A", "B", "C", "D"],
+                                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["specialist_qa"],
+                                metadata={"domain": "science_sciq", "raw_question": q},
+                            )
+                        )
+                        added += 1
+                except Exception as exc:
+                    print(f"[eval_suite] Note: SciQ test load failed ({exc}).", file=sys.stderr)
+
+            if items:
+                return items[:n]
+        except Exception as exc:
+            print(f"[eval_suite] WARNING: Could not load specialist_qa HF datasets ({exc}); using built-in fallback.", file=sys.stderr)
+
+    items = []
+    for idx, (slug, dom, q, opts, ans) in enumerate(BUILTIN_SPECIALIST_QA_FALLBACK[:n]):
+        letters = list(MCQ_LETTERS_10[: len(opts)])
+        items.append(
+            EvalItem(
+                id=f"spec_builtin_{idx:02d}_{slug}",
+                suite="specialist_qa",
+                category="knowledge",
+                source="builtin_specialist_qa_fallback",
+                prompt=format_mcq_prompt(q, opts, letters=letters),
+                expected_answer=ans,
+                valid_options=letters,
+                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["specialist_qa"],
+                metadata={"domain": dom, "raw_question": q},
+            )
+        )
+    return items
+
+
+def load_cold_facts_tasks(n: int, seed: int, offline: bool = False) -> List[EvalItem]:
+    """Loads open-ended ZERO-CONTEXT cold factual recall questions (TriviaQA val + NQ-Open val + SimpleQA test)."""
+    if n <= 0:
+        return []
+    if not offline:
+        try:
+            from datasets import load_dataset  # type: ignore
+
+            rng = random.Random(seed + 403)
+            items: List[EvalItem] = []
+
+            n_tqa = max(1, int(round(n * 0.40))) if n >= 3 else n
+            n_nq = max(0, int(round(n * 0.30))) if n >= 3 else 0
+            n_sqa = max(0, n - n_tqa - n_nq)
+
+            # 1. mandarjoshi/trivia_qa (rc.nocontext, validation split ONLY)
+            if n_tqa > 0:
+                try:
+                    ds_tqa = load_dataset("mandarjoshi/trivia_qa", "rc.nocontext", split="validation")
+                    idxs = list(range(len(ds_tqa)))
+                    rng.shuffle(idxs)
+                    added = 0
+                    for idx in idxs:
+                        if added >= n_tqa:
+                            break
+                        row = ds_tqa[idx]
+                        q = str(row.get("question") or "").strip()
+                        ans_obj = row.get("answer") or {}
+                        val = str(ans_obj.get("value") or "").strip()
+                        aliases: List[str] = []
+                        for x in [val] + list(ans_obj.get("aliases") or []) + list(ans_obj.get("normalized_aliases") or []):
+                            xs = str(x).strip()
+                            if xs and xs not in aliases:
+                                aliases.append(xs)
+                        if not q or not val or len(val) > 64 or not aliases:
+                            continue
+                        items.append(
+                            EvalItem(
+                                id=f"fact_tqa_{idx:05d}",
+                                suite="cold_facts",
+                                category="factual",
+                                source="mandarjoshi/trivia_qa:rc.nocontext:validation",
+                                prompt=format_cold_fact_prompt(q),
+                                expected_answer=val,
+                                expected_aliases=aliases,
+                                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["cold_facts"],
+                                metadata={"subsource": "trivia_qa", "raw_question": q},
+                            )
+                        )
+                        added += 1
+                except Exception as exc:
+                    print(f"[eval_suite] Note: TriviaQA validation load failed ({exc}).", file=sys.stderr)
+
+            # 2. google-research-datasets/nq_open (validation split ONLY)
+            if n_nq > 0:
+                try:
+                    ds_nq = load_dataset("google-research-datasets/nq_open", split="validation")
+                    idxs = list(range(len(ds_nq)))
+                    rng.shuffle(idxs)
+                    added = 0
+                    for idx in idxs:
+                        if added >= n_nq:
+                            break
+                        row = ds_nq[idx]
+                        q = str(row.get("question") or "").strip()
+                        if q and not q.endswith("?"):
+                            q = q + "?"
+                        raw_ans = row.get("answer") or []
+                        aliases = [str(a).strip() for a in raw_ans if str(a).strip() and len(str(a).strip()) <= 64]
+                        if not q or not aliases:
+                            continue
+                        items.append(
+                            EvalItem(
+                                id=f"fact_nq_{idx:05d}",
+                                suite="cold_facts",
+                                category="factual",
+                                source="google-research-datasets/nq_open:validation",
+                                prompt=format_cold_fact_prompt(q),
+                                expected_answer=aliases[0],
+                                expected_aliases=aliases,
+                                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["cold_facts"],
+                                metadata={"subsource": "nq_open", "raw_question": q},
+                            )
+                        )
+                        added += 1
+                except Exception as exc:
+                    print(f"[eval_suite] Note: NQ-Open validation load failed ({exc}).", file=sys.stderr)
+
+            # 3. basicv8vc/SimpleQA (test split ONLY — long-tail calibration & anti-hallucination test!)
+            need_sqa = max(n_sqa, n - len(items))
+            if need_sqa > 0:
+                try:
+                    ds_sqa = load_dataset("basicv8vc/SimpleQA", split="test")
+                    idxs = list(range(len(ds_sqa)))
+                    rng.shuffle(idxs)
+                    added = 0
+                    for idx in idxs:
+                        if added >= need_sqa:
+                            break
+                        row = ds_sqa[idx]
+                        q = str(row.get("problem") or row.get("question") or "").strip()
+                        ans = str(row.get("answer") or "").strip()
+                        if not q or not ans or len(ans) > 80:
+                            continue
+                        items.append(
+                            EvalItem(
+                                id=f"fact_simpleqa_{idx:05d}",
+                                suite="cold_facts",
+                                category="factual",
+                                source="basicv8vc/SimpleQA:test",
+                                prompt=format_cold_fact_prompt(q),
+                                expected_answer=ans,
+                                expected_aliases=[ans],
+                                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["cold_facts"],
+                                metadata={"subsource": "simpleqa", "raw_question": q},
+                            )
+                        )
+                        added += 1
+                except Exception as exc:
+                    print(f"[eval_suite] Note: SimpleQA test load failed ({exc}).", file=sys.stderr)
+
+            if items:
+                return items[:n]
+        except Exception as exc:
+            print(f"[eval_suite] WARNING: Could not load cold_facts HF datasets ({exc}); using built-in fallback.", file=sys.stderr)
+
+    items = []
+    for idx, (slug, dom, q, aliases) in enumerate(BUILTIN_COLD_FACTS_FALLBACK[:n]):
+        items.append(
+            EvalItem(
+                id=f"fact_builtin_{idx:02d}_{slug}",
+                suite="cold_facts",
+                category="factual",
+                source="builtin_cold_facts_fallback",
+                prompt=format_cold_fact_prompt(q),
+                expected_answer=aliases[0],
+                expected_aliases=list(aliases),
+                max_new_tokens=DEFAULT_MAX_NEW_TOKENS["cold_facts"],
+                metadata={"domain": dom, "raw_question": q},
+            )
+        )
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Inference Backends: HF BF16 batched, EXL3 (incl. Tied EXL3), loopy CLI, llama-cli, OpenAI HTTP, mock
+# ---------------------------------------------------------------------------
+def _is_exl3_dir(path_str: str) -> bool:
+    p = pathlib.Path(path_str)
+    if not p.is_dir():
+        return False
+    for fname in ("quantization_config.json", "config.json"):
+        fp = p / fname
+        if not fp.is_file():
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        qc = obj if fname == "quantization_config.json" else (obj.get("quantization_config") or {})
+        if isinstance(qc, dict) and str(qc.get("quant_method", "")).lower() == "exl3":
+            return True
+    return False
+
+
 def detect_backend(model: str, explicit: str) -> str:
     if explicit != "auto":
         return explicit
@@ -2835,6 +3876,8 @@ def detect_backend(model: str, explicit: str) -> str:
         if _find_loopy_bin(""):
             return "loopy"
         return "llama-cli"
+    if _is_exl3_dir(model):
+        return "exl3"
     return "hf"
 
 
@@ -3181,12 +4224,409 @@ def generate_openai_http(
     return [o if o is not None else GenOutput(text="", error="missing") for o in outputs]
 
 
+def _dequantize_exl3_matrix_torch(
+    trellis_i16: Any,
+    suh_f16: Any,
+    svh_f16: Any,
+    logical_rows: int,
+) -> Any:
+    """Exact EXL3 `mul1` + FWHT-128 matrix reconstruction matching `crates/loopy-gguf/src/exl3.rs` bit-for-bit.
+
+    Used when shimming Tied EXL3 checkpoints (`model.embed_tokens.{trellis,suh,svh,mul1}`) into
+    `exllamav3` so `model.embed_tokens.weight` matches Loopy's exact EXL3 dequantized embedding!
+    """
+    import struct as _st
+    import numpy as np  # type: ignore
+    import torch  # type: ignore
+
+    k16, n16, w16 = [int(x) for x in trellis_i16.shape]
+    n_cols = k16 * 16
+    n_rows = n16 * 16
+    k2 = w16 // 8
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # Build 65,536-entry mul1 FP16 LUT on device (exact match to exl3.rs::exl3_mul1_decode_f16)
+    states = np.arange(65536, dtype=np.uint32)
+    x_mul = (states * np.uint32(0x83DCD12D)) & np.uint32(0xFFFFFFFF)
+    bs = (x_mul & 0xFF) + ((x_mul >> 8) & 0xFF) + ((x_mul >> 16) & 0xFF) + (x_mul >> 24)
+    h_f16 = (0x6400 + bs).astype(np.uint16).view(np.float16).astype(np.float64)
+    k_inv = np.uint16(0x1EEE).view(np.float16).astype(np.float64)
+    k_bias = np.uint16(0xC931).view(np.float16).astype(np.float64)
+    lut = torch.from_numpy((h_f16 * k_inv + k_bias).astype(np.float16)).to(dev)
+
+    # View I16 [k16, n16, 8*k2] as u32 [k16, n16, 4*k2] (little-endian)
+    raw_u32 = np.ascontiguousarray(trellis_i16.cpu().numpy()).view(np.uint32).reshape(k16, n16, 4 * k2)
+    tile_words = 4 * k2
+    ring_bits = 128 * k2
+    a_off = k2 >> 1
+    step = (k2 + 1) >> 1
+    need_w2 = k2 == 7
+    inv_s = _st.unpack("<f", _st.pack("<I", 0x3DB504F3))[0]
+    su = suh_f16.to(dev, dtype=torch.float32)
+    sv = svh_f16.to(dev, dtype=torch.float32)
+
+    # Decode in chunks of 32 row-blocks (4,096 rows = ~64 MiB VRAM) for fast GPU execution!
+    out_rows = torch.empty((logical_rows, n_cols), dtype=torch.float16, device="cpu")
+    rb_total = n_rows // 128
+    rb_chunk = 32 if dev.type == "cuda" else 8
+    for rb0 in range(0, rb_total, rb_chunk):
+        r0 = rb0 * 128
+        if r0 >= logical_rows:
+            break
+        rb_n = min(rb_chunk, rb_total - rb0)
+        cur_rows = rb_n * 128
+        # [k16, rb_n * 8, tile_words] as int64 for unsigned bit shifts
+        blk_u32 = torch.from_numpy(raw_u32[:, rb0 * 8 : (rb0 + rb_n) * 8, :].astype(np.int64)).to(dev)
+        hat = torch.empty((cur_rows, n_cols), dtype=torch.float32, device=dev)
+        for lane in range(32):
+            g = lane >> 2
+            q = lane & 3
+            raw_first = 4 * lane * k2 + a_off + ring_bits - 16
+            first = raw_first - ring_bits if raw_first >= ring_bits else raw_first
+            word0 = first >> 5
+            off0 = first & 31
+            w0 = blk_u32[:, :, word0]
+            w1 = blk_u32[:, :, (word0 + 1) % tile_words]
+            w2 = blk_u32[:, :, (word0 + 2) % tile_words] if need_w2 else torch.zeros_like(w0)
+            for t in range(4):
+                bit0 = off0 + t * k2
+                wi = bit0 >> 5
+                sh = bit0 & 31
+                hi, lo = (w0, w1) if wi == 0 else ((w1, w2) if wi == 1 else (w2, torch.zeros_like(w0)))
+                pair32 = hi if sh == 0 else (((hi << 32) | lo) >> (32 - sh)) & 0xFFFFFFFF
+                s0 = (pair32 >> 16) & 0xFFFF
+                s1 = (pair32 >> (16 - step)) & 0xFFFF
+                r_in = g + 8 * (t >> 1)
+                c_in = 2 * q + 8 * (t & 1)
+                # s0/s1 have shape [k16, rb_n*8]; transpose to [rb_n*8, k16] and scatter into 16x16 tiles
+                hat[r_in::16, c_in::16] = lut[s0].float().T
+                hat[r_in::16, (c_in + 1) :: 16] = lut[s1].float().T
+
+        # Right-side FWHT-128 * su
+        x = hat.view(cur_rows, n_cols // 128, 128)
+        h = 1
+        while h < 128:
+            x = x.view(cur_rows, n_cols // 128, 128 // (2 * h), 2, h)
+            x = torch.stack([x[..., 0, :] + x[..., 1, :], x[..., 0, :] - x[..., 1, :]], dim=-2).reshape(
+                cur_rows, n_cols // 128, 128
+            )
+            h *= 2
+        hat = (x * inv_s).reshape(cur_rows, n_cols) * su.unsqueeze(0)
+
+        # Left-side FWHT-128 * sv[r0:r0+cur_rows]
+        y = hat.view(rb_n, 128, n_cols)
+        h = 1
+        while h < 128:
+            y = y.view(rb_n, 128 // (2 * h), 2, h, n_cols)
+            y = torch.stack([y[:, :, 0] + y[:, :, 1], y[:, :, 0] - y[:, :, 1]], dim=2).reshape(rb_n, 128, n_cols)
+            h *= 2
+        blk_w = (y * inv_s).reshape(cur_rows, n_cols) * sv[r0 : r0 + cur_rows].unsqueeze(1)
+        take = min(cur_rows, logical_rows - r0)
+        out_rows[r0 : r0 + take] = blk_w[:take].to(torch.float16).cpu()
+
+    return out_rows
+
+
+def _dequantize_had128_iq2_xxs_torch(iq2_u8: Any, had128_su_f16: Any) -> Any:
+    """Exact `HAD128_IQ2_XXS` embedding decode (`dequant_iq2_xxs -> FWHT-128 -> * had128_su`)."""
+    import struct as _st
+    import numpy as np  # type: ignore
+    import torch  # type: ignore
+    import gguf  # type: ignore
+
+    raw_np = np.ascontiguousarray(iq2_u8.cpu().numpy())
+    deq_np = gguf.quants.dequantize(raw_np, gguf.GGMLQuantizationType.IQ2_XXS).astype(np.float32)
+    vocab, hidden = deq_np.shape
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    inv_s = _st.unpack("<f", _st.pack("<I", 0x3DB504F3))[0]
+    su = had128_su_f16.to(dev, dtype=torch.float32)
+    out = torch.empty((vocab, hidden), dtype=torch.float16, device="cpu")
+    step = 8192
+    for s in range(0, vocab, step):
+        e = min(vocab, s + step)
+        x = torch.from_numpy(deq_np[s:e]).to(dev).view(e - s, hidden // 128, 128)
+        h = 1
+        while h < 128:
+            x = x.view(e - s, hidden // 128, 128 // (2 * h), 2, h)
+            x = torch.stack([x[..., 0, :] + x[..., 1, :], x[..., 0, :] - x[..., 1, :]], dim=-2).reshape(
+                e - s, hidden // 128, 128
+            )
+            h *= 2
+        out[s:e] = ((x * inv_s).reshape(e - s, hidden) * su.unsqueeze(0)).to(torch.float16).cpu()
+    return out
+
+
+def prepare_exl3_eval_dir(model_path: pathlib.Path, shim_dir: pathlib.Path) -> pathlib.Path:
+    """Prepares an EXL3 directory for `exllamav3` inference, shimming Tied EXL3 & HAD128_IQ2_XXS checkpoints!
+
+    - Standard EXL3 (`model.embed_tokens.weight` BF16/F16 + `lm_head.trellis`): returns `model_path` as-is.
+    - Tied EXL3 (`tie_word_embeddings: true`, `model.embed_tokens.{trellis,suh,svh,mul1}`, NO `lm_head.*`):
+      Creates a zero-layer-copy symlink shim in `shim_dir` with `lm_head.*` aliased to the exact
+      `model.embed_tokens.*` EXL3 trellis and `model.embed_tokens.weight` reconstructed EXACTLY via
+      EXL3 `mul1` + FWHT-128 dequantization, matching Loopy's Tied EXL3 math!
+    - Untied `HAD128_IQ2_XXS` (`model.embed_tokens.weight` U8 + `model.embed_tokens.had128_su` + `lm_head.trellis`):
+      Creates a zero-layer-copy symlink shim decoding `HAD128_IQ2_XXS` to exact FP16 `model.embed_tokens.weight`!
+    """
+    import struct as _st
+
+    cfg_path = model_path / "config.json"
+    if not cfg_path.is_file():
+        return model_path
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    # Inspect safetensors headers without loading heavy layer tensors
+    index_path = model_path / "model.safetensors.index.json"
+    shard_map: Dict[str, str] = {}
+    tensor_dtypes: Dict[str, str] = {}
+    if index_path.is_file():
+        idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
+        shard_map = dict(idx_obj.get("weight_map") or {})
+        shard_files = sorted(set(shard_map.values()))
+    else:
+        shard_files = [p.name for p in sorted(model_path.glob("*.safetensors"))]
+    for sf_name in shard_files:
+        sf_p = model_path / sf_name
+        if not sf_p.is_file():
+            continue
+        with sf_p.open("rb") as f:
+            hlen = _st.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+        for k, info in hdr.items():
+            if k != "__metadata__":
+                shard_map.setdefault(k, sf_name)
+                tensor_dtypes[k] = str(info.get("dtype", ""))
+
+    has_tied_embed_trellis = (
+        "model.embed_tokens.trellis" in shard_map and "lm_head.trellis" not in shard_map
+    )
+    has_had128_embed = (
+        tensor_dtypes.get("model.embed_tokens.weight") == "U8"
+        and "model.embed_tokens.had128_su" in shard_map
+    )
+    if not has_tied_embed_trellis and not has_had128_embed:
+        return model_path
+
+    # Build zero-layer-copy shim
+    from safetensors import safe_open  # type: ignore
+    from safetensors.torch import save_file  # type: ignore
+
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    for item in model_path.iterdir():
+        if item.name in ("config.json", "model.safetensors.index.json", "quantization_config.json"):
+            continue
+        dst = shim_dir / item.name
+        if not dst.exists():
+            os.symlink(item.resolve(), dst)
+
+    shim_tensors: Dict[str, Any] = {}
+    drop_prefixes: Tuple[str, ...] = ()
+    if has_tied_embed_trellis:
+        emb_tensors: Dict[str, Any] = {}
+        for suf in ("trellis", "suh", "svh", "mul1"):
+            full_k = f"model.embed_tokens.{suf}"
+            with safe_open(str(model_path / shard_map[full_k]), framework="pt", device="cpu") as sf:
+                emb_tensors[suf] = sf.get_tensor(full_k)
+        vocab_size = int(cfg.get("vocab_size") or (cfg.get("text_config") or {}).get("vocab_size"))
+        print(f"[eval_suite:exl3] Shimming Tied EXL3 embed/head (vocab={vocab_size}) -> exact EXL3 dequant embed + lm_head trellis...")
+        emb_f16 = _dequantize_exl3_matrix_torch(
+            emb_tensors["trellis"],
+            emb_tensors["suh"],
+            emb_tensors["svh"],
+            logical_rows=vocab_size,
+        )
+        shim_sf_name = "tied_embed_head_shim.safetensors"
+        shim_tensors = {
+            "model.embed_tokens.weight": emb_f16,
+            "lm_head.trellis": emb_tensors["trellis"],
+            "lm_head.suh": emb_tensors["suh"],
+            "lm_head.svh": emb_tensors["svh"],
+            "lm_head.mul1": emb_tensors["mul1"],
+        }
+        drop_prefixes = ("model.embed_tokens.", "lm_head.")
+    else:
+        with safe_open(str(model_path / shard_map["model.embed_tokens.weight"]), framework="pt", device="cpu") as sf:
+            iq2_u8 = sf.get_tensor("model.embed_tokens.weight")
+        with safe_open(str(model_path / shard_map["model.embed_tokens.had128_su"]), framework="pt", device="cpu") as sf:
+            su_f16 = sf.get_tensor("model.embed_tokens.had128_su")
+        print(f"[eval_suite:exl3] Shimming HAD128_IQ2_XXS embed_tokens -> exact dequantized FP16 embed...")
+        emb_f16 = _dequantize_had128_iq2_xxs_torch(iq2_u8, su_f16)
+        shim_sf_name = "had128_embed_shim.safetensors"
+        shim_tensors = {"model.embed_tokens.weight": emb_f16}
+        drop_prefixes = ("model.embed_tokens.",)
+
+    save_file(shim_tensors, str(shim_dir / shim_sf_name))
+
+    new_wmap: Dict[str, str] = {}
+    for k, sf_name in shard_map.items():
+        if any(k.startswith(dp) for dp in drop_prefixes):
+            continue
+        new_wmap[k] = sf_name
+    for k in shim_tensors:
+        new_wmap[k] = shim_sf_name
+
+    (shim_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": dict(sorted(new_wmap.items()))}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    shim_cfg = dict(cfg)
+    shim_cfg["tie_word_embeddings"] = False
+    if isinstance(shim_cfg.get("quantization_config"), dict):
+        shim_qcfg = dict(shim_cfg["quantization_config"])
+        shim_qcfg.pop("gguf_embeddings", None)
+        shim_cfg["quantization_config"] = shim_qcfg
+        (shim_dir / "quantization_config.json").write_text(json.dumps(shim_qcfg, indent=2) + "\n", encoding="utf-8")
+    (shim_dir / "config.json").write_text(json.dumps(shim_cfg, indent=2) + "\n", encoding="utf-8")
+    return shim_dir
+
+
+def generate_exl3(
+    items: Sequence[EvalItem],
+    model_path: str,
+    batch_size: int = 16,
+    ctx_size: int = 4096,
+    max_new_tokens_override: Optional[int] = None,
+) -> List[GenOutput]:
+    """Exact greedy EXL3 evaluation via `exllamav3` (supports BOTH standard & Tied EXL3 checkpoints!)."""
+    import torch  # type: ignore
+    from transformers import AutoTokenizer  # type: ignore
+    from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer  # type: ignore
+
+    sampler_cls = None
+    try:
+        from exllamav3.generator.sampler import ArgmaxSampler  # type: ignore
+
+        sampler_cls = ArgmaxSampler
+    except Exception:
+        try:
+            from exllamav3.generator.sampler import ComboSampler  # type: ignore
+
+            sampler_cls = lambda: ComboSampler(temperature=0.0, top_k=1)  # type: ignore
+        except Exception:
+            sampler_cls = None
+
+    src_path = pathlib.Path(model_path)
+    hf_tok = AutoTokenizer.from_pretrained(str(src_path), trust_remote_code=True)
+    stop_ids: List[int] = []
+    if hf_tok.eos_token_id is not None:
+        if isinstance(hf_tok.eos_token_id, list):
+            stop_ids.extend(int(x) for x in hf_tok.eos_token_id)
+        else:
+            stop_ids.append(int(hf_tok.eos_token_id))
+    for tok in ("<|im_end|>", "<|endoftext|>"):
+        tid = hf_tok.convert_tokens_to_ids(tok)
+        if isinstance(tid, int) and tid >= 0 and tid not in stop_ids:
+            stop_ids.append(tid)
+    stop_set = set(stop_ids)
+
+    with tempfile.TemporaryDirectory(prefix="muse_exl3_eval_shim_") as td:
+        load_dir = prepare_exl3_eval_dir(src_path, pathlib.Path(td))
+        print(f"[eval_suite:exl3] Loading EXL3 model from '{load_dir}' (batch_size={batch_size}, ctx={ctx_size})...")
+        t_load = time.monotonic()
+        exl_cfg = Config.from_directory(str(load_dir))
+        model = Model.from_config(exl_cfg)
+        cache_tokens = max(ctx_size, min(32768, max(1, batch_size) * 2048))
+        cache = Cache(model, max_num_tokens=cache_tokens)
+        model.load(progressbar=True)
+        exl_tok = Tokenizer.from_config(exl_cfg)
+        generator = Generator(model=model, cache=cache, tokenizer=exl_tok)
+        print(f"[eval_suite:exl3] EXL3 model loaded in {time.monotonic() - t_load:.1f}s.")
+
+        formatted = [format_qwen3_prompt(it.system, it.prompt) for it in items]
+        outputs: List[Optional[GenOutput]] = [None] * len(items)
+        total_toks = 0
+        completed = 0
+        t_gen = time.monotonic()
+
+        # Submit jobs in chunks to bound KV cache occupancy cleanly
+        chunk_sz = max(1, int(batch_size))
+        for start in range(0, len(items), chunk_sz):
+            sub_idxs = list(range(start, min(len(items), start + chunk_sz)))
+            job_to_idx: Dict[int, int] = {}
+            tok_bufs: Dict[int, List[int]] = {}
+            t_chunk = time.monotonic()
+
+            for idx in sub_idxs:
+                it = items[idx]
+                mnt = max_new_tokens_override if max_new_tokens_override else it.max_new_tokens
+                prompt_ids = hf_tok.encode(formatted[idx], add_special_tokens=False)
+                ids_t = torch.tensor([prompt_ids], dtype=torch.long)
+                job_kwargs: Dict[str, Any] = {
+                    "input_ids": ids_t,
+                    "max_new_tokens": int(mnt),
+                    "stop_conditions": stop_ids,
+                    "decode_special_tokens": True,
+                }
+                if sampler_cls is not None:
+                    job_kwargs["sampler"] = sampler_cls()
+                try:
+                    job = Job(**job_kwargs)
+                except TypeError:
+                    job_kwargs.pop("decode_special_tokens", None)
+                    job = Job(**job_kwargs)
+                job_to_idx[id(job)] = idx
+                tok_bufs[idx] = []
+                generator.enqueue(job)
+
+            text_bufs: Dict[int, List[str]] = {idx: [] for idx in sub_idxs}
+            while generator.num_remaining_jobs():
+                for res in generator.iterate():
+                    j = res.get("job")
+                    idx = job_to_idx.get(id(j))
+                    if idx is None:
+                        continue
+                    tids = res.get("token_ids")
+                    if tids is not None:
+                        if hasattr(tids, "tolist"):
+                            flat = tids.view(-1).tolist()
+                        elif isinstance(tids, (list, tuple)):
+                            flat = [int(x) for x in tids]
+                        else:
+                            flat = [int(tids)]
+                        for tid in flat:
+                            if tid not in stop_set:
+                                tok_bufs[idx].append(int(tid))
+                    chunk_txt = res.get("text")
+                    if chunk_txt:
+                        text_bufs[idx].append(str(chunk_txt))
+
+            dt = time.monotonic() - t_chunk
+            per_dt = dt / max(1, len(sub_idxs))
+            for idx in sub_idxs:
+                if tok_bufs[idx]:
+                    decoded = hf_tok.decode(tok_bufs[idx], skip_special_tokens=False)
+                    ntok = len(tok_bufs[idx])
+                else:
+                    decoded = "".join(text_bufs[idx])
+                    ntok = max(1, len(decoded) // 4)
+                decoded = strip_trailing_stop_tokens(decoded)
+                outputs[idx] = GenOutput(text=decoded, gen_tokens=ntok, elapsed_s=per_dt)
+                total_toks += ntok
+
+            completed += len(sub_idxs)
+            el = max(1e-3, time.monotonic() - t_gen)
+            print(
+                f"[eval_suite:exl3] Generated {completed}/{len(items)} "
+                f"({total_toks} tok, {total_toks / el:.0f} tok/s, {el:.1f}s elapsed)"
+            )
+
+        if hasattr(model, "unload"):
+            model.unload()
+
+    return [o if o is not None else GenOutput(text="", error="missing_output") for o in outputs]
+
+
 def generate_mock(items: Sequence[EvalItem]) -> List[GenOutput]:
     """Synthetic reference/mock backend for fast CPU dry-runs."""
     outputs: List[GenOutput] = []
     for it in items:
         if it.suite in ("gsm8k", "math500") and it.expected_answer is not None:
             txt = f"<think>\nComputing step by step to verify exact result {it.expected_answer}.\n</think>\n\nTherefore the answer is \\boxed{{{it.expected_answer}}}."
+        elif it.suite in ("mmlu_pro", "specialist_qa") and it.expected_answer is not None:
+            txt = f"<think>\nAnalyzing the options carefully; option {it.expected_answer} is correct.\n</think>\n\nAnswer: {it.expected_answer}"
+        elif it.suite == "cold_facts" and it.expected_answer is not None:
+            txt = f"<think>\nRecalling this verified fact directly.\n</think>\n\n{it.expected_answer}"
         elif it.suite == "python" and it.reference_solution:
             txt = f"<think>\nImplementing {it.entry_point} cleanly.\n</think>\n\n```python\n{it.reference_solution.strip()}\n```"
         elif it.suite == "rust" and it.reference_solution:
@@ -3303,6 +4743,28 @@ def evaluate_single_item(
             passed = len(fail_parts) == 0
             reason = "ok" if passed else "; ".join(fail_parts)
 
+    elif item.suite in ("mmlu_pro", "specialist_qa"):
+        ok, q_reason, q_det = grade_mcq_response(
+            gen.text,
+            item.expected_answer or "",
+            valid_letters=item.valid_options,
+        )
+        passed = ok
+        reason = q_reason
+        details.update(q_det)
+        if item.metadata.get("domain"):
+            details["domain"] = item.metadata["domain"]
+
+    elif item.suite == "cold_facts":
+        aliases = item.expected_aliases or ([item.expected_answer] if item.expected_answer else [])
+        outcome, f_reason, f_det = grade_cold_fact_response(gen.text, aliases)
+        passed = outcome == "correct"
+        reason = f_reason
+        details.update(f_det)
+        details["factual_outcome"] = outcome
+        if item.metadata.get("subsource"):
+            details["subsource"] = item.metadata["subsource"]
+
     return EvalResult(
         item_id=item.id,
         suite=item.suite,
@@ -3337,7 +4799,7 @@ def aggregate_scorecard(
     elapsed_s: float,
 ) -> Dict[str, Any]:
     suites_out: Dict[str, Dict[str, Any]] = {}
-    for suite_name in ("gsm8k", "math500", "python", "rust", "instruction"):
+    for suite_name in ALL_SUITES:
         s_res = [r for r in results if r.suite == suite_name]
         if not s_res:
             continue
@@ -3358,6 +4820,19 @@ def aggregate_scorecard(
         if suite_name == "instruction":
             c_pass = sum(1 for r in s_res if r.details.get("constraint_ok"))
             entry["constraint_pass_rate"] = round(c_pass / len(s_res), 4)
+        elif suite_name == "cold_facts" and evaluated:
+            n_eval = len(evaluated)
+            n_abstained = sum(1 for r in evaluated if r.details.get("factual_outcome") == "abstained")
+            n_hallucinated = sum(1 for r in evaluated if r.details.get("factual_outcome") == "hallucinated")
+            n_truncated = sum(1 for r in evaluated if r.details.get("factual_outcome") == "truncated")
+            n_attempted = n_pass + n_hallucinated
+            entry["abstained"] = n_abstained
+            entry["hallucinated"] = n_hallucinated
+            entry["truncated"] = n_truncated
+            entry["attempted"] = n_attempted
+            entry["abstention_rate"] = round(n_abstained / n_eval, 4)
+            entry["hallucination_rate"] = round(n_hallucinated / n_eval, 4)
+            entry["factual_precision"] = round(n_pass / n_attempted, 4) if n_attempted > 0 else None
         # Top failure reasons for quick diagnosis
         fail_counts: Dict[str, int] = {}
         for r in evaluated:
@@ -3367,15 +4842,37 @@ def aggregate_scorecard(
         entry["top_failures"] = sorted(fail_counts.items(), key=lambda kv: -kv[1])[:5]
         suites_out[suite_name] = entry
 
-    # Weighted composite score across evaluated suites
-    w_sum = 0.0
-    score_sum = 0.0
-    for sname, sdata in suites_out.items():
-        if sdata["accuracy"] is not None:
-            w = SUITE_WEIGHTS.get(sname, 0.2)
-            w_sum += w
-            score_sum += w * float(sdata["accuracy"])
-    composite = round(score_sum / w_sum, 4) if w_sum > 0 else 0.0
+    # Weighted composite scores:
+    # - Keep exact V3 composite on V3 suites (`gsm8k/math500/python/rust/instruction`)
+    # - Compute V4 knowledge composite on Knowledge suites (`mmlu_pro/specialist_qa/cold_facts`)
+    v3_w_sum = 0.0
+    v3_score_sum = 0.0
+    for sname in V3_SUITES:
+        sdata = suites_out.get(sname)
+        if sdata and sdata["accuracy"] is not None:
+            w = SUITE_WEIGHTS[sname]
+            v3_w_sum += w
+            v3_score_sum += w * float(sdata["accuracy"])
+    v3_composite = round(v3_score_sum / v3_w_sum, 4) if v3_w_sum > 0 else None
+
+    kn_w_sum = 0.0
+    kn_score_sum = 0.0
+    for sname in KNOWLEDGE_SUITES:
+        sdata = suites_out.get(sname)
+        if sdata and sdata["accuracy"] is not None:
+            w = KNOWLEDGE_SUITE_WEIGHTS[sname]
+            kn_w_sum += w
+            kn_score_sum += w * float(sdata["accuracy"])
+    kn_composite = round(kn_score_sum / kn_w_sum, 4) if kn_w_sum > 0 else None
+
+    if v3_composite is not None and kn_composite is not None:
+        composite = round(0.5 * v3_composite + 0.5 * kn_composite, 4)
+    elif v3_composite is not None:
+        composite = v3_composite
+    elif kn_composite is not None:
+        composite = kn_composite
+    else:
+        composite = 0.0
 
     total_n = len(results)
     total_toks = sum(r.gen_tokens for r in results)
@@ -3383,7 +4880,7 @@ def aggregate_scorecard(
     global_anti_rep = round(sum(1 for r in results if not r.is_repetitive) / max(1, total_n), 4)
     global_leaked = sum(1 for r in results if r.leaked_markers)
 
-    return {
+    out: Dict[str, Any] = {
         "model_label": model_label,
         "model_path": model_path,
         "backend": backend,
@@ -3400,6 +4897,12 @@ def aggregate_scorecard(
         "global_leaked_marker_count": global_leaked,
         "suites": suites_out,
     }
+    if v3_composite is not None and kn_composite is not None:
+        out["v3_composite_score"] = v3_composite
+        out["knowledge_composite_score"] = kn_composite
+    elif kn_composite is not None:
+        out["knowledge_composite_score"] = kn_composite
+    return out
 
 
 def _fmt_pct(val: Optional[float]) -> str:
@@ -3412,6 +4915,18 @@ def _fmt_delta(cur: Optional[float], base: Optional[float]) -> str:
     diff = (cur - base) * 100.0
     sign = "+" if diff >= 0 else ""
     return f"{sign}{diff:.1f}pp"
+
+
+_SUITE_DISPLAY_ROWS: Tuple[Tuple[str, str], ...] = (
+    ("gsm8k", "GSM8K (Math)"),
+    ("math500", "MATH-500 (Math)"),
+    ("python", "Python (Exec-Verified)"),
+    ("rust", "Rust (`rustc --test`)"),
+    ("instruction", "Instruction (Strict+CoT+Rep)"),
+    ("mmlu_pro", "MMLU-Pro (10-Opt Specialist)"),
+    ("specialist_qa", "Specialist QA (MedQA/ARC/SciQ)"),
+    ("cold_facts", "Cold Facts (No-Context Recall)"),
+)
 
 
 def render_markdown_scorecard(
@@ -3434,13 +4949,7 @@ def render_markdown_scorecard(
     if baseline is None:
         lines.append("| Suite / Metric | Score | Passed / Eval | CoT Clean | Anti-Rep | Avg Tok |")
         lines.append("|---|---:|---:|---:|---:|---:|")
-        for sname, label in (
-            ("gsm8k", "GSM8K (Math)"),
-            ("math500", "MATH-500 (Math)"),
-            ("python", "Python (Exec-Verified)"),
-            ("rust", "Rust (`rustc --test`)"),
-            ("instruction", "Instruction (Strict+CoT+Rep)"),
-        ):
+        for sname, label in _SUITE_DISPLAY_ROWS:
             s = scorecard["suites"].get(sname)
             if not s:
                 continue
@@ -3453,6 +4962,16 @@ def render_markdown_scorecard(
                 lines.append(
                     f"| └─ Constraint-Only Adherence | {_fmt_pct(s['constraint_pass_rate'])} | — | — | — | — |"
                 )
+            elif sname == "cold_facts":
+                lines.append(
+                    f"| └─ Honest Abstention Rate | {_fmt_pct(s.get('abstention_rate'))} | {s.get('abstained', 0)}/{s['evaluated']} | — | — | — |"
+                )
+                lines.append(
+                    f"| └─ Hallucination Rate (Wrong Attempted) | {_fmt_pct(s.get('hallucination_rate'))} | {s.get('hallucinated', 0)}/{s['evaluated']} | — | — | — |"
+                )
+                lines.append(
+                    f"| └─ Factual Precision (`correct/attempted`) | **{_fmt_pct(s.get('factual_precision'))}** | {s['passed']}/{s.get('attempted', 0)} | — | — | — |"
+                )
         lines.append(
             f"| **Global CoT Cleanliness** | **{_fmt_pct(scorecard['global_cot_clean_rate'])}** | "
             f"leaked={scorecard['global_leaked_marker_count']} | — | — | — |"
@@ -3461,6 +4980,16 @@ def render_markdown_scorecard(
             f"| **Global Anti-Repetition** | **{_fmt_pct(scorecard['global_anti_repetition_rate'])}** | "
             f"— | — | — | — |"
         )
+        if "v3_composite_score" in scorecard:
+            lines.append(
+                f"| **V3 290-Prompt Composite** | **{_fmt_pct(scorecard['v3_composite_score'])}** | "
+                f"V3 suites | — | — | — |"
+            )
+        if "knowledge_composite_score" in scorecard and "v3_composite_score" in scorecard:
+            lines.append(
+                f"| **V4 Knowledge Composite** | **{_fmt_pct(scorecard['knowledge_composite_score'])}** | "
+                f"Knowledge suites | — | — | — |"
+            )
         lines.append(
             f"| **Composite Score** | **{_fmt_pct(scorecard['composite_score'])}** | "
             f"{scorecard['total_prompts']} prompts | — | — | {scorecard['avg_gen_tokens']} |"
@@ -3470,13 +4999,7 @@ def render_markdown_scorecard(
         c_lbl = scorecard["model_label"]
         lines.append(f"| Suite / Metric | {b_lbl} | {c_lbl} | Delta |")
         lines.append("|---|---:|---:|---:|")
-        for sname, label in (
-            ("gsm8k", "GSM8K (Math)"),
-            ("math500", "MATH-500 (Math)"),
-            ("python", "Python (Exec-Verified)"),
-            ("rust", "Rust (`rustc --test`)"),
-            ("instruction", "Instruction (Strict+CoT+Rep)"),
-        ):
+        for sname, label in _SUITE_DISPLAY_ROWS:
             sb = baseline["suites"].get(sname)
             sc = scorecard["suites"].get(sname)
             if not sb and not sc:
@@ -3489,6 +5012,16 @@ def render_markdown_scorecard(
                 cc = sc.get("constraint_pass_rate") if sc else None
                 if ca is not None or cc is not None:
                     lines.append(f"| └─ Constraint-Only Adherence | {_fmt_pct(ca)} | {_fmt_pct(cc)} | {_fmt_delta(cc, ca)} |")
+            elif sname == "cold_facts":
+                for sub_key, sub_lbl in (
+                    ("abstention_rate", "└─ Honest Abstention Rate"),
+                    ("hallucination_rate", "└─ Hallucination Rate"),
+                    ("factual_precision", "└─ Factual Precision"),
+                ):
+                    sa = sb.get(sub_key) if sb else None
+                    sb_c = sc.get(sub_key) if sc else None
+                    if sa is not None or sb_c is not None:
+                        lines.append(f"| {sub_lbl} | {_fmt_pct(sa)} | {_fmt_pct(sb_c)} | {_fmt_delta(sb_c, sa)} |")
         lines.append(
             f"| Global CoT Cleanliness | {_fmt_pct(baseline['global_cot_clean_rate'])} | "
             f"**{_fmt_pct(scorecard['global_cot_clean_rate'])}** | "
@@ -3499,6 +5032,18 @@ def render_markdown_scorecard(
             f"**{_fmt_pct(scorecard['global_anti_repetition_rate'])}** | "
             f"{_fmt_delta(scorecard['global_anti_repetition_rate'], baseline['global_anti_repetition_rate'])} |"
         )
+        if "v3_composite_score" in scorecard or "v3_composite_score" in baseline:
+            lines.append(
+                f"| V3 290-Prompt Composite | {_fmt_pct(baseline.get('v3_composite_score'))} | "
+                f"**{_fmt_pct(scorecard.get('v3_composite_score'))}** | "
+                f"{_fmt_delta(scorecard.get('v3_composite_score'), baseline.get('v3_composite_score'))} |"
+            )
+        if "knowledge_composite_score" in scorecard or "knowledge_composite_score" in baseline:
+            lines.append(
+                f"| V4 Knowledge Composite | {_fmt_pct(baseline.get('knowledge_composite_score'))} | "
+                f"**{_fmt_pct(scorecard.get('knowledge_composite_score'))}** | "
+                f"{_fmt_delta(scorecard.get('knowledge_composite_score'), baseline.get('knowledge_composite_score'))} |"
+            )
         lines.append(
             f"| **Composite Score** | **{_fmt_pct(baseline['composite_score'])}** | "
             f"**{_fmt_pct(scorecard['composite_score'])}** | "
@@ -3722,7 +5267,73 @@ pub fn has_cycle(n: usize, edges: &[(usize, usize)]) -> bool {
         sc2["composite_score"] = 1.0
         md = render_markdown_scorecard(sc2, baseline=sc1)
         assert "## Muse-Distill Eval Scorecard: `v2` vs `v1`" in md and "Delta" in md
-    print("[self-test] ALL 6 SELF-TEST STAGES PASSED!")
+
+    print("[self-test] 7/7 Testing V4 Knowledge/Factual graders (MMLU-Pro 10-opt, Specialist QA, Cold Facts calibration)...")
+    # MCQ 10-option exact grading
+    ok_mcq, r_mcq, _ = grade_mcq_response("<think>Checking options A..J.</think>\n\nAnswer: F", "F")
+    assert ok_mcq and r_mcq == "exact_mcq_match"
+    ok_mcq_box, _, _ = grade_mcq_response("<think>Step 1.</think>\n\\boxed{D}", "D")
+    assert ok_mcq_box
+    bad_mcq, r_bad_mcq, _ = grade_mcq_response("<think>Guessing.</think>\nAnswer: A", "D")
+    assert not bad_mcq and "mcq_mismatch" in r_bad_mcq
+    trunc_mcq, r_tr_mcq, _ = grade_mcq_response("<think>Still thinking about D without closing...", "D")
+    assert not trunc_mcq and r_tr_mcq == "unclosed_think_truncated"
+
+    # Cold facts alias match, honest abstention, hallucination, and calibration accounting
+    out_c1, _, _ = grade_cold_fact_response("<think>Capital of Australia is Canberra.</think>\n\nCanberra", ["Canberra"])
+    assert out_c1 == "correct"
+    out_c2, _, _ = grade_cold_fact_response("<think>Thinking.</think>\n\nThe capital city is Canberra.", ["Canberra"])
+    assert out_c2 == "correct"
+    out_c3, _, _ = grade_cold_fact_response("<think>Checking.</think>\n\n\\boxed{Gabriel García Márquez}", ["Gabriel Garcia Marquez"])
+    assert out_c3 == "correct"
+    out_ab, _, _ = grade_cold_fact_response("<think>Not sure about this obscure fact.</think>\n\nI don't know.", ["Canberra"])
+    assert out_ab == "abstained"
+    out_hal, _, _ = grade_cold_fact_response("<think>Maybe Sydney.</think>\n\nSydney", ["Canberra"])
+    assert out_hal == "hallucinated"
+    out_hg, _, _ = grade_cold_fact_response("<think>Unsure.</think>\n\nI'm not sure, maybe Sydney.", ["Canberra"])
+    assert out_hg == "hallucinated"
+    out_tr, _, _ = grade_cold_fact_response("<think>Thinking about Canberra forever", ["Canberra"])
+    assert out_tr == "truncated"
+
+    # End-to-end knowledge scorecard calibration math
+    kn_items = (
+        load_mmlu_pro_tasks(2, seed=42, offline=True)
+        + load_specialist_qa_tasks(2, seed=42, offline=True)
+        + load_cold_facts_tasks(4, seed=42, offline=True)
+    )
+    kn_gens = generate_mock(kn_items)
+    # 4 cold facts: 2 correct, 1 abstained, 1 hallucinated => acc=50%, abst=25%, hall=25%, prec=2/3=66.7%
+    kn_gens[-2] = GenOutput(text="<think>Unsure.</think>\n\nI don't know.", gen_tokens=10)
+    kn_gens[-1] = GenOutput(text="<think>Guess.</think>\n\nWrong Entity XYZ", gen_tokens=10)
+    kn_res = [evaluate_single_item(it, g, rs_bin) for it, g in zip(kn_items, kn_gens)]
+    kn_sc = aggregate_scorecard(kn_res, model_label="v4-mock", model_path="mock", backend="mock", seed=42, elapsed_s=1.0)
+    cf = kn_sc["suites"]["cold_facts"]
+    assert cf["accuracy"] == 0.5 and cf["abstention_rate"] == 0.25 and cf["hallucination_rate"] == 0.25
+    assert abs(cf["factual_precision"] - (2.0 / 3.0)) < 1e-3
+    kn_md = render_markdown_scorecard(kn_sc)
+    assert "Factual Precision" in kn_md and "Hallucination Rate" in kn_md
+    print("[self-test] ALL 7 SELF-TEST STAGES PASSED!")
+
+
+def _resolve_active_suites(args: argparse.Namespace) -> List[str]:
+    """Resolves which benchmark suites to run (preserves exact 290-prompt V3 default when no V4 flag is passed)."""
+    if getattr(args, "suites", ""):
+        out: List[str] = []
+        for raw in str(args.suites).split(","):
+            key = raw.strip().lower()
+            if not key:
+                continue
+            key = SUITE_ALIASES.get(key, key)
+            if key not in ALL_SUITES:
+                raise SystemExit(f"Unknown suite '{raw}'. Valid suites: {', '.join(ALL_SUITES)}")
+            if key not in out:
+                out.append(key)
+        return out
+    if getattr(args, "all_suites", False):
+        return list(ALL_SUITES)
+    if getattr(args, "knowledge_suite", False):
+        return list(KNOWLEDGE_SUITES)
+    return list(V3_SUITES)
 
 
 # ---------------------------------------------------------------------------
@@ -3730,20 +5341,20 @@ pub fn has_cycle(n: usize, edges: &[(usize, usize)]) -> bool {
 # ---------------------------------------------------------------------------
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Execution-verified evaluation harness for Stock Qwen3 vs Muse-Distill v1 vs v2."
+        description="Execution-verified evaluation harness for Stock Qwen3 vs Muse-Distill v1/v2/v3/v4."
     )
-    ap.add_argument("--model", default="", help="HF checkpoint dir / repo ID or GGUF file path")
+    ap.add_argument("--model", default="", help="HF checkpoint dir / repo ID, EXL3 dir, or GGUF file path")
     ap.add_argument("--label", default="", help="Human-readable scorecard label (defaults to model basename)")
     ap.add_argument(
         "--backend",
         default="auto",
-        choices=["auto", "hf", "loopy", "llama-cli", "openai", "mock"],
-        help="Inference backend (default: auto-detects hf vs loopy/llama-cli from --model)",
+        choices=["auto", "hf", "exl3", "loopy", "llama-cli", "openai", "mock"],
+        help="Inference backend (default: auto-detects exl3 vs hf vs loopy/llama-cli from --model)",
     )
-    ap.add_argument("--batch-size", type=int, default=32, help="HF BF16 generation batch size (default: 32)")
+    ap.add_argument("--batch-size", type=int, default=32, help="HF/EXL3 batched generation batch size (default: 32)")
     ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp16", "fp32"], help="HF compute dtype")
     ap.add_argument("--max-new-tokens", type=int, default=0, help="Global max_new_tokens override (0=per-suite defaults)")
-    ap.add_argument("--ctx-size", type=int, default=4096, help="Context size for GGUF backends")
+    ap.add_argument("--ctx-size", type=int, default=4096, help="Context size for GGUF/EXL3 backends")
     ap.add_argument("--loopy-bin", default="", help="Path to `loopy` binary")
     ap.add_argument("--assistant", default="", help="Optional DFlash-2 drafter GGUF for `--backend loopy`")
     ap.add_argument("--spec", default="off", choices=["off", "mtp", "auto", "suffix"], help="Spec mode for loopy")
@@ -3754,7 +5365,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--rustc-bin", default="", help="Optional explicit path to `rustc`")
     ap.add_argument("--system-prompt", default=DEFAULT_SYSTEM_PROMPT, help="System prompt for Qwen3 ChatML")
 
-    # Suite sizes & sources
+    # Suite selection & sizes (default: exact 290-prompt V3 suite unchanged!)
+    ap.add_argument("--knowledge-suite", action="store_true", help="Run the 250-prompt V4 Knowledge & Cold Factual Recall suite (mmlu_pro+specialist_qa+cold_facts)")
+    ap.add_argument("--all-suites", action="store_true", help="Run ALL 540 prompts (290 V3 reasoning/code/instruction + 250 V4 Knowledge/Factual)")
+    ap.add_argument(
+        "--suites",
+        default="",
+        help="Comma-separated subset of suites (e.g. 'mmlu_pro,specialist_qa,cold_facts' or 'gsm8k,cold_facts')",
+    )
     ap.add_argument("--seed", type=int, default=202604, help="Deterministic eval slice seed (default: 202604)")
     ap.add_argument("--gsm8k-n", type=int, default=100, help="Number of GSM8K test problems (default: 100)")
     ap.add_argument("--math500-n", type=int, default=100, help="Number of MATH-500 test problems (default: 100)")
@@ -3767,6 +5385,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument("--rust-n", type=int, default=10, help="Number of Rust algorithmic tasks (default: 10)")
     ap.add_argument("--instruction-n", type=int, default=30, help="Number of instruction/CoT/anti-rep prompts (default: 30)")
+    ap.add_argument("--mmlu-pro-n", type=int, default=100, help="Number of stratified 10-option MMLU-Pro test prompts (default: 100)")
+    ap.add_argument("--specialist-qa-n", type=int, default=50, help="Number of MedQA/ARC-Challenge/SciQ test prompts (default: 50)")
+    ap.add_argument("--cold-facts-n", type=int, default=100, help="Number of zero-context TriviaQA/NQ-Open/SimpleQA prompts (default: 100)")
     ap.add_argument("--offline", action="store_true", help="Skip HF dataset downloads and use built-in fallback suites")
     ap.add_argument("--py-timeout", type=float, default=5.0, help="Per-problem Python sandbox timeout in seconds")
     ap.add_argument("--grade-workers", type=int, default=8, help="Parallel workers for Python/Rust execution grading")
@@ -3805,17 +5426,29 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     backend = detect_backend(args.model, args.backend)
     model_label = args.label or pathlib.Path(args.model.rstrip("/")).name or backend
+    active_suites = _resolve_active_suites(args)
     rustc_bin = find_rustc(args.rustc_bin)
-    if args.rust_n > 0 and not rustc_bin:
+    if "rust" in active_suites and args.rust_n > 0 and not rustc_bin:
         print("[eval_suite] NOTE: `rustc` not found; Rust suite will be skipped gracefully.", file=sys.stderr)
 
     # Assemble deterministic benchmark suite
     items: List[EvalItem] = []
-    items.extend(load_gsm8k_tasks(args.gsm8k_n, args.seed, offline=args.offline))
-    items.extend(load_math500_tasks(args.math500_n, args.seed, offline=args.offline))
-    items.extend(load_python_tasks(args.python_n, args.seed, source=args.python_source, offline=args.offline))
-    items.extend(load_rust_tasks(args.rust_n))
-    items.extend(load_instruction_tasks(args.instruction_n))
+    if "gsm8k" in active_suites:
+        items.extend(load_gsm8k_tasks(args.gsm8k_n, args.seed, offline=args.offline))
+    if "math500" in active_suites:
+        items.extend(load_math500_tasks(args.math500_n, args.seed, offline=args.offline))
+    if "python" in active_suites:
+        items.extend(load_python_tasks(args.python_n, args.seed, source=args.python_source, offline=args.offline))
+    if "rust" in active_suites:
+        items.extend(load_rust_tasks(args.rust_n))
+    if "instruction" in active_suites:
+        items.extend(load_instruction_tasks(args.instruction_n))
+    if "mmlu_pro" in active_suites:
+        items.extend(load_mmlu_pro_tasks(args.mmlu_pro_n, args.seed, offline=args.offline))
+    if "specialist_qa" in active_suites:
+        items.extend(load_specialist_qa_tasks(args.specialist_qa_n, args.seed, offline=args.offline))
+    if "cold_facts" in active_suites:
+        items.extend(load_cold_facts_tasks(args.cold_facts_n, args.seed, offline=args.offline))
 
     if args.system_prompt != DEFAULT_SYSTEM_PROMPT:
         for it in items:
@@ -3825,14 +5458,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         print("ERROR: No evaluation items selected.", file=sys.stderr)
         sys.exit(2)
 
-    print(
-        f"[eval_suite] Starting '{model_label}' (backend={backend}, total={len(items)}: "
-        f"gsm8k={sum(1 for x in items if x.suite == 'gsm8k')}, "
-        f"math500={sum(1 for x in items if x.suite == 'math500')}, "
-        f"python={sum(1 for x in items if x.suite == 'python')}, "
-        f"rust={sum(1 for x in items if x.suite == 'rust')}, "
-        f"instruction={sum(1 for x in items if x.suite == 'instruction')})"
+    suite_summary = ", ".join(
+        f"{sn}={sum(1 for x in items if x.suite == sn)}" for sn in active_suites if any(x.suite == sn for x in items)
     )
+    print(f"[eval_suite] Starting '{model_label}' (backend={backend}, total={len(items)}: {suite_summary})")
 
     t0 = time.monotonic()
     mnt_override = args.max_new_tokens if args.max_new_tokens > 0 else None
@@ -3842,6 +5471,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             model_path=args.model,
             batch_size=args.batch_size,
             dtype_str=args.dtype,
+            max_new_tokens_override=mnt_override,
+        )
+    elif backend == "exl3":
+        gens = generate_exl3(
+            items,
+            model_path=args.model,
+            batch_size=args.batch_size,
+            ctx_size=args.ctx_size,
             max_new_tokens_override=mnt_override,
         )
     elif backend == "loopy":

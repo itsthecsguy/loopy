@@ -85,8 +85,8 @@ LORA_TARGET_MODULES: List[str] = list(_TRAIN_MOD.LORA_TARGET_MODULES)
 # Strict Eval/Test Contamination Guard (MATH-500, GSM8K, HumanEval, MBPP)
 # ---------------------------------------------------------------------------
 _WRAPPER_SUFFIX_RE = re.compile(
-    r"\n\n(?:Solve step by step|Show clear reasoning|Return a clean, self-contained|"
-    r"Return a complete, self-contained|End with \\boxed)[^\n]*$",
+    r"\n\n(?:Solve step by step|Show clear reasoning|Reason concisely|Answer concisely|"
+    r"Return a clean, self-contained|Return a complete, self-contained|End with \\boxed)[^\n]*$",
     flags=re.IGNORECASE,
 )
 
@@ -111,6 +111,12 @@ def _prompt_variants(text: str) -> List[str]:
     stripped = _WRAPPER_SUFFIX_RE.sub("", base).strip()
     if stripped and stripped != base:
         out.append(stripped)
+    # Strip lettered MCQ option block (`\n\nA) ...\nB) ...`) to expose raw question stem
+    m_opt = re.search(r"\n\s*A\)\s+", stripped or base)
+    if m_opt:
+        stem = (stripped or base)[: m_opt.start()].strip()
+        if stem and stem not in out:
+            out.append(stem)
     # Also strip HumanEval wrapper prefix if present
     m_py = re.search(r"```(?:python|py)?\s*\n(.*?)```", base, flags=re.DOTALL | re.IGNORECASE)
     if m_py:
@@ -120,23 +126,37 @@ def _prompt_variants(text: str) -> List[str]:
     return out
 
 
+_BOILERPLATE_PREFIX_RE = re.compile(
+    r"^(?:write\s+(?:a|two)\s+(?:clean,\s+)?(?:self-contained\s+)?(?:rust|python)\s+(?:function|functions|struct|implementation)s?(?:\s+using\s+`?std`?\s+only)?\s*:?|"
+    r"complete\s+the\s+following\s+python\s+function\s+accurately\.?|"
+    r"select\s+the\s+correct\s+legal\s+holding\s+statement[^\n]*)\s*",
+    flags=re.IGNORECASE,
+)
+
+
 def _extract_10gram_fingerprints(text: str) -> Set[str]:
-    """Extracts sparse 10-word fingerprints to catch lightly re-wrapped eval problems."""
-    words = re.findall(r"[a-z0-9]+", normalize_prompt_text(text))
-    if len(words) < 12:
-        return set()
+    """Extracts sparse 10-gram (or 8-gram for short 8..11 word factual stems) fingerprints after stripping wrappers."""
+    stem = _WRAPPER_SUFFIX_RE.sub("", (text or "").strip()).strip()
+    m_opt = re.search(r"\n\s*A\)\s+", stem)
+    if m_opt:
+        stem = stem[: m_opt.start()].strip()
+    stem = _BOILERPLATE_PREFIX_RE.sub("", stem).strip()
+    words = re.findall(r"[a-z0-9]+", normalize_prompt_text(stem))
     fps: Set[str] = set()
-    # Anchor at start, middle, and 25%/75% offsets to keep memory small & false positives ~0
-    offsets = sorted({0, len(words) // 4, len(words) // 2, max(0, len(words) - 10)})
-    for off in offsets:
-        if off + 10 <= len(words):
-            gram = " ".join(words[off : off + 10])
-            fps.add(hashlib.sha256(gram.encode("utf-8")).hexdigest()[:16])
+    if 8 <= len(words) < 12:
+        gram = "8:" + " ".join(words[:8])
+        fps.add(hashlib.sha256(gram.encode("utf-8")).hexdigest()[:16])
+    elif len(words) >= 12:
+        offsets = sorted({0, len(words) // 4, len(words) // 2, max(0, len(words) - 10)})
+        for off in offsets:
+            if off + 10 <= len(words):
+                gram = "10:" + " ".join(words[off : off + 10])
+                fps.add(hashlib.sha256(gram.encode("utf-8")).hexdigest()[:16])
     return fps
 
 
 class ContaminationGuard:
-    """Blocks any training prompt overlapping with MATH-500, GSM8K, HumanEval, MBPP, or custom eval sets."""
+    """Blocks any training prompt overlapping with ALL 540 V3+V4 eval suites or full test/val HF splits."""
 
     def __init__(self) -> None:
         self.exact_hashes: Set[str] = set()
@@ -160,7 +180,7 @@ class ContaminationGuard:
             self.sources_loaded[source] = self.sources_loaded.get(source, 0) + 1
 
     def load_builtin_eval_fallbacks(self) -> None:
-        """Always registers ALL built-in eval_suite.py benchmarks (GSM8K, MATH-500, Python-50, Rust-10, Instruction-30)."""
+        """Always registers ALL built-in eval_suite.py benchmarks (V3 290 + V4 Knowledge/Factual fallbacks)."""
         for q, _ in getattr(_EVAL_MOD, "BUILTIN_GSM8K_FALLBACK", ()):
             self.add_prompt(q, source="builtin_gsm8k_eval")
         for q, _ in getattr(_EVAL_MOD, "BUILTIN_MATH500_FALLBACK", ()):
@@ -171,6 +191,12 @@ class ContaminationGuard:
             self.add_prompt(prompt, entry_point=ep, source="builtin_rust_10_eval")
         for _slug, prompt, _vid, _vargs in getattr(_EVAL_MOD, "BUILTIN_INSTRUCTION_30", ()):
             self.add_prompt(prompt, source="builtin_instruction_30_eval")
+        for _slug, _dom, q, opts, _ans in getattr(_EVAL_MOD, "BUILTIN_MMLU_PRO_FALLBACK", ()):
+            self.add_prompt(q, source="builtin_mmlu_pro_eval")
+        for _slug, _dom, q, opts, _ans in getattr(_EVAL_MOD, "BUILTIN_SPECIALIST_QA_FALLBACK", ()):
+            self.add_prompt(q, source="builtin_specialist_qa_eval")
+        for _slug, _dom, q, _als in getattr(_EVAL_MOD, "BUILTIN_COLD_FACTS_FALLBACK", ()):
+            self.add_prompt(q, source="builtin_cold_facts_eval")
 
     def load_jsonl_exclusions(self, paths: Sequence[pathlib.Path]) -> None:
         for path in paths:
@@ -193,7 +219,7 @@ class ContaminationGuard:
                             self.add_prompt(val, entry_point=ep_str, source=f"jsonl:{path.name}")
 
     def load_hf_eval_benchmarks(self, *, offline: bool = False) -> None:
-        """Loads MATH-500 test, GSM8K test, HumanEval test, and MBPP test from HF when available."""
+        """Loads ALL V3 + V4 HF test/validation eval splits to guarantee strict zero contamination across all 540 prompts."""
         if offline:
             return
         try:
@@ -202,11 +228,21 @@ class ContaminationGuard:
             return
 
         specs = [
+            # V3 290-prompt suites
             ("HuggingFaceH4/MATH-500", None, "test", ("problem",), None, "hf:math500:test"),
             ("openai/gsm8k", "main", "test", ("question",), None, "hf:gsm8k:test"),
             ("openai/openai_humaneval", None, "test", ("prompt",), "entry_point", "hf:humaneval:test"),
             ("google-research-datasets/mbpp", "sanitized", "test", ("prompt", "text"), "code", "hf:mbpp_sanitized:test"),
             ("google-research-datasets/mbpp", "full", "test", ("text", "prompt"), "code", "hf:mbpp_full:test"),
+            # V4 250-prompt Knowledge/Factual suites (full test/validation splits!)
+            ("TIGER-Lab/MMLU-Pro", None, "test", ("question",), None, "hf:mmlu_pro:test"),
+            ("GBaker/MedQA-USMLE-4-options", None, "test", ("question",), None, "hf:medqa:test"),
+            ("openlifescienceai/medmcqa", None, "validation", ("question",), None, "hf:medmcqa:validation"),
+            ("allenai/ai2_arc", "ARC-Challenge", "test", ("question",), None, "hf:arc_challenge:test"),
+            ("allenai/sciq", None, "test", ("question",), None, "hf:sciq:test"),
+            ("mandarjoshi/trivia_qa", "rc.nocontext", "validation", ("question",), None, "hf:trivia_qa:validation"),
+            ("google-research-datasets/nq_open", None, "validation", ("question",), None, "hf:nq_open:validation"),
+            ("basicv8vc/SimpleQA", None, "test", ("problem", "question"), None, "hf:simpleqa:test"),
         ]
         for ds_name, ds_cfg, ds_split, text_keys, ep_key, tag in specs:
             try:
@@ -243,13 +279,23 @@ class ContaminationGuard:
             tok in src
             for tok in (
                 ":test",
+                ":validation",
+                ":val",
                 "math-500",
                 "math500",
                 "humaneval",
+                "mmlu-pro",
+                "mmlu_pro",
+                "simpleqa",
+                "supergpqa",
+                "popqa",
                 "builtin_gsm8k",
                 "builtin_python_50",
                 "builtin_rust_10",
                 "builtin_instruction_30",
+                "builtin_mmlu_pro",
+                "builtin_specialist_qa",
+                "builtin_cold_facts",
             )
         ):
             return True, f"forbidden_source({src})"
@@ -258,7 +304,7 @@ class ContaminationGuard:
             if prompt_sha(v) in self.exact_hashes:
                 return True, "exact_prompt_hash_match"
             fps = _extract_10gram_fingerprints(v)
-            # Require >= 2 matching 10-gram anchors (or 1 if short) to block wrapped eval copies cleanly
+            # Require >= 2 matching n-gram anchors (or 1 if short question) to block wrapped eval copies cleanly
             hits = fps & self.ngram_fps
             if len(hits) >= 2 or (len(fps) == 1 and len(hits) == 1):
                 return True, "ngram_overlap_match"
@@ -272,8 +318,10 @@ class ContaminationGuard:
 
 
 # ---------------------------------------------------------------------------
-# Verifiable Train-Only RLVR Prompt Pool (Balanced 4-Domain: Math + Python + Rust + Instruction)
+# Verifiable Train-Only RLVR Prompt Pool (V3 4-Domain & V4 6-Domain Knowledge/Calibration)
 # ---------------------------------------------------------------------------
+VALID_DOMAINS: Tuple[str, ...] = ("math", "python", "rust", "instruction", "specialist_mcq", "cold_facts")
+
 DEFAULT_DOMAIN_WEIGHTS: Dict[str, float] = {
     "math": 0.40,
     "python": 0.35,
@@ -281,14 +329,27 @@ DEFAULT_DOMAIN_WEIGHTS: Dict[str, float] = {
     "instruction": 0.10,
 }
 
+V4_KNOWLEDGE_DOMAIN_WEIGHTS: Dict[str, float] = {
+    "specialist_mcq": 0.25,
+    "cold_facts": 0.25,
+    "math": 0.15,
+    "python": 0.15,
+    "rust": 0.10,
+    "instruction": 0.10,
+}
+
 
 @dataclass
 class VerifiablePrompt:
     id: str
-    task_type: str  # "math" | "python" | "rust" | "instruction"
+    task_type: str  # "math" | "python" | "rust" | "instruction" | "specialist_mcq" | "cold_facts"
     prompt: str
     system: str = DEFAULT_SYSTEM_PROMPT
     expected_answer: Optional[str] = None
+    expected_aliases: Optional[List[str]] = None
+    valid_options: Optional[List[str]] = None
+    expect_abstention: bool = False
+    difficulty: str = "medium"  # "easy" | "medium" | "hard" | "unanswerable"
     entry_point: Optional[str] = None
     test_code: Optional[str] = None
     verifier_id: Optional[str] = None
@@ -297,8 +358,8 @@ class VerifiablePrompt:
     split: str = "train"
 
 
-def parse_domain_weights(spec: str) -> Dict[str, float]:
-    """Parses `'math:0.40,python:0.35,rust:0.15,instruction:0.10'` into normalized weights."""
+def parse_domain_weights(spec: str, *, default_weights: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """Parses `'specialist_mcq:0.25,cold_facts:0.25,math:0.15,...'` into normalized weights."""
     weights: Dict[str, float] = {}
     for part in (spec or "").split(","):
         part = part.strip()
@@ -307,10 +368,10 @@ def parse_domain_weights(spec: str) -> Dict[str, float]:
         k, v = part.split(":", 1)
         k = k.strip().lower()
         val = float(v.strip())
-        if k in ("math", "python", "rust", "instruction") and val > 0.0:
+        if k in VALID_DOMAINS and val > 0.0:
             weights[k] = val
     if not weights:
-        weights = dict(DEFAULT_DOMAIN_WEIGHTS)
+        weights = dict(default_weights or DEFAULT_DOMAIN_WEIGHTS)
     total = sum(weights.values())
     return {k: v / total for k, v in weights.items()}
 
@@ -581,12 +642,15 @@ def load_verifiable_prompts(
     guard: ContaminationGuard,
     prompts_jsonl: Sequence[pathlib.Path] = (),
     use_hf_datasets: bool = True,
+    include_v4_knowledge: bool = False,
     max_math: int = 2000,
     max_code: int = 1200,
+    max_mcq: int = 2000,
+    max_facts: int = 2000,
     seed: int = 42,
     offline: bool = False,
 ) -> Tuple[List[VerifiablePrompt], Dict[str, int]]:
-    """Loads train-only verifiable 4-domain prompts (Math + Python + Rust + Instruction) with strict contamination filtering."""
+    """Loads train-only verifiable 4-domain (V3) or 6-domain (V4 Knowledge + Calibration) prompts with strict contamination filtering."""
     rng = random.Random(seed)
     items: List[VerifiablePrompt] = []
     seen_ids: Set[str] = set()
@@ -597,6 +661,8 @@ def load_verifiable_prompts(
         "python": 0,
         "rust": 0,
         "instruction": 0,
+        "specialist_mcq": 0,
+        "cold_facts": 0,
     }
 
     def try_add(vp: VerifiablePrompt) -> bool:
@@ -635,12 +701,22 @@ def load_verifiable_prompts(
                     continue
                 ttype = str(obj.get("task_type") or obj.get("category") or "").strip().lower()
                 expected = obj.get("expected_answer") or obj.get("answer")
+                aliases_raw = obj.get("expected_aliases")
+                aliases = [str(a).strip() for a in aliases_raw if str(a).strip()] if isinstance(aliases_raw, list) else None
+                valid_opts_raw = obj.get("valid_options")
+                valid_opts = [str(o).strip().upper() for o in valid_opts_raw if str(o).strip()] if isinstance(valid_opts_raw, list) else None
+                expect_abs = bool(obj.get("expect_abstention", False))
+                diff = str(obj.get("difficulty") or ("unanswerable" if expect_abs else "medium")).strip().lower()
                 test_code = obj.get("test_code")
                 ep = obj.get("entry_point")
                 vid = obj.get("verifier_id")
                 vargs = obj.get("verifier_args")
-                if ttype not in ("math", "python", "rust", "instruction"):
-                    if vid:
+                if ttype not in VALID_DOMAINS:
+                    if expect_abs or aliases:
+                        ttype = "cold_facts"
+                    elif valid_opts and expected:
+                        ttype = "specialist_mcq"
+                    elif vid:
                         ttype = "instruction"
                     elif test_code:
                         ttype = "rust" if ("#[test]" in str(test_code) or "fn " in str(test_code)) else "python"
@@ -649,6 +725,10 @@ def load_verifiable_prompts(
                     else:
                         continue
                 if ttype == "math" and not str(expected or "").strip():
+                    continue
+                if ttype == "specialist_mcq" and not str(expected or "").strip():
+                    continue
+                if ttype == "cold_facts" and not expect_abs and not aliases and not str(expected or "").strip():
                     continue
                 if ttype in ("python", "rust") and not str(test_code or "").strip():
                     continue
@@ -662,6 +742,10 @@ def load_verifiable_prompts(
                         prompt=prompt,
                         system=str(obj.get("system") or DEFAULT_SYSTEM_PROMPT),
                         expected_answer=str(expected).strip() if expected is not None else None,
+                        expected_aliases=aliases,
+                        valid_options=valid_opts,
+                        expect_abstention=expect_abs,
+                        difficulty=diff,
                         entry_point=str(ep).strip() if ep else None,
                         test_code=str(test_code) if test_code else None,
                         verifier_id=str(vid).strip() if vid else None,
@@ -671,10 +755,33 @@ def load_verifiable_prompts(
                     )
                 )
 
-    # 2. Built-in train-only verifiable seeds (V2 GRPO seeds + V3 4-domain Math/Python/Rust/Instruction seeds)
+    # 2. Built-in train-only verifiable seeds (V2 GRPO seeds + V3 4-domain seeds + optional V4 Knowledge/Factual seeds)
     for vp in BUILTIN_GRPO_TRAIN_SEEDS:
         try_add(vp)
-    if hasattr(_COT_MOD, "build_v3_seed_prompts"):
+    if include_v4_knowledge and hasattr(_COT_MOD, "build_v4_seed_prompts"):
+        for pit in _COT_MOD.build_v4_seed_prompts():
+            if pit.category not in VALID_DOMAINS:
+                continue
+            try_add(
+                VerifiablePrompt(
+                    id=pit.id,
+                    task_type=pit.category,
+                    prompt=pit.prompt,
+                    system=pit.system,
+                    expected_answer=pit.expected_answer,
+                    expected_aliases=pit.expected_aliases,
+                    valid_options=pit.valid_options,
+                    expect_abstention=bool(getattr(pit, "expect_abstention", False)),
+                    difficulty=str(getattr(pit, "difficulty", "medium")),
+                    entry_point=pit.entry_point,
+                    test_code=pit.test_code,
+                    verifier_id=pit.verifier_id,
+                    verifier_args=pit.verifier_args,
+                    source=pit.source,
+                    split="train",
+                )
+            )
+    elif hasattr(_COT_MOD, "build_v3_seed_prompts"):
         for pit in _COT_MOD.build_v3_seed_prompts():
             if pit.category not in ("math", "python", "rust", "instruction"):
                 continue
@@ -850,12 +957,231 @@ def load_verifiable_prompts(
                     if try_add(vp):
                         code_added += 1
 
+            # 3d. V4 Train-only Specialist MCQ + Cold Factual Recall HF datasets (strictly train/auxiliary_train ONLY!)
+            if include_v4_knowledge:
+                v4_sys = getattr(_COT_MOD, "V4_KNOWLEDGE_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
+                mcq_target = max(0, max_mcq - stats["specialist_mcq"])
+                mcq_added = 0
+                if mcq_target > 0:
+                    # MMLU auxiliary_train
+                    try:
+                        ds = load_dataset("cais/mmlu", "all", split="auxiliary_train")
+                        cap = int(mcq_target * 0.35)
+                        idxs = rng.sample(range(len(ds)), min(len(ds), cap * 3 + 256))
+                        cnt = 0
+                        for idx in idxs:
+                            if cnt >= cap or mcq_added >= mcq_target:
+                                break
+                            row = ds[idx]
+                            q = str(row.get("question") or "").strip()
+                            choices = [str(c).strip() for c in (row.get("choices") or [])]
+                            ai = row.get("answer")
+                            if not q or len(choices) < 2 or not isinstance(ai, int) or not (0 <= ai < len(choices)):
+                                continue
+                            letters = list(_EVAL_MOD.MCQ_LETTERS_10[: len(choices)])
+                            prompt = _EVAL_MOD.format_mcq_prompt(q, choices, letters=letters)
+                            if try_add(
+                                VerifiablePrompt(
+                                    id=_COT_MOD.make_prompt_id("specialist_mcq", prompt),
+                                    task_type="specialist_mcq",
+                                    prompt=prompt,
+                                    system=v4_sys,
+                                    expected_answer=letters[ai],
+                                    valid_options=letters,
+                                    source="cais/mmlu:auxiliary_train",
+                                    split="train",
+                                )
+                            ):
+                                cnt += 1
+                                mcq_added += 1
+                    except Exception as exc:
+                        print(f"[02c_train_grpo] Skipping cais/mmlu:auxiliary_train: {exc}", file=sys.stderr)
+
+                    # MedMCQA train (filter cop in 0..3)
+                    try:
+                        ds = load_dataset("openlifescienceai/medmcqa", split="train")
+                        cap = int(mcq_target * 0.25)
+                        idxs = rng.sample(range(len(ds)), min(len(ds), cap * 3 + 256))
+                        cnt = 0
+                        for idx in idxs:
+                            if cnt >= cap or mcq_added >= mcq_target:
+                                break
+                            row = ds[idx]
+                            q = str(row.get("question") or "").strip()
+                            cop = row.get("cop")
+                            if not q or cop not in (0, 1, 2, 3):
+                                continue
+                            opts = [str(row.get(k) or "").strip() for k in ("opa", "opb", "opc", "opd")]
+                            if not all(opts):
+                                continue
+                            prompt = _EVAL_MOD.format_mcq_prompt(q, opts, letters=["A", "B", "C", "D"])
+                            if try_add(
+                                VerifiablePrompt(
+                                    id=_COT_MOD.make_prompt_id("specialist_mcq", prompt),
+                                    task_type="specialist_mcq",
+                                    prompt=prompt,
+                                    system=v4_sys,
+                                    expected_answer=("A", "B", "C", "D")[int(cop)],
+                                    valid_options=["A", "B", "C", "D"],
+                                    source="openlifescienceai/medmcqa:train",
+                                    split="train",
+                                )
+                            ):
+                                cnt += 1
+                                mcq_added += 1
+                    except Exception as exc:
+                        print(f"[02c_train_grpo] Skipping medmcqa:train: {exc}", file=sys.stderr)
+
+                    # MedQA-USMLE train
+                    try:
+                        ds = load_dataset("GBaker/MedQA-USMLE-4-options", split="train")
+                        cap = int(mcq_target * 0.15)
+                        idxs = rng.sample(range(len(ds)), min(len(ds), cap * 3 + 128))
+                        cnt = 0
+                        for idx in idxs:
+                            if cnt >= cap or mcq_added >= mcq_target:
+                                break
+                            row = ds[idx]
+                            q = str(row.get("question") or "").strip()
+                            omap = row.get("options") or {}
+                            ans = str(row.get("answer_idx") or "").strip().upper()
+                            if not q or not isinstance(omap, dict) or ans not in ("A", "B", "C", "D"):
+                                continue
+                            opts = [str(omap.get(k) or "").strip() for k in ("A", "B", "C", "D")]
+                            if not all(opts):
+                                continue
+                            prompt = _EVAL_MOD.format_mcq_prompt(q, opts, letters=["A", "B", "C", "D"])
+                            if try_add(
+                                VerifiablePrompt(
+                                    id=_COT_MOD.make_prompt_id("specialist_mcq", prompt),
+                                    task_type="specialist_mcq",
+                                    prompt=prompt,
+                                    system=v4_sys,
+                                    expected_answer=ans,
+                                    valid_options=["A", "B", "C", "D"],
+                                    source="GBaker/MedQA-USMLE-4-options:train",
+                                    split="train",
+                                )
+                            ):
+                                cnt += 1
+                                mcq_added += 1
+                    except Exception as exc:
+                        print(f"[02c_train_grpo] Skipping MedQA:train: {exc}", file=sys.stderr)
+
+                    # SciQ train (NO support!) & ARC-Challenge train
+                    try:
+                        ds = load_dataset("allenai/sciq", split="train")
+                        cap = max(0, mcq_target - mcq_added)
+                        idxs = rng.sample(range(len(ds)), min(len(ds), cap * 3 + 128))
+                        for idx in idxs:
+                            if mcq_added >= mcq_target:
+                                break
+                            row = ds[idx]
+                            q = str(row.get("question") or "").strip()
+                            corr = str(row.get("correct_answer") or "").strip()
+                            dists = [str(row.get(f"distractor{k}") or "").strip() for k in (1, 2, 3)]
+                            if not q or not corr or not all(dists):
+                                continue
+                            opts = [corr] + dists
+                            perm = list(range(4))
+                            rng.shuffle(perm)
+                            shuf = [opts[p] for p in perm]
+                            ans = ("A", "B", "C", "D")[perm.index(0)]
+                            prompt = _EVAL_MOD.format_mcq_prompt(q, shuf, letters=["A", "B", "C", "D"])
+                            if try_add(
+                                VerifiablePrompt(
+                                    id=_COT_MOD.make_prompt_id("specialist_mcq", prompt),
+                                    task_type="specialist_mcq",
+                                    prompt=prompt,
+                                    system=v4_sys,
+                                    expected_answer=ans,
+                                    valid_options=["A", "B", "C", "D"],
+                                    source="allenai/sciq:train",
+                                    split="train",
+                                )
+                            ):
+                                mcq_added += 1
+                    except Exception as exc:
+                        print(f"[02c_train_grpo] Skipping sciq:train: {exc}", file=sys.stderr)
+
+                # Cold Factual Recall train-only (TriviaQA rc.nocontext train + NQ-Open train)
+                fact_target = max(0, max_facts - stats["cold_facts"])
+                fact_added = 0
+                if fact_target > 0:
+                    try:
+                        ds = load_dataset("mandarjoshi/trivia_qa", "rc.nocontext", split="train")
+                        cap = int(fact_target * 0.60)
+                        idxs = rng.sample(range(len(ds)), min(len(ds), cap * 3 + 256))
+                        cnt = 0
+                        for idx in idxs:
+                            if cnt >= cap or fact_added >= fact_target:
+                                break
+                            row = ds[idx]
+                            q = str(row.get("question") or "").strip()
+                            aobj = row.get("answer") or {}
+                            val = str(aobj.get("value") or "").strip()
+                            aliases: List[str] = []
+                            for x in [val] + list(aobj.get("aliases") or []) + list(aobj.get("normalized_aliases") or []):
+                                xs = str(x).strip()
+                                if xs and xs not in aliases:
+                                    aliases.append(xs)
+                            if not q or not val or len(val) > 64 or not aliases:
+                                continue
+                            prompt = _EVAL_MOD.format_cold_fact_prompt(q)
+                            if try_add(
+                                VerifiablePrompt(
+                                    id=_COT_MOD.make_prompt_id("cold_facts", prompt),
+                                    task_type="cold_facts",
+                                    prompt=prompt,
+                                    system=v4_sys,
+                                    expected_answer=val,
+                                    expected_aliases=aliases,
+                                    source="mandarjoshi/trivia_qa:rc.nocontext:train",
+                                    split="train",
+                                )
+                            ):
+                                cnt += 1
+                                fact_added += 1
+                    except Exception as exc:
+                        print(f"[02c_train_grpo] Skipping trivia_qa:train: {exc}", file=sys.stderr)
+
+                    try:
+                        ds = load_dataset("google-research-datasets/nq_open", split="train")
+                        need = max(0, fact_target - fact_added)
+                        idxs = rng.sample(range(len(ds)), min(len(ds), need * 3 + 256))
+                        for idx in idxs:
+                            if fact_added >= fact_target:
+                                break
+                            row = ds[idx]
+                            q = str(row.get("question") or "").strip()
+                            if q and not q.endswith("?"):
+                                q = q + "?"
+                            aliases = [str(a).strip() for a in (row.get("answer") or []) if str(a).strip() and len(str(a).strip()) <= 64]
+                            if not q or not aliases:
+                                continue
+                            prompt = _EVAL_MOD.format_cold_fact_prompt(q)
+                            if try_add(
+                                VerifiablePrompt(
+                                    id=_COT_MOD.make_prompt_id("cold_facts", prompt),
+                                    task_type="cold_facts",
+                                    prompt=prompt,
+                                    system=v4_sys,
+                                    expected_answer=aliases[0],
+                                    expected_aliases=aliases,
+                                    source="google-research-datasets/nq_open:train",
+                                    split="train",
+                                )
+                            ):
+                                fact_added += 1
+                    except Exception as exc:
+                        print(f"[02c_train_grpo] Skipping nq_open:train: {exc}", file=sys.stderr)
+
     rng.shuffle(items)
     return items, stats
 
 
 # ---------------------------------------------------------------------------
-# Composite Verifiable Reward Function + Crisp-Budget Shaping (V3)
+# Composite Verifiable Reward Function + Crisp-Budget & V4 Calibration Shaping
 # ---------------------------------------------------------------------------
 @dataclass
 class RewardConfig:
@@ -865,6 +1191,13 @@ class RewardConfig:
     unclosed_think_penalty: float = -0.35
     post_think_truncation_penalty: float = -0.20
     repetition_penalty: float = -0.30
+    # V4 Cold-Factual Anti-Hallucination Calibration Rewards
+    hallucination_penalty: float = -0.45
+    abstention_credit: float = 0.05
+    unanswerable_abstention_reward: float = 1.0
+    easy_fact_abstention_penalty: float = -0.25
+    lazy_group_abstention_threshold: float = 0.40
+    lazy_group_abstention_penalty: float = -0.15
     conciseness_max_bonus: float = 0.05
     truncation_penalty: float = -0.05
     target_think_tokens: int = 550
@@ -938,9 +1271,10 @@ def compute_composite_reward(
     is_rep = rep_think.is_repetitive or rep_ans.is_repetitive
     rep_penalty = rc.repetition_penalty if is_rep else 0.0
 
-    # 3. Verifiable task correctness (+1.0 exact answer, unit tests pass, or strict instruction constraints pass)
+    # 3. Verifiable task correctness (+1.0 exact answer / unit tests / constraints, or V4 factuality + calibration!)
     passed = False
     reason = "unknown_task"
+    correctness = 0.0
     details: Dict[str, Any] = {
         "cot_clean": cot.cot_clean,
         "cot_reason": cot.clean_reason,
@@ -951,13 +1285,14 @@ def compute_composite_reward(
     }
 
     if unclosed_think:
-        passed, reason = False, "unclosed_think_truncated"
+        passed, reason, correctness = False, "unclosed_think_truncated", 0.0
     elif item.task_type == "math":
         if item.expected_answer is None:
             passed, reason = False, "missing_expected_answer"
         else:
             passed, reason, m_det = _EVAL_MOD.grade_math_response(text, item.expected_answer)
             details.update(m_det)
+        correctness = rc.correct_reward if passed else 0.0
     elif item.task_type == "python":
         code = _EVAL_MOD.extract_code_block(cot.answer, "python", entry_point=item.entry_point)
         if code is None:
@@ -970,6 +1305,7 @@ def compute_composite_reward(
                 timeout_s=rc.python_timeout_s,
             )
             details.update(p_det)
+        correctness = rc.correct_reward if passed else 0.0
     elif item.task_type == "rust":
         code = _EVAL_MOD.extract_code_block(cot.answer, "rust", entry_point=item.entry_point)
         if code is None:
@@ -985,6 +1321,7 @@ def compute_composite_reward(
             passed = bool(rs_ok)
             details.update(r_det)
             details["rust_skipped"] = rs_skipped
+        correctness = rc.correct_reward if passed else 0.0
     elif item.task_type == "instruction":
         if not item.verifier_id:
             passed, reason = False, "missing_verifier_id"
@@ -994,8 +1331,50 @@ def compute_composite_reward(
             )
             passed, reason = bool(c_ok), c_reason
             details["constraint_ok"] = bool(c_ok)
-
-    correctness = rc.correct_reward if passed else 0.0
+        correctness = rc.correct_reward if passed else 0.0
+    elif item.task_type == "specialist_mcq":
+        if not item.expected_answer:
+            passed, reason = False, "missing_expected_answer"
+        else:
+            passed, reason, q_det = _EVAL_MOD.grade_mcq_response(
+                text, item.expected_answer, valid_letters=item.valid_options
+            )
+            details.update(q_det)
+        correctness = rc.correct_reward if passed else 0.0
+    elif item.task_type == "cold_facts":
+        if item.expect_abstention:
+            if _EVAL_MOD.is_abstention(cot.answer):
+                passed = True
+                reason = "verified_honest_abstention"
+                correctness = rc.unanswerable_abstention_reward
+                details["factual_outcome"] = "abstained"
+            else:
+                passed = False
+                reason = "hallucinated_unanswerable"
+                correctness = rc.hallucination_penalty
+                details["factual_outcome"] = "hallucinated"
+        else:
+            aliases = item.expected_aliases or ([item.expected_answer] if item.expected_answer else [])
+            outcome, f_reason, f_det = _EVAL_MOD.grade_cold_fact_response(text, aliases)
+            details.update(f_det)
+            details["factual_outcome"] = outcome
+            reason = f_reason
+            if outcome == "correct":
+                passed = True
+                correctness = rc.correct_reward
+            elif outcome == "abstained":
+                passed = False
+                if item.difficulty == "easy":
+                    correctness = rc.easy_fact_abstention_penalty
+                    reason = "lazy_easy_abstention"
+                else:
+                    correctness = rc.abstention_credit
+            elif outcome == "hallucinated":
+                passed = False
+                correctness = rc.hallucination_penalty
+            else:
+                passed = False
+                correctness = 0.0
 
     # 4. Crisp-Budget Length / Post-</think> Truncation Tie-Breaker
     length_bonus = 0.0
@@ -1038,7 +1417,8 @@ def score_rollout_group(
     executor: Optional[ThreadPoolExecutor] = None,
     think_token_counts: Optional[Sequence[Optional[int]]] = None,
 ) -> List[RewardBreakdown]:
-    """Scores a group of G rollouts (using thread pool for sandboxed Python/Rust checks)."""
+    """Scores a group of G rollouts (with thread pool for Python/Rust and anti-lazy-abstention group calibration)."""
+    rc = cfg or RewardConfig()
     t_counts: List[Optional[int]] = (
         list(think_token_counts) if think_token_counts is not None else [None] * len(completions)
     )
@@ -1048,20 +1428,57 @@ def score_rollout_group(
                 compute_composite_reward,
                 item,
                 comp,
-                cfg=cfg,
+                cfg=rc,
                 truncated=bool(trunc),
                 rustc_bin=rustc_bin,
                 think_tokens=ttok,
             )
             for comp, trunc, ttok in zip(completions, truncated_flags, t_counts)
         ]
-        return [f.result() for f in futs]
-    return [
-        compute_composite_reward(
-            item, comp, cfg=cfg, truncated=bool(trunc), rustc_bin=rustc_bin, think_tokens=ttok
-        )
-        for comp, trunc, ttok in zip(completions, truncated_flags, t_counts)
-    ]
+        results = [f.result() for f in futs]
+    else:
+        results = [
+            compute_composite_reward(
+                item, comp, cfg=rc, truncated=bool(trunc), rustc_bin=rustc_bin, think_tokens=ttok
+            )
+            for comp, trunc, ttok in zip(completions, truncated_flags, t_counts)
+        ]
+
+    # Anti-lazy-abstention group calibration on knowable cold-fact prompts:
+    # 1) If ANY rollout answered correctly, the model knows this fact -> cap abstention credit to 0.0
+    #    (or penalize if >= 50% answered correctly so it doesn't dodge easy facts).
+    # 2) If > 40% of rollouts in the group abstained on a knowable fact -> apply lazy-abstention guard penalty!
+    if item.task_type == "cold_facts" and not item.expect_abstention and len(results) >= 2:
+        g = len(results)
+        n_correct = sum(1 for r in results if r.passed)
+        n_abstained = sum(1 for r in results if r.details.get("factual_outcome") == "abstained")
+        abstain_frac = n_abstained / float(g)
+        if n_correct > 0 or abstain_frac > rc.lazy_group_abstention_threshold:
+            adjusted: List[RewardBreakdown] = []
+            for r in results:
+                if r.details.get("factual_outcome") == "abstained":
+                    new_corr = r.correctness
+                    if n_correct > 0 and new_corr > 0.0:
+                        new_corr = 0.0
+                    if n_correct >= max(1, g // 2):
+                        new_corr = min(new_corr, -0.10)
+                    if abstain_frac > rc.lazy_group_abstention_threshold:
+                        new_corr = min(new_corr, rc.lazy_group_abstention_penalty)
+                    delta = new_corr - r.correctness
+                    if delta != 0.0:
+                        r = RewardBreakdown(
+                            total=round(r.total + delta, 6),
+                            correctness=round(new_corr, 6),
+                            format_reward=r.format_reward,
+                            repetition_penalty=r.repetition_penalty,
+                            length_bonus=r.length_bonus,
+                            passed=r.passed,
+                            reason="lazy_group_abstention_capped" if abstain_frac > rc.lazy_group_abstention_threshold else r.reason,
+                            details={**r.details, "group_abstention_frac": round(abstain_frac, 4), "group_n_correct": n_correct},
+                        )
+                adjusted.append(r)
+            return adjusted
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -1385,13 +1802,17 @@ def train_grpo(args: argparse.Namespace) -> None:
     guard.load_hf_eval_benchmarks(offline=bool(args.offline))
     print(f"[02c_train_grpo] ContaminationGuard active: {len(guard.exact_hashes)} hashes, sources={guard.sources_loaded}")
 
-    # 2. Load verifiable train-only prompts
+    # 2. Load verifiable train-only prompts (4-domain V3 OR 6-domain V4 Knowledge + Calibration)
+    v4_mode = bool(getattr(args, "v4_knowledge_rlvr", False))
     prompts, pool_stats = load_verifiable_prompts(
         guard=guard,
         prompts_jsonl=[pathlib.Path(p) for p in (args.prompts_jsonl or []) if p],
         use_hf_datasets=not bool(args.no_hf_datasets),
+        include_v4_knowledge=v4_mode,
         max_math=args.max_math_prompts,
         max_code=args.max_code_prompts,
+        max_mcq=args.max_mcq_prompts,
+        max_facts=args.max_fact_prompts,
         seed=args.seed,
         offline=bool(args.offline),
     )
@@ -1527,6 +1948,12 @@ def train_grpo(args: argparse.Namespace) -> None:
     total_steps = args.max_steps if args.max_steps > 0 else max(1, (len(prompts) * args.epochs) // max(1, args.prompts_per_step))
     warmup_steps = max(1, int(total_steps * args.warmup_ratio))
 
+    target_think = int(args.target_think_tokens)
+    if v4_mode and target_think == 550:
+        target_think = 450  # V4 crisp budget
+    if v4_mode and abs(float(args.beta_kl) - 0.04) < 1e-9:
+        args.beta_kl = 0.05  # V4 tighter KL anchor to preserve V3 math/Python/Rust/instruction
+
     reward_cfg = RewardConfig(
         correct_reward=1.0,
         format_clean_bonus=0.15,
@@ -1534,12 +1961,20 @@ def train_grpo(args: argparse.Namespace) -> None:
         unclosed_think_penalty=float(args.unclosed_think_penalty),
         post_think_truncation_penalty=-0.20,
         repetition_penalty=-0.30,
+        hallucination_penalty=float(args.hallucination_penalty),
+        abstention_credit=float(args.abstention_credit),
         conciseness_max_bonus=0.05,
         truncation_penalty=-0.05,
-        target_think_tokens=int(args.target_think_tokens),
+        target_think_tokens=target_think,
     )
 
-    domain_weights = parse_domain_weights(args.domain_weights)
+    if v4_mode and args.domain_weights == "math:0.40,python:0.35,rust:0.15,instruction:0.10":
+        domain_weights = dict(V4_KNOWLEDGE_DOMAIN_WEIGHTS)
+    else:
+        domain_weights = parse_domain_weights(
+            args.domain_weights,
+            default_weights=V4_KNOWLEDGE_DOMAIN_WEIGHTS if v4_mode else DEFAULT_DOMAIN_WEIGHTS,
+        )
     exclude_doms = ("rust",) if rustc_bin is None else ()
     sampler = BalancedDomainSampler(
         prompts,
@@ -2132,6 +2567,18 @@ def run_smoke_test() -> Dict[str, Any]:
     )
     assert guard.is_contaminated("Fresh problem", split="test")[0], "Failed to block test split"
 
+    # 1b. V4 Knowledge/Factual contamination checks (MMLU-Pro, Specialist QA, Cold Facts + SimpleQA/short stems)
+    _mp_sl, _mp_d, mp_q, mp_opts, _mp_a = _EVAL_MOD.BUILTIN_MMLU_PRO_FALLBACK[0]
+    _sq_sl, _sq_d, sq_q, sq_opts, _sq_a = _EVAL_MOD.BUILTIN_SPECIALIST_QA_FALLBACK[0]
+    _cf_sl, _cf_d, cf_q, _cf_als = _EVAL_MOD.BUILTIN_COLD_FACTS_FALLBACK[0]
+    assert guard.is_contaminated(mp_q)[0], "Failed to block MMLU-Pro raw question"
+    assert guard.is_contaminated(_EVAL_MOD.format_mcq_prompt(mp_q, mp_opts))[0], "Failed to block wrapped MMLU-Pro prompt"
+    assert guard.is_contaminated(sq_q)[0], "Failed to block Specialist QA raw question"
+    assert guard.is_contaminated(cf_q)[0], "Failed to block short Cold Facts question"
+    assert guard.is_contaminated(_EVAL_MOD.format_cold_fact_prompt(cf_q))[0], "Failed to block wrapped Cold Facts prompt"
+    assert guard.is_contaminated("Any question", source="basicv8vc/SimpleQA:test")[0], "Failed to block SimpleQA source"
+    assert guard.is_contaminated("Any question", source="TIGER-Lab/MMLU-Pro:test")[0], "Failed to block MMLU-Pro source"
+
     # Load offline train-only 4-domain pool and verify EVERY seed is strictly clean & balanced
     pool_items, pool_stats = load_verifiable_prompts(guard=guard, use_hf_datasets=False, offline=True)
     assert pool_stats["math"] >= 16 and pool_stats["python"] >= 16
@@ -2146,6 +2593,88 @@ def run_smoke_test() -> Dict[str, Any]:
     assert dom_counts.get("rust") == 15 and dom_counts.get("instruction") == 10, (
         f"Expected exact 40/35/15/10 domain mix, got {dom_counts}"
     )
+
+    # Also verify V4 6-domain balanced sampling (25/25/15/15/10/10) + Anti-Hallucination Calibration Rewards
+    v4_pool, v4_stats = load_verifiable_prompts(
+        guard=guard, use_hf_datasets=False, include_v4_knowledge=True, offline=True
+    )
+    assert v4_stats["specialist_mcq"] >= 12 and v4_stats["cold_facts"] >= 20
+    v4_sampler = BalancedDomainSampler(v4_pool, dict(V4_KNOWLEDGE_DOMAIN_WEIGHTS), seed=42)
+    v4_sample_100 = v4_sampler.sample_batch(100)
+    v4_dom_counts: Dict[str, int] = {}
+    for x in v4_sample_100:
+        v4_dom_counts[x.task_type] = v4_dom_counts.get(x.task_type, 0) + 1
+    assert v4_dom_counts == {
+        "specialist_mcq": 25,
+        "cold_facts": 25,
+        "math": 15,
+        "python": 15,
+        "rust": 10,
+        "instruction": 10,
+    }, f"Expected exact V4 6-domain 25/25/15/15/10/10 mix, got {v4_dom_counts}"
+
+    # Verify V4 Specialist MCQ + Cold Factual Calibration Rewards
+    mcq_vp = next(x for x in v4_pool if x.task_type == "specialist_mcq")
+    r_mcq_ok = compute_composite_reward(
+        mcq_vp,
+        f"<think>\nDirect clinical pharmacology check confirms option {mcq_vp.expected_answer}.\n</think>\n\nAnswer: {mcq_vp.expected_answer}",
+        think_tokens=20,
+    )
+    assert r_mcq_ok.passed and r_mcq_ok.correctness == 1.0 and r_mcq_ok.total >= 1.15
+
+    med_fact_vp = next(x for x in v4_pool if x.task_type == "cold_facts" and not x.expect_abstention and x.difficulty == "medium")
+    easy_fact_vp = next(x for x in v4_pool if x.task_type == "cold_facts" and not x.expect_abstention and x.difficulty == "easy")
+    unans_vp = next(x for x in v4_pool if x.task_type == "cold_facts" and x.expect_abstention)
+
+    r_cf_ok = compute_composite_reward(
+        med_fact_vp,
+        f"<think>\nRecalling verified fact directly.\n</think>\n\n{med_fact_vp.expected_answer}",
+        think_tokens=15,
+    )
+    r_cf_hal = compute_composite_reward(
+        med_fact_vp,
+        "<think>\nGuessing an incorrect factual claim.\n</think>\n\nCompletely Wrong Entity XYZ",
+        think_tokens=15,
+    )
+    r_cf_abs = compute_composite_reward(
+        med_fact_vp,
+        "<think>\nNot certain about this specific fact.\n</think>\n\nI don't know.",
+        think_tokens=15,
+    )
+    r_easy_abs = compute_composite_reward(
+        easy_fact_vp,
+        "<think>\nSkipping an easy fact lazily.\n</think>\n\nI don't know.",
+        think_tokens=15,
+    )
+    r_unans_abs = compute_composite_reward(
+        unans_vp,
+        "<think>\nUnknowable fictional future detail.\n</think>\n\nI don't know.",
+        think_tokens=15,
+    )
+    r_unans_hal = compute_composite_reward(
+        unans_vp,
+        "<think>\nFabricating a confident answer.\n</think>\n\n$99.50",
+        think_tokens=15,
+    )
+    assert r_cf_ok.passed and r_cf_ok.correctness == 1.0
+    assert (not r_cf_hal.passed) and abs(r_cf_hal.correctness - (-0.45)) < 1e-6
+    assert (not r_cf_abs.passed) and r_cf_abs.correctness > r_cf_hal.correctness
+    assert r_easy_abs.correctness <= -0.25, f"Easy-fact abstention must be penalized, got {r_easy_abs}"
+    assert r_unans_abs.passed and r_unans_abs.correctness == 1.0
+    assert (not r_unans_hal.passed) and abs(r_unans_hal.correctness - (-0.45)) < 1e-6
+
+    # Verify lazy-abstention group guard: if >40% abstain on knowable fact, abstention is penalized!
+    grp_lazy = score_rollout_group(
+        med_fact_vp,
+        [
+            "<think>\nUnsure.\n</think>\n\nI don't know.",
+            "<think>\nUnsure.\n</think>\n\nI don't know.",
+            "<think>\nUnsure.\n</think>\n\nI don't know.",
+            f"<think>\nRecalling.\n</think>\n\n{med_fact_vp.expected_answer}",
+        ],
+        [False, False, False, False],
+    )
+    assert grp_lazy[0].correctness <= -0.15 and grp_lazy[3].correctness == 1.0, f"Lazy group guard failed: {grp_lazy}"
 
     # 2. Verifiable reward scoring + Crisp-Budget Reward Shaping across all 4 domains
     math_item = BUILTIN_GRPO_TRAIN_SEEDS[0]  # expected 1617
@@ -2262,6 +2791,7 @@ def run_smoke_test() -> Dict[str, Any]:
         "status": "PASS",
         "contamination_guard_hashes": len(guard.exact_hashes),
         "domain_sample_100": dom_counts,
+        "v4_domain_sample_100": v4_dom_counts,
         "python_sandbox_checked": True,
         "instruction_verifier_checked": True,
         "rust_sandbox_checked": rust_checked,
@@ -2291,11 +2821,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--offline", action="store_true", help="Disable all HuggingFace network calls")
     ap.add_argument("--max-math-prompts", type=int, default=2000)
     ap.add_argument("--max-code-prompts", type=int, default=1200)
+    ap.add_argument("--max-mcq-prompts", type=int, default=2000)
+    ap.add_argument("--max-fact-prompts", type=int, default=2000)
+    ap.add_argument(
+        "--v4-knowledge-rlvr",
+        action="store_true",
+        help="V4 6-Domain + Calibration Dr.GRPO RLVR (25% Specialist MCQ, 25% Cold Facts, 15% Math, 15% Python, 10% Rust, 10% Instruction; anti-hallucination calibration reward; blocks ALL 540 eval prompts)",
+    )
     ap.add_argument(
         "--domain-weights",
         default="math:0.40,python:0.35,rust:0.15,instruction:0.10",
-        help="Balanced per-domain sampling weights (default: 40% Math, 35% Python, 15% Rust, 10% Instruction)",
+        help="Balanced per-domain sampling weights (default: V3 40/35/15/10; auto-switches to V4 25/25/15/15/10/10 under --v4-knowledge-rlvr)",
     )
+    ap.add_argument("--hallucination-penalty", type=float, default=-0.45, help="Penalty for confident wrong answers on cold_facts (default: -0.45)")
+    ap.add_argument("--abstention-credit", type=float, default=0.05, help="Calibration credit for honest abstention when genuinely uncertain (capped by lazy-abstention guard)")
     ap.add_argument("--rustc-bin", default="", help="Optional explicit path to rustc for Rust unit-test rewards")
 
     # Rollout & Crisp-Budget reward shaping settings

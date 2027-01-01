@@ -183,12 +183,24 @@ def test_01_generate_cot() -> None:
     assert m._classify_magpie_category("information-seeking") == "analysis"
     assert m._classify_magpie_category("creative-writing") == "creative_muse"
 
-    # 7. V3 crisp-budget multi-domain seeds, strict zero-contamination, prompt-echo & unit-test filters
+    # 7. V3 crisp-budget multi-domain seeds & V4 Knowledge/Factual + Muse Identity curated traces
     v3_rep = m.run_smoke_test()
     assert v3_rep["status"] == "PASS"
     assert v3_rep["v3_seed_counts"]["rust"] >= 15 and v3_rep["v3_seed_counts"]["python"] >= 12
+    assert v3_rep["v4_seed_counts"]["specialist_mcq"] >= 12 and v3_rep["v4_seed_counts"]["cold_facts"] >= 20
+    assert v3_rep["v4_identity_trace_count"] >= 80
 
-    print("[PASS] (a) 01_generate_cot.py sharding, Glimmer/CoT parsing, V3 crisp-budget & unit-test filters, resume")
+    # Verify --emit-identity-jsonl writes clean ce_only=True, domain='identity' JSONL
+    with tempfile.TemporaryDirectory() as td_id:
+        id_out = pathlib.Path(td_id) / "muse_identity.jsonl"
+        m.main(["--emit-identity-jsonl", str(id_out)])
+        lines = [json.loads(ln) for ln in id_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(lines) >= 80
+        assert all(r["domain"] == "identity" and r["ce_only"] is True for r in lines)
+        assert any(r["system"] == "" for r in lines)
+        assert any(r["system"] == m.MUSE_IDENTITY_SYSTEM_PROMPT for r in lines)
+
+    print("[PASS] (a) 01_generate_cot.py sharding, Glimmer/CoT parsing, V3/V4 Knowledge+Factual & Muse identity traces")
 
 
 # ---------------------------------------------------------------------------
@@ -590,26 +602,40 @@ def test_04_dflash2_gguf(verify_rust: bool = True) -> None:
 def test_02c_train_grpo() -> None:
     m = _load_module("muse_02c_grpo", "02c_train_grpo.py")
 
-    # 1. Built-in end-to-end smoke test (4-domain 40/35/15/10, crisp-budget rewards, sandboxes, Dr.GRPO, DAPO, 2-step pass)
+    # 1. Built-in end-to-end smoke test (V3 4-domain + V4 6-domain 25/25/15/15/10/10, calibration rewards, sandboxes, Dr.GRPO, DAPO, 2-step pass)
     rep = m.run_smoke_test()
     assert rep["status"] == "PASS"
     assert rep["python_sandbox_checked"] is True
     assert rep["instruction_verifier_checked"] is True
     assert rep["domain_sample_100"] == {"math": 40, "python": 35, "rust": 15, "instruction": 10}
+    assert rep["v4_domain_sample_100"] == {
+        "specialist_mcq": 25,
+        "cold_facts": 25,
+        "math": 15,
+        "python": 15,
+        "rust": 10,
+        "instruction": 10,
+    }
     assert rep["train_smoke"]["weight_delta"] > 0.0
     assert all(math.isfinite(x) for x in rep["train_smoke"]["losses"])
 
-    # 2. Custom JSONL exclusion & verifiable prompt pool contamination blocking
+    # 2. Custom JSONL exclusion & verifiable prompt pool contamination blocking across BOTH V3 and V4 eval suites
     with tempfile.TemporaryDirectory(prefix="muse_grpo_smoke_") as td:
         td_p = pathlib.Path(td)
         excl_p = td_p / "eval_holdout.jsonl"
         excl_prompt = "Compute the exact remainder when 19^42 is divided by 23."
         excl_p.write_text(json.dumps({"prompt": excl_prompt, "expected_answer": "1"}) + "\n", encoding="utf-8")
 
+        ev_mod = _load_module("muse_eval_suite_check", "eval_suite.py")
+        v4_leak_fact = ev_mod.BUILTIN_COLD_FACTS_FALLBACK[1][2]
+        v4_leak_mcq = ev_mod.BUILTIN_MMLU_PRO_FALLBACK[1][2]
+
         train_p = td_p / "train_mix.jsonl"
         train_rows = [
             {"id": "leak_1", "task_type": "math", "prompt": excl_prompt, "expected_answer": "1", "split": "train"},
             {"id": "leak_2", "task_type": "math", "prompt": "Fresh question with test split", "expected_answer": "5", "split": "test"},
+            {"id": "leak_v4_fact", "task_type": "cold_facts", "prompt": ev_mod.format_cold_fact_prompt(v4_leak_fact), "expected_answer": "Alexander Fleming", "split": "train"},
+            {"id": "leak_v4_mcq", "task_type": "specialist_mcq", "prompt": v4_leak_mcq, "expected_answer": "D", "split": "train"},
             {"id": "clean_1", "task_type": "math", "prompt": "Compute 13 * 17 + 19. End with \\boxed{answer}.", "expected_answer": "240", "split": "train"},
         ]
         train_p.write_text("\n".join(json.dumps(r) for r in train_rows) + "\n", encoding="utf-8")
@@ -621,13 +647,15 @@ def test_02c_train_grpo() -> None:
             guard=guard,
             prompts_jsonl=[train_p],
             use_hf_datasets=False,
+            include_v4_knowledge=True,
             offline=True,
         )
         ids = {p.id for p in prompts}
-        assert "leak_1" not in ids and "leak_2" not in ids, "Contaminated prompts leaked into GRPO pool"
-        assert "clean_1" in ids and stats["blocked_contaminated"] >= 2
+        assert "leak_1" not in ids and "leak_2" not in ids, "Contaminated V3 prompts leaked into GRPO pool"
+        assert "leak_v4_fact" not in ids and "leak_v4_mcq" not in ids, "Contaminated V4 knowledge/fact prompts leaked into GRPO pool"
+        assert "clean_1" in ids and stats["blocked_contaminated"] >= 4
 
-    print("[PASS] (e) 02c_train_grpo.py Dr.GRPO/DAPO, verifiable rewards, sandboxes & contamination guard")
+    print("[PASS] (e) 02c_train_grpo.py V3/V4 6-domain Dr.GRPO/DAPO, anti-hallucination calibration & 540-prompt contamination guard")
 
 
 # ---------------------------------------------------------------------------
@@ -636,18 +664,36 @@ def test_02c_train_grpo() -> None:
 def test_06_quant_exl3_student() -> None:
     m = _load_module("muse_06_exl3", "06_quant_exl3_student.py")
 
-    # 1. Built-in smoke test (4B/8B/9B size caps, FWHT128, recipe YAML, synthetic EXL3 export, dead BF16 embed strip)
+    # 1. Built-in smoke test (4B/8B/9B size caps, V4 Tied EXL3 4B & 8B, FWHT128, recipe YAML, synthetic EXL3 export, dead BF16 embed strip)
     rep = m.run_smoke_test()
     assert rep["status"] == "PASS" and rep["synthetic_ckpt_valid"] is True
+    assert rep["synthetic_tied_4b_valid"] is True and rep["synthetic_tied_8b_valid"] is True
     assert rep["dead_bf16_embed_bytes_reclaimed"] >= 131072
 
-    # 2. Verify V3 `4b-2.00g-v3` zero-drop profile, EXL3 K4 embedding mode planning & strict negative verifier checks
+    # 2. Verify V3 `4b-2.00g-v3` + V4 `4b-1.89g-v4-tied`, `8b-2.00g-v4-tied`, `8b-2.00g-v4-untied` budgets & strict negative Tied EXL3 checks
     spec_4b = m.KNOWN_STUDENT_SPECS["Qwen/Qwen3-4B-Thinking-2507"]
+    spec_8b = m.KNOWN_STUDENT_SPECS["Qwen/Qwen3-8B"]
     plan_v3 = m.plan_mixed_rate_exl3(spec_4b, profile="4b-2.00g-v3", embed_mode="had128-iq2-xxs")
     assert plan_v3.total_disk_bytes <= int(2.02 * m.GIB)
     assert "K1.5" not in plan_v3.rate_histogram and plan_v3.rate_histogram.get("K4") == 253
     rcp_v3 = m.render_exllamav3_recipe_yaml(plan_v3)
     assert "head_bits: 4" in rcp_v3 and '"lm_head":' not in rcp_v3
+
+    plan_v4_4b = m.plan_mixed_rate_exl3(spec_4b, profile="4b-1.89g-v4-tied")
+    assert plan_v4_4b.embed_mode == "tied-exl3" and plan_v4_4b.embed_bytes == 0
+    assert plan_v4_4b.total_disk_bytes <= int(2.02 * m.GIB) and plan_v4_4b.rate_histogram == {"K4": 253}
+
+    for int_only in (False, True):
+        plan_v4_8b = m.plan_mixed_rate_exl3(spec_8b, profile="8b-2.00g-v4-tied", integer_rates_only=int_only)
+        assert plan_v4_8b.embed_mode == "tied-exl3" and plan_v4_8b.embed_bytes == 0
+        assert plan_v4_8b.total_disk_bytes <= int(2.02 * m.GIB)
+        assert "K1.5" not in plan_v4_8b.rate_histogram
+        rcp_8b = m.render_exllamav3_recipe_yaml(plan_v4_8b)
+        assert "head_bits: 3" in rcp_8b and '"lm_head":' not in rcp_8b
+
+    plan_v4_8b_un = m.plan_mixed_rate_exl3(spec_8b, profile="8b-2.00g-v4-untied")
+    assert plan_v4_8b_un.embed_mode == "had128-iq2-xxs" and "K1.5" not in plan_v4_8b_un.rate_histogram
+    assert plan_v4_8b_un.total_disk_bytes <= int(2.02 * m.GIB)
 
     plan_k4_emb = m.plan_mixed_rate_exl3(spec_4b, profile="qwen3-4b-1.85g", size_cap_gib=1.95, embed_mode="exl3-k4")
     assert plan_k4_emb.total_disk_bytes <= int(1.95 * m.GIB)
@@ -661,6 +707,17 @@ def test_06_quant_exl3_student() -> None:
         tiny_cap_rep = m.verify_loopy_exl3_checkpoint(ckpt_dir, size_cap_gib=1e-6)
         assert not tiny_cap_rep["valid"] and any("exceeds cap" in e for e in tiny_cap_rep["errors"])
 
+        # Tied EXL3 negative verifier check: stale gguf_embeddings MUST fail strict verification!
+        tied_neg = pathlib.Path(td) / "bad_tied_exl3"
+        _, _, ok_tied = m.build_synthetic_qwen3_tied_exl3_checkpoint(tied_neg, profile="4b-1.89g-v4-tied")
+        assert ok_tied["valid"] is True and ok_tied["embed_kind"] == "tied_exl3"
+        cfg_p = tied_neg / "config.json"
+        cfg_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
+        cfg_obj["quantization_config"]["gguf_embeddings"] = {"stale": True}
+        cfg_p.write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
+        bad_tied = m.verify_loopy_exl3_checkpoint(tied_neg, require_tied_exl3=True)
+        assert not bad_tied["valid"] and any("gguf_embeddings" in e for e in bad_tied["errors"])
+
         # Corrupting mul1 magic bytes must be caught by strict verifier
         sf_path = ckpt_dir / "model.safetensors"
         raw = bytearray(sf_path.read_bytes())
@@ -672,11 +729,11 @@ def test_06_quant_exl3_student() -> None:
         bad_mul1_rep = m.verify_loopy_exl3_checkpoint(ckpt_dir)
         assert not bad_mul1_rep["valid"] and any("mul1 magic" in e for e in bad_mul1_rep["errors"])
 
-    print("[PASS] (f) 06_quant_exl3_student.py mixed-rate budget solver, V3 4b-2.00g-v3, exllamav3 1.7.6 recipe & verifier")
+    print("[PASS] (f) 06_quant_exl3_student.py V3/V4 Tied EXL3 (4B & 8B <= 2.02 GiB, ZERO K1.5) & strict verifier")
 
 
 # ---------------------------------------------------------------------------
-# (g) 02d_train_v3_kd_rlvr.py: same-tokenizer Top-K sparse logit KD (JSD & Reverse-KL)
+# (g) 02d_train_v3_kd_rlvr.py: same-tokenizer Top-K sparse logit KD + Identity pure-CE
 # ---------------------------------------------------------------------------
 def test_02d_train_v3_kd_rlvr() -> None:
     m = _load_module("muse_02d_v3_kd", "02d_train_v3_kd_rlvr.py")
@@ -684,9 +741,33 @@ def test_02d_train_v3_kd_rlvr() -> None:
     rep = m.run_smoke_test()
     assert rep["status"] == "PASS"
     assert rep["tokenizer_parity_verified"] is True
+    assert rep["kd_smoke"]["identity_ce_only_verified"] is True
     curves = rep["kd_smoke"]["loss_curves"]
     assert curves["jsd"][-1] < curves["jsd"][0], f"JSD loss did not decrease: {curves['jsd']}"
     assert curves["reverse_kl"][-1] < curves["reverse_kl"][0], f"Reverse-KL loss did not decrease: {curves['reverse_kl']}"
+
+    # Verify domain=='identity' / ce_only==True strictly forces alpha=0.0 (zero Qwen3 teacher logit KL/JSD!)
+    assert m.resolve_sample_kd_alpha(0.7, domain="identity") == 0.0
+    assert m.resolve_sample_kd_alpha(0.7, ce_only=True) == 0.0
+    assert m.resolve_sample_kd_alpha(0.7, domain="cold_facts", ce_only=False) == 0.7
+
+    # Verify load_cot_jsonl_with_meta preserves identity & ce_only flags from 01_generate_cot.py traces
+    cot_mod = _load_module("muse_01_cot", "01_generate_cot.py")
+    with tempfile.TemporaryDirectory() as td:
+        p_mix = pathlib.Path(td) / "v4_mix.jsonl"
+        id_recs = cot_mod.build_v4_identity_traces()[:3]
+        normal_rec = {
+            "id": "norm_1",
+            "category": "cold_facts",
+            "system": cot_mod.V4_KNOWLEDGE_SYSTEM_PROMPT,
+            "prompt": "What is the capital of Japan?",
+            "assistant_text": "<think>\nTokyo.\n</think>\n\nTokyo",
+        }
+        p_mix.write_text("\n".join(json.dumps(r) for r in id_recs + [normal_rec]) + "\n", encoding="utf-8")
+        loaded = m.load_cot_jsonl_with_meta(p_mix)
+        assert len(loaded) == 4
+        assert sum(1 for r in loaded if r["ce_only"] and r["domain"] == "identity") == 3
+        assert sum(1 for r in loaded if not r["ce_only"]) == 1
 
     # Verify auto-backend resolution picks exllamav3 for EXL3 checkpoints and hf for standard HF repos
     assert m._resolve_teacher_backend("async0x42/Qwen3-30B-A3B-Thinking-2507-exl3_4.5bpw", "auto") == "exllamav3"
@@ -698,7 +779,33 @@ def test_02d_train_v3_kd_rlvr() -> None:
     assert def_args.top_k == 64 and def_args.expected_vocab_size == 151936
     assert def_args.use_rslora is False and def_args.lora_r == 64 and def_args.lora_alpha == 64
 
-    print("[PASS] (g) 02d_train_v3_kd_rlvr.py 151,936 parity, Stage A Top-K cache & Stage B JSD/Reverse-KL")
+    print("[PASS] (g) 02d_train_v3_kd_rlvr.py 151,936 parity, Stage A/B JSD/Reverse-KL & Muse identity pure-CE override")
+
+
+# ---------------------------------------------------------------------------
+# (h) eval_suite.py: V3 290-prompt invariance + V4 250-prompt Knowledge/Factual + EXL3 detect
+# ---------------------------------------------------------------------------
+def test_eval_suite_v4() -> None:
+    ev = _load_module("muse_eval_suite_v4", "eval_suite.py")
+    # Default CLI preserves exact 290-prompt V3 suite unchanged
+    assert ev._resolve_active_suites(ev.parse_args([])) == list(ev.V3_SUITES)
+    assert ev._resolve_active_suites(ev.parse_args(["--knowledge-suite"])) == list(ev.KNOWLEDGE_SUITES)
+    assert ev._resolve_active_suites(ev.parse_args(["--all-suites"])) == list(ev.ALL_SUITES)
+    assert ev._resolve_active_suites(ev.parse_args(["--suites", "mmlu_pro,specialist_stem,cold_facts"])) == [
+        "mmlu_pro",
+        "specialist_qa",
+        "cold_facts",
+    ]
+    # Auto-detects EXL3 backend on Tied EXL3 directory
+    exl_mod = _load_module("muse_06_exl3", "06_quant_exl3_student.py")
+    with tempfile.TemporaryDirectory(prefix="muse_eval_exl3_detect_") as td:
+        tdir = pathlib.Path(td) / "tied_ckpt"
+        exl_mod.build_synthetic_qwen3_tied_exl3_checkpoint(tdir, profile="4b-1.89g-v4-tied")
+        assert ev.detect_backend(str(tdir), "auto") == "exl3"
+
+    # Run full built-in eval_suite --self-test (all 7 stages!)
+    ev.run_self_tests()
+    print("[PASS] (h) eval_suite.py V3 invariance, V4 Knowledge/Factual calibration graders & EXL3 auto-detect")
 
 
 def main() -> None:
@@ -713,6 +820,7 @@ def main() -> None:
     test_02c_train_grpo()
     test_06_quant_exl3_student()
     test_02d_train_v3_kd_rlvr()
+    test_eval_suite_v4()
     print("\nALL MUSE-DISTILL PIPELINE SMOKE TESTS PASSED!")
 
 

@@ -64,15 +64,20 @@ INTEGER_EXL3_K2: Tuple[int, ...] = (4, 6, 8)         # K2, K3, K4 (upstream exll
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 
-# Default per-profile caps (strictly <= 1.10 GiB for 4B mini, <= 2.02 GiB for V3 4B, <= 1.95 GiB for 8B/9B)
+# Default per-profile caps (strictly <= 1.10 GiB for 4B mini, <= 2.02 GiB for V3/V4 4B & 8B, <= 1.95 GiB for legacy 8B/9B)
 PROFILE_DEFAULT_CAPS_GIB: Dict[str, float] = {
     "qwen3-4b-1.1g": 1.10,
     "qwen3-4b-1.1g-nok15": 1.10,
     "qwen3-4b-1.85g": 1.95,
     "4b-2.00g-v3": 2.02,
+    "4b-1.89g-v4-tied": 2.02,
+    "8b-2.00g-v4-tied": 2.02,
+    "8b-2.00g-v4-untied": 2.02,
     "qwen3-8b-1.95g": 1.95,
     "qwen3-9b-1.95g": 1.95,
 }
+
+TIED_PROFILES = ("4b-1.89g-v4-tied", "8b-2.00g-v4-tied")
 
 
 def k2_to_label(k2: int) -> str:
@@ -374,12 +379,14 @@ def plan_mixed_rate_exl3(
     *,
     profile: str = "auto",
     size_cap_gib: Optional[float] = None,
-    embed_mode: str = "had128-iq2-xxs",
+    embed_mode: str = "auto",
     integer_rates_only: bool = False,
     metadata_margin_bytes: int = 4 * MIB,
 ) -> QuantPlan:
     """Builds an Ora-calibrated mixed-rate EXL3 plan strictly guaranteed to fit `size_cap_gib`."""
     prof = resolve_profile_name(spec, profile)
+    if embed_mode == "auto":
+        embed_mode = "tied-exl3" if prof in TIED_PROFILES else "had128-iq2-xxs"
     cap_gib = size_cap_gib if (size_cap_gib is not None and size_cap_gib > 0.0) else PROFILE_DEFAULT_CAPS_GIB.get(prof, 1.95)
     cap_bytes = int(cap_gib * GIB)
     allowed_k2 = list(INTEGER_EXL3_K2 if integer_rates_only else VALID_EXL3_K2)
@@ -389,15 +396,23 @@ def plan_mixed_rate_exl3(
     h = spec.hidden_size
     ff = spec.intermediate_size
 
-    # Embedding footprint (untied HAD128_IQ2_XXS by default -> 0 GPU VRAM!)
-    if embed_mode == "had128-iq2-xxs":
+    # Embedding footprint:
+    # - `tied-exl3`: `model.embed_tokens` and `lm_head` share ONE EXL3 trellis matrix (0 extra embed bytes!)
+    # - `had128-iq2-xxs`: untied CPU/disk-only HAD128_IQ2_XXS embed (0 GPU VRAM) + GPU EXL3 lm_head
+    # - `exl3-k4`: untied separate EXL3 K4 embed_tokens + EXL3 lm_head
+    if embed_mode == "tied-exl3":
+        embed_bytes = 0
+        embed_on_gpu = True  # Already counted inside the tied lm_head/embed_tokens EXL3 matrix!
+    elif embed_mode == "had128-iq2-xxs":
         embed_bytes, _ = had128_iq2_xxs_bytes(spec.vocab_size, h)
         embed_on_gpu = False
     elif embed_mode == "exl3-k4":
         embed_bytes = exl3_matrix_total_bytes(spec.vocab_size, h, 8)
         embed_on_gpu = True
     else:
-        raise ValueError(f"Unsupported embed_mode={embed_mode!r} (expected 'had128-iq2-xxs' or 'exl3-k4')")
+        raise ValueError(
+            f"Unsupported embed_mode={embed_mode!r} (expected 'auto', 'tied-exl3', 'had128-iq2-xxs', or 'exl3-k4')"
+        )
 
     # Norm tensors (BF16 = 2B per element)
     per_layer_norms = 2 * h + (2 * spec.head_dim if spec.has_qk_norm else 0)
@@ -405,16 +420,67 @@ def plan_mixed_rate_exl3(
 
     # Base profile rate policy (initial target k2 + floor/ceiling per projection)
     is_v3_4b = prof == "4b-2.00g-v3"
-    is_no_k15 = (prof in ("qwen3-4b-1.1g-nok15", "qwen3-4b-1.85g", "4b-2.00g-v3")) or integer_rates_only
+    is_v4_4b_tied = prof == "4b-1.89g-v4-tied"
+    is_v4_8b_tied = prof == "8b-2.00g-v4-tied"
+    is_v4_8b_untied = prof == "8b-2.00g-v4-untied"
+    is_no_k15 = (
+        prof
+        in (
+            "qwen3-4b-1.1g-nok15",
+            "qwen3-4b-1.85g",
+            "4b-2.00g-v3",
+            "4b-1.89g-v4-tied",
+            "8b-2.00g-v4-tied",
+            "8b-2.00g-v4-untied",
+        )
+    ) or integer_rates_only
     is_high_4b = prof == "qwen3-4b-1.85g"
-    min_global_k2 = (_snap_k2(7, allowed_k2) if is_v3_4b else (4 if is_no_k15 else 3))
-    if is_v3_4b and metadata_margin_bytes < 20 * MIB:
-        # Reserve headroom for Qwen3 tokenizer.json (~11 MiB) + vocab/merges + safetensors headers
+    if is_v4_4b_tied:
+        min_global_k2 = 8  # 253/253 K4 Tied EXL3 (~1.888 GiB)
+    elif is_v3_4b:
+        min_global_k2 = _snap_k2(7, allowed_k2)
+    else:
+        min_global_k2 = 4 if is_no_k15 else 3
+
+    if is_v4_4b_tied and metadata_margin_bytes < 12 * MIB:
+        # Real Qwen3 tokenizer.json (10.89 MiB) + configs (0.09 MiB) -> 12 MiB exact reserve (~1.888 GiB total!)
+        metadata_margin_bytes = 12 * MIB
+    elif (is_v4_8b_tied or is_v4_8b_untied) and metadata_margin_bytes < 16 * MIB:
+        metadata_margin_bytes = 16 * MIB
+    elif is_v3_4b and metadata_margin_bytes < 20 * MIB:
         metadata_margin_bytes = 20 * MIB
 
     def initial_k2_and_bounds(proj: str, lidx: Optional[int]) -> Tuple[int, int, int]:
         outer = (lidx is not None) and (lidx <= 2 or lidx >= spec.n_layers - 3)
         edge = (lidx is not None) and (lidx == 0 or lidx == spec.n_layers - 1)
+        if is_v4_4b_tied:
+            # Muse 4B V4 Tied EXL3: 253/253 K4 (~1.888 GiB <= 2.02 GiB, ZERO K1.5)
+            return 8, 8, 8
+        if is_v4_8b_tied:
+            # Muse 8B V4 Tied EXL3: ZERO K1.5 (min K2.0), tied embed/head = K3 (222.9 MiB),
+            # outer v_proj = K4, mid v_proj = K3, outer k/o/down = K2.5..K3, remaining K2.0 (<= 2.02 GiB!)
+            if proj == "lm_head":
+                return 6, 6, 6  # Tied embed/head locked at integer K3 (222.9 MiB) leaving +168 MiB for sensitive layers!
+            if proj == "v_proj":
+                return _snap_k2(8 if outer else 6, allowed_k2), 4, 8
+            if proj == "k_proj":
+                return _snap_k2(6 if outer else 5, allowed_k2), 4, 8
+            if proj == "o_proj":
+                return _snap_k2(6 if outer else 4, allowed_k2), 4, 8
+            if proj == "down_proj":
+                return _snap_k2(6 if edge else (5 if outer else 4), allowed_k2), 4, 8
+            if proj == "q_proj":
+                return _snap_k2(5 if outer else 4, allowed_k2), 4, 8
+            return _snap_k2(5 if edge else 4, allowed_k2), 4, 6
+        if is_v4_8b_untied:
+            # Stock Qwen3-8B Stage 4.0 untied baseline: ZERO K1.5, HAD128_IQ2_XXS (153 MiB) + lm_head K2 (148.7 MiB)
+            if proj == "lm_head":
+                return 4, 4, 6
+            if proj == "v_proj":
+                return _snap_k2(6 if outer else 5, allowed_k2), 4, 8
+            if proj in ("k_proj", "o_proj"):
+                return _snap_k2(5 if outer else 4, allowed_k2), 4, 8
+            return 4, 4, 6
         if is_v3_4b:
             # Zero-drop V3 4B <= 2.02 GiB: ZERO K1.5, lm_head=K4, all v/o/down=K4, q/k/gate/up=K3.5/K4
             if proj in ("v_proj", "o_proj", "down_proj", "lm_head"):
@@ -672,7 +738,7 @@ BUILTIN_CALIB_PASSAGES: List[Tuple[str, str]] = [
 
 def _classify_calib_domain(obj: Dict[str, Any], text: str) -> str:
     cat = str(obj.get("task_type") or obj.get("category") or "").strip().lower()
-    if cat in ("math", "python", "rust", "instruction"):
+    if cat in ("math", "python", "rust", "instruction", "specialist_mcq", "cold_facts"):
         return cat
     low = text.lower()
     if "```rust" in low or "pub fn " in low:
@@ -681,6 +747,8 @@ def _classify_calib_domain(obj: Dict[str, Any], text: str) -> str:
         return "python"
     if "\\boxed{" in text or cat in ("competition_math", "gsm8k"):
         return "math"
+    if "\na) " in low and "\nb) " in low and "\nc) " in low:
+        return "specialist_mcq"
     return "instruction"
 
 
@@ -692,12 +760,19 @@ def build_cot_calibration_splits(
     eval_rows: int = 48,
     seed: int = 42,
 ) -> Tuple[pathlib.Path, pathlib.Path, Dict[str, Any]]:
-    """Builds disjoint domain-balanced (Math+Python+Rust+Instruction) CoT calibration & eval splits."""
+    """Builds disjoint domain-balanced (4-domain V3 or 6-domain V4 Knowledge+Factual) CoT calibration & eval splits."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cal_path = out_dir / "calib_muse_cot.txt"
     eval_path = out_dir / "eval_heldout_cot.txt"
 
-    by_domain: Dict[str, List[str]] = {"math": [], "python": [], "rust": [], "instruction": []}
+    by_domain: Dict[str, List[str]] = {
+        "math": [],
+        "python": [],
+        "rust": [],
+        "instruction": [],
+        "specialist_mcq": [],
+        "cold_facts": [],
+    }
     if cot_jsonl is not None and cot_jsonl.is_file():
         with cot_jsonl.open("r", encoding="utf-8") as f:
             for line in f:
@@ -718,14 +793,25 @@ def build_cot_calibration_splits(
                         f"<|im_start|>assistant\n{asst}<|im_end|>"
                     )
                     dom = _classify_calib_domain(obj, formatted)
-                    by_domain[dom].append(formatted)
+                    by_domain.setdefault(dom, []).append(formatted)
 
     rng = random.Random(seed)
     for dom in by_domain:
         rng.shuffle(by_domain[dom])
 
-    # Domain-balanced interleaving: 35% math, 30% python, 20% rust, 15% instruction
-    target_weights = [("math", 0.35), ("python", 0.30), ("rust", 0.20), ("instruction", 0.15)]
+    # Auto-select 6-domain weights when V4 knowledge/factual traces are present; keep exact 4-domain V3 weights otherwise
+    has_v4_doms = bool(by_domain["specialist_mcq"] or by_domain["cold_facts"])
+    if has_v4_doms:
+        target_weights = [
+            ("specialist_mcq", 0.25),
+            ("cold_facts", 0.20),
+            ("math", 0.18),
+            ("python", 0.16),
+            ("rust", 0.11),
+            ("instruction", 0.10),
+        ]
+    else:
+        target_weights = [("math", 0.35), ("python", 0.30), ("rust", 0.20), ("instruction", 0.15)]
     total_src = sum(len(v) for v in by_domain.values())
     eval_texts: List[str] = []
     cal_texts: List[str] = []
@@ -1102,6 +1188,164 @@ def strip_tensors_from_safetensors_dir(
     }
 
 
+def promote_lm_head_to_tied_exl3(
+    ckpt_dir: pathlib.Path,
+) -> Dict[str, Any]:
+    """Promotes `lm_head.{trellis,suh,svh,mul1}` -> `model.embed_tokens.*` for Native Tied EXL3!
+
+    Pure-Python streaming safetensors rewrite (zero torch/safetensors dependency, atomic per-shard):
+      1. Drops any dead unquantized/HAD128 `embed_tokens.weight` / `embed_tokens.had128_su` tensors
+         (and deletes stale `embed_had128_iq2_xxs.safetensors` if present).
+      2. Renames `lm_head.{trellis,suh,svh,mul1}` -> `{lm_prefix}embed_tokens.{trellis,suh,svh,mul1}`
+         leaving ZERO `lm_head.*` tensors in the checkpoint!
+      3. Refreshes `model.safetensors.index.json` cleanly (or removes stale index when single-shard).
+    """
+    stale_had_shard = ckpt_dir / "embed_had128_iq2_xxs.safetensors"
+    stale_had_bytes = 0
+    if stale_had_shard.is_file():
+        stale_had_bytes = stale_had_shard.stat().st_size
+        stale_had_shard.unlink()
+
+    shard_files = sorted(ckpt_dir.glob("*.safetensors"))
+    if not shard_files:
+        raise FileNotFoundError(f"No .safetensors shards found in {ckpt_dir}")
+
+    # Detect tensor prefix (`model.language_model.` vs `model.`)
+    lm_prefix = "model."
+    for sf in shard_files:
+        with sf.open("rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+        if any(k.startswith("model.language_model.") for k in hdr if k != "__metadata__"):
+            lm_prefix = "model.language_model."
+            break
+
+    drop_names = {
+        "model.embed_tokens.weight",
+        "model.embed_tokens.had128_su",
+        "model.language_model.embed_tokens.weight",
+        "model.language_model.embed_tokens.had128_su",
+    }
+    rename_map = {
+        "lm_head.trellis": f"{lm_prefix}embed_tokens.trellis",
+        "lm_head.suh": f"{lm_prefix}embed_tokens.suh",
+        "lm_head.svh": f"{lm_prefix}embed_tokens.svh",
+        "lm_head.mul1": f"{lm_prefix}embed_tokens.mul1",
+    }
+
+    bytes_reclaimed = stale_had_bytes
+    promoted_keys: List[str] = []
+    rewritten_shards: List[str] = []
+    removed_shards: List[str] = []
+    new_weight_map: Dict[str, str] = {}
+    total_tensor_bytes = 0
+
+    for sf in shard_files:
+        with sf.open("rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+            data_base = 8 + hlen
+
+        meta = hdr.get("__metadata__")
+        entries = [(k, v) for k, v in hdr.items() if k != "__metadata__"]
+        needs_rewrite = any(k in drop_names or k in rename_map or k.startswith("lm_head.") for k, _ in entries)
+
+        if not needs_rewrite:
+            for k, v in entries:
+                new_weight_map[k] = sf.name
+                total_tensor_bytes += int(v["data_offsets"][1] - v["data_offsets"][0])
+            continue
+
+        old_size = sf.stat().st_size
+        kept: List[Tuple[str, Dict[str, Any]]] = []
+        for k, v in entries:
+            if k in drop_names:
+                continue
+            if k in rename_map:
+                new_k = rename_map[k]
+                promoted_keys.append(new_k)
+                kept.append((new_k, v))
+            elif k.startswith("lm_head."):
+                # Drop any other stale lm_head.* tensor
+                continue
+            else:
+                kept.append((k, v))
+
+        if not kept:
+            sf.unlink()
+            bytes_reclaimed += old_size
+            removed_shards.append(sf.name)
+            continue
+
+        new_hdr: Dict[str, Any] = {}
+        if isinstance(meta, dict):
+            new_hdr["__metadata__"] = meta
+        out_off = 0
+        copy_plan: List[Tuple[int, int]] = []
+        for new_k, v in kept:
+            lo, hi = int(v["data_offsets"][0]), int(v["data_offsets"][1])
+            blen = hi - lo
+            new_hdr[new_k] = {
+                "dtype": v["dtype"],
+                "shape": list(v["shape"]),
+                "data_offsets": [out_off, out_off + blen],
+            }
+            copy_plan.append((data_base + lo, blen))
+            new_weight_map[new_k] = sf.name
+            out_off += blen
+            total_tensor_bytes += blen
+
+        hdr_bytes = json.dumps(new_hdr, separators=(",", ":")).encode("utf-8")
+        pad = (-len(hdr_bytes)) % 8
+        if pad:
+            hdr_bytes += b" " * pad
+
+        tmp_sf = sf.with_suffix(".safetensors.tmp")
+        with sf.open("rb") as src_f, tmp_sf.open("wb") as dst_f:
+            dst_f.write(struct.pack("<Q", len(hdr_bytes)))
+            dst_f.write(hdr_bytes)
+            for src_off, blen in copy_plan:
+                src_f.seek(src_off)
+                rem = blen
+                while rem > 0:
+                    chunk = src_f.read(min(8 * MIB, rem))
+                    if not chunk:
+                        raise EOFError(f"Unexpected EOF while promoting {sf}")
+                    dst_f.write(chunk)
+                    rem -= len(chunk)
+
+        os.replace(tmp_sf, sf)
+        new_size = sf.stat().st_size
+        bytes_reclaimed += max(0, old_size - new_size)
+        rewritten_shards.append(sf.name)
+
+    if f"{lm_prefix}embed_tokens.trellis" not in new_weight_map:
+        raise RuntimeError(
+            f"promote_lm_head_to_tied_exl3: neither lm_head.trellis nor {lm_prefix}embed_tokens.trellis found in {ckpt_dir}"
+        )
+
+    # Refresh model.safetensors.index.json cleanly
+    index_path = ckpt_dir / "model.safetensors.index.json"
+    active_shards = sorted(set(new_weight_map.values()))
+    if len(active_shards) == 1 and active_shards[0] == "model.safetensors":
+        if index_path.is_file():
+            idx_obj = {"metadata": {"total_size": total_tensor_bytes}, "weight_map": dict(sorted(new_weight_map.items()))}
+            index_path.write_text(json.dumps(idx_obj, indent=2) + "\n", encoding="utf-8")
+    elif index_path.is_file() or len(active_shards) > 1:
+        idx_obj = {"metadata": {"total_size": total_tensor_bytes}, "weight_map": dict(sorted(new_weight_map.items()))}
+        index_path.write_text(json.dumps(idx_obj, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "status": "promoted_tied_exl3",
+        "lm_prefix": lm_prefix,
+        "promoted_keys": sorted(promoted_keys),
+        "bytes_reclaimed": bytes_reclaimed,
+        "rewritten_shards": rewritten_shards,
+        "removed_shards": removed_shards,
+        "total_tensor_bytes": total_tensor_bytes,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Strict Loopy Exl3Checkpoint Verifier (matches `crates/loopy-gguf/src/exl3.rs`)
 # ---------------------------------------------------------------------------
@@ -1110,8 +1354,10 @@ def verify_loopy_exl3_checkpoint(
     *,
     size_cap_gib: Optional[float] = None,
     require_qwen3_qk_norms: bool = False,
+    require_tied_exl3: bool = False,
+    forbid_k15: bool = False,
 ) -> Dict[str, Any]:
-    """Validates an EXL3 checkpoint directory strictly against `crates/loopy-gguf/src/exl3.rs`."""
+    """Validates an EXL3 checkpoint directory (Untied OR Native Tied EXL3) strictly against `crates/loopy-gguf/src/exl3.rs`."""
     errors: List[str] = []
     warnings: List[str] = []
 
@@ -1121,10 +1367,10 @@ def verify_loopy_exl3_checkpoint(
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     spec = StudentArchSpec.from_hf_config(cfg, name=ckpt_dir.name)
 
-    qcfg = cfg.get("quantization_config")
+    qcfg_in_cfg = cfg.get("quantization_config")
     qcfg_file = ckpt_dir / "quantization_config.json"
-    if qcfg is None and qcfg_file.is_file():
-        qcfg = json.loads(qcfg_file.read_text(encoding="utf-8"))
+    qcfg_sibling = json.loads(qcfg_file.read_text(encoding="utf-8")) if qcfg_file.is_file() else None
+    qcfg = qcfg_in_cfg if isinstance(qcfg_in_cfg, dict) else qcfg_sibling
 
     tensors, total_sf_bytes, t2f = read_safetensors_headers(ckpt_dir)
 
@@ -1139,8 +1385,30 @@ def verify_loopy_exl3_checkpoint(
         errors.append("Cannot determine EXL3 checkpoint format (no quant_method=='exl3'/'ora' or .trellis/.qtip_su tensors)")
 
     lm_prefix = "model.language_model." if any(k.startswith("model.language_model.") for k in tensors) else "model."
+    emb_trellis_key = f"{lm_prefix}embed_tokens.trellis"
+    is_tied_exl3 = (
+        require_tied_exl3
+        or (bool(spec.tie_word_embeddings) and emb_trellis_key in tensors and "lm_head.trellis" not in tensors)
+        or (isinstance(qcfg, dict) and qcfg.get("embed_mode") == "tied-exl3")
+    )
 
-    # Check every expected EXL3 projection
+    if is_tied_exl3:
+        if not spec.tie_word_embeddings:
+            errors.append("Tied EXL3 requires `tie_word_embeddings: true` in config.json")
+        # Strictly forbid stale gguf_embeddings in config.json and quantization_config.json!
+        if isinstance(qcfg_in_cfg, dict) and "gguf_embeddings" in qcfg_in_cfg:
+            errors.append("Stale `gguf_embeddings` found in config.json['quantization_config'] on Tied EXL3 checkpoint")
+        if isinstance(qcfg_sibling, dict) and "gguf_embeddings" in qcfg_sibling:
+            errors.append("Stale `gguf_embeddings` found in quantization_config.json on Tied EXL3 checkpoint")
+        # Strictly forbid stale lm_head.* or dead embed_tokens.weight / had128_su tensors!
+        stale_lm = sorted(k for k in tensors if k.startswith("lm_head."))
+        if stale_lm:
+            errors.append(f"Stale lm_head.* tensors present on Tied EXL3 checkpoint: {stale_lm}")
+        for dead_k in (f"{lm_prefix}embed_tokens.weight", f"{lm_prefix}embed_tokens.had128_su"):
+            if dead_k in tensors:
+                errors.append(f"Stale untied embedding tensor {dead_k} present on Tied EXL3 checkpoint")
+
+    # Check every expected EXL3 projection (+ tied model.embed_tokens OR untied lm_head)
     proj_suffixes = [
         "self_attn.q_proj",
         "self_attn.k_proj",
@@ -1150,13 +1418,15 @@ def verify_loopy_exl3_checkpoint(
         "mlp.up_proj",
         "mlp.down_proj",
     ]
-    prefixes = [f"{lm_prefix}layers.{l}.{s}" for l in range(spec.n_layers) for s in proj_suffixes] + ["lm_head"]
+    head_prefix = f"{lm_prefix}embed_tokens" if is_tied_exl3 else "lm_head"
+    prefixes = [f"{lm_prefix}layers.{l}.{s}" for l in range(spec.n_layers) for s in proj_suffixes] + [head_prefix]
 
     rate_hist: Dict[str, int] = {}
     matrix_count = 0
     total_matrix_bytes = 0
     weighted_bits = 0.0
     layer_params = 0
+    tied_embed_rate: Optional[str] = None
 
     for pref in prefixes:
         if fmt == "native_exl3":
@@ -1190,7 +1460,10 @@ def verify_loopy_exl3_checkpoint(
             rate_hist[lbl] = rate_hist.get(lbl, 0) + 1
             matrix_count += 1
             total_matrix_bytes += wi["byte_len"] + tensors.get(su_key, {}).get("byte_len", 0) + tensors.get(sv_key, {}).get("byte_len", 0)
-            if pref != "lm_head":
+            if pref == head_prefix:
+                if is_tied_exl3:
+                    tied_embed_rate = lbl
+            else:
                 p_n = n_rows * n_cols
                 layer_params += p_n
                 weighted_bits += p_n * k2_to_rate(k2)
@@ -1218,17 +1491,21 @@ def verify_loopy_exl3_checkpoint(
             rate_hist[lbl] = rate_hist.get(lbl, 0) + 1
             matrix_count += 1
             total_matrix_bytes += wi["byte_len"] + tensors[su_key]["byte_len"] + tensors[sv_key]["byte_len"]
-            if pref != "lm_head":
+            if pref != head_prefix:
                 p_n = n_rows * n_cols
                 layer_params += p_n
                 weighted_bits += p_n * k2_to_rate(k2)
 
-    # Check embeddings (HAD128_IQ2_XXS or EXL3 or dense)
+    if forbid_k15 and "K1.5" in rate_hist:
+        errors.append(f"Forbidden K1.5 matrices found: {rate_hist['K1.5']}")
+
+    # Check embeddings (Tied EXL3, HAD128_IQ2_XXS, untied EXL3, or dense)
     emb_w_key = f"{lm_prefix}embed_tokens.weight"
     emb_su_key = f"{lm_prefix}embed_tokens.had128_su"
-    emb_trellis_key = f"{lm_prefix}embed_tokens.trellis"
     embed_kind = "missing"
-    if emb_w_key in tensors and emb_su_key in tensors and tensors[emb_w_key]["dtype"] == "U8":
+    if is_tied_exl3 and emb_trellis_key in tensors:
+        embed_kind = "tied_exl3"
+    elif emb_w_key in tensors and emb_su_key in tensors and tensors[emb_w_key]["dtype"] == "U8":
         embed_kind = "had128_iq2_xxs"
         exp_rb = (spec.hidden_size // IQ2_XXS_BLOCK_ELEMS) * IQ2_XXS_BLOCK_BYTES
         if tensors[emb_w_key]["shape"] != [spec.vocab_size, exp_rb]:
@@ -1241,7 +1518,7 @@ def verify_loopy_exl3_checkpoint(
         embed_kind = "exl3_trellis"
     elif emb_w_key in tensors:
         embed_kind = f"dense_{tensors[emb_w_key]['dtype']}"
-        warnings.append(f"embed_tokens is unquantized {embed_kind} (use HAD128_IQ2_XXS to save ~450-900 MiB!)")
+        warnings.append(f"embed_tokens is unquantized {embed_kind} (use tied-exl3 or HAD128_IQ2_XXS to save ~450-900 MiB!)")
     else:
         errors.append(f"Missing embed_tokens tensor ({emb_w_key} or {emb_trellis_key})")
 
@@ -1273,7 +1550,9 @@ def verify_loopy_exl3_checkpoint(
         "n_layers": spec.n_layers,
         "hidden_size": spec.hidden_size,
         "vocab_size": spec.vocab_size,
+        "tie_word_embeddings": bool(spec.tie_word_embeddings),
         "embed_kind": embed_kind,
+        "tied_embed_rate": tied_embed_rate,
         "matrix_count": matrix_count,
         "avg_layer_bpw": round(weighted_bits / float(max(1, layer_params)), 4),
         "rate_histogram": dict(sorted(rate_hist.items())),
@@ -1615,39 +1894,51 @@ def normalize_loopy_exl3_metadata(
         shutil.copy2(src_model_dir / "config.json", cfg_path)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-    # Untie embeddings when exporting HAD128_IQ2_XXS embed + EXL3 lm_head
-    if plan.embed_mode == "had128-iq2-xxs":
-        cfg["tie_word_embeddings"] = False
-
     lm_alloc = next(a for a in plan.allocations if a.proj_type == "lm_head")
     qcfg: Dict[str, Any] = {
         "quant_method": "exl3",
         "codebook": "mul1",
         "hadamard_block": EXL3_HADAMARD_BLOCK,
         "profile": plan.profile,
+        "embed_mode": plan.embed_mode,
         "avg_layer_bpw": round(plan.avg_layer_bpw, 4),
-        "lm_head_trellis": {
+    }
+
+    if plan.embed_mode == "tied-exl3":
+        # Native Tied EXL3: tie_word_embeddings: true, ZERO stale gguf_embeddings!
+        cfg["tie_word_embeddings"] = True
+        qcfg["tied_embed_trellis"] = {
             "logical_vocab_size": plan.spec.vocab_size,
             "padded_vocab_size": lm_alloc.padded_rows,
             "padding_rows": lm_alloc.padded_rows - plan.spec.vocab_size,
             "hidden_size": plan.spec.hidden_size,
             "rate": lm_alloc.rate,
             "codebook": "mul1",
-        },
-    }
-    if plan.embed_mode == "had128-iq2-xxs":
-        _, row_bytes = had128_iq2_xxs_bytes(plan.spec.vocab_size, plan.spec.hidden_size)
-        qcfg["gguf_embeddings"] = {
-            "model.embed_tokens": {
-                "ggml_type": 16,
-                "ggml_type_name": "HAD128_IQ2_XXS",
-                "had128": True,
-                "su_tensor": "model.embed_tokens.had128_su",
-                "vocab_size": plan.spec.vocab_size,
-                "hidden_size": plan.spec.hidden_size,
-                "row_bytes": row_bytes,
-            }
         }
+    else:
+        if plan.embed_mode == "had128-iq2-xxs":
+            cfg["tie_word_embeddings"] = False
+        qcfg["lm_head_trellis"] = {
+            "logical_vocab_size": plan.spec.vocab_size,
+            "padded_vocab_size": lm_alloc.padded_rows,
+            "padding_rows": lm_alloc.padded_rows - plan.spec.vocab_size,
+            "hidden_size": plan.spec.hidden_size,
+            "rate": lm_alloc.rate,
+            "codebook": "mul1",
+        }
+        if plan.embed_mode == "had128-iq2-xxs":
+            _, row_bytes = had128_iq2_xxs_bytes(plan.spec.vocab_size, plan.spec.hidden_size)
+            qcfg["gguf_embeddings"] = {
+                "model.embed_tokens": {
+                    "ggml_type": 16,
+                    "ggml_type_name": "HAD128_IQ2_XXS",
+                    "had128": True,
+                    "su_tensor": "model.embed_tokens.had128_su",
+                    "vocab_size": plan.spec.vocab_size,
+                    "hidden_size": plan.spec.hidden_size,
+                    "row_bytes": row_bytes,
+                }
+            }
 
     cfg["quantization_config"] = qcfg
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -1674,6 +1965,13 @@ def run_quant_pipeline(args: argparse.Namespace) -> None:
         integer_rates_only=bool(args.integer_rates_only),
     )
     print(f"[06_quant_exl3] Plan: {json.dumps(plan.to_dict(), indent=2)}")
+    if plan.embed_mode == "tied-exl3" and not spec.tie_word_embeddings:
+        print(
+            "[06_quant_exl3] WARNING: --embed-mode tied-exl3 requested on a checkpoint with "
+            "`tie_word_embeddings: false`! Ensure weights were tie-adapted during training (e.g. GKD) "
+            "or use `--profile 8b-2.00g-v4-untied` for untouched stock untied checkpoints.",
+            file=sys.stderr,
+        )
     if plan.total_disk_bytes > int(plan.size_cap_gib * GIB):
         raise RuntimeError(
             f"Planned size {plan.total_disk_gib:.4f} GiB exceeds cap {plan.size_cap_gib:.4f} GiB even at minimum rate!"
@@ -1684,8 +1982,9 @@ def run_quant_pipeline(args: argparse.Namespace) -> None:
     recipe_path.write_text(render_exllamav3_recipe_yaml(plan), encoding="utf-8")
     (work_dir / "exl3_plan.json").write_text(json.dumps(plan.to_dict(), indent=2) + "\n", encoding="utf-8")
 
-    # Auto-upgrade calibration to 512 x 2048 for 4b-2.00g-v3 unless caller explicitly set --cal-rows
-    cal_rows = args.cal_rows if args.cal_rows > 0 else (512 if plan.profile == "4b-2.00g-v3" else 256)
+    # Auto-upgrade calibration to 512 x 2048 for V3/V4 profiles unless caller explicitly set --cal-rows
+    high_cal_profiles = ("4b-2.00g-v3", "4b-1.89g-v4-tied", "8b-2.00g-v4-tied", "8b-2.00g-v4-untied")
+    cal_rows = args.cal_rows if args.cal_rows > 0 else (512 if plan.profile in high_cal_profiles else 256)
     cal_cols = args.cal_cols if args.cal_cols > 0 else 2048
 
     cal_path, eval_path, cal_meta = build_cot_calibration_splits(
@@ -1748,16 +2047,24 @@ def run_quant_pipeline(args: argparse.Namespace) -> None:
         raise RuntimeError(f"exllamav3 convert.py exited with code {proc.returncode}")
     conv_sec = round(time.monotonic() - t0, 2)
 
-    # 3. Compress embeddings to HAD128_IQ2_XXS if requested & normalize Loopy metadata
+    # 3. Handle embedding finalization (`tied-exl3` promotion OR `had128-iq2-xxs` compression) & Loopy metadata
     emb_info = None
-    if plan.embed_mode == "had128-iq2-xxs":
+    if plan.embed_mode == "tied-exl3":
+        emb_info = promote_lm_head_to_tied_exl3(out_dir)
+    elif plan.embed_mode == "had128-iq2-xxs":
         emb_info = _compress_embed_tokens_had128_iq2_xxs(
             model_dir, out_dir, spec, libggml_path=args.libggml_path, seed=args.seed
         )
     normalize_loopy_exl3_metadata(out_dir, model_dir, plan)
 
     # 4. Verify Loopy EXL3 checkpoint + optional held-out PPL + optional loopy pack check
-    ver_report = verify_loopy_exl3_checkpoint(out_dir, size_cap_gib=plan.size_cap_gib)
+    forbid_k15 = plan.profile in ("4b-2.00g-v3", "4b-1.89g-v4-tied", "8b-2.00g-v4-tied", "8b-2.00g-v4-untied")
+    ver_report = verify_loopy_exl3_checkpoint(
+        out_dir,
+        size_cap_gib=plan.size_cap_gib,
+        require_tied_exl3=(plan.embed_mode == "tied-exl3"),
+        forbid_k15=forbid_k15,
+    )
     ver_report["conversion_seconds"] = conv_sec
     ver_report["calibration"] = cal_meta
     ver_report["embed_compression"] = emb_info
@@ -1877,39 +2184,140 @@ def build_synthetic_qwen3_exl3_checkpoint(
     return plan, report
 
 
+def build_synthetic_qwen3_tied_exl3_checkpoint(
+    out_dir: pathlib.Path,
+    *,
+    profile: str = "4b-1.89g-v4-tied",
+    n_layers: int = 2,
+    hidden_size: int = 256,
+    intermediate_size: int = 512,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    head_dim: int = 64,
+    vocab_size: int = 256,
+    seed: int = 2027,
+) -> Tuple[QuantPlan, Dict[str, Any], Dict[str, Any]]:
+    """Simulates full `exllamav3 convert.py` output (dead BF16 embed + EXL3 lm_head) -> native Tied EXL3 promotion & verification."""
+    rng = random.Random(seed)
+    spec = StudentArchSpec(
+        name="Qwen3-Synthetic-Tied-EXL3-Smoke",
+        model_type="qwen3",
+        n_layers=n_layers,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        vocab_size=vocab_size,
+        tie_word_embeddings=True,
+    )
+    plan = plan_mixed_rate_exl3(spec, profile=profile, size_cap_gib=0.05, embed_mode="tied-exl3", metadata_margin_bytes=0)
+
+    def rand_f16_bytes(n: int) -> bytes:
+        return b"".join(struct.pack("<H", 0x3C00 if rng.random() > 0.5 else 0xBC00) for _ in range(n))
+
+    def ones_bf16_bytes(n: int) -> bytes:
+        return struct.pack("<H", 0x3F80) * n
+
+    mul1_bytes = struct.pack("<I", EXL3_MUL1_MULT)
+    tensors: List[Tuple[str, str, Sequence[int], bytes]] = []
+
+    # Simulate stock exllamav3 convert.py output: dead BF16 embed_tokens.weight + EXL3 lm_head.*
+    tensors.append(("model.embed_tokens.weight", "BF16", [vocab_size, hidden_size], ones_bf16_bytes(vocab_size * hidden_size)))
+    for lidx in range(n_layers):
+        tensors.append((f"model.layers.{lidx}.input_layernorm.weight", "BF16", [hidden_size], ones_bf16_bytes(hidden_size)))
+        tensors.append((f"model.layers.{lidx}.post_attention_layernorm.weight", "BF16", [hidden_size], ones_bf16_bytes(hidden_size)))
+        tensors.append((f"model.layers.{lidx}.self_attn.q_norm.weight", "BF16", [head_dim], ones_bf16_bytes(head_dim)))
+        tensors.append((f"model.layers.{lidx}.self_attn.k_norm.weight", "BF16", [head_dim], ones_bf16_bytes(head_dim)))
+    tensors.append(("model.norm.weight", "BF16", [hidden_size], ones_bf16_bytes(hidden_size)))
+
+    for a in plan.allocations:
+        wire_len, pr, pc = exl3_matrix_bytes(a.n_rows, a.n_cols, a.k2)
+        k16, n16, w16 = pc // EXL3_TILE, pr // EXL3_TILE, 8 * a.k2
+        trellis_raw = bytes(rng.getrandbits(8) for _ in range(wire_len))
+        tensors.append((f"{a.hf_prefix}.trellis", "I16", [k16, n16, w16], trellis_raw))
+        tensors.append((f"{a.hf_prefix}.suh", "F16", [pc], rand_f16_bytes(pc)))
+        tensors.append((f"{a.hf_prefix}.svh", "F16", [pr], rand_f16_bytes(pr)))
+        tensors.append((f"{a.hf_prefix}.mul1", "I32", [], mul1_bytes))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_safetensors_pure(out_dir / "model.safetensors", tensors, metadata={"format": "pt"})
+    # Deliberately seed a stale gguf_embeddings config to prove normalize_loopy_exl3_metadata strips it!
+    src_cfg = {
+        "model_type": "qwen3",
+        "num_hidden_layers": n_layers,
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "vocab_size": vocab_size,
+        "tie_word_embeddings": False,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "quantization_config": {"quant_method": "exl3", "gguf_embeddings": {"stale": True}},
+    }
+    (out_dir / "config.json").write_text(json.dumps(src_cfg, indent=2) + "\n", encoding="utf-8")
+
+    promo = promote_lm_head_to_tied_exl3(out_dir)
+    normalize_loopy_exl3_metadata(out_dir, out_dir, plan)
+    report = verify_loopy_exl3_checkpoint(
+        out_dir,
+        size_cap_gib=0.05,
+        require_qwen3_qk_norms=True,
+        require_tied_exl3=True,
+        forbid_k15=True,
+    )
+    return plan, promo, report
+
+
 def run_smoke_test() -> Dict[str, Any]:
-    """Verifies exact 4B/8B/9B mixed-rate size caps, FWHT128 self-inverse, recipe YAML, and synthetic EXL3 export."""
-    # 1. Verify exact 4B/8B/9B student budget math including V3 `4b-2.00g-v3` zero-drop profile
+    """Verifies exact 4B/8B/9B mixed-rate & V4 Tied EXL3 size caps, FWHT128 self-inverse, recipe YAML, and synthetic EXL3 exports."""
+    # 1. Verify exact 4B/8B/9B student budget math including V3 `4b-2.00g-v3` and V4 `4b-1.89g-v4-tied`, `8b-2.00g-v4-tied`, `8b-2.00g-v4-untied`
     checks = [
-        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.1g", 1.10, False),
-        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.1g-nok15", 1.10, False),
-        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.85g", 1.95, False),
-        ("Qwen/Qwen3-4B-Thinking-2507", "4b-2.00g-v3", 2.02, False),
-        ("deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", "qwen3-8b-1.95g", 1.95, False),
-        ("Qwen/Qwen3-8B", "qwen3-8b-1.95g", 1.95, True),
-        ("Qwen/Qwen3.5-9B", "qwen3-9b-1.95g", 1.95, False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.1g", 1.10, "had128-iq2-xxs", False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.1g-nok15", 1.10, "had128-iq2-xxs", False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "qwen3-4b-1.85g", 1.95, "had128-iq2-xxs", False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "4b-2.00g-v3", 2.02, "had128-iq2-xxs", False),
+        ("Qwen/Qwen3-4B-Thinking-2507", "4b-1.89g-v4-tied", 2.02, "tied-exl3", False),
+        ("Qwen/Qwen3-8B", "8b-2.00g-v4-tied", 2.02, "tied-exl3", False),
+        ("Qwen/Qwen3-8B", "8b-2.00g-v4-tied", 2.02, "tied-exl3", True),
+        ("Qwen/Qwen3-8B", "8b-2.00g-v4-untied", 2.02, "had128-iq2-xxs", False),
+        ("deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", "qwen3-8b-1.95g", 1.95, "had128-iq2-xxs", False),
+        ("Qwen/Qwen3-8B", "qwen3-8b-1.95g", 1.95, "had128-iq2-xxs", True),
+        ("Qwen/Qwen3.5-9B", "qwen3-9b-1.95g", 1.95, "had128-iq2-xxs", False),
     ]
     plan_summaries: Dict[str, Any] = {}
-    for model_id, prof, cap, int_only in checks:
+    for model_id, prof, cap, emb_m, int_only in checks:
         spec = KNOWN_STUDENT_SPECS[model_id]
         plan = plan_mixed_rate_exl3(
             spec,
             profile=prof,
             size_cap_gib=cap,
-            embed_mode="had128-iq2-xxs",
+            embed_mode=emb_m,
             integer_rates_only=int_only,
         )
         assert plan.total_disk_bytes <= int(cap * GIB), (
             f"{model_id} ({prof}) exceeded cap: {plan.total_disk_gib:.4f} > {cap:.2f} GiB"
         )
         if prof == "4b-2.00g-v3":
-            # Enforce V3 zero-drop invariants: ZERO K1.5, lm_head=K4, all v/o/down=K4, q/k/gate/up in K3.5/K4
             assert "K1.5" not in plan.rate_histogram, f"4b-2.00g-v3 must have ZERO K1.5: {plan.rate_histogram}"
             for a in plan.allocations:
                 if a.proj_type in ("lm_head", "v_proj", "o_proj", "down_proj"):
                     assert a.k2 == 8, f"4b-2.00g-v3 {a.hf_prefix} must be K4, got {a.label}"
                 else:
                     assert a.k2 in (7, 8), f"4b-2.00g-v3 {a.hf_prefix} must be K3.5/K4, got {a.label}"
+        elif prof == "4b-1.89g-v4-tied":
+            assert plan.embed_mode == "tied-exl3" and plan.embed_bytes == 0
+            assert "K1.5" not in plan.rate_histogram and plan.rate_histogram == {"K4": 253}
+            assert 1.85 <= plan.total_disk_gib <= 1.92, f"Expected ~1.888 GiB for 4b-1.89g-v4-tied, got {plan.total_disk_gib:.4f}"
+        elif prof in ("8b-2.00g-v4-tied", "8b-2.00g-v4-untied"):
+            assert "K1.5" not in plan.rate_histogram, f"{prof} must have ZERO K1.5: {plan.rate_histogram}"
+            assert plan.total_disk_gib <= 2.02, f"{prof} exceeded 2.02 GiB: {plan.total_disk_gib:.4f}"
+            if prof == "8b-2.00g-v4-tied":
+                assert plan.embed_mode == "tied-exl3" and plan.embed_bytes == 0
+                lm_a = next(a for a in plan.allocations if a.proj_type == "lm_head")
+                assert lm_a.k2 >= 6, f"8b-2.00g-v4-tied tied embed/head must be >= K3, got {lm_a.label}"
         # Verify Ora sensitivity ordering: avg v_proj rate >= avg gate_proj rate
         v_rates = [a.rate for a in plan.allocations if a.proj_type == "v_proj"]
         g_rates = [a.rate for a in plan.allocations if a.proj_type == "gate_proj"]
@@ -1924,6 +2332,7 @@ def run_smoke_test() -> Dict[str, Any]:
                 )
         key = f"{spec.name}:{prof}{':int' if int_only else ''}"
         plan_summaries[key] = {
+            "embed_mode": plan.embed_mode,
             "total_disk_gib": round(plan.total_disk_gib, 4),
             "gpu_resident_gib": round(plan.gpu_resident_gib, 4),
             "avg_layer_bpw": round(plan.avg_layer_bpw, 3),
@@ -1938,7 +2347,7 @@ def run_smoke_test() -> Dict[str, Any]:
     max_fwht_err = max(abs(a - b) for a, b in zip(vec, inv))
     assert max_fwht_err < 1e-5, f"FWHT128 self-inverse error too high: {max_fwht_err}"
 
-    # 3. Emit synthetic Qwen3 Native EXL3 + HAD128_IQ2_XXS checkpoint + recipe + calibration & verify
+    # 3. Emit synthetic Qwen3 Native EXL3 (Untied HAD128 + Native Tied EXL3 4B & 8B) & strictly verify
     with tempfile.TemporaryDirectory(prefix="muse_exl3_smoke_") as td:
         td_p = pathlib.Path(td)
         ckpt_dir = td_p / "synth_qwen3_exl3"
@@ -1946,6 +2355,22 @@ def run_smoke_test() -> Dict[str, Any]:
         assert ver_report["valid"], f"Synthetic EXL3 checkpoint verification failed: {ver_report['errors']}"
         assert ver_report["embed_kind"] == "had128_iq2_xxs"
         assert ver_report["matrix_count"] == 2 * 7 + 1
+
+        tied_dir = td_p / "synth_qwen3_tied_exl3"
+        _tplan, tpromo, tver = build_synthetic_qwen3_tied_exl3_checkpoint(tied_dir, profile="4b-1.89g-v4-tied")
+        assert tver["valid"], f"Synthetic Tied EXL3 verification failed: {tver['errors']}"
+        assert tver["embed_kind"] == "tied_exl3" and tver["tie_word_embeddings"] is True
+        assert tver["tied_embed_rate"] == "K4" and tver["matrix_count"] == 2 * 7 + 1
+        assert tpromo["bytes_reclaimed"] >= 256 * 256 * 2
+        tcfg = json.loads((tied_dir / "config.json").read_text(encoding="utf-8"))
+        tqcfg = json.loads((tied_dir / "quantization_config.json").read_text(encoding="utf-8"))
+        assert tcfg["tie_word_embeddings"] is True
+        assert "gguf_embeddings" not in tcfg.get("quantization_config", {}) and "gguf_embeddings" not in tqcfg
+
+        tied_8b_dir = td_p / "synth_qwen3_8b_tied_exl3"
+        _t8plan, _t8promo, t8ver = build_synthetic_qwen3_tied_exl3_checkpoint(tied_8b_dir, profile="8b-2.00g-v4-tied")
+        assert t8ver["valid"] and t8ver["embed_kind"] == "tied_exl3" and t8ver["tied_embed_rate"] == "K3"
+        assert "K1.5" not in t8ver["rate_histogram"]
 
         recipe = render_exllamav3_recipe_yaml(plan)
         assert "target_bpw:" in recipe and "head_bits:" in recipe and '"model.layers.0.self_attn.v_proj":' in recipe
@@ -1999,7 +2424,6 @@ def run_smoke_test() -> Dict[str, Any]:
         assert idx["weight_map"]["model.embed_tokens.weight"] == "embed_had128_iq2_xxs.safetensors"
         assert idx["weight_map"]["model.norm.weight"] == "model.safetensors"
         assert idx["metadata"]["total_size"] == (bf16_vocab * rb) + (bf16_h * 2) + len(norm_bytes)
-        # Ensure original model.safetensors no longer contains embed_tokens.weight
         with (strip_dir / "model.safetensors").open("rb") as f:
             hl = struct.unpack("<Q", f.read(8))[0]
             rem_hdr = json.loads(f.read(hl).decode("utf-8"))
@@ -2010,6 +2434,8 @@ def run_smoke_test() -> Dict[str, Any]:
         "fwht128_max_inv_err": round(max_fwht_err, 8),
         "plans": plan_summaries,
         "synthetic_ckpt_valid": ver_report["valid"],
+        "synthetic_tied_4b_valid": tver["valid"],
+        "synthetic_tied_8b_valid": t8ver["valid"],
         "synthetic_matrix_count": ver_report["matrix_count"],
         "dead_bf16_embed_bytes_reclaimed": s_info["bytes_reclaimed"],
     }
@@ -2019,10 +2445,12 @@ def run_smoke_test() -> Dict[str, Any]:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Stage 6: Mixed-rate EXL3 trellis quantization pipeline for 1-2 GB Loopy students."
+        description="Stage 6: Mixed-rate EXL3 trellis quantization pipeline for 1-2 GB Loopy students (V3/V4 Tied & Untied)."
     )
-    ap.add_argument("--smoke-test", action="store_true", help="Run offline budget, FWHT128, recipe, and synthetic EXL3 smoke test")
-    ap.add_argument("--verify-only", default="", help="Verify an existing EXL3 checkpoint directory against Loopy's contract")
+    ap.add_argument("--smoke-test", action="store_true", help="Run offline budget, FWHT128, recipe, and synthetic EXL3/Tied EXL3 smoke test")
+    ap.add_argument("--verify-only", default="", help="Verify an existing EXL3 (Untied or Tied EXL3) checkpoint directory against Loopy's contract")
+    ap.add_argument("--require-tied-exl3", action="store_true", help="With --verify-only, strictly require Native Tied EXL3 (tie_word_embeddings:true, zero gguf_embeddings, zero lm_head.*)")
+    ap.add_argument("--forbid-k15", action="store_true", help="With --verify-only, fail if any K1.5 matrices exist")
 
     ap.add_argument("--model-dir", default="", help="Input BF16 HuggingFace student checkpoint directory")
     ap.add_argument("--output-dir", default="", help="Output Loopy-ready EXL3 checkpoint directory")
@@ -2030,14 +2458,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--profile",
         default="auto",
-        choices=["auto", "qwen3-4b-1.1g", "qwen3-4b-1.1g-nok15", "qwen3-4b-1.85g", "4b-2.00g-v3", "qwen3-8b-1.95g", "qwen3-9b-1.95g"],
-        help="Ora-calibrated mixed-rate EXL3 profile (`4b-2.00g-v3` = V3 zero-drop <= 2.02 GiB, ZERO K1.5, 512x2048 CoT calib)",
+        choices=[
+            "auto",
+            "qwen3-4b-1.1g",
+            "qwen3-4b-1.1g-nok15",
+            "qwen3-4b-1.85g",
+            "4b-2.00g-v3",
+            "4b-1.89g-v4-tied",
+            "8b-2.00g-v4-tied",
+            "8b-2.00g-v4-untied",
+            "qwen3-8b-1.95g",
+            "qwen3-9b-1.95g",
+        ],
+        help="Ora-calibrated mixed-rate EXL3 profile (`4b-1.89g-v4-tied` = 253/253 K4 Tied EXL3 ~1.888 GiB; `8b-2.00g-v4-tied` = 8B ZERO-K1.5 Tied EXL3 <= 2.02 GiB; `8b-2.00g-v4-untied` = stock 8B ZERO-K1.5 untied <= 2.02 GiB)",
     )
     ap.add_argument("--size-cap-gib", type=float, default=0.0, help="Explicit total disk cap in GiB (0 = profile default)")
-    ap.add_argument("--embed-mode", default="had128-iq2-xxs", choices=["had128-iq2-xxs", "exl3-k4"])
+    ap.add_argument("--embed-mode", default="auto", choices=["auto", "tied-exl3", "had128-iq2-xxs", "exl3-k4"])
     ap.add_argument("--integer-rates-only", action="store_true", help="Restrict per-tensor rates to K2/K3/K4 (for stock exllamav3 convert.py)")
     ap.add_argument("--cot-jsonl", default="", help="Held-out balanced CoT JSONL for calibration & PPL eval")
-    ap.add_argument("--cal-rows", type=int, default=0, help="Calibration rows for ExLlamaV3 (0 = auto: 512 for 4b-2.00g-v3, 256 otherwise)")
+    ap.add_argument("--cal-rows", type=int, default=0, help="Calibration rows for ExLlamaV3 (0 = auto: 512 for V3/V4 profiles, 256 otherwise)")
     ap.add_argument("--cal-cols", type=int, default=2048, help="Calibration sequence length per row for packed -cd safetensors")
     ap.add_argument("--eval-rows", type=int, default=48, help="Held-out rows reserved for perplexity verification")
     ap.add_argument("--exllamav3-convert", default="", help="Path to exllamav3/convert.py")
@@ -2058,7 +2497,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         return
     if args.verify_only:
         cap = args.size_cap_gib if args.size_cap_gib > 0.0 else None
-        rep = verify_loopy_exl3_checkpoint(pathlib.Path(args.verify_only), size_cap_gib=cap)
+        rep = verify_loopy_exl3_checkpoint(
+            pathlib.Path(args.verify_only),
+            size_cap_gib=cap,
+            require_tied_exl3=bool(args.require_tied_exl3),
+            forbid_k15=bool(args.forbid_k15),
+        )
         print(json.dumps(rep, indent=2))
         if not rep["valid"]:
             sys.exit(2)
