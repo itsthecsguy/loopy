@@ -615,8 +615,190 @@ def extract_question_stem(text: str) -> str:
     return s
 
 
+def canonical_stem_text(text: str) -> str:
+    """Punctuation-stripped canonical stem (catches short <8-word NQ/TriviaQA `?` differences)."""
+    stem = extract_question_stem(text)
+    toks = re.findall(r"[a-z0-9]+", stem.lower())
+    return " ".join(toks) if len(toks) >= 4 else ""
+
+
 def prompt_text_hash(text: str) -> str:
     return hashlib.sha256(normalize_prompt_for_dedup(text).encode("utf-8")).hexdigest()[:20]
+
+
+class EvalExclusionSet:
+    """Unified zero-contamination filter (exact + punctuation-stripped canonical stem + 8/10-gram + entry_point)."""
+
+    def __init__(self, initial_hashes: Optional[Iterable[str]] = None) -> None:
+        self.hashes: Set[str] = set(initial_hashes or ())
+        self.ngram_fps: Set[str] = set()
+        self.entry_points: Set[str] = set()
+
+    def register(self, text: str, *, entry_point: Optional[str] = None) -> None:
+        raw = (text or "").strip()
+        if raw:
+            self.hashes.add(prompt_text_hash(raw))
+            self.ngram_fps.update(_extract_dedup_ngram_fps(raw))
+            stem = extract_question_stem(raw)
+            if stem and stem != raw:
+                self.hashes.add(prompt_text_hash(stem))
+                self.ngram_fps.update(_extract_dedup_ngram_fps(stem))
+            canon = canonical_stem_text(raw)
+            if canon:
+                self.hashes.add(prompt_text_hash(canon))
+        if entry_point:
+            ep = entry_point.strip().lower()
+            if ep and len(ep) >= 4:
+                self.entry_points.add(ep)
+
+    def is_excluded(
+        self,
+        raw_q: str,
+        wrapped_q: str = "",
+        *,
+        entry_point: Optional[str] = None,
+    ) -> bool:
+        if entry_point and entry_point.strip().lower() in self.entry_points:
+            return True
+        if not self.hashes and not self.ngram_fps:
+            return False
+        for cand in (
+            raw_q,
+            wrapped_q,
+            extract_question_stem(raw_q),
+            extract_question_stem(wrapped_q),
+            canonical_stem_text(raw_q),
+            canonical_stem_text(wrapped_q),
+        ):
+            if not cand:
+                continue
+            if prompt_text_hash(cand) in self.hashes:
+                return True
+            if self.ngram_fps:
+                fps = _extract_dedup_ngram_fps(cand)
+                hits = fps & self.ngram_fps
+                if len(hits) >= 2 or (len(fps) == 1 and len(hits) == 1):
+                    return True
+        return False
+
+
+def build_eval_exclusions(
+    *,
+    exclude_paths: Sequence[pathlib.Path] = (),
+    hard_mix: bool = False,
+    v3_code_rust_mix: bool = False,
+    v4_knowledge_mix: bool = False,
+    load_hf: bool = True,
+) -> EvalExclusionSet:
+    """Builds the full zero-contamination exclusion set across all 540 V3+V4 eval prompts & HF test/val splits."""
+    ev_mod = _get_eval_mod()
+    excl = EvalExclusionSet(load_excluded_prompt_hashes(exclude_paths))
+
+    # Also register canonical stems for any prompts in --exclude-prompts-jsonl
+    for p in exclude_paths:
+        if not p or not p.is_file():
+            continue
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ep = obj.get("entry_point")
+                ep_s = str(ep).strip() if isinstance(ep, str) and ep.strip() else None
+                for key in ("prompt", "question", "problem", "instruction"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        excl.register(val, entry_point=ep_s)
+
+    if not (hard_mix or v3_code_rust_mix or v4_knowledge_mix):
+        return excl
+
+    # Always register ALL built-in eval_suite.py V3 + V4 fallbacks
+    auto_excl = 0
+    for q, _ in getattr(ev_mod, "BUILTIN_GSM8K_FALLBACK", ()):
+        excl.register(q)
+        auto_excl += 1
+    for q, _ in getattr(ev_mod, "BUILTIN_MATH500_FALLBACK", ()):
+        excl.register(q)
+        auto_excl += 1
+    for _sl, ep, spec_txt, _t, _r in getattr(ev_mod, "BUILTIN_PYTHON_50", ()):
+        excl.register(spec_txt, entry_point=ep)
+        auto_excl += 1
+    for _sl, ep, pr_txt, _t, _r in getattr(ev_mod, "BUILTIN_RUST_10", ()):
+        excl.register(pr_txt, entry_point=ep)
+        auto_excl += 1
+    for _sl, pr_txt, _vid, _va in getattr(ev_mod, "BUILTIN_INSTRUCTION_30", ()):
+        excl.register(pr_txt)
+        auto_excl += 1
+    for _sl, _dom, q_txt, _opts, _ans in getattr(ev_mod, "BUILTIN_MMLU_PRO_FALLBACK", ()):
+        excl.register(q_txt)
+        auto_excl += 1
+    for _sl, _dom, q_txt, _opts, _ans in getattr(ev_mod, "BUILTIN_SPECIALIST_QA_FALLBACK", ()):
+        excl.register(q_txt)
+        auto_excl += 1
+    for _sl, _dom, q_txt, _als in getattr(ev_mod, "BUILTIN_COLD_FACTS_FALLBACK", ()):
+        excl.register(q_txt)
+        auto_excl += 1
+
+    if load_hf:
+        try:
+            from datasets import load_dataset  # type: ignore
+        except ImportError:
+            load_dataset = None  # type: ignore
+        if load_dataset is not None:
+            eval_specs: List[Tuple[str, Optional[str], str, Tuple[str, ...], Optional[str]]] = [
+                ("HuggingFaceH4/MATH-500", None, "test", ("problem",), None),
+                ("openai/gsm8k", "main", "test", ("question",), None),
+            ]
+            if v3_code_rust_mix or v4_knowledge_mix:
+                eval_specs.extend([
+                    ("openai/openai_humaneval", None, "test", ("prompt",), "entry_point"),
+                    ("google-research-datasets/mbpp", "sanitized", "test", ("prompt", "text"), "code"),
+                    ("google-research-datasets/mbpp", "full", "test", ("text", "prompt"), "code"),
+                ])
+            if v4_knowledge_mix:
+                eval_specs.extend([
+                    ("TIGER-Lab/MMLU-Pro", None, "test", ("question",), None),
+                    ("GBaker/MedQA-USMLE-4-options", None, "test", ("question",), None),
+                    ("openlifescienceai/medmcqa", None, "validation", ("question",), None),
+                    ("allenai/ai2_arc", "ARC-Challenge", "test", ("question",), None),
+                    ("allenai/sciq", None, "test", ("question",), None),
+                    ("mandarjoshi/trivia_qa", "rc.nocontext", "validation", ("question",), None),
+                    ("google-research-datasets/nq_open", None, "validation", ("question",), None),
+                    ("basicv8vc/SimpleQA", None, "test", ("problem", "question"), None),
+                ])
+            for ds_name, ds_cfg, ds_split, field_names, ep_field in eval_specs:
+                try:
+                    eval_ds = load_dataset(ds_name, ds_cfg, split=ds_split) if ds_cfg else load_dataset(ds_name, split=ds_split)
+                except Exception as exc:
+                    print(f"[01_generate_cot] Skipping HF eval exclusion {ds_name} ({ds_cfg}/{ds_split}): {exc}", file=sys.stderr)
+                    continue
+                for row in eval_ds:
+                    ep_val: Optional[str] = None
+                    if ep_field == "entry_point" and row.get("entry_point"):
+                        ep_val = str(row["entry_point"]).strip()
+                    elif ep_field == "code" and row.get("code"):
+                        try:
+                            ep_val = ev_mod._extract_mbpp_entry_point(str(row["code"]))
+                        except Exception:
+                            ep_val = None
+                    for fn in field_names:
+                        q_txt = str(row.get(fn, "")).strip()
+                        if q_txt:
+                            excl.register(q_txt, entry_point=ep_val)
+                            auto_excl += 1
+                            break
+
+    if auto_excl > 0:
+        print(
+            f"[01_generate_cot] EvalExclusionSet active: {auto_excl} eval prompts "
+            f"({len(excl.hashes)} hashes, {len(excl.ngram_fps)} n-gram fps, {len(excl.entry_points)} entry points; zero contamination)."
+        )
+    return excl
 
 
 def _extract_dedup_ngram_fps(text: str) -> Set[str]:
@@ -1597,6 +1779,7 @@ def load_hf_prompt_mix(
     v3_code_rust_mix: bool = False,
     v4_knowledge_mix: bool = False,
     exclude_hashes: Optional[Set[str]] = None,
+    eval_exclusions: Optional[EvalExclusionSet] = None,
 ) -> List[PromptItem]:
     """Loads a balanced high-bar prompt mix from open HuggingFace datasets.
 
@@ -1633,26 +1816,12 @@ def load_hf_prompt_mix(
     rng = random.Random(seed)
     items: List[PromptItem] = []
     seen_ids: Set[str] = set()
-    excl: Set[str] = set(exclude_hashes or ())
-    excl_fps: Set[str] = set()
-    excl_entry_points: Set[str] = set()
     sys_prompt = (
         V4_KNOWLEDGE_SYSTEM_PROMPT
         if v4_knowledge_mix
         else (V3_CRISP_SYSTEM_PROMPT if v3_code_rust_mix else DEFAULT_SYSTEM_PROMPT)
     )
     ev_mod = _get_eval_mod()
-
-    def register_excl_text(txt: str) -> None:
-        raw = (txt or "").strip()
-        if not raw:
-            return
-        excl.add(prompt_text_hash(raw))
-        excl_fps.update(_extract_dedup_ngram_fps(raw))
-        stem = extract_question_stem(raw)
-        if stem and stem != raw:
-            excl.add(prompt_text_hash(stem))
-            excl_fps.update(_extract_dedup_ngram_fps(stem))
 
     def try_load(name: str, config: Optional[str], split: str):
         try:
@@ -1661,111 +1830,21 @@ def load_hf_prompt_mix(
             print(f"[01_generate_cot] Skipping HF dataset {name} ({config}/{split}): {exc}", file=sys.stderr)
             return None
 
-    # Auto-exclude ALL eval benchmarks so training sets can NEVER leak eval test/val problems.
-    if hard_mix or v3_code_rust_mix or v4_knowledge_mix:
-        auto_excl = 0
-        eval_specs: List[Tuple[str, Optional[str], str, Tuple[str, ...], Optional[str]]] = [
-            ("HuggingFaceH4/MATH-500", None, "test", ("problem",), None),
-            ("openai/gsm8k", "main", "test", ("question",), None),
-        ]
-        if v3_code_rust_mix or v4_knowledge_mix:
-            eval_specs.extend([
-                ("openai/openai_humaneval", None, "test", ("prompt",), "entry_point"),
-                ("google-research-datasets/mbpp", "sanitized", "test", ("prompt", "text"), "code"),
-                ("google-research-datasets/mbpp", "full", "test", ("text", "prompt"), "code"),
-            ])
-        if v4_knowledge_mix:
-            eval_specs.extend([
-                ("TIGER-Lab/MMLU-Pro", None, "test", ("question",), None),
-                ("GBaker/MedQA-USMLE-4-options", None, "test", ("question",), None),
-                ("openlifescienceai/medmcqa", None, "validation", ("question",), None),
-                ("allenai/ai2_arc", "ARC-Challenge", "test", ("question",), None),
-                ("allenai/sciq", None, "test", ("question",), None),
-                ("mandarjoshi/trivia_qa", "rc.nocontext", "validation", ("question",), None),
-                ("google-research-datasets/nq_open", None, "validation", ("question",), None),
-                ("basicv8vc/SimpleQA", None, "test", ("problem", "question"), None),
-            ])
-        if v3_code_rust_mix or v4_knowledge_mix:
-            # Also exclude ALL built-in eval_suite.py fallbacks (290 V3 + V4 knowledge/factual)
-            try:
-                for q, _ in getattr(ev_mod, "BUILTIN_GSM8K_FALLBACK", ()):
-                    register_excl_text(q)
-                    auto_excl += 1
-                for q, _ in getattr(ev_mod, "BUILTIN_MATH500_FALLBACK", ()):
-                    register_excl_text(q)
-                    auto_excl += 1
-                for _sl, ep, spec_txt, _t, _r in getattr(ev_mod, "BUILTIN_PYTHON_50", ()):
-                    register_excl_text(spec_txt)
-                    if ep:
-                        excl_entry_points.add(ep.strip().lower())
-                    auto_excl += 1
-                for _sl, ep, pr_txt, _t, _r in getattr(ev_mod, "BUILTIN_RUST_10", ()):
-                    register_excl_text(pr_txt)
-                    if ep:
-                        excl_entry_points.add(ep.strip().lower())
-                    auto_excl += 1
-                for _sl, pr_txt, _vid, _va in getattr(ev_mod, "BUILTIN_INSTRUCTION_30", ()):
-                    register_excl_text(pr_txt)
-                    auto_excl += 1
-                for _sl, _dom, q_txt, _opts, _ans in getattr(ev_mod, "BUILTIN_MMLU_PRO_FALLBACK", ()):
-                    register_excl_text(q_txt)
-                    auto_excl += 1
-                for _sl, _dom, q_txt, _opts, _ans in getattr(ev_mod, "BUILTIN_SPECIALIST_QA_FALLBACK", ()):
-                    register_excl_text(q_txt)
-                    auto_excl += 1
-                for _sl, _dom, q_txt, _als in getattr(ev_mod, "BUILTIN_COLD_FACTS_FALLBACK", ()):
-                    register_excl_text(q_txt)
-                    auto_excl += 1
-            except Exception as exc:
-                print(f"[01_generate_cot] Warning: could not load eval_suite built-ins for exclusion: {exc}", file=sys.stderr)
-
-        for ds_name, ds_cfg, ds_split, field_names, ep_field in eval_specs:
-            eval_ds = try_load(ds_name, ds_cfg, ds_split)
-            if eval_ds is None:
-                continue
-            for row in eval_ds:
-                if ep_field == "entry_point" and row.get("entry_point"):
-                    excl_entry_points.add(str(row["entry_point"]).strip().lower())
-                elif ep_field == "code" and row.get("code"):
-                    try:
-                        ep_val = ev_mod._extract_mbpp_entry_point(str(row["code"]))
-                        if ep_val:
-                            excl_entry_points.add(ep_val.strip().lower())
-                    except Exception:
-                        pass
-                for fn in field_names:
-                    q_txt = str(row.get(fn, "")).strip()
-                    if q_txt:
-                        register_excl_text(q_txt)
-                        auto_excl += 1
-                        break
-        if auto_excl > 0:
-            print(
-                f"[01_generate_cot] Auto-excluded {auto_excl} eval-test/val prompts "
-                f"({len(excl)} hashes, {len(excl_fps)} n-gram fps, {len(excl_entry_points)} entry points; zero contamination)."
-            )
-
-    def is_excluded(raw_q: str, wrapped_q: str = "", entry_point: Optional[str] = None) -> bool:
-        if entry_point and entry_point.strip().lower() in excl_entry_points:
-            return True
-        if not excl and not excl_fps:
-            return False
-        for cand in (raw_q, wrapped_q, extract_question_stem(raw_q), extract_question_stem(wrapped_q)):
-            if not cand:
-                continue
-            if prompt_text_hash(cand) in excl:
-                return True
-            if excl_fps:
-                fps = _extract_dedup_ngram_fps(cand)
-                hits = fps & excl_fps
-                if len(hits) >= 2 or (len(fps) == 1 and len(hits) == 1):
-                    return True
-        return False
+    excl_set = eval_exclusions
+    if excl_set is None:
+        excl_set = build_eval_exclusions(
+            hard_mix=hard_mix,
+            v3_code_rust_mix=v3_code_rust_mix,
+            v4_knowledge_mix=v4_knowledge_mix,
+            load_hf=True,
+        )
+        if exclude_hashes:
+            excl_set.hashes.update(exclude_hashes)
 
     def add_item(item: PromptItem, raw_q: str = "") -> bool:
         if item.id in seen_ids:
             return False
-        if is_excluded(raw_q or item.prompt, item.prompt, entry_point=item.entry_point):
+        if excl_set.is_excluded(raw_q or item.prompt, item.prompt, entry_point=item.entry_point):
             return False
         seen_ids.add(item.id)
         items.append(item)
@@ -3440,28 +3519,13 @@ async def run_generation(args: argparse.Namespace) -> None:
             max_tokens = 2560
 
     exclude_paths = [pathlib.Path(p) for p in (args.exclude_prompts_jsonl or []) if p]
-    exclude_hashes = load_excluded_prompt_hashes(exclude_paths)
-    # Always register ALL built-in eval_suite.py V3+V4 prompts so --seed-only / --extra-prompts-jsonl can never leak!
-    if args.v4_knowledge_mix or args.v3_code_rust_mix or args.hard_mix:
-        ev_mod = _get_eval_mod()
-        for q, _ in getattr(ev_mod, "BUILTIN_GSM8K_FALLBACK", ()):
-            exclude_hashes.add(prompt_text_hash(q))
-        for q, _ in getattr(ev_mod, "BUILTIN_MATH500_FALLBACK", ()):
-            exclude_hashes.add(prompt_text_hash(q))
-        for _sl, _ep, sp, _t, _r in getattr(ev_mod, "BUILTIN_PYTHON_50", ()):
-            exclude_hashes.add(prompt_text_hash(sp))
-        for _sl, _ep, pr, _t, _r in getattr(ev_mod, "BUILTIN_RUST_10", ()):
-            exclude_hashes.add(prompt_text_hash(pr))
-        for _sl, pr, _vid, _va in getattr(ev_mod, "BUILTIN_INSTRUCTION_30", ()):
-            exclude_hashes.add(prompt_text_hash(pr))
-        for _sl, _dom, q, _opts, _ans in getattr(ev_mod, "BUILTIN_MMLU_PRO_FALLBACK", ()):
-            exclude_hashes.add(prompt_text_hash(q))
-        for _sl, _dom, q, _opts, _ans in getattr(ev_mod, "BUILTIN_SPECIALIST_QA_FALLBACK", ()):
-            exclude_hashes.add(prompt_text_hash(q))
-        for _sl, _dom, q, _als in getattr(ev_mod, "BUILTIN_COLD_FACTS_FALLBACK", ()):
-            exclude_hashes.add(prompt_text_hash(q))
-    if exclude_hashes:
-        print(f"[01_generate_cot] Loaded {len(exclude_hashes)} excluded eval/test prompt hashes.")
+    eval_excl = build_eval_exclusions(
+        exclude_paths=exclude_paths,
+        hard_mix=bool(args.hard_mix),
+        v3_code_rust_mix=bool(args.v3_code_rust_mix),
+        v4_knowledge_mix=bool(args.v4_knowledge_mix),
+        load_hf=not bool(args.seed_only),
+    )
 
     # Assemble prompt pool
     pool: List[PromptItem] = build_seed_prompts(
@@ -3479,16 +3543,15 @@ async def run_generation(args: argparse.Namespace) -> None:
                 hard_mix=args.hard_mix,
                 v3_code_rust_mix=args.v3_code_rust_mix,
                 v4_knowledge_mix=args.v4_knowledge_mix,
-                exclude_hashes=exclude_hashes,
+                eval_exclusions=eval_excl,
             )
         )
-    if exclude_hashes:
-        pool = [
-            it
-            for it in pool
-            if prompt_text_hash(it.prompt) not in exclude_hashes
-            and prompt_text_hash(extract_question_stem(it.prompt)) not in exclude_hashes
-        ]
+    # Apply full zero-contamination exclusion set (exact + canonical stem + 8/10-gram + entry_point)
+    # across the ENTIRE assembled pool including built-in seeds and --extra-prompts-jsonl!
+    before_excl = len(pool)
+    pool = [it for it in pool if not eval_excl.is_excluded(it.prompt, entry_point=it.entry_point)]
+    if len(pool) < before_excl:
+        print(f"[01_generate_cot] Blocked {before_excl - len(pool)} contaminated prompts from assembled pool.")
 
     shard_items = deduplicate_and_shard(
         pool,
@@ -3895,6 +3958,15 @@ def run_smoke_test() -> Dict[str, Any]:
         cfg=v4_cfg,
     )
     assert not r_abs_bad.accepted and r_abs_bad.reason == "expected_honest_abstention"
+
+    # Verify punctuation-stripped canonical stem blocks short <8-word `?` NQ/TriviaQA duplicates
+    short_excl = EvalExclusionSet()
+    short_excl.register("who won the 2018 world cup")
+    assert short_excl.is_excluded("Who won the 2018 World Cup?"), "Failed to block short `?` variant"
+    assert short_excl.is_excluded(ev_mod.format_cold_fact_prompt("Who won the 2018 World Cup?")), (
+        "Failed to block wrapped short `?` variant"
+    )
+    assert not short_excl.is_excluded("Who won the 2014 World Cup?")
 
     # 7. Verify curated V4 Muse identity traces (~84 examples, blank/generic/Muse sys prompts, ce_only=True, zero Qwen self-claim)
     id_traces = build_v4_identity_traces()

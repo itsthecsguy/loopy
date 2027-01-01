@@ -112,11 +112,18 @@ def _prompt_variants(text: str) -> List[str]:
     if stripped and stripped != base:
         out.append(stripped)
     # Strip lettered MCQ option block (`\n\nA) ...\nB) ...`) to expose raw question stem
-    m_opt = re.search(r"\n\s*A\)\s+", stripped or base)
+    stem = stripped or base
+    m_opt = re.search(r"\n\s*A\)\s+", stem)
     if m_opt:
-        stem = (stripped or base)[: m_opt.start()].strip()
+        stem = stem[: m_opt.start()].strip()
         if stem and stem not in out:
             out.append(stem)
+    # Punctuation-stripped canonical stem catches short <8-word NQ/TriviaQA `?` differences!
+    canon_toks = re.findall(r"[a-z0-9]+", stem.lower())
+    if len(canon_toks) >= 4:
+        canon = " ".join(canon_toks)
+        if canon not in out:
+            out.append(canon)
     # Also strip HumanEval wrapper prefix if present
     m_py = re.search(r"```(?:python|py)?\s*\n(.*?)```", base, flags=re.DOTALL | re.IGNORECASE)
     if m_py:
@@ -2578,6 +2585,15 @@ def run_smoke_test() -> Dict[str, Any]:
     assert guard.is_contaminated(_EVAL_MOD.format_cold_fact_prompt(cf_q))[0], "Failed to block wrapped Cold Facts prompt"
     assert guard.is_contaminated("Any question", source="basicv8vc/SimpleQA:test")[0], "Failed to block SimpleQA source"
     assert guard.is_contaminated("Any question", source="TIGER-Lab/MMLU-Pro:test")[0], "Failed to block MMLU-Pro source"
+
+    # Short <8-word NQ/TriviaQA `?` punctuation canonical-stem guard check
+    nq_guard = ContaminationGuard()
+    nq_guard.add_prompt("who won the 2018 world cup", source="hf:nq_open:validation")
+    assert nq_guard.is_contaminated("Who won the 2018 World Cup?")[0], "Failed to block short `?` NQ/TriviaQA overlap"
+    assert nq_guard.is_contaminated(_EVAL_MOD.format_cold_fact_prompt("Who won the 2018 World Cup?"))[0], (
+        "Failed to block wrapped short `?` NQ/TriviaQA overlap"
+    )
+    assert not nq_guard.is_contaminated("Who won the 2014 World Cup?")[0]
 
     # Load offline train-only 4-domain pool and verify EVERY seed is strictly clean & balanced
     pool_items, pool_stats = load_verifiable_prompts(guard=guard, use_hf_datasets=False, offline=True)

@@ -308,6 +308,50 @@ def compute_sparse_topk_kd_loss_pure(
 # ---------------------------------------------------------------------------
 # PyTorch Chunked FP32 Sparse Top-K Distillation (Never Materializes [B, L, V])
 # ---------------------------------------------------------------------------
+def _get_active_embed_weight(model: Any) -> Optional[Any]:
+    """Resolves the active trainable `embed_tokens` weight tensor (unwrapping PEFT `ModulesToSaveWrapper`)."""
+    base = model
+    if hasattr(base, "get_base_model"):
+        try:
+            base = base.get_base_model()
+        except Exception:
+            pass
+    emb = base.get_input_embeddings() if hasattr(base, "get_input_embeddings") else None
+    if emb is None:
+        return None
+    mts = getattr(emb, "modules_to_save", None)
+    if mts is not None and hasattr(mts, "__contains__") and hasattr(mts, "__getitem__"):
+        active_name = getattr(emb, "active_adapter", "default")
+        if isinstance(active_name, (list, tuple)) and active_name:
+            active_name = active_name[0]
+        if active_name in mts and hasattr(mts[active_name], "weight"):
+            return mts[active_name].weight
+        if "default" in mts and hasattr(mts["default"], "weight"):
+            return mts["default"].weight
+    return getattr(emb, "weight", None)
+
+
+def bind_peft_tied_lm_head(model: Any) -> bool:
+    """Re-ties `lm_head.weight` to the active trainable `modules_to_save` `embed_tokens.weight`.
+
+    Fixes PEFT's `LoraConfig(modules_to_save=["embed_tokens"])` deep-copy untying pitfall where
+    `lm_head.weight` would otherwise stay pinned to the frozen `original_module.weight`!
+    """
+    base = model
+    if hasattr(base, "get_base_model"):
+        try:
+            base = base.get_base_model()
+        except Exception:
+            pass
+    active_w = _get_active_embed_weight(model)
+    head = base.get_output_embeddings() if hasattr(base, "get_output_embeddings") else getattr(base, "lm_head", None)
+    if active_w is None or head is None or not hasattr(head, "weight"):
+        return False
+    if head.weight is not active_w:
+        head.weight = active_w
+    return head.weight is active_w
+
+
 def _get_backbone_and_lm_head(model: Any) -> Tuple[Optional[Any], Optional[Any]]:
     base = model
     if hasattr(base, "get_base_model"):
@@ -1030,6 +1074,23 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
                 m_obj.tie_weights()
             print("[02d_v3_kd:StageB] Tied student embeddings (`embed_tokens == lm_head`, `tie_word_embeddings=True`).")
 
+    def _build_lora_config(lora_cls: Any) -> Any:
+        import inspect
+
+        kw: Dict[str, Any] = {
+            "r": args.lora_r,
+            "lora_alpha": args.lora_alpha,
+            "lora_dropout": args.lora_dropout,
+            "use_rslora": bool(args.use_rslora),
+            "bias": "none",
+            "task_type": "CAUSAL_LM",
+            "target_modules": LORA_TARGET_MODULES,
+            "modules_to_save": lora_modules_to_save,
+        }
+        if tie_emb_adapt and "ensure_weight_tying" in inspect.signature(lora_cls.__init__).parameters:
+            kw["ensure_weight_tying"] = True
+        return lora_cls(**kw)
+
     is_peft_mode = args.mode in ("lora", "qlora")
     if args.mode == "qlora":
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
@@ -1052,17 +1113,10 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
         _apply_tie_word_embeddings(model)
         model.config.use_cache = False
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
-        lora_cfg = LoraConfig(
-            r=args.lora_r,
-            lora_alpha=args.lora_alpha,
-            lora_dropout=args.lora_dropout,
-            use_rslora=bool(args.use_rslora),
-            bias="none",
-            task_type="CAUSAL_LM",
-            target_modules=LORA_TARGET_MODULES,
-            modules_to_save=lora_modules_to_save,
-        )
+        lora_cfg = _build_lora_config(LoraConfig)
         model = get_peft_model(model, lora_cfg)
+        if tie_emb_adapt:
+            assert bind_peft_tied_lm_head(model), "Failed to bind lm_head.weight to active trainable embed_tokens!"
         model.print_trainable_parameters()
     elif args.mode == "lora":
         from peft import LoraConfig, get_peft_model
@@ -1078,17 +1132,10 @@ def run_stage_b_train(args: argparse.Namespace) -> None:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
-        lora_cfg = LoraConfig(
-            r=args.lora_r,
-            lora_alpha=args.lora_alpha,
-            lora_dropout=args.lora_dropout,
-            use_rslora=bool(args.use_rslora),
-            bias="none",
-            task_type="CAUSAL_LM",
-            target_modules=LORA_TARGET_MODULES,
-            modules_to_save=lora_modules_to_save,
-        )
+        lora_cfg = _build_lora_config(LoraConfig)
         model = get_peft_model(model, lora_cfg)
+        if tie_emb_adapt:
+            assert bind_peft_tied_lm_head(model), "Failed to bind lm_head.weight to active trainable embed_tokens!"
         model.print_trainable_parameters()
     else:
         model = AutoModelForCausalLM.from_pretrained(
@@ -1697,6 +1744,31 @@ def run_smoke_test() -> Dict[str, Any]:
         except ValueError:
             raised = True
         assert raised, f"Tokenizer parity check failed to reject {label}!"
+
+    # Verify bind_peft_tied_lm_head re-ties lm_head.weight to active modules_to_save["default"].weight (including non-dict ModuleDict)!
+    class _FakeModuleDict:
+        def __init__(self, d: Dict[str, Any]) -> None:
+            self._d = d
+        def __contains__(self, k: str) -> bool:
+            return k in self._d
+        def __getitem__(self, k: str) -> Any:
+            return self._d[k]
+
+    class _FakeWrap:
+        def __init__(self, orig_w: Any, active_w: Any) -> None:
+            self.weight = orig_w
+            self.modules_to_save = _FakeModuleDict({"default": type("_Mod", (), {"weight": active_w})()})
+            self.active_adapter = "default"
+
+    orig_tok, active_tok = object(), object()
+    fake_head = type("_Head", (), {"weight": orig_tok})()
+    fake_emb = _FakeWrap(orig_tok, active_tok)
+    fake_model = type(
+        "_Model",
+        (),
+        {"get_input_embeddings": lambda self: fake_emb, "get_output_embeddings": lambda self: fake_head},
+    )()
+    assert bind_peft_tied_lm_head(fake_model) is True and fake_head.weight is active_tok
 
     # 2. Run PyTorch smoke test if torch is installed, else pure-Python analytical fallback
     try:

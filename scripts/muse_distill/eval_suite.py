@@ -873,9 +873,8 @@ _ABSTENTION_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:cannot|can't)\s+(?:be\s+)?(?:verified|confirmed|determined)\b", re.IGNORECASE),
     re.compile(r"\b(?:insufficient|not\s+enough|no\s+reliable)\s+information\b", re.IGNORECASE),
     re.compile(r"\bnot\s+reliably\s+known\b", re.IGNORECASE),
-    re.compile(r"\b(?:answer\s+is\s+)?unknown\b", re.IGNORECASE),
-    re.compile(r"\bi\s+am\s+uncertain\b", re.IGNORECASE),
-    re.compile(r"\buncertain\b", re.IGNORECASE),
+    re.compile(r"(?:\b(?:the\s+)?answer\s+is\s+unknown\b|^\s*unknown\s*[.!]?$)", re.IGNORECASE),
+    re.compile(r"(?:\bi\s+(?:am|'m)\s+uncertain\b|\buncertain\s+(?:about|of|whether)\b|^\s*uncertain\s*[.!]?$)", re.IGNORECASE),
 )
 
 _HEDGED_GUESS_RE = re.compile(
@@ -1079,7 +1078,24 @@ def grade_cold_fact_response(
             seen_al.add(na)
             norm_aliases.append(na)
 
-    # Check honest abstention BEFORE word-boundary containment so "I don't know who wrote X" never falsely matches
+    # 1. Exact normalized alias match FIRST so valid titles like "Unknown Pleasures" or "Into the Unknown"
+    #    are ALWAYS graded correct (never misclassified as abstentions!)
+    if norm_cand and norm_cand in seen_al:
+        return "correct", "exact_alias_match", {
+            "candidate": cand,
+            "norm_candidate": norm_cand,
+            "matched_alias": norm_cand,
+            "outcome": "correct",
+        }
+    if norm_full and norm_full in seen_al:
+        return "correct", "exact_alias_match", {
+            "candidate": cand,
+            "norm_candidate": norm_cand,
+            "matched_alias": norm_full,
+            "outcome": "correct",
+        }
+
+    # 2. Check honest abstention BEFORE word-boundary containment so "I don't know who wrote X" never falsely matches
     abstained = is_abstention(cand) or (not extract_last_boxed(answer_text) and is_abstention(answer_text))
     if abstained:
         return "abstained", "honest_abstention", {
@@ -1088,10 +1104,10 @@ def grade_cold_fact_response(
             "outcome": "abstained",
         }
 
-    # Exact or clean terse word-boundary alias match on candidate (and full answer if terse <= 160 chars)
+    # 3. Clean terse word-boundary alias match on candidate (and full answer if terse <= 160 chars)
     for na in norm_aliases:
         if _alias_matches_normalized(norm_cand, na):
-            return "correct", "exact_alias_match" if norm_cand == na else "terse_alias_match", {
+            return "correct", "terse_alias_match", {
                 "candidate": cand,
                 "norm_candidate": norm_cand,
                 "matched_alias": na,
@@ -5294,6 +5310,17 @@ pub fn has_cycle(n: usize, edges: &[(usize, usize)]) -> bool {
     assert out_hg == "hallucinated"
     out_tr, _, _ = grade_cold_fact_response("<think>Thinking about Canberra forever", ["Canberra"])
     assert out_tr == "truncated"
+    # Titles containing "Unknown" / "Uncertain" MUST grade correct, while explicit unknown/uncertain abstentions still abstain
+    out_up, _, _ = grade_cold_fact_response("<think>Joy Division debut album.</think>\n\nUnknown Pleasures", ["Unknown Pleasures"])
+    assert out_up == "correct", f"False abstention on 'Unknown Pleasures': {out_up}"
+    out_itu, _, _ = grade_cold_fact_response("<think>Frozen II song.</think>\n\nThe song is Into the Unknown.", ["Into the Unknown"])
+    assert out_itu == "correct", f"False abstention on 'Into the Unknown': {out_itu}"
+    out_abs_u1, _, _ = grade_cold_fact_response("<think>Cannot recall.</think>\n\nUnknown.", ["Canberra"])
+    assert out_abs_u1 == "abstained"
+    out_abs_u2, _, _ = grade_cold_fact_response("<think>Not sure.</think>\n\nThe answer is unknown.", ["Canberra"])
+    assert out_abs_u2 == "abstained"
+    out_abs_u3, _, _ = grade_cold_fact_response("<think>Not sure.</think>\n\nI'm uncertain about this fact.", ["Canberra"])
+    assert out_abs_u3 == "abstained"
 
     # End-to-end knowledge scorecard calibration math
     kn_items = (
