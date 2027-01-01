@@ -40,12 +40,17 @@ from dataclasses import dataclass
 import importlib.util
 import json
 import math
+import os
 import pathlib
 import random
 import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+# Reduce CUDA caching-allocator fragmentation on 32 GiB RTX 5090 before torch initializes CUDA
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -987,6 +992,99 @@ if HAS_TORCH:
         total_self_kd = 0.0
         total_anchor_kl = 0.0
         clamped_tokens = 0
+        denom = float(max(1, n_comp))
+        use_lm_ckpt = bool(
+            getattr(getattr(model, "cfg", None), "gradient_checkpointing", False)
+            and model.training
+            and torch.is_grad_enabled()
+            and any(coda_by_tier[t].requires_grad for t in active_tiers)
+        )
+
+        def _eval_lm_chunk(
+            *tier_hs: torch.Tensor,
+            y_chunk: torch.Tensor,
+            t3_h_chunk: torch.Tensor,
+            base_h_chunk: Optional[torch.Tensor],
+            alpha_chunk: torch.Tensor,
+            use_kd: bool,
+            t_idx_chunk: Optional[torch.Tensor],
+            t_lp_chunk: Optional[torch.Tensor],
+            t_tail_chunk: Optional[torch.Tensor],
+            metrics_out: Optional[List[Tuple[float, float, float, float]]],
+        ) -> torch.Tensor:
+            # Compute T3 teacher logits detached for Self-KD (`R=3 -> {T0, R1, R2}`)
+            with torch.no_grad():
+                t3_logits_c = lm_head(t3_h_chunk).float()
+                t3_logp_c = F.log_softmax(t3_logits_c, dim=-1)
+                t3_prob_c = t3_logp_c.exp()
+                del t3_logits_c
+                base_r1_prob_c = None
+                base_r1_logp_c = None
+                if apply_anchor and base_h_chunk is not None:
+                    b_logits_c = lm_head(base_h_chunk.to(lm_head.weight.dtype)).float()
+                    base_r1_logp_c = F.log_softmax(b_logits_c, dim=-1)
+                    base_r1_prob_c = base_r1_logp_c.exp()
+                    del b_logits_c
+
+            chunk_loss = torch.zeros((), device=y_chunk.device, dtype=torch.float32)
+            record_metrics = (metrics_out is not None) and (not metrics_out)
+            c_ce = 0.0
+            c_kd = 0.0
+            c_skd = 0.0
+            c_akl = 0.0
+
+            for tier_name, h_c in zip(active_tiers, tier_hs):
+                logits_c = lm_head(h_c).float()
+                logp_c = F.log_softmax(logits_c, dim=-1)
+                ce_c = F.nll_loss(logp_c, y_chunk, reduction="none")  # [C]
+
+                kd_c = torch.zeros_like(ce_c)
+                if use_kd and t_idx_chunk is not None and t_lp_chunk is not None and t_tail_chunk is not None:
+                    # Exact (K+1)-bucket sparse JSD / Reverse-KL
+                    s_lp_k = logp_c.gather(-1, t_idx_chunk)
+                    s_p_k = s_lp_k.exp()
+                    s_tail = (1.0 - s_p_k.sum(dim=-1, keepdim=True)).clamp_min(1e-7)
+                    s_raw = torch.cat([s_lp_k, s_tail.log()], dim=-1)
+                    s_logq = F.log_softmax(s_raw, dim=-1)
+                    s_q = s_logq.exp()
+
+                    t_raw = torch.cat([t_lp_chunk, t_tail_chunk.unsqueeze(-1)], dim=-1)
+                    t_logp = F.log_softmax(t_raw, dim=-1)
+                    t_p = t_logp.exp()
+
+                    if div_type == "reverse_kl":
+                        kd_c = (s_q * (s_logq - t_logp)).sum(dim=-1).clamp_min(0.0)
+                    else:
+                        log_m = torch.logaddexp(t_logp + math.log(0.5), s_logq + math.log(0.5))
+                        kl_pm = (t_p * (t_logp - log_m)).sum(dim=-1)
+                        kl_qm = (s_q * (s_logq - log_m)).sum(dim=-1)
+                        kd_c = (0.5 * kl_pm + 0.5 * kl_qm).clamp_min(0.0)
+
+                w_t = float(tier_ce_weights[tier_name])
+                tok_loss = w_t * ((1.0 - alpha_chunk) * ce_c + alpha_chunk * kd_c).sum() / denom
+                chunk_loss = chunk_loss + tok_loss
+                if record_metrics:
+                    c_ce += w_t * float(ce_c.detach().sum().item()) / denom
+                    c_kd += w_t * float((alpha_chunk * kd_c).detach().sum().item()) / denom
+
+                # Crisp R=3 -> {T0, R1, R2} Self-KD (skipped on identity!)
+                tier_skd_w = float(raw_skd_w.get(tier_name, 0.0)) * skd_scale
+                if (not is_id) and tier_skd_w > 0.0:
+                    skl_c = (t3_prob_c * (t3_logp_c - logp_c)).sum(dim=-1).clamp_min(0.0).sum() / denom
+                    chunk_loss = chunk_loss + tier_skd_w * skl_c
+                    if record_metrics:
+                        c_skd += tier_skd_w * float(skl_c.detach().item())
+
+                # All-Domain Base Anchor KL (beta = 0.10 vs frozen base V4 R=1 on T1; skipped on identity & frozen-base!)
+                if apply_anchor and tier_name == "T1" and base_r1_prob_c is not None and base_r1_logp_c is not None:
+                    akl_c = (base_r1_prob_c * (base_r1_logp_c - logp_c)).sum(dim=-1).clamp_min(0.0).sum() / denom
+                    chunk_loss = chunk_loss + float(factual_anchor_beta) * akl_c
+                    if record_metrics:
+                        c_akl += float(akl_c.detach().item())
+
+            if record_metrics and metrics_out is not None:
+                metrics_out.append((c_ce, c_kd, c_skd, c_akl))
+            return chunk_loss
 
         for s in range(0, n_comp, max(1, int(chunk_tokens))):
             e = min(n_comp, s + max(1, int(chunk_tokens)))
@@ -995,23 +1093,12 @@ if HAS_TORCH:
             sl_start = p_len - 1 + s
             sl_end = p_len - 1 + e
 
-            # Compute T3 teacher logits detached for Self-KD (`R=3 -> {T0, R1, R2}`)
-            with torch.no_grad():
-                t3_logits_c = lm_head(coda_by_tier["T3"][0, sl_start:sl_end, :]).float()
-                t3_logp_c = F.log_softmax(t3_logits_c, dim=-1)
-                t3_prob_c = t3_logp_c.exp()
-                base_r1_prob_c = None
-                base_r1_logp_c = None
-                if apply_anchor:
-                    b_logits_c = lm_head(
-                        base_v4_r1_hidden[0, sl_start:sl_end, :].to(lm_head.weight.dtype)
-                    ).float()
-                    base_r1_logp_c = F.log_softmax(b_logits_c, dim=-1)
-                    base_r1_prob_c = base_r1_logp_c.exp()
-
             # Compute token-level confidence-gated alpha_tok(t)
             alpha_vec = torch.zeros(c_len, device=input_ids.device, dtype=torch.float32)
             has_teacher = (not is_id) and (teacher_top_idx is not None) and (teacher_top_logp is not None)
+            t_idx_c: Optional[torch.Tensor] = None
+            t_lp_c: Optional[torch.Tensor] = None
+            t_tail_c: Optional[torch.Tensor] = None
             if has_teacher:
                 t_idx_c = teacher_top_idx[s:e].to(input_ids.device).long()       # [C, K]
                 t_lp_c = teacher_top_logp[s:e].to(input_ids.device).float()      # [C, K]
@@ -1039,58 +1126,72 @@ if HAS_TORCH:
                     alpha_vec = torch.where(above, torch.full_like(alpha_vec, ALPHA_KNOWLEDGE_HIGH_CONF), torch.zeros_like(alpha_vec))
                     clamped_tokens += int((~above).sum().item())
 
-            for tier_name in active_tiers:
-                h_c = coda_by_tier[tier_name][0, sl_start:sl_end, :]
-                logits_c = lm_head(h_c).float()
-                logp_c = F.log_softmax(logits_c, dim=-1)
-                ce_c = F.nll_loss(logp_c, y_c, reduction="none")  # [C]
+            h_tier_chunks = tuple(coda_by_tier[t][0, sl_start:sl_end, :] for t in active_tiers)
+            t3_h_det = coda_by_tier["T3"][0, sl_start:sl_end, :].detach()
+            base_h_det = base_v4_r1_hidden[0, sl_start:sl_end, :].detach() if (apply_anchor and base_v4_r1_hidden is not None) else None
+            use_kd_chunk = bool(has_teacher and float(alpha_vec.max().item()) > 0.0)
+            metrics_box: List[Tuple[float, float, float, float]] = []
 
-                kd_c = torch.zeros_like(ce_c)
-                if has_teacher and float(alpha_vec.max().item()) > 0.0:
-                    # Exact (K+1)-bucket sparse JSD / Reverse-KL
-                    s_lp_k = logp_c.gather(-1, t_idx_c)
-                    s_p_k = s_lp_k.exp()
-                    s_tail = (1.0 - s_p_k.sum(dim=-1, keepdim=True)).clamp_min(1e-7)
-                    s_raw = torch.cat([s_lp_k, s_tail.log()], dim=-1)
-                    s_logq = F.log_softmax(s_raw, dim=-1)
-                    s_q = s_logq.exp()
+            if use_lm_ckpt:
+                from torch.utils.checkpoint import checkpoint
 
-                    t_raw = torch.cat([t_lp_c, t_tail_c.unsqueeze(-1)], dim=-1)
-                    t_logp = F.log_softmax(t_raw, dim=-1)
-                    t_p = t_logp.exp()
+                def _bound_chunk(
+                    *ths: torch.Tensor,
+                    _yc: torch.Tensor = y_c,
+                    _t3h: torch.Tensor = t3_h_det,
+                    _bh: Optional[torch.Tensor] = base_h_det,
+                    _ac: torch.Tensor = alpha_vec,
+                    _ukd: bool = use_kd_chunk,
+                    _ti: Optional[torch.Tensor] = t_idx_c,
+                    _tlp: Optional[torch.Tensor] = t_lp_c,
+                    _ttail: Optional[torch.Tensor] = t_tail_c,
+                    _mbox: List[Tuple[float, float, float, float]] = metrics_box,
+                ) -> torch.Tensor:
+                    return _eval_lm_chunk(
+                        *ths,
+                        y_chunk=_yc,
+                        t3_h_chunk=_t3h,
+                        base_h_chunk=_bh,
+                        alpha_chunk=_ac,
+                        use_kd=_ukd,
+                        t_idx_chunk=_ti,
+                        t_lp_chunk=_tlp,
+                        t_tail_chunk=_ttail,
+                        metrics_out=_mbox,
+                    )
 
-                    if div_type == "reverse_kl":
-                        kd_c = (s_q * (s_logq - t_logp)).sum(dim=-1).clamp_min(0.0)
-                    else:
-                        log_m = torch.logaddexp(t_logp + math.log(0.5), s_logq + math.log(0.5))
-                        kl_pm = (t_p * (t_logp - log_m)).sum(dim=-1)
-                        kl_qm = (s_q * (s_logq - log_m)).sum(dim=-1)
-                        kd_c = (0.5 * kl_pm + 0.5 * kl_qm).clamp_min(0.0)
+                chunk_loss = checkpoint(_bound_chunk, *h_tier_chunks, use_reentrant=False)
+            else:
+                chunk_loss = _eval_lm_chunk(
+                    *h_tier_chunks,
+                    y_chunk=y_c,
+                    t3_h_chunk=t3_h_det,
+                    base_h_chunk=base_h_det,
+                    alpha_chunk=alpha_vec,
+                    use_kd=use_kd_chunk,
+                    t_idx_chunk=t_idx_c,
+                    t_lp_chunk=t_lp_c,
+                    t_tail_chunk=t_tail_c,
+                    metrics_out=metrics_box,
+                )
 
-                w_t = float(tier_ce_weights[tier_name])
-                tok_loss = w_t * ((1.0 - alpha_vec) * ce_c + alpha_vec * kd_c).sum() / float(max(1, n_comp))
-                total_loss = total_loss + tok_loss
-                total_ce += w_t * float(ce_c.detach().sum().item()) / float(max(1, n_comp))
-                total_kd += w_t * float((alpha_vec * kd_c).detach().sum().item()) / float(max(1, n_comp))
+            total_loss = total_loss + chunk_loss
+            if metrics_box:
+                c_ce, c_kd, c_skd, c_akl = metrics_box[0]
+                total_ce += c_ce
+                total_kd += c_kd
+                total_self_kd += c_skd
+                total_anchor_kl += c_akl
 
-                # Crisp R=3 -> {T0, R1, R2} Self-KD (skipped on identity!)
-                tier_skd_w = float(raw_skd_w.get(tier_name, 0.0)) * skd_scale
-                if (not is_id) and tier_skd_w > 0.0:
-                    skl_c = (t3_prob_c * (t3_logp_c - logp_c)).sum(dim=-1).clamp_min(0.0).sum() / float(max(1, n_comp))
-                    total_loss = total_loss + tier_skd_w * skl_c
-                    total_self_kd += tier_skd_w * float(skl_c.detach().item())
-
-                # All-Domain Base Anchor KL (beta = 0.10 vs frozen base V4 R=1 on T1; skipped on identity & frozen-base!)
-                if apply_anchor and tier_name == "T1" and base_r1_prob_c is not None:
-                    akl_c = (base_r1_prob_c * (base_r1_logp_c - logp_c)).sum(dim=-1).clamp_min(0.0).sum() / float(max(1, n_comp))
-                    total_loss = total_loss + float(factual_anchor_beta) * akl_c
-                    total_anchor_kl += float(akl_c.detach().item())
-
+        loss_val = float(total_loss.detach().item())
+        # Release unused forward outputs (inactive tiers, gate/PRM tensors) before backward()
+        del out, coda_by_tier
         if backward:
             (total_loss * float(loss_scale)).backward()
+        del total_loss
 
         return {
-            "loss": float(total_loss.detach().item()),
+            "loss": loss_val,
             "ce": total_ce,
             "kd": total_kd,
             "self_kd": total_self_kd,
@@ -1846,7 +1947,7 @@ def run_stage1b_looped_kd(
                             loss_scale=loss_scale,
                             backward=True,
                         )
-                        del base_r1_hidden
+                        del inp, base_r1_hidden
                         clamped_total += int(m["clamped_tokens"])
                         logs.append(
                             {
@@ -2777,6 +2878,43 @@ def run_smoke_test() -> Dict[str, Any]:
             backward=False,
         )
         assert step_math["anchor_kl"] > 0.0 and step_math["self_kd"] > 0.0
+        # Verify Phase-2 backward gradient parity with gradient_checkpointing=True vs False (including chunked LM-head ckpt)
+        m_loop.zero_grad(set_to_none=True)
+        m_loop.cfg.gradient_checkpointing = False
+        step_p2_nockpt = chunked_v5_dual_teacher_step_torch(
+            m_loop,
+            x_in,
+            prompt_len=2,
+            domain="math",
+            base_v4_r1_hidden=b_r1 + 0.1,
+            phase=2,
+            freeze_base=False,
+            factual_anchor_beta=0.10,
+            chunk_tokens=2,
+            loss_scale=0.125,
+            backward=True,
+        )
+        p2_g_ref = {k: p.grad.detach().clone() for k, p in m_loop.named_parameters() if p.grad is not None}
+        m_loop.zero_grad(set_to_none=True)
+        m_loop.cfg.gradient_checkpointing = True
+        step_p2_ckpt = chunked_v5_dual_teacher_step_torch(
+            m_loop,
+            x_in,
+            prompt_len=2,
+            domain="math",
+            base_v4_r1_hidden=b_r1 + 0.1,
+            phase=2,
+            freeze_base=False,
+            factual_anchor_beta=0.10,
+            chunk_tokens=2,
+            loss_scale=0.125,
+            backward=True,
+        )
+        p2_g_ck = {k: p.grad.detach().clone() for k, p in m_loop.named_parameters() if p.grad is not None}
+        assert abs(step_p2_nockpt["loss"] - step_p2_ckpt["loss"]) < 1e-5
+        assert set(p2_g_ref.keys()) == set(p2_g_ck.keys())
+        assert max(float((p2_g_ref[k] - p2_g_ck[k]).abs().max().item()) for k in p2_g_ref) < 1e-5
+        m_loop.zero_grad(set_to_none=True)
         step_id_torch = chunked_v5_dual_teacher_step_torch(
             m_loop,
             x_in,

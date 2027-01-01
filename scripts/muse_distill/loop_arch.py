@@ -912,6 +912,51 @@ if HAS_TORCH:
                 for mod in self.recursive_loras.values():
                     mod.freeze_base_for_qalora()
 
+        def _run_decoder_layer_maybe_ckpt(
+            self,
+            layer: nn.Module,
+            x: torch.Tensor,
+            *,
+            pass_idx: int = 0,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.Tensor] = None,
+            position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        ) -> torch.Tensor:
+            """Runs a single decoder layer with optional per-layer non-reentrant gradient checkpointing.
+
+            Always sets `self._set_lora_pass(pass_idx)` inside the checkpointed closure with
+            `try/finally: self._set_lora_pass(0)` so BOTH forward and backward recomputation
+            select the exact RecursiveLoRALinear adapter (`CheckpointError` can never recur).
+            """
+            def _exec_one(inp: torch.Tensor) -> torch.Tensor:
+                self._set_lora_pass(pass_idx)
+                try:
+                    return _run_decoder_layer(
+                        layer,
+                        inp,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        position_embeddings=position_embeddings,
+                    )
+                finally:
+                    self._set_lora_pass(0)
+
+            ln = getattr(layer, "input_layernorm", None)
+            layer_base_trainable = bool(
+                ln is not None and getattr(ln, "weight", None) is not None and ln.weight.requires_grad
+            )
+            use_ckpt = bool(
+                self.cfg.gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+                and (x.requires_grad or layer_base_trainable)
+            )
+            if use_ckpt:
+                from torch.utils.checkpoint import checkpoint
+
+                return checkpoint(_exec_one, x, use_reentrant=False)
+            return _exec_one(x)
+
         def _run_core_pass(
             self,
             h: torch.Tensor,
@@ -922,10 +967,9 @@ if HAS_TORCH:
             position_ids: Optional[torch.Tensor],
             position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
         ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-            """Runs one pass through Core layers (with optional boundary gradient checkpointing & A2 Block AttnRes).
+            """Runs one pass through Core layers (with per-layer gradient checkpointing & A2 Block AttnRes).
 
-            When `pass_idx == 0` and `core_a_last` (`L13`) is in `layer_indices`, Core-A (`..L13`)
-            and Core-B (`L14..`) are executed/checkpointed separately so `Gate0` ALWAYS reads
+            When `pass_idx == 0` and `core_a_last` (`L13`) is in `layer_indices`, `Gate0` ALWAYS reads
             `L13` (never `L29`) under both normal execution and `gradient_checkpointing=True`!
             """
             layers = self._decoder_layers()
@@ -933,55 +977,35 @@ if HAS_TORCH:
             stride = max(1, self.cfg.block_attnres_stride)
 
             def _exec_sublayers(x: torch.Tensor, sub_layers: Sequence[int], step_offset: int = 0) -> torch.Tensor:
-                # Restore pass_idx inside the checkpointed closure so BOTH forward AND backward
-                # recomputation select the exact RecursiveLoRALinear adapter (never stale r=0!).
-                self._set_lora_pass(pass_idx)
-                try:
-                    cur = x
-                    blk_states: List[torch.Tensor] = [cur]
-                    blk_i = step_offset // stride
-                    for idx_local, lidx in enumerate(sub_layers):
-                        step_global = step_offset + idx_local
-                        cur = _run_decoder_layer(
-                            layers[lidx],
-                            cur,
-                            attention_mask=attention_mask,
-                            position_ids=position_ids,
-                            position_embeddings=position_embeddings,
-                        )
-                        if self.block_attnres is not None and ((step_global + 1) % stride == 0):
-                            blk_states.append(cur)
-                            cur = self.block_attnres(blk_states, blk_i, pass_idx=pass_idx)
-                            blk_i += 1
-                    return cur
-                finally:
-                    self._set_lora_pass(0)
-
-            use_ckpt = bool(self.cfg.gradient_checkpointing and self.training and h.requires_grad)
-
-            def _run_span(x: torch.Tensor, sub_layers: Sequence[int], step_offset: int = 0) -> torch.Tensor:
-                if not sub_layers:
-                    return x
-                if use_ckpt:
-                    from torch.utils.checkpoint import checkpoint
-
-                    return checkpoint(
-                        lambda inp: _exec_sublayers(inp, sub_layers, step_offset=step_offset),
-                        x,
-                        use_reentrant=False,
+                cur = x
+                blk_states: List[torch.Tensor] = [cur]
+                blk_i = step_offset // stride
+                for idx_local, lidx in enumerate(sub_layers):
+                    step_global = step_offset + idx_local
+                    cur = self._run_decoder_layer_maybe_ckpt(
+                        layers[lidx],
+                        cur,
+                        pass_idx=pass_idx,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        position_embeddings=position_embeddings,
                     )
-                return _exec_sublayers(x, sub_layers, step_offset=step_offset)
+                    if self.block_attnres is not None and ((step_global + 1) % stride == 0):
+                        blk_states.append(cur)
+                        cur = self.block_attnres(blk_states, blk_i, pass_idx=pass_idx)
+                        blk_i += 1
+                return cur
 
             if pass_idx == 0 and core_a_last in layer_indices:
                 split_pos = list(layer_indices).index(core_a_last) + 1
                 part_a = list(layer_indices[:split_pos])
                 part_b = list(layer_indices[split_pos:])
-                h_mid = _run_span(h, part_a, step_offset=0)
+                h_mid = _exec_sublayers(h, part_a, step_offset=0)
                 gate0_logit = self.ouro_gate.forward_gate0(h_mid)
-                h_out = _run_span(h_mid, part_b, step_offset=split_pos)
+                h_out = _exec_sublayers(h_mid, part_b, step_offset=split_pos)
                 return h_out, gate0_logit
 
-            h_out = _run_span(h, list(layer_indices), step_offset=0)
+            h_out = _exec_sublayers(h, list(layer_indices), step_offset=0)
             return h_out, None
 
         def _run_coda_and_norm(
@@ -995,9 +1019,10 @@ if HAS_TORCH:
             layers = self._decoder_layers()
             h = h_core
             for lidx in self.parts["coda"]:
-                h = _run_decoder_layer(
+                h = self._run_decoder_layer_maybe_ckpt(
                     layers[lidx],
                     h,
+                    pass_idx=0,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
                     position_embeddings=position_embeddings,
@@ -1041,9 +1066,10 @@ if HAS_TORCH:
             # 1. Prelude (L0..5 for core_24x2)
             self._set_lora_pass(0)
             for lidx in self.parts["prelude"]:
-                h = _run_decoder_layer(
+                h = self._run_decoder_layer_maybe_ckpt(
                     layers[lidx],
                     h,
+                    pass_idx=0,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
                     position_embeddings=pos_emb,
@@ -1051,7 +1077,7 @@ if HAS_TORCH:
             h_pre = h
 
             # 2. Tier-0 KV-Only Express (20.8L: skip L14..29 MLPs & Q/O, compute K/V only)
-            express_kv_written: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            express_kv_layers = 0
             h_t0_coda: Optional[torch.Tensor] = None
             gate0_logit: Optional[torch.Tensor] = None
 
@@ -1059,17 +1085,19 @@ if HAS_TORCH:
                 self._set_lora_pass(0)
                 h_exp = h_pre
                 for lidx in self.parts["core_a"]:
-                    h_exp = _run_decoder_layer(
+                    h_exp = self._run_decoder_layer_maybe_ckpt(
                         layers[lidx],
                         h_exp,
+                        pass_idx=0,
                         attention_mask=attention_mask,
                         position_ids=position_ids,
                         position_embeddings=pos_emb,
                     )
                 gate0_logit = self.ouro_gate.forward_gate0(h_exp)
-                for lidx in self.parts["core_b"]:
-                    h_exp, kv_pair = _run_kv_only_express_layer(layers[lidx], h_exp, position_embeddings=pos_emb)
-                    express_kv_written.append(kv_pair)
+                with torch.no_grad():
+                    for lidx in self.parts["core_b"]:
+                        _, _kv_pair = _run_kv_only_express_layer(layers[lidx], h_exp, position_embeddings=pos_emb)
+                        express_kv_layers += 1
                 h_t0_coda = self._run_coda_and_norm(
                     h_exp, attention_mask=attention_mask, position_ids=position_ids, position_embeddings=pos_emb
                 )
@@ -1079,7 +1107,7 @@ if HAS_TORCH:
                         "hidden_states": h_t0_coda,
                         "gate0_logit": gate0_logit,
                         "gate1_logits": [],
-                        "express_kv_layers": len(express_kv_written),
+                        "express_kv_layers": express_kv_layers,
                     }
 
             # 3. Recurrent Core passes r = 0 .. R-1
@@ -1163,7 +1191,7 @@ if HAS_TORCH:
                 "attnres_weights": attnres_weights,
                 "prm_logit": prm_logit,
                 "prm_prob": prm_prob,
-                "express_kv_layers": len(express_kv_written),
+                "express_kv_layers": express_kv_layers,
             }
 
         def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1187,11 +1215,24 @@ if HAS_TORCH:
             y_v = shift_y[valid]
             n_tok = int(y_v.shape[0])
             lm_head = self.base_model.lm_head
+            use_ckpt = bool(
+                self.cfg.gradient_checkpointing and self.training and torch.is_grad_enabled() and h_v.requires_grad
+            )
             total_loss = torch.zeros((), device=hidden_states.device, dtype=torch.float32)
             for s in range(0, n_tok, c_size):
                 e = min(n_tok, s + c_size)
-                logits_c = lm_head(h_v[s:e]).float()
-                total_loss = total_loss + F.cross_entropy(logits_c, y_v[s:e], reduction="sum")
+                h_chunk = h_v[s:e]
+                y_chunk = y_v[s:e]
+                if use_ckpt:
+                    from torch.utils.checkpoint import checkpoint
+
+                    def _ce_chunk(hc: torch.Tensor, yc: torch.Tensor = y_chunk) -> torch.Tensor:
+                        return F.cross_entropy(lm_head(hc).float(), yc, reduction="sum")
+
+                    total_loss = total_loss + checkpoint(_ce_chunk, h_chunk, use_reentrant=False)
+                else:
+                    logits_c = lm_head(h_chunk).float()
+                    total_loss = total_loss + F.cross_entropy(logits_c, y_chunk, reduction="sum")
             return total_loss / float(max(1, n_tok))
 
         def export_loop_sidecar_safetensors(self, out_path: pathlib.Path) -> Dict[str, Any]:
@@ -1916,6 +1957,86 @@ def _run_smoke_test_torch() -> Dict[str, Any]:
         wrapped.cfg.gradient_checkpointing = False
         wrapped.freeze_base_for_phase1_or_qalora(freeze_base=True)
 
+    # 2c. Full Phase-2 (unfrozen base) fine-grained per-layer checkpointing parity test:
+    #     R=3 + T0 + r32_qkvod + pause_4slots (verifies Prelude, T0 core_a, Core r=0/1/2,
+    #     and all 4 Coda passes match non-checkpointed backward to floating-point precision
+    #     across EVERY parameter!).
+    base_p2 = _build_tiny_torch_qwen3(n_layers=6, d=16, ff=32, vocab=32, seed=41)
+    cfg_p2 = LoopArchConfig(
+        n_layers=6,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=32,
+        lora_preset="r32_qkvod",
+        use_pause_tokens=True,
+        pause_token_ids=(28, 29, 30, 31),
+        boundary_rank=8,
+        prm_hidden_dim=8,
+    )
+    wrapped_p2 = MuseV5LoopedCausalLM(base_p2, cfg_p2)
+    wrapped_p2.train()
+    wrapped_p2.freeze_base_for_phase1_or_qalora(freeze_base=False)
+    torch.manual_seed(43)
+    with torch.no_grad():
+        for mod in wrapped_p2.recursive_loras.values():
+            for b_p in mod.lora_B:
+                b_p.normal_(0.0, 0.02)
+        wrapped_p2.boundary.gamma.fill_(0.05)
+        wrapped_p2.ouro_gate.gate0.weight.fill_(0.05)
+    x_p2 = torch.tensor([[1, 28, 5, 29, 13, 30, 17, 31]], dtype=torch.long)
+
+    def _run_p2_loss_and_grads(use_ckpt_flag: bool, tbptt_flag: bool) -> Tuple[float, Dict[str, torch.Tensor]]:
+        wrapped_p2.zero_grad(set_to_none=True)
+        wrapped_p2.cfg.gradient_checkpointing = use_ckpt_flag
+        out_p2 = wrapped_p2.forward_hidden(x_p2, tier="T3", return_all_depths=True, truncated_bptt=tbptt_flag)
+        loss_p2 = (
+            0.15 * wrapped_p2.chunked_lm_head_ce_loss(out_p2["coda_by_tier"]["T0"], x_p2, chunk_tokens=3)
+            + 0.20 * wrapped_p2.chunked_lm_head_ce_loss(out_p2["coda_by_tier"]["T1"], x_p2, chunk_tokens=3)
+            + 0.30 * wrapped_p2.chunked_lm_head_ce_loss(out_p2["coda_by_tier"]["T2"], x_p2, chunk_tokens=3)
+            + 0.35 * wrapped_p2.chunked_lm_head_ce_loss(out_p2["coda_by_tier"]["T3"], x_p2, chunk_tokens=3)
+            + 0.10 * F.binary_cross_entropy_with_logits(out_p2["prm_logit"], torch.ones_like(out_p2["prm_logit"]))
+            + 0.10 * F.binary_cross_entropy_with_logits(out_p2["gate0_logit"], torch.zeros_like(out_p2["gate0_logit"]))
+            + 0.10 * sum(
+                F.binary_cross_entropy_with_logits(g, torch.ones_like(g)) for g in out_p2["gate1_logits"]
+            )
+        )
+        loss_p2.backward()
+        assert all(m._active_pass == 0 for m in wrapped_p2.recursive_loras.values())
+        grads = {
+            name: p.grad.detach().clone()
+            for name, p in wrapped_p2.named_parameters()
+            if p.grad is not None
+        }
+        return float(loss_p2.detach().item()), grads
+
+    p2_parity_report: Dict[str, Any] = {}
+    for tbptt_flag in (False, True):
+        loss_no, grads_no = _run_p2_loss_and_grads(False, tbptt_flag)
+        loss_ck, grads_ck = _run_p2_loss_and_grads(True, tbptt_flag)
+        assert abs(loss_no - loss_ck) < 1e-5, f"Phase-2 loss mismatch (tbptt={tbptt_flag}): {loss_no} vs {loss_ck}"
+        assert set(grads_no.keys()) == set(grads_ck.keys()), (
+            f"Phase-2 grad param set mismatch (tbptt={tbptt_flag}): {set(grads_no.keys()) ^ set(grads_ck.keys())}"
+        )
+        max_g_diff = max(float((grads_no[k] - grads_ck[k]).abs().max().item()) for k in grads_no)
+        assert max_g_diff < 1e-5, f"Phase-2 checkpointed grad mismatch (tbptt={tbptt_flag}): max_diff={max_g_diff}"
+        assert any("layers.0." in k for k in grads_ck), "Prelude L0 missing grad!"
+        assert any("layers.5." in k for k in grads_ck), "Coda L5 missing grad!"
+        assert any("lora_B.0" in k for k in grads_ck) and any("lora_B.1" in k for k in grads_ck), (
+            "LoRA r1/r2 missing grad!"
+        )
+        emb_g = grads_ck["base_model.model.embed_tokens.weight"]
+        assert float(emb_g[list(cfg_p2.pause_token_ids)].abs().sum().item()) > 0.0, "Pause slots missing grad!"
+        p2_parity_report[f"tbptt_{tbptt_flag}"] = {
+            "loss_diff": abs(loss_no - loss_ck),
+            "max_param_grad_diff": max_g_diff,
+            "params_checked": len(grads_ck),
+        }
+    wrapped_p2.cfg.gradient_checkpointing = False
+    grad_ckpt_t3_checks["phase2_r32_pause_full_parity"] = p2_parity_report
+
     # 3. Verify all A1-A4 ablation variants & zero-byte pause tokens
     variants_checked: List[str] = []
     for topo in VALID_TOPOLOGIES:
@@ -2118,7 +2239,13 @@ def run_smoke_test() -> Dict[str, Any]:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Muse 4B V4-Loop-Pro (v5) looped architecture & sidecar tools.")
-    ap.add_argument("--smoke-test", action="store_true", help="Run Step-0 R=1 parity, A1-A4 gradient flow, and sidecar export smoke test")
+    ap.add_argument(
+        "--smoke-test",
+        "--self-test",
+        dest="smoke_test",
+        action="store_true",
+        help="Run Step-0 R=1 parity, A1-A4 gradient flow, per-layer checkpointing parity, and sidecar export test",
+    )
     ap.add_argument("--print-budget", action="store_true", help="Print exact production Qwen3-4B v5 sidecar byte budgets")
     ap.add_argument("--topology", default="core_24x2", choices=list(VALID_TOPOLOGIES))
     ap.add_argument("--residual-mode", default="attnres", choices=list(VALID_RESIDUAL_MODES))
