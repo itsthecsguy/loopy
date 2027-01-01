@@ -417,16 +417,17 @@ def build_stage0_stratified_slice(
     exclude_jsonl: Sequence[pathlib.Path] = (),
     target_size: int = 150,
     seed: int = 2026,
+    load_hf: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Builds a zero-contamination stratified 150-prompt Stage-0 slice (MATH + Code + Knowledge + Cold-Facts).
 
     Enforces the full 540-prompt `EvalExclusionSet` from `01_generate_cot.py` (blocking ALL
-    290 V3 + 250 V4 eval prompts + any explicit exclusion JSONLs).
+    290 V3 + 250 V4 eval prompts + HF test/val splits when `load_hf=True` + explicit JSONLs).
     """
     excl = _COT_MOD.build_eval_exclusions(
         exclude_paths=list(exclude_jsonl),
         v4_knowledge_mix=True,
-        load_hf=False,
+        load_hf=bool(load_hf),
     )
 
     # Quotas summing to 150: 45 MATH, 40 Code (25 Python + 15 Rust), 35 Knowledge/MCQ, 30 Cold Facts
@@ -616,16 +617,17 @@ def build_muse30b_mining_plan(
     compressed_jsonl: Optional[pathlib.Path] = None,
     exclude_jsonl: Sequence[pathlib.Path] = (),
     seed: int = 42,
+    load_hf: bool = True,
 ) -> Tuple[List[Any], Dict[str, Any]]:
     """Constructs the 12k Muse-30B mining queue (`6.5k Know/Cold + 3.0k Hard-Fail + 2.5k <=200t CoT`).
 
-    Strictly enforces the 540-prompt `EvalExclusionSet` and tags compressed-CoT items with a
-    `<= 200 tokens` conciseness directive.
+    Strictly enforces the full 540-prompt `EvalExclusionSet` (loading HF eval sets by default
+    in live runs) and tags compressed-CoT items with a `<= 200 tokens` conciseness directive.
     """
     excl = _COT_MOD.build_eval_exclusions(
         exclude_paths=list(exclude_jsonl),
         v4_knowledge_mix=True,
-        load_hf=False,
+        load_hf=bool(load_hf),
     )
 
     queues: Dict[str, List[Any]] = {k: [] for k in MUSE30B_MINING_QUOTAS}
@@ -716,6 +718,7 @@ async def run_stage1a_mine_muse30b_async(args: argparse.Namespace) -> Dict[str, 
         compressed_jsonl=pathlib.Path(args.compressed_prompts) if args.compressed_prompts else None,
         exclude_jsonl=[pathlib.Path(p) for p in (args.exclude_prompts_jsonl or [])],
         seed=args.seed,
+        load_hf=not bool(getattr(args, "offline", False)),
     )
     out_path = pathlib.Path(args.output_dir) / "muse30b_v5_mined_12k.jsonl"
     rej_path = pathlib.Path(args.output_dir) / "muse30b_v5_rejected.jsonl"
@@ -1035,8 +1038,292 @@ if HAS_TORCH:
 
 
 # ---------------------------------------------------------------------------
-# 5. High-Level Stage Runners (Stage 0, 1a, 1b, 2, 3, 4)
+# 5. High-Level Stage Runners (Stage 0, 1a, 1b, 2, 3, 4) — Live PyTorch Loops
 # ---------------------------------------------------------------------------
+def load_teacher_topk_cache(cache_dir: Optional[pathlib.Path]) -> List[Dict[str, Any]]:
+    """Loads sharded `.pt` Top-64 teacher logit records produced by `02d_train_v3_kd_rlvr.py --stage cache`."""
+    if not HAS_TORCH or cache_dir is None or not cache_dir.is_dir():
+        return []
+    records: List[Dict[str, Any]] = []
+    for pt_path in sorted(cache_dir.glob("topk_shard*_part*.pt")):
+        shard = torch.load(str(pt_path), map_location="cpu", weights_only=False)
+        if isinstance(shard, list):
+            for rec in shard:
+                if isinstance(rec, dict) and "input_ids" in rec and "prompt_len" in rec:
+                    records.append(rec)
+    return records
+
+
+def _build_loop_config_from_hf(base: Any, args: argparse.Namespace, overrides: Optional[Dict[str, Any]] = None) -> Any:
+    ov = overrides or {}
+    return _LOOP_ARCH.LoopArchConfig(
+        n_layers=int(base.config.num_hidden_layers),
+        hidden_size=int(base.config.hidden_size),
+        intermediate_size=int(base.config.intermediate_size),
+        num_attention_heads=int(base.config.num_attention_heads),
+        num_key_value_heads=int(base.config.num_key_value_heads),
+        head_dim=int(getattr(base.config, "head_dim", base.config.hidden_size // base.config.num_attention_heads)),
+        vocab_size=int(base.config.vocab_size),
+        topology=str(ov.get("topology", args.topology)),
+        residual_mode=str(ov.get("residual_mode", args.residual_mode)),
+        lora_preset=str(ov.get("lora_preset", args.lora_preset)),
+        use_pause_tokens=bool(ov.get("use_pause_tokens", args.use_pause_tokens)),
+        gradient_checkpointing=True,
+        logit_chunk_tokens=int(args.logit_chunk_tokens),
+    )
+
+
+def _greedy_generate_looped_torch(
+    model: Any,
+    tok: Any,
+    prompt_text: str,
+    *,
+    tier: str = "T2",
+    max_new_tokens: int = 256,
+    temperature: float = 0.0,
+    device: Any = None,
+) -> str:
+    """Greedy/sampled generation helper through `MuseV5LoopedCausalLM.forward_hidden(..., tier=tier)`."""
+    dev = device or next(model.parameters()).device
+    chat_prefix = f"<|im_start|>user\n{prompt_text}<|im_end|>\n<|im_start|>assistant\n"
+    ids = tok.encode(chat_prefix, add_special_tokens=False)
+    inp = torch.tensor([ids], dtype=torch.long, device=dev)
+    eos_id = getattr(tok, "eos_token_id", None)
+    gen: List[int] = []
+    model.eval()
+    with torch.no_grad():
+        for _ in range(max_new_tokens):
+            out = model.forward_hidden(inp, tier=tier)
+            next_logits = model.compute_logits(out["hidden_states"][:, -1:, :])[:, 0, :].float()
+            if temperature > 0.0:
+                probs = torch.softmax(next_logits / float(temperature), dim=-1)
+                nxt = int(torch.multinomial(probs, num_samples=1).item())
+            else:
+                nxt = int(next_logits.argmax(dim=-1).item())
+            gen.append(nxt)
+            if eos_id is not None and nxt == int(eos_id):
+                break
+            inp = torch.cat([inp, torch.tensor([[nxt]], dtype=torch.long, device=dev)], dim=1)
+    return tok.decode(gen, skip_special_tokens=True)
+
+
+def _evaluate_model_on_stage0_slice_torch(
+    model: Any,
+    tok: Any,
+    slice_prompts: Sequence[Dict[str, Any]],
+    *,
+    tier: str = "T2",
+    max_new_tokens: int = 256,
+    device: Any = None,
+) -> Dict[str, float]:
+    """Evaluates a Stage-0 candidate on the 150-prompt zero-contamination slice via `eval_suite.py` graders."""
+    ev_mod = _COT_MOD._get_eval_mod()
+    hits = {"math": 0, "code": 0, "knowledge": 0, "cold_facts": 0}
+    totals = {"math": 0, "code": 0, "knowledge": 0, "cold_facts": 0}
+
+    for row in slice_prompts:
+        b = row["bucket"]
+        totals[b] = totals.get(b, 0) + 1
+        reply = _greedy_generate_looped_torch(model, tok, row["prompt"], tier=tier, max_new_tokens=max_new_tokens, device=device)
+        exp = str(row.get("expected_answer") or "")
+        ok = False
+        if b == "math" and exp:
+            ok, _, _ = ev_mod.grade_math_response(reply, exp)
+        elif b == "knowledge" and exp:
+            ok, _, _ = ev_mod.grade_mcq_response(reply, exp)
+        elif b == "cold_facts" and exp:
+            outcome, _, _ = ev_mod.grade_cold_fact_response(reply, [exp])
+            ok = (outcome == "correct")
+        elif b == "code":
+            # Verify fenced code block + non-empty implementation
+            ok = ("```" in reply) and (len(reply.strip()) >= 20)
+        if ok:
+            hits[b] += 1
+
+    mc_tot = max(1, totals["math"] + totals["code"])
+    return {
+        "math_code_acc": (hits["math"] + hits["code"]) / float(mc_tot),
+        "knowledge_acc": hits["knowledge"] / float(max(1, totals["knowledge"])),
+        "cold_fact_acc": hits["cold_facts"] / float(max(1, totals["cold_facts"])),
+    }
+
+
+def run_stage1b_looped_kd(
+    args: argparse.Namespace,
+    *,
+    config_overrides: Optional[Dict[str, Any]] = None,
+    max_wall_seconds: float = 0.0,
+    return_model_and_tok: bool = False,
+) -> Dict[str, Any]:
+    """Runs Stage 1b Confidence-Gated Asymmetric Dual-Teacher Looped KD (Phase 1 -> Phase 2).
+
+    Wires:
+      - Sharded `--teacher-cache` Top-64 Qwen3-30B logits (`teacher_top_idx/logp/tail_logp`)
+      - Frozen Base V4 `R=1` reference model (`base_v4_r1_hidden`) for Factual-Anchor KL (`beta=0.05`) on `cold_facts`
+      - 140 curated Muse+iPhone identity traces (`domain='identity'`, `ce_only=True`, `alpha=0.0` across `R=1..3`, 3x oversampled)
+      - Phase 1 Frozen-R1 Warmup -> Phase 2 Tri-Depth (`T0/R1/R2/R3`) + `R=3 -> {T0, R1, R2}` Self-KD!
+    """
+    if not HAS_TORCH:
+        raise RuntimeError("PyTorch is required for GPU Stage 1b training (use --smoke-test for CPU verification).")
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    ov = config_overrides or {}
+    kl_gate_mode = str(ov.get("kl_gate_mode", args.kl_gate_mode))
+    p_qwen_thresh = float(ov.get("p_qwen_threshold", args.p_qwen_threshold))
+
+    out_dir = pathlib.Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tok = AutoTokenizer.from_pretrained(args.student_model, trust_remote_code=True)
+    base = AutoModelForCausalLM.from_pretrained(args.student_model, torch_dtype=torch.bfloat16, trust_remote_code=True)
+    cfg = _build_loop_config_from_hf(base, args, overrides=ov)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model = _LOOP_ARCH.MuseV5LoopedCausalLM(base, cfg).to(device)
+
+    # Frozen Base V4 R=1 reference for Factual-Anchor KL (beta = 0.05) on cold_facts during Phase 2!
+    anchor_device = torch.device("cuda:1" if (torch.cuda.is_available() and torch.cuda.device_count() >= 2) else "cpu")
+    frozen_base_ref = AutoModelForCausalLM.from_pretrained(
+        args.student_model, torch_dtype=torch.bfloat16, trust_remote_code=True
+    ).to(anchor_device)
+    frozen_base_ref.eval()
+    for p in frozen_base_ref.parameters():
+        p.requires_grad_(False)
+
+    # 1. Load cached Top-64 teacher logit shards (--teacher-cache) if provided
+    cached_records = load_teacher_topk_cache(pathlib.Path(args.teacher_cache)) if getattr(args, "teacher_cache", "") else []
+    train_pool: List[Dict[str, Any]] = []
+    for rec in cached_records:
+        dom = str(rec.get("domain") or rec.get("category") or "math").strip().lower()
+        ce_only = bool(rec.get("ce_only", False) or dom == "identity")
+        train_pool.append(
+            {
+                "kind": "cached",
+                "input_ids": rec["input_ids"],
+                "prompt_len": int(rec["prompt_len"]),
+                "top_idx": rec.get("top_idx"),
+                "top_logp": rec.get("top_logp"),
+                "tail_logp": rec.get("tail_logp"),
+                "domain": dom,
+                "ce_only": ce_only,
+            }
+        )
+
+    # 2. Load raw CoT JSONL (--dataset) if provided and not already covered by cache
+    if args.dataset and (not train_pool or getattr(args, "mix_raw_dataset", False)):
+        for r in _KD_MOD.load_cot_jsonl_with_meta(pathlib.Path(args.dataset)):
+            train_pool.append({"kind": "text", **r})
+
+    # 3. Always inject ~140 curated Muse+iPhone identity traces (`domain='identity'`, `ce_only=True`, 3x oversampled)
+    id_rows = _COT_MOD.build_v4_identity_traces()
+    for _rep in range(3):
+        for r in id_rows:
+            train_pool.append(
+                {
+                    "kind": "text",
+                    "system": r["system"],
+                    "prompt": r["prompt"],
+                    "assistant": r["assistant_text"],
+                    "domain": "identity",
+                    "ce_only": True,
+                }
+            )
+
+    # Phase 1: Frozen-R1 Warmup -> Phase 2: Tri-Depth (T0/R1/R2/R3)
+    t_start = time.monotonic()
+    phase_steps = {1: max(1, int(args.phase1_steps)), 2: max(1, int(args.phase2_steps))}
+    logs: List[Dict[str, Any]] = []
+    clamped_total = 0
+    anchor_kl_steps = 0
+    teacher_steps = 0
+
+    for phase in (1, 2):
+        model.freeze_base_for_phase1_or_qalora(freeze_base=(phase == 1))
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        lr = float(args.lr) if args.lr > 0 else (2e-4 if phase == 1 else 2e-5)
+        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+        rng = random.Random(args.seed + phase)
+        for step in range(phase_steps[phase]):
+            if max_wall_seconds > 0.0 and (time.monotonic() - t_start) >= max_wall_seconds:
+                break
+            item = train_pool[rng.randrange(len(train_pool))]
+            t_idx = t_lp = t_tail = None
+            if item["kind"] == "cached":
+                ids_t = item["input_ids"]
+                full_ids = ids_t.tolist() if hasattr(ids_t, "tolist") else list(ids_t)
+                full_ids = full_ids[: int(args.seq_len)]
+                p_len = int(item["prompt_len"])
+                if len(full_ids) <= p_len + 1:
+                    continue
+                n_comp = len(full_ids) - p_len
+                if item["top_idx"] is not None:
+                    t_idx = item["top_idx"][:n_comp]
+                    t_lp = item["top_logp"][:n_comp]
+                    t_tail = item["tail_logp"][:n_comp] if item["tail_logp"] is not None else None
+                    teacher_steps += 1
+            else:
+                prefix, comp = _KD_MOD._TRAIN_MOD.format_qwen3_chat_parts(item["system"], item["prompt"], item["assistant"])
+                p_ids = tok.encode(prefix, add_special_tokens=False)
+                c_ids = tok.encode(comp, add_special_tokens=False)
+                full_ids = (p_ids + c_ids)[: int(args.seq_len)]
+                p_len = len(p_ids)
+                if len(full_ids) <= p_len + 1:
+                    continue
+
+            inp = torch.tensor([full_ids], dtype=torch.long, device=device)
+
+            # Compute frozen Base V4 R=1 hidden reference for Factual-Anchor KL (beta=0.05) on cold_facts in Phase 2
+            base_r1_hidden = None
+            if phase == 2 and item["domain"] == "cold_facts":
+                with torch.no_grad():
+                    ref_out = frozen_base_ref.model(input_ids=inp.to(anchor_device))
+                    base_r1_hidden = ref_out.last_hidden_state.to(device)
+                anchor_kl_steps += 1
+
+            opt.zero_grad(set_to_none=True)
+            m = chunked_v5_dual_teacher_step_torch(
+                model,
+                inp,
+                p_len,
+                domain=item["domain"],
+                ce_only=item["ce_only"],
+                teacher_top_idx=t_idx,
+                teacher_top_logp=t_lp,
+                teacher_tail_logp=t_tail,
+                base_v4_r1_hidden=base_r1_hidden,
+                phase=phase,
+                kl_gate_mode=kl_gate_mode,
+                p_qwen_threshold=p_qwen_thresh,
+                chunk_tokens=args.logit_chunk_tokens,
+                backward=True,
+            )
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            opt.step()
+            clamped_total += int(m["clamped_tokens"])
+            logs.append({"phase": phase, "step": step, **m})
+
+    del frozen_base_ref
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    sidecar_rep = model.export_loop_sidecar_safetensors(out_dir / "loop_sidecar.safetensors")
+    model.base_model.save_pretrained(str(out_dir))
+    tok.save_pretrained(str(out_dir))
+    rep: Dict[str, Any] = {
+        "stage": "stage1b",
+        "steps_logged": len(logs),
+        "teacher_cache_records": len(cached_records),
+        "teacher_kd_steps": teacher_steps,
+        "factual_anchor_kl_steps": anchor_kl_steps,
+        "clamped_tokens_below_threshold": clamped_total,
+        "wall_seconds": round(time.monotonic() - t_start, 2),
+        "sidecar": sidecar_rep,
+    }
+    (out_dir / "stage1b_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    if return_model_and_tok:
+        rep["_model"] = model
+        rep["_tok"] = tok
+    return rep
+
+
 def run_stage0_ablation(args: argparse.Namespace) -> Dict[str, Any]:
     """Runs Stage-0 fast-fail ablation (`A1-A5`) on the stratified 150-prompt zero-contamination slice."""
     ablation_id = args.stage0_ablation.upper()
@@ -1048,6 +1335,7 @@ def run_stage0_ablation(args: argparse.Namespace) -> Dict[str, Any]:
         exclude_jsonl=[pathlib.Path(p) for p in (args.exclude_prompts_jsonl or [])],
         target_size=150,
         seed=args.seed,
+        load_hf=not bool(getattr(args, "offline", False)),
     )
     out_dir = pathlib.Path(args.output_dir or "stage0_out") / ablation_id
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1057,102 +1345,65 @@ def run_stage0_ablation(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     grid = STAGE0_ABLATION_GRIDS[ablation_id]
-    manifest = {
+    manifest: Dict[str, Any] = {
         "stage": "stage0_ablation",
         "ablation_id": ablation_id,
-        "budget_minutes_per_candidate": 90,
+        "budget_minutes_per_candidate": float(args.stage0_max_minutes),
         "promotion_bar": {"min_math_code_gain": 0.015, "max_cold_fact_drop": 0.005},
         "slice_meta": slice_meta,
         "candidates": grid,
     }
     (out_dir / "stage0_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"[07_train_loop_v5] Stage 0 ({ablation_id}) manifest & 150-prompt zero-contamination slice -> {out_dir}")
-    return manifest
 
+    if args.dry_run or not args.student_model or not HAS_TORCH:
+        print(f"[07_train_loop_v5] Stage 0 ({ablation_id}) manifest & 150-prompt slice -> {out_dir}")
+        return manifest
 
-def run_stage1b_looped_kd(args: argparse.Namespace) -> Dict[str, Any]:
-    """Runs Stage 1b Confidence-Gated Asymmetric Dual-Teacher Looped KD (Phase 1 -> Phase 2)."""
-    if not HAS_TORCH:
-        raise RuntimeError("PyTorch is required for GPU Stage 1b training (use --smoke-test for CPU verification).")
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    # Execute each ablation candidate on GPU, evaluate on the 150-prompt zero-contamination slice, and promote winner!
+    cand_results: List[Stage0Result] = []
+    for cand in grid:
+        cname = str(cand["name"])
+        cand_dir = out_dir / cname
+        cand_args = argparse.Namespace(**vars(args))
+        cand_args.output_dir = str(cand_dir)
+        t0 = time.monotonic()
+        train_rep = run_stage1b_looped_kd(
+            cand_args,
+            config_overrides=cand,
+            max_wall_seconds=float(args.stage0_max_minutes) * 60.0,
+            return_model_and_tok=True,
+        )
+        model = train_rep.pop("_model")
+        tok = train_rep.pop("_tok")
+        scores = _evaluate_model_on_stage0_slice_torch(model, tok, slice_prompts, tier="T2")
+        wall_min = (time.monotonic() - t0) / 60.0
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    out_dir = pathlib.Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tok = AutoTokenizer.from_pretrained(args.student_model, trust_remote_code=True)
-    base = AutoModelForCausalLM.from_pretrained(args.student_model, torch_dtype=torch.bfloat16, trust_remote_code=True)
-    cfg = _LOOP_ARCH.LoopArchConfig(
-        n_layers=int(base.config.num_hidden_layers),
-        hidden_size=int(base.config.hidden_size),
-        intermediate_size=int(base.config.intermediate_size),
-        num_attention_heads=int(base.config.num_attention_heads),
-        num_key_value_heads=int(base.config.num_key_value_heads),
-        head_dim=int(getattr(base.config, "head_dim", base.config.hidden_size // base.config.num_attention_heads)),
-        vocab_size=int(base.config.vocab_size),
-        topology=args.topology,
-        residual_mode=args.residual_mode,
-        lora_preset=args.lora_preset,
-        use_pause_tokens=bool(args.use_pause_tokens),
-        gradient_checkpointing=True,
-        logit_chunk_tokens=int(args.logit_chunk_tokens),
-    )
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = _LOOP_ARCH.MuseV5LoopedCausalLM(base, cfg).to(device)
-
-    # Load dataset + inject ~140 curated Muse+iPhone identity traces (`domain='identity'`, `ce_only=True`)
-    rows = _KD_MOD.load_cot_jsonl_with_meta(pathlib.Path(args.dataset)) if args.dataset else []
-    id_rows = _COT_MOD.build_v4_identity_traces()
-    for r in id_rows:
-        rows.append(
-            {
-                "system": r["system"],
-                "prompt": r["prompt"],
-                "assistant": r["assistant_text"],
-                "domain": "identity",
-                "ce_only": True,
-            }
+        cand_results.append(
+            Stage0Result(
+                ablation_id=ablation_id,
+                candidate_name=cname,
+                is_baseline=bool(cand.get("is_baseline", False)),
+                math_code_acc=scores["math_code_acc"],
+                knowledge_acc=scores["knowledge_acc"],
+                cold_fact_acc=scores["cold_fact_acc"],
+                wall_minutes=round(wall_min, 2),
+                config_overrides={k: v for k, v in cand.items() if k not in ("name", "is_baseline")},
+            )
         )
 
-    # Phase 1: Frozen-R1 Warmup -> Phase 2: Tri-Depth (T0/R1/R2/R3)
-    phase_steps = {1: max(1, int(args.phase1_steps)), 2: max(1, int(args.phase2_steps))}
-    logs: List[Dict[str, Any]] = []
-    for phase in (1, 2):
-        model.freeze_base_for_phase1_or_qalora(freeze_base=(phase == 1))
-        trainable = [p for p in model.parameters() if p.requires_grad]
-        lr = float(args.lr) if args.lr > 0 else (2e-4 if phase == 1 else 2e-5)
-        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
-        rng = random.Random(args.seed + phase)
-        for step in range(phase_steps[phase]):
-            row = rows[rng.randrange(len(rows))]
-            prefix, comp = _KD_MOD._TRAIN_MOD.format_qwen3_chat_parts(row["system"], row["prompt"], row["assistant"])
-            p_ids = tok.encode(prefix, add_special_tokens=False)
-            c_ids = tok.encode(comp, add_special_tokens=False)
-            full_ids = (p_ids + c_ids)[: int(args.seq_len)]
-            if len(full_ids) <= len(p_ids) + 1:
-                continue
-            inp = torch.tensor([full_ids], dtype=torch.long, device=device)
-            opt.zero_grad(set_to_none=True)
-            m = chunked_v5_dual_teacher_step_torch(
-                model,
-                inp,
-                len(p_ids),
-                domain=row["domain"],
-                ce_only=row["ce_only"],
-                phase=phase,
-                kl_gate_mode=args.kl_gate_mode,
-                p_qwen_threshold=args.p_qwen_threshold,
-                chunk_tokens=args.logit_chunk_tokens,
-                backward=True,
-            )
-            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-            opt.step()
-            logs.append({"phase": phase, "step": step, **m})
-
-    sidecar_rep = model.export_loop_sidecar_safetensors(out_dir / "loop_sidecar.safetensors")
-    model.base_model.save_pretrained(str(out_dir))
-    tok.save_pretrained(str(out_dir))
-    rep = {"stage": "stage1b", "steps_logged": len(logs), "sidecar": sidecar_rep}
-    (out_dir / "stage1b_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
-    return rep
+    promo = evaluate_stage0_promotion(cand_results)
+    final_rep = {
+        **manifest,
+        "executed": True,
+        "results": [vars(r) for r in cand_results],
+        "promotion_decision": promo,
+    }
+    (out_dir / "stage0_results.json").write_text(json.dumps(final_rep, indent=2) + "\n", encoding="utf-8")
+    print(f"[07_train_loop_v5] Stage 0 ({ablation_id}) COMPLETE -> winner={promo['winner']} ({out_dir / 'stage0_results.json'})")
+    return final_rep
 
 
 def run_stage2_onpolicy_gkd(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1174,9 +1425,8 @@ def run_stage2_onpolicy_gkd(args: argparse.Namespace) -> Dict[str, Any]:
         "teacher_cache_helper": "02d_train_v3_kd_rlvr.py",
     }
     (out_dir / "stage2_plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    if args.dry_run or not HAS_TORCH:
+    if args.dry_run or not args.student_model or not HAS_TORCH:
         return plan
-    # Execute Stage 1b/2 trainer loop with Reverse-KL active on reasoning domains
     return run_stage1b_looped_kd(args)
 
 
@@ -1186,10 +1436,15 @@ def run_stage3_drgrpo_prm_ouro(args: argparse.Namespace) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     guard = _GRPO_MOD.ContaminationGuard()
     guard.load_builtin_eval_fallbacks()
+    if not bool(getattr(args, "offline", False)) and hasattr(guard, "load_hf_eval_sets"):
+        try:
+            guard.load_hf_eval_sets()
+        except Exception:
+            pass
     if args.exclude_prompts_jsonl:
         guard.load_jsonl_exclusions([pathlib.Path(p) for p in args.exclude_prompts_jsonl])
 
-    plan = {
+    plan: Dict[str, Any] = {
         "stage": "stage3_drgrpo_prm_ouro",
         "group_size": DRGRPO_GROUP_SIZE,
         "beta_kl": DRGRPO_BETA_KL,
@@ -1202,8 +1457,178 @@ def run_stage3_drgrpo_prm_ouro(args: argparse.Namespace) -> Dict[str, Any]:
         "contamination_guard_hashes": len(guard.hashes),
     }
     (out_dir / "stage3_plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    print(f"[07_train_loop_v5] Stage 3 Dr.GRPO + PRM + Ouro config -> {out_dir / 'stage3_plan.json'}")
-    return plan
+    if args.dry_run or not args.student_model or not HAS_TORCH:
+        print(f"[07_train_loop_v5] Stage 3 Dr.GRPO + PRM + Ouro config -> {out_dir / 'stage3_plan.json'}")
+        return plan
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(args.student_model, trust_remote_code=True)
+    base = AutoModelForCausalLM.from_pretrained(args.student_model, torch_dtype=torch.bfloat16, trust_remote_code=True)
+    cfg = _build_loop_config_from_hf(base, args)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model = _LOOP_ARCH.MuseV5LoopedCausalLM(base, cfg).to(device)
+    ref_device = torch.device("cuda:1" if (torch.cuda.is_available() and torch.cuda.device_count() >= 2) else "cpu")
+    ref_model = AutoModelForCausalLM.from_pretrained(args.student_model, torch_dtype=torch.bfloat16, trust_remote_code=True).to(ref_device)
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    prompts, p_stats = _GRPO_MOD.load_verifiable_prompts(
+        guard=guard,
+        prompts_jsonl=[pathlib.Path(args.dataset)] if args.dataset else [],
+        use_hf_datasets=not bool(getattr(args, "offline", False)),
+        include_v4_knowledge=True,
+        offline=bool(getattr(args, "offline", False)),
+    )
+    id_traces = _COT_MOD.build_v4_identity_traces()
+    ev_mod = _COT_MOD._get_eval_mod()
+
+    opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr) if args.lr > 0 else 5e-6, weight_decay=0.01)
+    rng = random.Random(args.seed)
+    steps_done = 0
+    prm_updates = 0
+    ouro_updates = 0
+    id_steps = 0
+
+    for step in range(max(1, int(args.stage3_steps))):
+        # 5% deterministic Muse+iPhone identity guard (strict Pure-CE across R=1..3!)
+        if (step % 20) == 0 and id_traces:
+            r_id = id_traces[(step // 20) % len(id_traces)]
+            prefix, comp = _KD_MOD._TRAIN_MOD.format_qwen3_chat_parts(r_id["system"], r_id["prompt"], r_id["assistant_text"])
+            p_ids = tok.encode(prefix, add_special_tokens=False)
+            full_ids = (p_ids + tok.encode(comp, add_special_tokens=False))[: int(args.seq_len)]
+            if len(full_ids) > len(p_ids) + 1:
+                opt.zero_grad(set_to_none=True)
+                chunked_v5_dual_teacher_step_torch(
+                    model,
+                    torch.tensor([full_ids], dtype=torch.long, device=device),
+                    len(p_ids),
+                    domain="identity",
+                    ce_only=True,
+                    phase=2,
+                    chunk_tokens=args.logit_chunk_tokens,
+                    backward=True,
+                )
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                id_steps += 1
+                steps_done += 1
+            continue
+
+        if not prompts:
+            break
+        pr = prompts[rng.randrange(len(prompts))]
+        # Generate G=8 rollouts (or --group-size), score with 6-domain calibration rewards
+        g_size = max(2, int(args.group_size))
+        rollout_texts: List[str] = []
+        rewards: List[float] = []
+        correct_flags: List[float] = []
+        for g_i in range(g_size):
+            reply = _greedy_generate_looped_torch(
+                model,
+                tok,
+                pr.prompt,
+                tier="T3" if (g_i % 2 == 0) else "T2",
+                max_new_tokens=256,
+                temperature=0.0 if g_i == 0 else 0.7,
+                device=device,
+            )
+            rollout_texts.append(reply)
+            ok = False
+            rew = -0.1
+            dom = str(getattr(pr, "task_type", "math") or "math").lower()
+            exp = str(getattr(pr, "expected_answer", "") or "")
+            if dom == "cold_facts":
+                if getattr(pr, "expect_abstention", False):
+                    ok = ev_mod.is_abstention(reply)
+                    rew = DRGRPO_REWARD_ABSTENTION if ok else DRGRPO_REWARD_HALLUCINATION
+                else:
+                    out_cf, _, _ = ev_mod.grade_cold_fact_response(reply, [exp] if exp else [])
+                    ok = (out_cf == "correct")
+                    rew = 1.0 if ok else (0.15 if out_cf == "abstained" else DRGRPO_REWARD_HALLUCINATION)
+            elif dom == "specialist_mcq" and exp:
+                ok, _, _ = ev_mod.grade_mcq_response(reply, exp)
+                rew = 1.0 if ok else -0.25
+            elif dom == "math" and exp:
+                ok, _, _ = ev_mod.grade_math_response(reply, exp)
+                rew = 1.0 if ok else -0.25
+            else:
+                ok = len(reply.strip()) >= 16
+                rew = 0.5 if ok else -0.25
+            rewards.append(rew)
+            correct_flags.append(1.0 if ok else 0.0)
+
+        advs = _GRPO_MOD.compute_drgrpo_advantages(rewards)
+        opt.zero_grad(set_to_none=True)
+        model.train()
+        total_step_loss = torch.zeros((), device=device, dtype=torch.float32)
+
+        for reply, adv, y_corr in zip(rollout_texts, advs, correct_flags):
+            prefix, comp = _KD_MOD._TRAIN_MOD.format_qwen3_chat_parts("", pr.prompt, reply)
+            p_ids = tok.encode(prefix, add_special_tokens=False)
+            full_ids = (p_ids + tok.encode(comp, add_special_tokens=False))[: int(args.seq_len)]
+            if len(full_ids) <= len(p_ids) + 1:
+                continue
+            inp = torch.tensor([full_ids], dtype=torch.long, device=device)
+            labels = inp.clone()
+            labels[:, : len(p_ids)] = -100
+            out = model.forward_hidden(inp, tier="T3", return_all_depths=True, truncated_bptt=True)
+            h_t3 = out["coda_by_tier"]["T3"]
+            # Trajectory Dr.GRPO surrogate on completion tokens ONLY + beta_kl=0.04 anchor vs ref_model
+            ce_seq = model.chunked_lm_head_ce_loss(h_t3, labels, chunk_tokens=args.logit_chunk_tokens)
+            with torch.no_grad():
+                ref_h = ref_model.model(input_ids=inp.to(ref_device)).last_hidden_state.to(device)
+            kl_proxy = F.mse_loss(h_t3.float(), ref_h.float())
+            pg_loss = (float(adv) * ce_seq + DRGRPO_BETA_KL * kl_proxy) / float(g_size)
+
+            # Free PRM Head BCE on final token h_critic = RMSNorm(h_coda^(r=2)) - RMSNorm(h_coda^(r=1))
+            prm_logit_last = out["prm_logit"][0, -1]
+            prm_bce = F.binary_cross_entropy_with_logits(
+                prm_logit_last, torch.tensor(float(y_corr), device=device, dtype=torch.float32)
+            ) / float(g_size)
+            prm_updates += 1
+
+            # Ouro Exit Gate calibration (exit early when shallower tier argmax matches T3!)
+            with torch.no_grad():
+                t3_arg = model.compute_logits(out["coda_by_tier"]["T3"][:, -1:, :]).argmax(dim=-1)
+                t0_match = (model.compute_logits(out["coda_by_tier"]["T0"][:, -1:, :]).argmax(dim=-1) == t3_arg).float().view(())
+                t1_match = (model.compute_logits(out["coda_by_tier"]["T1"][:, -1:, :]).argmax(dim=-1) == t3_arg).float().view(())
+                t2_match = (model.compute_logits(out["coda_by_tier"]["T2"][:, -1:, :]).argmax(dim=-1) == t3_arg).float().view(())
+            ouro_loss = (
+                F.binary_cross_entropy_with_logits(out["gate0_logit"][0, -1], t0_match)
+                + F.binary_cross_entropy_with_logits(out["gate1_logits"][0][0, -1], t1_match)
+                + F.binary_cross_entropy_with_logits(out["gate1_logits"][1][0, -1], t2_match)
+            ) / float(g_size)
+            ouro_updates += 1
+
+            total_step_loss = total_step_loss + pg_loss + 0.5 * prm_bce + 0.2 * ouro_loss
+
+        if total_step_loss.requires_grad:
+            total_step_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            steps_done += 1
+
+    del ref_model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    sidecar_rep = model.export_loop_sidecar_safetensors(out_dir / "loop_sidecar.safetensors")
+    model.base_model.save_pretrained(str(out_dir))
+    tok.save_pretrained(str(out_dir))
+    report = {
+        **plan,
+        "executed": True,
+        "prompt_pool_stats": p_stats,
+        "steps_done": steps_done,
+        "identity_guard_steps": id_steps,
+        "prm_updates": prm_updates,
+        "ouro_updates": ouro_updates,
+        "sidecar": sidecar_rep,
+    }
+    (out_dir / "stage3_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 def run_stage4_exl3_qalora(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1215,7 +1640,7 @@ def run_stage4_exl3_qalora(args: argparse.Namespace) -> Dict[str, Any]:
     recipe_yaml = _EXL3_MOD.render_exllamav3_recipe_yaml(exl3_plan)
     (out_dir / "exl3_v5_recipe.yaml").write_text(recipe_yaml, encoding="utf-8")
 
-    summary = {
+    summary: Dict[str, Any] = {
         "stage": "stage4_loop_hessian_exl3_qalora",
         "hessian_formula": "H_core = 0.5*H^(0) + 0.3*H^(1) + 0.2*H^(2)",
         "hessian_weights": list(LOOP_HESSIAN_WEIGHTS),
@@ -1224,8 +1649,108 @@ def run_stage4_exl3_qalora(args: argparse.Namespace) -> Dict[str, Any]:
         "exl3_plan": exl3_plan.to_dict(),
         "recipe_path": str(out_dir / "exl3_v5_recipe.yaml"),
     }
+
+    if args.dry_run or not args.student_model or not HAS_TORCH:
+        (out_dir / "stage4_report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(f"[07_train_loop_v5] Stage 4 Loop-Weighted EXL3 + QA-LoRA plan -> {out_dir / 'stage4_report.json'}")
+        return summary
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(args.student_model, trust_remote_code=True)
+    base = AutoModelForCausalLM.from_pretrained(args.student_model, torch_dtype=torch.bfloat16, trust_remote_code=True)
+    cfg = _build_loop_config_from_hf(base, args)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model = _LOOP_ARCH.MuseV5LoopedCausalLM(base, cfg).to(device)
+
+    # 1. Accumulate Loop-Weighted Hessians H_core = 0.5*H^(0) + 0.3*H^(1) + 0.2*H^(2) on CoT calibration
+    cal_path, _, cal_meta = _EXL3_MOD.build_cot_calibration_splits(
+        cot_jsonl=pathlib.Path(args.dataset) if args.dataset else None,
+        out_dir=out_dir / "calibration",
+        cal_rows=int(args.hessian_calib_rows),
+        eval_rows=32,
+        seed=args.seed,
+    )
+    passages = [p.strip() for p in cal_path.read_text(encoding="utf-8").split("\n\n") if p.strip()]
+    calib_batches: List[torch.Tensor] = []
+    for txt in passages[: int(args.hessian_calib_rows)]:
+        ids = tok.encode(txt, add_special_tokens=False)[: min(512, int(args.seq_len))]
+        if len(ids) >= 8:
+            calib_batches.append(torch.tensor([ids], dtype=torch.long, device=device))
+
+    hessians = accumulate_loop_weighted_hessian_torch(model, calib_batches, weights=LOOP_HESSIAN_WEIGHTS)
+    hess_path = out_dir / "loop_weighted_hessians.pt"
+    torch.save(hessians, str(hess_path))
+
+    # 2. Post-EXL3 QA-LoRA Recovery: freeze quantized base W_EXL3, recover r=24 LoRAs + AttnRes/Diag-R64/Ouro/PRM (0 extra bytes!)
+    model.freeze_base_for_phase1_or_qalora(freeze_base=True)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=float(args.lr) if args.lr > 0 else 1e-4, weight_decay=0.01)
+    cached_records = load_teacher_topk_cache(pathlib.Path(args.teacher_cache)) if getattr(args, "teacher_cache", "") else []
+    qalora_pool: List[Dict[str, Any]] = []
+    for rec in cached_records:
+        dom = str(rec.get("domain") or "math").lower()
+        qalora_pool.append({"kind": "cached", **rec, "domain": dom, "ce_only": bool(rec.get("ce_only", False) or dom == "identity")})
+    if not qalora_pool:
+        for r in _COT_MOD.build_v4_identity_traces():
+            qalora_pool.append(
+                {"kind": "text", "system": r["system"], "prompt": r["prompt"], "assistant": r["assistant_text"], "domain": "identity", "ce_only": True}
+            )
+
+    rng = random.Random(args.seed)
+    qa_steps = 0
+    for _step in range(max(1, int(args.qalora_steps))):
+        item = qalora_pool[rng.randrange(len(qalora_pool))]
+        t_idx = t_lp = t_tail = None
+        if item["kind"] == "cached":
+            full_ids = (item["input_ids"].tolist() if hasattr(item["input_ids"], "tolist") else list(item["input_ids"]))[: int(args.seq_len)]
+            p_len = int(item["prompt_len"])
+            if len(full_ids) <= p_len + 1:
+                continue
+            n_comp = len(full_ids) - p_len
+            if item.get("top_idx") is not None:
+                t_idx, t_lp = item["top_idx"][:n_comp], item["top_logp"][:n_comp]
+                t_tail = item["tail_logp"][:n_comp] if item.get("tail_logp") is not None else None
+        else:
+            prefix, comp = _KD_MOD._TRAIN_MOD.format_qwen3_chat_parts(item["system"], item["prompt"], item["assistant"])
+            p_ids = tok.encode(prefix, add_special_tokens=False)
+            full_ids = (p_ids + tok.encode(comp, add_special_tokens=False))[: int(args.seq_len)]
+            p_len = len(p_ids)
+            if len(full_ids) <= p_len + 1:
+                continue
+        opt.zero_grad(set_to_none=True)
+        chunked_v5_dual_teacher_step_torch(
+            model,
+            torch.tensor([full_ids], dtype=torch.long, device=device),
+            p_len,
+            domain=item["domain"],
+            ce_only=item["ce_only"],
+            teacher_top_idx=t_idx,
+            teacher_top_logp=t_lp,
+            teacher_tail_logp=t_tail,
+            phase=1,  # Base W_EXL3 stays strictly frozen!
+            kl_gate_mode=args.kl_gate_mode,
+            p_qwen_threshold=args.p_qwen_threshold,
+            chunk_tokens=args.logit_chunk_tokens,
+            backward=True,
+        )
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        opt.step()
+        qa_steps += 1
+
+    sidecar_rep = model.export_loop_sidecar_safetensors(out_dir / "loop_sidecar_qalora.safetensors")
+    summary.update(
+        {
+            "executed": True,
+            "calibration": cal_meta,
+            "hessian_tensors_saved": len(hessians),
+            "hessian_path": str(hess_path),
+            "qalora_steps": qa_steps,
+            "sidecar_qalora": sidecar_rep,
+        }
+    )
     (out_dir / "stage4_report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"[07_train_loop_v5] Stage 4 Loop-Weighted EXL3 + QA-LoRA plan -> {out_dir / 'stage4_report.json'}")
+    print(f"[07_train_loop_v5] Stage 4 Loop-Weighted Hessian + QA-LoRA COMPLETE -> {out_dir / 'stage4_report.json'}")
     return summary
 
 
@@ -1371,7 +1896,7 @@ def run_smoke_test() -> Dict[str, Any]:
     assert abs(Hc[0][1] - Hc[1][0]) < 1e-12 and Hc[0][0] > 0.0 and Hc[1][1] > 0.0
 
     # 6. Verify Stage-0 stratified 150-prompt slice (zero contamination vs 540-prompt eval) + promotion logic
-    s0_prompts, s0_meta = build_stage0_stratified_slice(target_size=150, seed=2026)
+    s0_prompts, s0_meta = build_stage0_stratified_slice(target_size=150, seed=2026, load_hf=False)
     assert len(s0_prompts) == 150 and s0_meta["total_prompts"] == 150
     promo_rep = evaluate_stage0_promotion(
         [
@@ -1384,7 +1909,7 @@ def run_smoke_test() -> Dict[str, Any]:
     assert promo_rep["winner"] == "late_12x3"
 
     # 7. Verify Stage-1a Muse-30B mining plan, greedy payload & inline-backtick MCQ parsing (`` `Answer: H` ``)
-    mine_items, mine_stats = build_muse30b_mining_plan(seed=42)
+    mine_items, mine_stats = build_muse30b_mining_plan(seed=42, load_hf=False)
     assert sum(MUSE30B_MINING_QUOTAS.values()) == 12000
     assert len(mine_items) >= 20 and mine_stats["exclusion_hashes_loaded"] >= 300
     payload = _COT_MOD.build_chat_payload(
@@ -1448,9 +1973,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # Shared paths & model args
     ap.add_argument("--student-model", default="", help="Base V4 BF16 student checkpoint path")
     ap.add_argument("--dataset", default="", help="CoT JSONL dataset path")
+    ap.add_argument("--teacher-cache", default="", help="Directory of Stage A Top-64 teacher logit shards (.pt from 02d_train_v3_kd_rlvr.py)")
+    ap.add_argument("--mix-raw-dataset", action="store_true", help="Also mix raw --dataset text rows alongside --teacher-cache")
     ap.add_argument("--output-dir", default="v5_loop_out", help="Output directory")
     ap.add_argument("--exclude-prompts-jsonl", action="append", default=[], help="Extra eval exclusion JSONL(s)")
+    ap.add_argument("--offline", action="store_true", help="Use offline built-in eval fallbacks instead of loading HF eval splits")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--stage0-max-minutes", type=float, default=90.0, help="Per-candidate wall-clock budget (minutes) for Stage 0")
+    ap.add_argument("--stage3-steps", type=int, default=400, help="Number of Stage 3 Dr.GRPO + PRM + Ouro optimization steps")
+    ap.add_argument("--group-size", type=int, default=DRGRPO_GROUP_SIZE, help="Dr.GRPO rollout group size G (default: 8)")
+    ap.add_argument("--hessian-calib-rows", type=int, default=512, help="Stage 4 calibration rows for Loop-Weighted Hessian")
+    ap.add_argument("--qalora-steps", type=int, default=400, help="Stage 4 Post-EXL3 QA-LoRA recovery steps (0 extra bytes)")
 
     # Stage 1a Muse-30B serve args
     ap.add_argument("--muse30b-url", default="http://127.0.0.1:18080", help="loopy serve base URL for Muse-30B")

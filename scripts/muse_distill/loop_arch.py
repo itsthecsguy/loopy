@@ -451,11 +451,10 @@ if HAS_TORCH:
             # Queries w_r for r = 1..max_sources (index slot = r - 1)
             self.queries = nn.Parameter(torch.zeros(max_sources, hidden_size, dtype=torch.float32))
             self.norms = nn.ModuleList([RMSNormFP32(hidden_size, eps=eps) for _ in range(max_sources)])
-            # Biases b_{j->r} initialized with b_{r-1->r} = +4.0, b_{<r-1->r} = 0.0
-            biases = torch.zeros(max_sources, max_sources, dtype=torch.float32)
-            for slot in range(max_sources):
-                biases[slot, slot] = self.init_last_bias
-            self.biases = nn.Parameter(biases)
+            # Biases b_{j->r}: strictly separate last_bias (+4.0 for j == m-1) and prior_biases (0.0 for j < m-1)
+            # so slot=0 (r=1, m=2) yields softmax([0.0, +4.0]) = [0.018, 0.982] instead of colliding!
+            self.last_bias = nn.Parameter(torch.full((max_sources,), self.init_last_bias, dtype=torch.float32))
+            self.prior_biases = nn.Parameter(torch.zeros(max_sources, max_sources, dtype=torch.float32))
             # Zero-init gate used ONLY if caller invokes Coda readout on R=1 to preserve Step-0 bit-exactness
             self.coda_r0_gate = nn.Parameter(torch.zeros(1, dtype=torch.float32))
 
@@ -480,12 +479,11 @@ if HAS_TORCH:
             for j, vj in enumerate(sources):
                 vn = norm(vj).float()
                 score = torch.einsum("...h,h->...", vn, w)
-                # Last source j == m - 1 aligns with diagonal bias slot
-                b_idx = slot if j == (m - 1) else min(j, self.max_sources - 1)
-                if b_idx == slot and j != (m - 1):
-                    b_idx = max(0, slot - 1)
-                score = score + self.biases[slot, b_idx]
-                logits_list.append(score)
+                if j == (m - 1):
+                    bias_val = self.last_bias[slot]
+                else:
+                    bias_val = self.prior_biases[slot, min(j, self.max_sources - 1)]
+                logits_list.append(score + bias_val)
 
             scores = torch.stack(logits_list, dim=-1)  # [..., m]
             alpha = torch.softmax(scores, dim=-1)      # [..., m]
@@ -924,19 +922,23 @@ if HAS_TORCH:
             position_ids: Optional[torch.Tensor],
             position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
         ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-            """Runs one pass through Core layers (with optional boundary gradient checkpointing & A2 Block AttnRes)."""
+            """Runs one pass through Core layers (with optional boundary gradient checkpointing & A2 Block AttnRes).
+
+            When `pass_idx == 0` and `core_a_last` (`L13`) is in `layer_indices`, Core-A (`..L13`)
+            and Core-B (`L14..`) are executed/checkpointed separately so `Gate0` ALWAYS reads
+            `L13` (never `L29`) under both normal execution and `gradient_checkpointing=True`!
+            """
             self._set_lora_pass(pass_idx)
             layers = self._decoder_layers()
             core_a_last = self.parts["core_a"][-1] if self.parts["core_a"] else -1
-            gate0_logit: Optional[torch.Tensor] = None
+            stride = max(1, self.cfg.block_attnres_stride)
 
-            def _exec_block(x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            def _exec_sublayers(x: torch.Tensor, sub_layers: Sequence[int], step_offset: int = 0) -> torch.Tensor:
                 cur = x
-                g0_local: Optional[torch.Tensor] = None
                 blk_states: List[torch.Tensor] = [cur]
-                blk_i = 0
-                stride = max(1, self.cfg.block_attnres_stride)
-                for step_i, lidx in enumerate(layer_indices):
+                blk_i = step_offset // stride
+                for idx_local, lidx in enumerate(sub_layers):
+                    step_global = step_offset + idx_local
                     cur = _run_decoder_layer(
                         layers[lidx],
                         cur,
@@ -944,24 +946,38 @@ if HAS_TORCH:
                         position_ids=position_ids,
                         position_embeddings=position_embeddings,
                     )
-                    if self.block_attnres is not None and ((step_i + 1) % stride == 0):
+                    if self.block_attnres is not None and ((step_global + 1) % stride == 0):
                         blk_states.append(cur)
                         cur = self.block_attnres(blk_states, blk_i, pass_idx=pass_idx)
                         blk_i += 1
-                    if pass_idx == 0 and lidx == core_a_last:
-                        g0_local = self.ouro_gate.forward_gate0(cur)
-                return cur, g0_local
+                return cur
 
-            if self.cfg.gradient_checkpointing and self.training and h.requires_grad:
-                from torch.utils.checkpoint import checkpoint
+            use_ckpt = bool(self.cfg.gradient_checkpointing and self.training and h.requires_grad)
 
-                h_out = checkpoint(lambda inp: _exec_block(inp)[0], h, use_reentrant=False)
-                # Recompute cheap Gate0 outside checkpoint if needed
-                if pass_idx == 0 and core_a_last in layer_indices:
-                    gate0_logit = self.ouro_gate.forward_gate0(h_out)
+            def _run_span(x: torch.Tensor, sub_layers: Sequence[int], step_offset: int = 0) -> torch.Tensor:
+                if not sub_layers:
+                    return x
+                if use_ckpt:
+                    from torch.utils.checkpoint import checkpoint
+
+                    return checkpoint(
+                        lambda inp: _exec_sublayers(inp, sub_layers, step_offset=step_offset),
+                        x,
+                        use_reentrant=False,
+                    )
+                return _exec_sublayers(x, sub_layers, step_offset=step_offset)
+
+            if pass_idx == 0 and core_a_last in layer_indices:
+                split_pos = list(layer_indices).index(core_a_last) + 1
+                part_a = list(layer_indices[:split_pos])
+                part_b = list(layer_indices[split_pos:])
+                h_mid = _run_span(h, part_a, step_offset=0)
+                gate0_logit = self.ouro_gate.forward_gate0(h_mid)
+                h_out = _run_span(h_mid, part_b, step_offset=split_pos)
                 return h_out, gate0_logit
 
-            return _exec_block(h)
+            h_out = _run_span(h, list(layer_indices), step_offset=0)
+            return h_out, None
 
         def _run_coda_and_norm(
             self,
@@ -1458,10 +1474,11 @@ class _PureMuseV5Looped:
                     B = [[_Val(0.0) for _ in range(r)] for _ in range(out_f)]
                     self.loras[(lidx, ad, proj)] = (A, B)
 
-        # Cross-Loop AttnRes (w_r=0, b_{r-1->r}=+4.0, b_{<r-1->r}=0.0)
+        # Cross-Loop AttnRes (w_r=0, last_bias=+4.0 for j==m-1, prior_biases=0.0 for j<m-1)
         self.ar_w = [[_Val(0.0) for _ in range(d)] for _ in range(4)]
         self.ar_norm = [[_Val(1.0) for _ in range(d)] for _ in range(4)]
-        self.ar_b = [[_Val(cfg.attnres_init_bias if j == s else 0.0) for j in range(4)] for s in range(4)]
+        self.ar_last_b = [_Val(cfg.attnres_init_bias) for _ in range(4)]
+        self.ar_prior_b = [[_Val(0.0) for _ in range(4)] for _ in range(4)]
 
         # Optional A2 extra parameters
         self.blk_w = [_Val(0.0) for _ in range(d)]
@@ -1498,26 +1515,24 @@ class _PureMuseV5Looped:
             self.prm_w2 = [_Val(rng.uniform(-0.2, 0.2)) for _ in range(d)]
             self.prm_b2 = _Val(0.0)
 
-    def _apply_attnres(self, sources: List[List[_Val]], slot: int) -> List[_Val]:
+    def _apply_attnres(self, sources: List[List[_Val]], slot: int) -> Tuple[List[_Val], List[float]]:
         m = len(sources)
         if m == 1:
-            return sources[-1]
+            return sources[-1], [1.0]
         scores: List[_Val] = []
         for j, vj in enumerate(sources):
             vn = _rmsnorm_val(vj, self.ar_norm[slot])
             sc = _Val(0.0)
             for wi, vni in zip(self.ar_w[slot], vn):
                 sc = sc + wi * vni
-            b_idx = slot if j == (m - 1) else min(j, 3)
-            if b_idx == slot and j != (m - 1):
-                b_idx = max(0, slot - 1)
-            scores.append(sc + self.ar_b[slot][b_idx])
+            bias_val = self.ar_last_b[slot] if j == (m - 1) else self.ar_prior_b[slot][min(j, 3)]
+            scores.append(sc + bias_val)
         alpha = _softmax_val(scores)
         out = [_Val(0.0) for _ in range(len(sources[0]))]
         for aj, vj in zip(alpha, sources):
             for k in range(len(out)):
                 out[k] = out[k] + aj * vj[k]
-        return out
+        return out, [a.data for a in alpha]
 
     def _apply_boundary(self, h_prev: List[_Val], h_pre: List[_Val], bidx: int) -> List[_Val]:
         hn_prev = _rmsnorm_val(h_prev, self.bd_norm_prev)
@@ -1569,12 +1584,14 @@ class _PureMuseV5Looped:
         lane_mem = h_pre
         h_cur = h_pre
         gate1_logits: List[_Val] = []
+        attnres_alphas: Dict[str, List[float]] = {}
 
         for r in range(num_loops):
             if r == 0:
                 h_in = h_pre
             else:
-                h_ar = self._apply_attnres(sources, slot=r - 1)
+                h_ar, alpha_r = self._apply_attnres(sources, slot=r - 1)
+                attnres_alphas[f"r{r}"] = alpha_r
                 if self.cfg.residual_mode == "mhc_2lane":
                     sc = self.mhc_b[r - 1]
                     for wi, hi in zip(self.mhc_w[r - 1], h_ar):
@@ -1616,7 +1633,11 @@ class _PureMuseV5Looped:
                 gate1_logits.append(g1)
 
             if return_all_depths or (r == num_loops - 1):
-                h_c_in = h_cur if r == 0 else self._apply_attnres(sources, slot=2)
+                if r == 0:
+                    h_c_in = h_cur
+                else:
+                    h_c_in, alpha_coda = self._apply_attnres(sources, slot=2)
+                    attnres_alphas[f"coda_r{r}"] = alpha_coda
                 for lidx in self.parts["coda"]:
                     h_c_in, _ = self.base.run_layer(lidx, h_c_in)
                 coda_by_tier[f"T{r + 1}"] = _rmsnorm_val(h_c_in, self.base.final_norm)
@@ -1646,6 +1667,7 @@ class _PureMuseV5Looped:
             "coda_by_tier": coda_by_tier,
             "gate0_logit": gate0_logit,
             "gate1_logits": gate1_logits,
+            "attnres_alphas": attnres_alphas,
             "prm_logit": prm_logit,
             "prm_prob": prm_prob,
             "express_kv_layers": express_kv_n,
@@ -1659,7 +1681,8 @@ class _PureMuseV5Looped:
                 tensors.append((f"loop.lora.r{ad}.L{lidx}.{proj}.{ab}.q8_0", "U8", [len(raw)], raw))
         for name, vals in (
             ("loop.attnres.queries", [v.data for row in self.ar_w for v in row]),
-            ("loop.attnres.biases", [v.data for row in self.ar_b for v in row]),
+            ("loop.attnres.last_bias", [v.data for v in self.ar_last_b]),
+            ("loop.attnres.prior_biases", [v.data for row in self.ar_prior_b for v in row]),
             ("loop.boundary.b_z", [v.data for row in self.bd_bz for v in row]),
             ("loop.boundary.gamma", [v.data for row in self.bd_gamma for v in row]),
             ("loop.ouro.gate0_w", [v.data for v in self.gate0_w]),
@@ -1769,13 +1792,24 @@ def _run_smoke_test_torch() -> Dict[str, Any]:
     max_abs_diff = float((ref_logits - r1_logits).abs().max().item())
     assert max_abs_diff == 0.0, f"Step-0 R=1 parity FAILED: max_abs_diff={max_abs_diff}"
 
-    # 2. Verify all 4 tiers (T0, T1, T2, T3) + chunked CE + gradient flow across ALL looped modules
+    # 2. Verify all 4 tiers (T0, T1, T2, T3) + pass-through AttnRes init + Gate0 grad-ckpt L13 parity + gradients
     wrapped.train()
     wrapped.freeze_base_for_phase1_or_qalora(freeze_base=True)
     out_all = wrapped.forward_hidden(x_ids, tier="T3", return_all_depths=True, truncated_bptt=False)
     assert set(out_all["coda_by_tier"].keys()) == {"T0", "T1", "T2", "T3"}
     assert out_all["express_kv_layers"] == len(cfg.layer_partitions()["core_b"])
     assert out_all["prm_logit"] is not None and out_all["prm_prob"] is not None
+    # Verify CrossLoopAttnRes slot=0 (r=1) pass-through init: alpha_r1[-1] > 0.98 (NOT 0.50!)
+    alpha_r1 = out_all["attnres_weights"][0]
+    assert float(alpha_r1[..., -1].min().item()) > 0.98, f"CrossLoopAttnRes r=1 init broken: {alpha_r1}"
+    # Verify Gate0 reads L13 (not L29!) identically under gradient_checkpointing=True vs False
+    wrapped.ouro_gate.gate0.weight.data.fill_(0.25)
+    g0_no_ckpt = wrapped.forward_hidden(x_ids, tier="T1")["gate0_logit"].detach()
+    wrapped.cfg.gradient_checkpointing = True
+    g0_ckpt = wrapped.forward_hidden(x_ids, tier="T1")["gate0_logit"].detach()
+    wrapped.cfg.gradient_checkpointing = False
+    wrapped.ouro_gate.gate0.weight.data.zero_()
+    assert float((g0_no_ckpt - g0_ckpt).abs().max().item()) < 1e-5, "Gate0 mismatch under gradient_checkpointing!"
 
     ce_t3 = wrapped.chunked_lm_head_ce_loss(out_all["coda_by_tier"]["T3"], x_ids, chunk_tokens=2)
     prm_loss = F.binary_cross_entropy_with_logits(out_all["prm_logit"], torch.ones_like(out_all["prm_logit"]))
@@ -1866,11 +1900,18 @@ def _run_smoke_test_pure_python() -> Dict[str, Any]:
     max_abs_diff = max(abs(a - b) for a, b in zip(ref_logits, r1_logits))
     assert max_abs_diff == 0.0, f"Step-0 R=1 parity FAILED: max_abs_diff={max_abs_diff}"
 
-    # 2. Verify all 4 tiers (T0, T1, T2, T3) + real reverse-mode autograd across ALL looped modules
+    # 2. Verify all 4 tiers (T0, T1, T2, T3) + AttnRes pass-through init + real reverse-mode autograd across ALL looped modules
     all_out = wrapped.forward(token_id=3, tier="T3", return_all_depths=True)
     assert set(all_out["coda_by_tier"].keys()) == {"T0", "T1", "T2", "T3"}
     assert all_out["express_kv_layers"] == len(cfg.layer_partitions()["core_b"])
     assert all_out["prm_logit"] is not None and 0.0 < all_out["prm_prob"].data < 1.0
+    # Verify CrossLoopAttnRes slot=0 (r=1) pass-through init: alpha_r1 = [0.018, 0.982] -> alpha_r1[-1] > 0.98!
+    alpha_r1 = all_out["attnres_alphas"]["r1"]
+    alpha_r2 = all_out["attnres_alphas"]["r2"]
+    alpha_coda = all_out["attnres_alphas"]["coda_r2"]
+    assert alpha_r1[-1] > 0.98 and alpha_r1[0] < 0.02, f"CrossLoopAttnRes r=1 init broken: {alpha_r1}"
+    assert alpha_r2[-1] > 0.96, f"CrossLoopAttnRes r=2 init broken: {alpha_r2}"
+    assert alpha_coda[-1] > 0.94, f"CrossLoopAttnRes coda init broken: {alpha_coda}"
 
     loss = _Val(0.0)
     for k, lg in enumerate(all_out["logits"]):
