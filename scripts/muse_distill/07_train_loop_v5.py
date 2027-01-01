@@ -1073,6 +1073,72 @@ def load_teacher_topk_cache(cache_dir: Optional[pathlib.Path]) -> List[Dict[str,
     return records
 
 
+def _make_adamw_optimizer(
+    params: Any,
+    lr: float,
+    weight_decay: float = 0.01,
+    use_8bit: bool = True,
+    *,
+    stage_label: str = "",
+) -> Any:
+    """Constructs `bitsandbytes.optim.PagedAdamW8bit` on CUDA when available, else `torch.optim.AdamW`.
+
+    On 32 GiB RTX 5090 GPUs, full-4B Phase 2 / Stage 3 FP32 `torch.optim.AdamW` states alone consume
+    ~16.1 GiB on top of ~16.1 GiB BF16 weights + grads (>31.36 GiB VRAM). `PagedAdamW8bit` reduces
+    optimizer state VRAM ~4x (~4.0 GiB) with automatic host paging under peak pressure.
+    """
+    if not HAS_TORCH:
+        raise RuntimeError("PyTorch is required to construct an optimizer.")
+    raw_items = list(params)
+    param_list: List[Any] = []
+    for item in raw_items:
+        if isinstance(item, dict) and "params" in item:
+            grp = dict(item)
+            grp["params"] = list(grp["params"])
+            param_list.append(grp)
+        else:
+            param_list.append(item)
+
+    label_suffix = f" ({stage_label})" if stage_label else ""
+
+    def _has_non_cuda_param(items: Sequence[Any]) -> bool:
+        for item in items:
+            if isinstance(item, dict):
+                sub = item.get("params", ())
+                if any(getattr(p, "device", None) is not None and p.device.type != "cuda" for p in sub):
+                    return True
+            elif getattr(item, "device", None) is not None and item.device.type != "cuda":
+                return True
+        return False
+
+    fallback_reason = ""
+    if use_8bit and torch.cuda.is_available() and not _has_non_cuda_param(param_list):
+        try:
+            import bitsandbytes as bnb  # type: ignore
+
+            opt = bnb.optim.PagedAdamW8bit(param_list, lr=lr, weight_decay=weight_decay)
+            print(
+                f"[07_train_loop_v5] Optimizer{label_suffix}: PagedAdamW8bit "
+                f"(lr={lr:g}, weight_decay={weight_decay:g})"
+            )
+            return opt
+        except (ImportError, AttributeError, OSError, RuntimeError) as exc:
+            fallback_reason = f"bitsandbytes unavailable ({exc})"
+    elif not use_8bit:
+        fallback_reason = "use_8bit=False"
+    elif not torch.cuda.is_available():
+        fallback_reason = "cuda unavailable"
+    else:
+        fallback_reason = "cpu parameters"
+
+    opt = torch.optim.AdamW(param_list, lr=lr, weight_decay=weight_decay)
+    print(
+        f"[07_train_loop_v5] Optimizer{label_suffix}: torch.optim.AdamW "
+        f"(lr={lr:g}, weight_decay={weight_decay:g}, fallback={fallback_reason})"
+    )
+    return opt
+
+
 def _build_loop_config_from_hf(base: Any, args: argparse.Namespace, overrides: Optional[Dict[str, Any]] = None) -> Any:
     ov = overrides or {}
     return _LOOP_ARCH.LoopArchConfig(
@@ -1250,6 +1316,7 @@ def run_stage1b_looped_kd(
     t_start = time.monotonic()
     phase_steps = {1: max(1, int(args.phase1_steps)), 2: max(1, int(args.phase2_steps))}
     logs: List[Dict[str, Any]] = []
+    optimizers_used: Dict[str, str] = {}
     clamped_total = 0
     anchor_kl_steps = 0
     teacher_steps = 0
@@ -1258,7 +1325,14 @@ def run_stage1b_looped_kd(
         model.freeze_base_for_phase1_or_qalora(freeze_base=(phase == 1))
         trainable = [p for p in model.parameters() if p.requires_grad]
         lr = float(args.lr) if args.lr > 0 else (2e-4 if phase == 1 else 2e-5)
-        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+        opt = _make_adamw_optimizer(
+            trainable,
+            lr=lr,
+            weight_decay=0.01,
+            use_8bit=True,
+            stage_label=f"stage1b_phase{phase}",
+        )
+        optimizers_used[f"phase{phase}"] = type(opt).__name__
         rng = random.Random(args.seed + phase)
         for step in range(phase_steps[phase]):
             if max_wall_seconds > 0.0 and (time.monotonic() - t_start) >= max_wall_seconds:
@@ -1318,6 +1392,10 @@ def run_stage1b_looped_kd(
             opt.step()
             clamped_total += int(m["clamped_tokens"])
             logs.append({"phase": phase, "step": step, **m})
+        opt.zero_grad(set_to_none=True)
+        del opt
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     del frozen_base_ref
     if torch.cuda.is_available():
@@ -1328,6 +1406,7 @@ def run_stage1b_looped_kd(
     tok.save_pretrained(str(out_dir))
     rep: Dict[str, Any] = {
         "stage": "stage1b",
+        "optimizers": optimizers_used,
         "steps_logged": len(logs),
         "teacher_cache_records": len(cached_records),
         "teacher_kd_steps": teacher_steps,
@@ -1503,7 +1582,14 @@ def run_stage3_drgrpo_prm_ouro(args: argparse.Namespace) -> Dict[str, Any]:
     id_traces = _COT_MOD.build_v4_identity_traces()
     ev_mod = _COT_MOD._get_eval_mod()
 
-    opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr) if args.lr > 0 else 5e-6, weight_decay=0.01)
+    opt = _make_adamw_optimizer(
+        model.parameters(),
+        lr=float(args.lr) if args.lr > 0 else 5e-6,
+        weight_decay=0.01,
+        use_8bit=True,
+        stage_label="stage3_drgrpo_prm_ouro",
+    )
+    optimizer_name = type(opt).__name__
     rng = random.Random(args.seed)
     steps_done = 0
     prm_updates = 0
@@ -1629,7 +1715,8 @@ def run_stage3_drgrpo_prm_ouro(args: argparse.Namespace) -> Dict[str, Any]:
             opt.step()
             steps_done += 1
 
-    del ref_model
+    opt.zero_grad(set_to_none=True)
+    del opt, ref_model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -1639,6 +1726,7 @@ def run_stage3_drgrpo_prm_ouro(args: argparse.Namespace) -> Dict[str, Any]:
     report = {
         **plan,
         "executed": True,
+        "optimizer": optimizer_name,
         "prompt_pool_stats": p_stats,
         "steps_done": steps_done,
         "identity_guard_steps": id_steps,
@@ -1704,7 +1792,14 @@ def run_stage4_exl3_qalora(args: argparse.Namespace) -> Dict[str, Any]:
     # 2. Post-EXL3 QA-LoRA Recovery: freeze quantized base W_EXL3, recover r=24 LoRAs + AttnRes/Diag-R64/Ouro/PRM (0 extra bytes!)
     model.freeze_base_for_phase1_or_qalora(freeze_base=True)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable, lr=float(args.lr) if args.lr > 0 else 1e-4, weight_decay=0.01)
+    opt = _make_adamw_optimizer(
+        trainable,
+        lr=float(args.lr) if args.lr > 0 else 1e-4,
+        weight_decay=0.01,
+        use_8bit=True,
+        stage_label="stage4_qalora",
+    )
+    optimizer_name = type(opt).__name__
     cached_records = load_teacher_topk_cache(pathlib.Path(args.teacher_cache)) if getattr(args, "teacher_cache", "") else []
     qalora_pool: List[Dict[str, Any]] = []
     for rec in cached_records:
@@ -1756,11 +1851,16 @@ def run_stage4_exl3_qalora(args: argparse.Namespace) -> Dict[str, Any]:
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         opt.step()
         qa_steps += 1
+    opt.zero_grad(set_to_none=True)
+    del opt
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     sidecar_rep = model.export_loop_sidecar_safetensors(out_dir / "loop_sidecar_qalora.safetensors")
     summary.update(
         {
             "executed": True,
+            "optimizer": optimizer_name,
             "calibration": cal_meta,
             "hessian_tensors_saved": len(hessians),
             "hessian_path": str(hess_path),
@@ -1994,6 +2094,8 @@ def run_smoke_test() -> Dict[str, Any]:
 
     # 8. If PyTorch is installed, also run real Torch Stage 1b (with gradient_checkpointing=True!) + QA-LoRA + Loop-Weighted Hessian smoke!
     torch_checked = False
+    optimizer_cpu_name = None
+    optimizer_cuda_name = None
     if HAS_TORCH:
         base = _LOOP_ARCH._build_tiny_torch_qwen3(n_layers=6, d=16, ff=32, vocab=32, seed=21)
         cfg = _LOOP_ARCH.LoopArchConfig(
@@ -2010,6 +2112,30 @@ def run_smoke_test() -> Dict[str, Any]:
             m_loop, x_in, prompt_len=2, domain="cold_facts", base_v4_r1_hidden=b_r1, phase=1, chunk_tokens=2, backward=True
         )
         assert math.isfinite(step_m["loss"])
+        trainable_cpu = [p for p in m_loop.parameters() if p.requires_grad]
+        opt_cpu = _make_adamw_optimizer(trainable_cpu, lr=1e-3, weight_decay=0.01, use_8bit=True, stage_label="smoke_cpu")
+        assert isinstance(opt_cpu, torch.optim.AdamW)
+        optimizer_cpu_name = type(opt_cpu).__name__
+        opt_cpu.step()
+        opt_cpu.zero_grad(set_to_none=True)
+        opt_fp32 = _make_adamw_optimizer(trainable_cpu, lr=1e-3, weight_decay=0.01, use_8bit=False, stage_label="smoke_fp32")
+        assert isinstance(opt_fp32, torch.optim.AdamW)
+        if torch.cuda.is_available():
+            p_cuda = nn.Parameter(torch.randn(64, 64, device="cuda", dtype=torch.bfloat16))
+            opt_cuda = _make_adamw_optimizer([p_cuda], lr=1e-3, weight_decay=0.01, use_8bit=True, stage_label="smoke_cuda")
+            optimizer_cuda_name = type(opt_cuda).__name__
+            try:
+                import bitsandbytes as _bnb  # noqa: F401
+                assert optimizer_cuda_name == "PagedAdamW8bit", f"Expected PagedAdamW8bit on CUDA, got {optimizer_cuda_name}"
+            except ImportError:
+                assert optimizer_cuda_name == "AdamW", f"Expected AdamW fallback without bitsandbytes, got {optimizer_cuda_name}"
+            (p_cuda.float() ** 2).sum().backward()
+            opt_cuda.step()
+            opt_cuda.zero_grad(set_to_none=True)
+            opt_cuda_fp32 = _make_adamw_optimizer([p_cuda], lr=1e-3, weight_decay=0.01, use_8bit=False, stage_label="smoke_cuda_fp32")
+            assert isinstance(opt_cuda_fp32, torch.optim.AdamW)
+            del p_cuda, opt_cuda, opt_cuda_fp32
+            torch.cuda.empty_cache()
         h_map = accumulate_loop_weighted_hessian_torch(m_loop, [x_in])
         assert len(h_map) == len(m_loop.recursive_loras)
         torch_checked = True
@@ -2028,6 +2154,8 @@ def run_smoke_test() -> Dict[str, Any]:
         "stage1a_quotas_total": sum(MUSE30B_MINING_QUOTAS.values()),
         "stage1a_mcq_option_quote_accepted": res_default.accepted,
         "torch_checked": torch_checked,
+        "optimizer_cpu_fallback": optimizer_cpu_name,
+        "optimizer_cuda": optimizer_cuda_name,
     }
     print(f"[07_train_loop_v5] SMOKE TEST PASSED: {json.dumps(summary)}")
     return summary
