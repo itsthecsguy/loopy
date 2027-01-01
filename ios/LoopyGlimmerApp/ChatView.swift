@@ -4,6 +4,7 @@ import UIKit
 struct ChatView: View {
     @ObservedObject var chat: Chat
     @ObservedObject var bridge: LoopyGlimmerBridge
+    let modelSubtitle: String
     let retry: () -> Void
     @State private var draft = ""
     @State private var position = ScrollPosition(idType: UUID.self, edge: .bottom)
@@ -69,7 +70,7 @@ struct ChatView: View {
             if chat.messages.isEmpty {
                 VStack(spacing: 6) {
                     Text("How can I help?").font(.title2.bold())
-                    Text("Muse Glimmer 30B, running on your iPhone")
+                    Text("\(modelSubtitle), running on your iPhone")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 .allowsHitTesting(false)

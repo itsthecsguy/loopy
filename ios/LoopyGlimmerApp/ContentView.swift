@@ -25,7 +25,7 @@ struct ContentView: View {
         NavigationStack {
             Group {
                 if store.phase == .ready {
-                    ChatView(chat: chat, bridge: bridge, retry: load)
+                    ChatView(chat: chat, bridge: bridge, modelSubtitle: store.target.familyTitle, retry: load)
                 } else {
                     SetupView(store: store)
                 }
@@ -222,9 +222,9 @@ struct SetupView: View {
                 switch store.phase {
                 case .missing:
                     if store.target == .muse4b {
-                        Text("Distilled 4B reasoning model (3.90-bit EXL3, ~2.1 GB). Fast, accurate on-device thinking with a 118 MB 3-layer DFlash-2 drafter.")
+                        Text("Distilled 4B V3 reasoning model (4.0-bit Tied EXL3, ~1.9 GB). Stronger math, Python, Rust, and instruction accuracy with a 118 MB on-policy 3-layer DFlash-2 drafter.")
                     } else if store.target == .muse4bMini {
-                        Text("Ultra-compact 4B reasoning model (2.07-bit EXL3, ~1.2 GB). Fits easily on any phone while sharing the 118 MB 3-layer DFlash-2 drafter.")
+                        Text("Ultra-compact 4B reasoning model (2.07-bit EXL3, ~1.2 GB). Fits easily on any phone with a 118 MB 3-layer DFlash-2 drafter.")
                     } else if store.target == .muse17b {
                         Text("Pocket 1.7B reasoning model (Q4_K GGUF, ~1.0 GB). Built for maximum speed and lowest memory use with a 52 MB 2-layer DFlash-2 drafter.")
                     } else if store.target == .ora19 {
@@ -267,8 +267,11 @@ struct SetupView: View {
         if drafter == .glimmer30B {
             return "\(base) Shares a \(drafter.displaySize) accelerator with other 30B models."
         }
+        if drafter == .muse4BV3 {
+            return "\(base) Includes a \(drafter.displaySize) on-policy 3-layer fast drafter."
+        }
         if drafter == .muse4BV2 {
-            return "\(base) Shares a \(drafter.displaySize) 3-layer fast drafter with other Muse 4B V2 variants."
+            return "\(base) Includes a \(drafter.displaySize) 3-layer fast drafter."
         }
         return "\(base) Includes an optional \(drafter.displaySize) fast drafter."
     }

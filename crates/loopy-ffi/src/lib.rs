@@ -637,7 +637,8 @@ pub unsafe extern "C" fn loopy_glimmer_prepare_slim(
                 return Err("cancelled".into());
             }
         }
-        if !is_drafter {
+        let is_qwen3_gguf = GlimmerConfig::from_gguf(&gguf).is_ok_and(|cfg| cfg.is_qwen3());
+        if !is_drafter && !is_qwen3_gguf {
             prebuild_glimmer_head_1b(&gguf, dir_path, fp)
                 .map_err(|e| format!("failed to build 1-bit head cache: {e}"))?;
         }
@@ -1034,7 +1035,16 @@ impl GlimmerFiles {
         if c.max_tok > 0 {
             opts.max_tok = c.max_tok as usize;
         }
-        opts.head_disk_refine = c.head_disk_refine != 0;
+        // Compact Qwen3 models (1.7B/4B) fit their full `lm_head` comfortably in GPU RAM;
+        // skipping the 1-bit sign-projection head shortlist avoids missing special tokens
+        // like `</think>` on Q4_K tied embeddings while also keeping generation faster.
+        let is_qwen3_target = match &target {
+            GlimmerTargetFile::Exl3(ckpt) => ckpt.config().is_qwen3(),
+            GlimmerTargetFile::Gguf(gguf) => {
+                GlimmerConfig::from_gguf(gguf).is_ok_and(|cfg| cfg.is_qwen3())
+            }
+        };
+        opts.head_disk_refine = c.head_disk_refine != 0 && !is_qwen3_target;
         opts.kv_q8 = c.kv_q8 != 0;
         // Every chat turn takes back the previous reply to drop its thinking. Without room for that in
         // the sliding-window rings, long chats are read again from the start.
@@ -3534,10 +3544,121 @@ mod tests {
                 CStr::from_ptr(err.as_ptr()).to_string_lossy()
             );
             assert_eq!(stats_slim.generated_tokens, 4);
+            assert_eq!(stats_slim.head_disk_refine, 0);
             assert_eq!(out_slim, out);
             loopy_glimmer_destroy(h_slim);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live E2E verification of a Qwen3 GGUF (e.g. Muse-Distill-1.7B-Ora-Q4_K.gguf) through the
+    /// exact iOS slim-prepare + `loopy_glimmer_default_config()` + `loopy_glimmer_chat` C-ABI path.
+    #[test]
+    #[ignore = "requires local Muse-Distill-1.7B GGUF at LOOPY_TEST_MUSE17B"]
+    fn live_qwen3_gguf_ios_default_config_answers_visibly() {
+        let _lock = lock_pack_dir_exclusive();
+        let src = PathBuf::from(
+            std::env::var("LOOPY_TEST_MUSE17B")
+                .expect("set LOOPY_TEST_MUSE17B to Muse-Distill-1.7B-Ora-Q4_K.gguf"),
+        );
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_m17b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slim = dir.join("m17b.slim.gguf");
+        let src_c = CString::new(src.to_string_lossy().as_ref()).unwrap();
+        let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let slim_c = CString::new(slim.to_string_lossy().as_ref()).unwrap();
+        let mut err = [0i8; 1024];
+
+        unsafe extern "C" fn collect_split(
+            piece: *const c_char,
+            is_reasoning: bool,
+            ud: *mut c_void,
+        ) -> bool {
+            let (think, ans) = &mut *(ud as *mut (String, String));
+            let s = CStr::from_ptr(piece).to_string_lossy();
+            if is_reasoning {
+                think.push_str(&s);
+            } else {
+                ans.push_str(&s);
+            }
+            true
+        }
+
+        unsafe {
+            assert_eq!(
+                loopy_glimmer_prepare_slim(
+                    src_c.as_ptr(),
+                    dir_c.as_ptr(),
+                    slim_c.as_ptr(),
+                    false,
+                    None,
+                    std::ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "prepare_slim: {}",
+                CStr::from_ptr(err.as_ptr()).to_string_lossy()
+            );
+            // Qwen3 GGUF skips unused 1-bit head cache.
+            let has_head1b = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|ext| ext == "head1b"));
+            assert!(!has_head1b, "Qwen3 GGUF should not create unused .head1b sidecar");
+
+            let mut cfg = loopy_glimmer_default_config();
+            assert_eq!(cfg.head_disk_refine, 1);
+            cfg.pack_dir = dir_c.as_ptr();
+            let h = loopy_glimmer_create(
+                slim_c.as_ptr(),
+                std::ptr::null(),
+                &cfg,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert!(!h.is_null(), "create: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+
+            let mut info = LoopyGlimmerStats::default();
+            loopy_glimmer_info(h, &mut info);
+            assert_eq!(info.head_disk_refine, 0, "Qwen3 GGUF must force GPU lm_head");
+
+            for (q, expected) in [
+                ("What is the capital of France?", "Paris"),
+                ("What is 15 * 16?", "240"),
+            ] {
+                loopy_glimmer_reset(h);
+                let q_c = CString::new(q).unwrap();
+                let msg = LoopyChatMessage { from_user: true, text: q_c.as_ptr() };
+                let mut acc = (String::new(), String::new());
+                let mut stats = LoopyGlimmerStats::default();
+                assert_eq!(
+                    loopy_glimmer_chat(
+                        h,
+                        &msg,
+                        1,
+                        512,
+                        Some(collect_split),
+                        (&mut acc as *mut (String, String)).cast::<c_void>(),
+                        &mut stats,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    ),
+                    0,
+                    "chat({q}): {}",
+                    CStr::from_ptr(err.as_ptr()).to_string_lossy()
+                );
+                assert_eq!(stats.finish_reason, FINISH_DONE, "prompt '{q}' hit length limit; ans={:?}", acc.1);
+                assert!(
+                    acc.1.contains(expected),
+                    "prompt '{q}' missing '{expected}' in visible answer: {:?}",
+                    acc.1
+                );
+            }
+            loopy_glimmer_destroy(h);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
