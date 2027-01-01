@@ -32,6 +32,9 @@ use loopy_metal::{BufferView, CommandBatch, CommandTiming, MetalBuffer, MetalDev
 
 mod context;
 pub use context::{remove_saved_context, remove_unfinished_context, SavedContext};
+mod loop_v5;
+pub use loop_v5::{LoopEffortMode, LoopTierOverride};
+use loop_v5::{loop_avg_passes_from_counts, LoopScratch};
 
 use crate::error::{EngineError, Result};
 use crate::glimmer_head::{
@@ -942,6 +945,13 @@ pub struct MetalGlimmerEngine {
     exl3_nax: Option<Arc<Exl3Nax>>,
     ops: GlimmerOps,
     scratch: TargetScratch,
+    loop_scratch: Option<LoopScratch>,
+    loop_tier_override: LoopTierOverride,
+    loop_effort: LoopEffortMode,
+    loop_tier_counts: [std::cell::Cell<u32>; 4],
+    record_loop_gates: bool,
+    last_loop_gate0_logits: RefCell<Vec<f32>>,
+    last_loop_gate1_logits: RefCell<Vec<Vec<f32>>>,
     drafter: Option<MetalDFlash2State>,
     tap_layers: Vec<usize>,
     opts: GlimmerMetalOptions,
@@ -1992,6 +2002,13 @@ impl MetalGlimmerEngine {
         };
         nax_check_ms.1 = t_wait.elapsed().as_secs_f64() * 1e3;
 
+        let loop_scratch = if let Some(sc) = weights.loop_sidecar() {
+            Some(LoopScratch::alloc(&device, &cfg, sc, mt)?)
+        } else {
+            None
+        };
+        let loop_tier_override = LoopTierOverride::from_env();
+
         let kernels = opts.kernels.clone();
         let mut engine = Self {
             weights,
@@ -2004,6 +2021,18 @@ impl MetalGlimmerEngine {
             exl3,
             ops,
             scratch,
+            loop_scratch,
+            loop_tier_override,
+            loop_effort: LoopEffortMode::Auto,
+            loop_tier_counts: [
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+            ],
+            record_loop_gates: false,
+            last_loop_gate0_logits: RefCell::new(Vec::new()),
+            last_loop_gate1_logits: RefCell::new(Vec::new()),
             drafter,
             tap_layers: tap_layers.to_vec(),
             opts,
@@ -2491,6 +2520,7 @@ impl MetalGlimmerEngine {
     pub fn device_bytes(&self) -> Result<u64> {
         Ok((self.weights.gpu_bytes()
             + self.scratch.total_bytes
+            + self.loop_scratch.as_ref().map_or(0, |l| l.total_bytes)
             + self.drafter
                 .as_ref()
                 .map_or(0, |d| d.weights.gpu_bytes() + d.total_bytes)) as u64)
@@ -4197,6 +4227,22 @@ impl MetalGlimmerEngine {
         };
         let t_res_split = measure_split.then(Instant::now);
         let mut t_io_split: Option<Instant> = None;
+
+        if self.weights.loop_sidecar().is_some() {
+            self.encode_target_pass_looped(
+                &mut cmd,
+                n_u32,
+                pos0,
+                slot,
+                mode,
+                n_splits,
+                attn_scale,
+                act_q,
+                capture_taps,
+                n_taps,
+                cb_chunk,
+            )?;
+        } else {
         let mut hw_in_flight = if let Some(st) = self.weights.streamer() {
             if st.has_hw_io() {
                 st.layers.len().min(2)
@@ -4353,6 +4399,7 @@ impl MetalGlimmerEngine {
                 }
                 cmd = self.begin_target_cmd("glm_fwd_tail")?;
             }
+        }
         }
 
         // Optional post-last-layer tap (if target_layers includes n_layers).
@@ -7297,6 +7344,7 @@ impl MetalGlimmerEngine {
         stop: &[u32],
     ) -> Result<(Vec<u32>, GlimmerRunStats)> {
         self.reset()?;
+        self.reset_loop_stats();
         let mut stats = GlimmerRunStats {
             prompt_tokens: prompt.len(),
             ..Default::default()
@@ -7305,6 +7353,8 @@ impl MetalGlimmerEngine {
         let first = self.prefill(prompt)?;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
         if max_tokens == 0 {
+            stats.loop_tier_counts = self.loop_tier_counts();
+            stats.loop_avg_passes = loop_avg_passes_from_counts(stats.loop_tier_counts);
             return Ok((Vec::new(), stats));
         }
 
@@ -7312,6 +7362,8 @@ impl MetalGlimmerEngine {
         out.push(first);
         if stop.contains(&first) || max_tokens == 1 {
             stats.generated = out.len();
+            stats.loop_tier_counts = self.loop_tier_counts();
+            stats.loop_avg_passes = loop_avg_passes_from_counts(stats.loop_tier_counts);
             return Ok((out, stats));
         }
         let td = Instant::now();
@@ -7327,6 +7379,8 @@ impl MetalGlimmerEngine {
         stats.decode_secs = td.elapsed().as_secs_f64();
         stats.target_secs = stats.decode_secs;
         stats.generated = out.len();
+        stats.loop_tier_counts = self.loop_tier_counts();
+        stats.loop_avg_passes = loop_avg_passes_from_counts(stats.loop_tier_counts);
         Ok((out, stats))
     }
 
@@ -7384,6 +7438,7 @@ impl MetalGlimmerEngine {
     ) -> Result<(Vec<u32>, GlimmerRunStats)> {
         // Even a reply that ends on its first token starts a new measurement.
         self.verify_ms.clear();
+        self.reset_loop_stats();
         let mut stats = GlimmerRunStats {
             prompt_tokens: prompt.len(),
             ..Default::default()
@@ -7400,6 +7455,8 @@ impl MetalGlimmerEngine {
         out.push(anchor);
         if !on_token(anchor) || stop.contains(&anchor) || max_tokens == 1 {
             stats.generated = out.len();
+            stats.loop_tier_counts = self.loop_tier_counts();
+            stats.loop_avg_passes = loop_avg_passes_from_counts(stats.loop_tier_counts);
             return Ok((out, stats));
         }
 
@@ -7537,6 +7594,8 @@ impl MetalGlimmerEngine {
             stats.selector_cache_misses = self.diag_sel_misses.get();
             stats.target_res_ms = self.diag_target_res_ms.get();
             stats.target_io_ms = self.diag_target_io_ms.get();
+            stats.loop_tier_counts = self.loop_tier_counts();
+            stats.loop_avg_passes = loop_avg_passes_from_counts(stats.loop_tier_counts);
             return Ok((out, stats));
         }
 
@@ -8364,6 +8423,8 @@ impl MetalGlimmerEngine {
         stats.selector_cache_misses = self.diag_sel_misses.get();
         stats.target_res_ms = self.diag_target_res_ms.get();
         stats.target_io_ms = self.diag_target_io_ms.get();
+        stats.loop_tier_counts = self.loop_tier_counts();
+        stats.loop_avg_passes = loop_avg_passes_from_counts(stats.loop_tier_counts);
         Ok((out, stats))
     }
 

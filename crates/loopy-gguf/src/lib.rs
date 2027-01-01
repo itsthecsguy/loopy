@@ -25,7 +25,7 @@ pub use exl3::{
     Exl3CheckpointFormat, Exl3EmbedDesc, Exl3MatrixDesc, Exl3MuseConfig, Exl3NormDesc, Exl3Rate,
     EXL3_CHUNK_K, EXL3_HADAMARD_BLOCK, EXL3_INV_SQRT_128_F32, EXL3_MUL1_BYTESUM_BIAS,
     EXL3_MUL1_K_BIAS_F16_BITS, EXL3_MUL1_K_INV_F16_BITS, EXL3_MUL1_MULT, EXL3_ROWS,
-    EXL3_SLIM_MANIFEST, EXL3_TILE,
+    EXL3_SLIM_MANIFEST, EXL3_TILE, LOOP_SIDECAR_FILENAME,
 };
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};
 pub use pack::{

@@ -28,6 +28,8 @@ struct GlimmerTelemetry {
     var avgTargetHeadMs: Double = 0
     var targetResMs: Double = 0
     var targetIoMs: Double = 0
+    var loopAvgPasses: Double = 0
+    var loopTierCounts: [Int] = [0, 0, 0, 0]
     var headCacheMisses = 0
     var selectorCacheMisses = 0
     var hwIoStreaming = false
@@ -574,6 +576,13 @@ final class LoopyGlimmerBridge: ObservableObject {
                         telemetry.avgTargetHeadMs = stats.avg_target_head_ms
                         telemetry.targetResMs = stats.target_res_ms
                         telemetry.targetIoMs = stats.target_io_ms
+                        telemetry.loopAvgPasses = stats.loop_avg_passes
+                        telemetry.loopTierCounts = [
+                            Int(stats.loop_tier_counts.0),
+                            Int(stats.loop_tier_counts.1),
+                            Int(stats.loop_tier_counts.2),
+                            Int(stats.loop_tier_counts.3),
+                        ]
                         telemetry.headCacheMisses = Int(stats.head_cache_misses)
                         telemetry.selectorCacheMisses = Int(stats.selector_cache_misses)
                     }

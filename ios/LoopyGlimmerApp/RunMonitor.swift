@@ -141,6 +141,13 @@ final class RunMonitor: ObservableObject {
         ]
         // Where the time of a pass goes comes first, right after the version and the device.
         if !t.diagnostics.isEmpty { lines.insert(t.diagnostics, at: 2) }
+        if t.loopTierCounts.reduce(0, +) > 0 {
+            lines.append(String(
+                format: "Loop: avg %.2f passes (T0 %d, T1 %d, T2 %d, T3 %d)",
+                t.loopAvgPasses,
+                t.loopTierCounts[0], t.loopTierCounts[1], t.loopTierCounts[2], t.loopTierCounts[3]
+            ))
+        }
         if let kp = t.kernelProfile, !kp.isEmpty { lines.append("Kernel: \(kp)") }
         if let choice = LoopyGlimmerBridge.memoryChoice { lines.append("Memory choice: \(choice)") }
         if !t.context.isEmpty { lines.append("Context file: \(t.context)") }

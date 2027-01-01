@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use half::f16;
+use loopy_core::glimmer_config::LoopedV5Config;
 use loopy_core::{DFlash2Config, GlimmerConfig, ParamStats};
 use loopy_gguf::exl3::dequantize_exl3_row_f32;
 use loopy_gguf::{
     decode_exl3_wire_to_f16, dequantize_row, dequantize_row_had128_iq2_xxs,
     dequantize_tensor_to_f32, fwht128_block_inplace, fwht128_inplace, Exl3Checkpoint,
-    Exl3Rate as GgufExl3Rate, GgmlType, GgufFile, LoopyPack, PackedLayout, TensorInfo,
-    EXL3_CHUNK_K, EXL3_ROWS,
+    Exl3Rate as GgufExl3Rate, GgmlType, GgufFile, LoopyPack, PackedLayout, SafetensorsFile,
+    TensorInfo, EXL3_CHUNK_K, EXL3_ROWS,
 };
 use loopy_metal::exl3_trellis::{Exl3Mat, Exl3Rate};
 use loopy_metal::inkling2_quant::{Ink2Mat, Ink2ScaleView};
@@ -902,6 +903,441 @@ enum GlimmerWeightSource {
     Exl3(Arc<Exl3Checkpoint>),
 }
 
+/// Q8_0 LoRA pair (`lora_A [rank, in_dim]` and `lora_B [out_dim, rank]`) for one projection.
+#[derive(Clone, Debug)]
+pub struct LoopLoraAdapter {
+    pub lora_a_q8: BufferView,
+    pub lora_b_q8: BufferView,
+    pub in_dim: u32,
+    pub out_dim: u32,
+}
+
+/// Optional per-projection Q8_0 LoRA adapters for one core layer on pass `r >= 1`.
+#[derive(Clone, Debug, Default)]
+pub struct LoopLayerLoras {
+    pub q_proj: Option<LoopLoraAdapter>,
+    pub k_proj: Option<LoopLoraAdapter>,
+    pub v_proj: Option<LoopLoraAdapter>,
+    pub o_proj: Option<LoopLoraAdapter>,
+    pub gate_proj: Option<LoopLoraAdapter>,
+    pub up_proj: Option<LoopLoraAdapter>,
+    pub down_proj: Option<LoopLoraAdapter>,
+}
+
+/// FP16 `CrossLoopAttnRes` buffers (`queries`, `norms`, and FP32 biases).
+#[derive(Clone, Debug)]
+pub struct LoopAttnResWeights {
+    pub queries: Vec<BufferView>,
+    pub norms: Vec<BufferView>,
+    pub last_bias: Vec<f32>,
+    pub prior_biases: Vec<Vec<f32>>,
+}
+
+/// FP16 `DiagGatedRank64Boundary` buffers.
+#[derive(Clone, Debug)]
+pub struct LoopBoundaryWeights {
+    pub norm_prev: BufferView,
+    pub norm_pre: BufferView,
+    pub g_z: Vec<BufferView>,
+    pub u_z: Vec<BufferView>,
+    pub b_z: Vec<BufferView>,
+    pub gamma: Vec<BufferView>,
+    pub w_down: Vec<BufferView>,
+    pub w_up: Vec<BufferView>,
+    pub rank: u32,
+    pub share_proj: bool,
+}
+
+/// FP16 `OuroSurvivalExitGate` buffers (Gate0 after Core-A + Gate1 after Core-B).
+#[derive(Clone, Debug)]
+pub struct LoopOuroWeights {
+    pub norm0: BufferView,
+    pub norm1: BufferView,
+    pub gate0_w: BufferView,
+    pub gate0_b: BufferView,
+    pub gate1_w: Vec<BufferView>,
+    pub gate1_b: Vec<BufferView>,
+}
+
+/// FP16 `TinyPRMValueHead` buffers.
+#[derive(Clone, Debug)]
+pub struct LoopPrmWeights {
+    pub coda_norm: BufferView,
+    pub w1: BufferView,
+    pub b1: BufferView,
+    pub w2: Option<BufferView>,
+    pub b2: Option<BufferView>,
+    pub mlp_hidden: u32,
+}
+
+/// Optional A2 `TwoLaneBirkhoffMHC` FP16 buffers.
+#[derive(Clone, Debug)]
+pub struct LoopMhcWeights {
+    pub norms: Vec<BufferView>,
+    pub beta_projs: Vec<BufferView>,
+    pub beta_biases: Vec<BufferView>,
+}
+
+/// Loaded Muse 4B V4-Loop-Pro (`v5`) sidecar weights on Metal GPU (`Q8_0` LoRAs + `FP16` control).
+pub struct LoopSidecarWeights {
+    pub config: LoopedV5Config,
+    /// `loras[pass_idx - 1][layer_idx]` for `pass_idx in 1..max_loop_passes`.
+    pub loras: Vec<Vec<Option<LoopLayerLoras>>>,
+    pub attnres: Option<LoopAttnResWeights>,
+    pub boundary: Option<LoopBoundaryWeights>,
+    pub ouro: Option<LoopOuroWeights>,
+    pub prm: Option<LoopPrmWeights>,
+    pub mhc: Option<LoopMhcWeights>,
+    pub gpu_bytes: usize,
+    buffer: Arc<MetalBuffer>,
+}
+
+impl LoopSidecarWeights {
+    pub fn buffer(&self) -> &Arc<MetalBuffer> {
+        &self.buffer
+    }
+
+    /// Parses `__metadata__.config_json` from a `loop_sidecar.safetensors` file without uploading
+    /// GPU buffers (used during config auto-detection).
+    pub fn parse_config_from_safetensors(path: &Path) -> Result<LoopedV5Config> {
+        let sf = SafetensorsFile::open(path)?;
+        let fmt = sf.metadata_str("format").unwrap_or("");
+        if fmt != "muse_v5_loop_sidecar" {
+            return Err(EngineError::Unsupported(format!(
+                "{}: unsupported loop sidecar format '{fmt}' (expected 'muse_v5_loop_sidecar')",
+                path.display()
+            )));
+        }
+        let cfg_json = sf.metadata_str("config_json").ok_or_else(|| {
+            EngineError::Unsupported(format!(
+                "{}: missing __metadata__.config_json",
+                path.display()
+            ))
+        })?;
+        Ok(LoopedV5Config::from_loop_arch_json(cfg_json)?)
+    }
+
+    /// Loads all Q8_0 LoRA tensors and FP16 control tensors from `loop_sidecar.safetensors` into
+    /// a single 64-byte-aligned Metal buffer with exact `gpu_bytes` accounting.
+    pub fn load_from_safetensors(
+        device: &MetalDevice,
+        path: &Path,
+        model_cfg: &GlimmerConfig,
+    ) -> Result<Self> {
+        let sf = SafetensorsFile::open(path)?;
+        let fmt = sf.metadata_str("format").unwrap_or("");
+        if fmt != "muse_v5_loop_sidecar" {
+            return Err(EngineError::Unsupported(format!(
+                "{}: unsupported loop sidecar format '{fmt}' (expected 'muse_v5_loop_sidecar')",
+                path.display()
+            )));
+        }
+        let cfg_json = sf.metadata_str("config_json").ok_or_else(|| {
+            EngineError::Unsupported(format!(
+                "{}: missing __metadata__.config_json",
+                path.display()
+            ))
+        })?;
+        let config = LoopedV5Config::from_loop_arch_json(cfg_json)?;
+        if config.core_end > model_cfg.n_layers || config.core_start >= config.core_end {
+            return Err(EngineError::Unsupported(format!(
+                "loop sidecar core bounds {}..{} invalid for n_layers={}",
+                config.core_start, config.core_end, model_cfg.n_layers
+            )));
+        }
+
+        let d = model_cfg.hidden_size;
+        let q_dim = model_cfg.q_dim();
+        let kv_dim = model_cfg.kv_dim();
+        let ff = model_cfg.ff_dim;
+        let n_adapters = config.max_loop_passes.saturating_sub(1).max(1);
+        let max_sources = config.max_loop_passes + 1;
+
+        let mut arena: Vec<u8> = Vec::new();
+        let mut push_bytes = |raw: &[u8]| -> (usize, usize) {
+            let off = align_up(arena.len(), 64);
+            if off > arena.len() {
+                arena.resize(off, 0);
+            }
+            arena.extend_from_slice(raw);
+            (off, raw.len())
+        };
+
+        let expected_q8_bytes = |rows: usize, cols: usize| -> usize {
+            (rows * cols).div_ceil(32) * 34
+        };
+
+        // 1. Q8_0 LoRAs (`loop.lora.r{1,2}.L{il}.{proj}.{lora_A,lora_B}.q8_0`)
+        type LoraSpan = ((usize, usize), (usize, usize), u32, u32);
+        type LayerLoraSpans = [(Option<LoraSpan>, &'static str); 7];
+        let mut lora_spans: Vec<Vec<Option<LayerLoraSpans>>> =
+            vec![vec![None; model_cfg.n_layers]; n_adapters];
+        let proj_specs: [(&'static str, usize, usize); 7] = [
+            ("q_proj", d, q_dim),
+            ("k_proj", d, kv_dim),
+            ("v_proj", d, kv_dim),
+            ("o_proj", q_dim, d),
+            ("gate_proj", d, ff),
+            ("up_proj", d, ff),
+            ("down_proj", ff, d),
+        ];
+        for (ad_i, pass_slots) in lora_spans.iter_mut().enumerate() {
+            let pass_tag = format!("r{}", ad_i + 1);
+            for (il, layer_slot) in pass_slots
+                .iter_mut()
+                .enumerate()
+                .take(config.core_end)
+                .skip(config.core_start)
+            {
+                let mut entries: LayerLoraSpans = proj_specs.map(|(nm, _, _)| (None, nm));
+                let mut any = false;
+                for (pi, &(proj, in_f, out_f)) in proj_specs.iter().enumerate() {
+                    if !config.has_lora_target(proj) {
+                        continue;
+                    }
+                    let a_name = format!("loop.lora.{pass_tag}.L{il}.{proj}.lora_A.q8_0");
+                    let b_name = format!("loop.lora.{pass_tag}.L{il}.{proj}.lora_B.q8_0");
+                    if !sf.contains_tensor(&a_name) && !sf.contains_tensor(&b_name) {
+                        continue;
+                    }
+                    let a_raw = sf.require_u8(&a_name)?;
+                    let b_raw = sf.require_u8(&b_name)?;
+                    let exp_a = expected_q8_bytes(config.lora_rank, in_f);
+                    let exp_b = expected_q8_bytes(out_f, config.lora_rank);
+                    if a_raw.len() != exp_a {
+                        return Err(EngineError::Unsupported(format!(
+                            "{a_name}: expected {exp_a} Q8_0 bytes for [{}, {in_f}], got {}",
+                            config.lora_rank,
+                            a_raw.len()
+                        )));
+                    }
+                    if b_raw.len() != exp_b {
+                        return Err(EngineError::Unsupported(format!(
+                            "{b_name}: expected {exp_b} Q8_0 bytes for [{out_f}, {}], got {}",
+                            config.lora_rank,
+                            b_raw.len()
+                        )));
+                    }
+                    let sa = push_bytes(a_raw);
+                    let sb = push_bytes(b_raw);
+                    entries[pi].0 = Some((sa, sb, in_f as u32, out_f as u32));
+                    any = true;
+                }
+                if any {
+                    *layer_slot = Some(entries);
+                }
+            }
+        }
+
+        // 2. FP16 CrossLoopAttnRes
+        let attnres_spans = if sf.contains_tensor("loop.attnres.queries") {
+            let q_bytes = sf.require_f16("loop.attnres.queries", &[max_sources, d])?;
+            let row_b = d * 2;
+            let mut q_sp = Vec::with_capacity(max_sources);
+            let mut n_sp = Vec::with_capacity(max_sources);
+            for s in 0..max_sources {
+                q_sp.push(push_bytes(&q_bytes[s * row_b..(s + 1) * row_b]));
+                let nw = sf.require_f16(&format!("loop.attnres.norms.{s}.weight"), &[d])?;
+                n_sp.push(push_bytes(nw));
+            }
+            let last_bias = sf.read_f16_as_f32("loop.attnres.last_bias", &[max_sources])?;
+            let prior_flat =
+                sf.read_f16_as_f32("loop.attnres.prior_biases", &[max_sources, max_sources])?;
+            let prior_biases: Vec<Vec<f32>> = prior_flat
+                .chunks_exact(max_sources)
+                .map(<[f32]>::to_vec)
+                .collect();
+            Some((q_sp, n_sp, last_bias, prior_biases))
+        } else {
+            None
+        };
+
+        // 3. FP16 DiagGatedRank64Boundary
+        let boundary_spans = if sf.contains_tensor("loop.boundary.g_z") {
+            let rb = config.boundary_rank;
+            let np = sf.require_f16("loop.boundary.norm_prev.weight", &[d])?;
+            let npre = sf.require_f16("loop.boundary.norm_pre.weight", &[d])?;
+            let gz_all = sf.require_f16("loop.boundary.g_z", &[n_adapters, d])?;
+            let uz_all = sf.require_f16("loop.boundary.u_z", &[n_adapters, d])?;
+            let bz_all = sf.require_f16("loop.boundary.b_z", &[n_adapters, d])?;
+            let gm_all = sf.require_f16("loop.boundary.gamma", &[n_adapters, d])?;
+            let np_sp = push_bytes(np);
+            let npre_sp = push_bytes(npre);
+            let row_b = d * 2;
+            let mut gz_sp = Vec::with_capacity(n_adapters);
+            let mut uz_sp = Vec::with_capacity(n_adapters);
+            let mut bz_sp = Vec::with_capacity(n_adapters);
+            let mut gm_sp = Vec::with_capacity(n_adapters);
+            for b in 0..n_adapters {
+                let lo = b * row_b;
+                let hi = lo + row_b;
+                gz_sp.push(push_bytes(&gz_all[lo..hi]));
+                uz_sp.push(push_bytes(&uz_all[lo..hi]));
+                bz_sp.push(push_bytes(&bz_all[lo..hi]));
+                gm_sp.push(push_bytes(&gm_all[lo..hi]));
+            }
+            let n_proj = if config.share_boundary_proj { 1 } else { n_adapters };
+            let mut wd_sp = Vec::with_capacity(n_proj);
+            let mut wu_sp = Vec::with_capacity(n_proj);
+            for p in 0..n_proj {
+                let wd = sf.require_f16(&format!("loop.boundary.w_down.{p}.weight"), &[rb, d])?;
+                let wu = sf.require_f16(&format!("loop.boundary.w_up.{p}.weight"), &[d, rb])?;
+                wd_sp.push(push_bytes(wd));
+                wu_sp.push(push_bytes(wu));
+            }
+            Some((np_sp, npre_sp, gz_sp, uz_sp, bz_sp, gm_sp, wd_sp, wu_sp, rb as u32, config.share_boundary_proj))
+        } else {
+            None
+        };
+
+        // 4. FP16 OuroSurvivalExitGate
+        let ouro_spans = if sf.contains_tensor("loop.ouro.gate0.weight") {
+            let n0 = push_bytes(sf.require_f16("loop.ouro.norm0.weight", &[d])?);
+            let n1 = push_bytes(sf.require_f16("loop.ouro.norm1.weight", &[d])?);
+            let g0w = push_bytes(sf.require_f16("loop.ouro.gate0.weight", &[1, d])?);
+            let g0b = push_bytes(sf.require_f16("loop.ouro.gate0.bias", &[1])?);
+            let mut g1w = Vec::with_capacity(n_adapters);
+            let mut g1b = Vec::with_capacity(n_adapters);
+            for i in 0..n_adapters {
+                g1w.push(push_bytes(sf.require_f16(&format!("loop.ouro.gate1.{i}.weight"), &[1, d])?));
+                g1b.push(push_bytes(sf.require_f16(&format!("loop.ouro.gate1.{i}.bias"), &[1])?));
+            }
+            Some((n0, n1, g0w, g0b, g1w, g1b))
+        } else {
+            None
+        };
+
+        // 5. FP16 TinyPRMValueHead
+        let prm_spans = if sf.contains_tensor("loop.prm.coda_norm.weight") {
+            let cn = push_bytes(sf.require_f16("loop.prm.coda_norm.weight", &[d])?);
+            if config.prm_hidden_dim > 0 {
+                let mh = config.prm_hidden_dim;
+                let w1 = push_bytes(sf.require_f16("loop.prm.net.0.weight", &[mh, d])?);
+                let b1 = push_bytes(sf.require_f16("loop.prm.net.0.bias", &[mh])?);
+                let w2 = push_bytes(sf.require_f16("loop.prm.net.2.weight", &[1, mh])?);
+                let b2 = push_bytes(sf.require_f16("loop.prm.net.2.bias", &[1])?);
+                Some((cn, w1, b1, Some(w2), Some(b2), mh as u32))
+            } else {
+                let w1 = push_bytes(sf.require_f16("loop.prm.net.weight", &[1, d])?);
+                let b1 = push_bytes(sf.require_f16("loop.prm.net.bias", &[1])?);
+                Some((cn, w1, b1, None, None, 0u32))
+            }
+        } else {
+            None
+        };
+
+        // 6. Optional A2 TwoLaneBirkhoffMHC
+        let mhc_spans = if sf.contains_tensor("loop.mhc_2lane.beta_projs") {
+            let bp_all = sf.require_f16("loop.mhc_2lane.beta_projs", &[n_adapters, d])?;
+            let bb_all = sf.require_f16("loop.mhc_2lane.beta_biases", &[n_adapters])?;
+            let row_b = d * 2;
+            let mut n_sp = Vec::with_capacity(n_adapters);
+            let mut bp_sp = Vec::with_capacity(n_adapters);
+            let mut bb_sp = Vec::with_capacity(n_adapters);
+            for i in 0..n_adapters {
+                n_sp.push(push_bytes(sf.require_f16(&format!("loop.mhc_2lane.norms.{i}.weight"), &[d])?));
+                bp_sp.push(push_bytes(&bp_all[i * row_b..(i + 1) * row_b]));
+                bb_sp.push(push_bytes(&bb_all[i * 2..(i + 1) * 2]));
+            }
+            Some((n_sp, bp_sp, bb_sp))
+        } else {
+            None
+        };
+
+        let aligned_len = align_up(arena.len().max(64), 64);
+        arena.resize(aligned_len, 0);
+        let buffer = device.alloc_shared_init(&arena, Some("glm_v5_loop_sidecar"))?;
+        let gpu_bytes = buffer.len();
+
+        let mk_view = |(offset, len): (usize, usize)| BufferView {
+            buffer: buffer.clone(),
+            offset,
+            len,
+        };
+
+        let mut loras: Vec<Vec<Option<LoopLayerLoras>>> = Vec::with_capacity(n_adapters);
+        for ad_entries in lora_spans {
+            let mut per_layer = Vec::with_capacity(model_cfg.n_layers);
+            for layer_opt in ad_entries {
+                per_layer.push(layer_opt.map(|arr| {
+                    let mk = |idx: usize| -> Option<LoopLoraAdapter> {
+                        arr[idx].0.map(|(sa, sb, in_dim, out_dim)| LoopLoraAdapter {
+                            lora_a_q8: mk_view(sa),
+                            lora_b_q8: mk_view(sb),
+                            in_dim,
+                            out_dim,
+                        })
+                    };
+                    LoopLayerLoras {
+                        q_proj: mk(0),
+                        k_proj: mk(1),
+                        v_proj: mk(2),
+                        o_proj: mk(3),
+                        gate_proj: mk(4),
+                        up_proj: mk(5),
+                        down_proj: mk(6),
+                    }
+                }));
+            }
+            loras.push(per_layer);
+        }
+
+        let attnres = attnres_spans.map(|(qs, ns, last_bias, prior_biases)| LoopAttnResWeights {
+            queries: qs.into_iter().map(&mk_view).collect(),
+            norms: ns.into_iter().map(&mk_view).collect(),
+            last_bias,
+            prior_biases,
+        });
+        let boundary = boundary_spans.map(
+            |(np, npre, gz, uz, bz, gm, wd, wu, rank, share_proj)| LoopBoundaryWeights {
+                norm_prev: mk_view(np),
+                norm_pre: mk_view(npre),
+                g_z: gz.into_iter().map(&mk_view).collect(),
+                u_z: uz.into_iter().map(&mk_view).collect(),
+                b_z: bz.into_iter().map(&mk_view).collect(),
+                gamma: gm.into_iter().map(&mk_view).collect(),
+                w_down: wd.into_iter().map(&mk_view).collect(),
+                w_up: wu.into_iter().map(&mk_view).collect(),
+                rank,
+                share_proj,
+            },
+        );
+        let ouro = ouro_spans.map(|(n0, n1, g0w, g0b, g1w, g1b)| LoopOuroWeights {
+            norm0: mk_view(n0),
+            norm1: mk_view(n1),
+            gate0_w: mk_view(g0w),
+            gate0_b: mk_view(g0b),
+            gate1_w: g1w.into_iter().map(&mk_view).collect(),
+            gate1_b: g1b.into_iter().map(&mk_view).collect(),
+        });
+        let prm = prm_spans.map(|(cn, w1, b1, w2, b2, mlp_hidden)| LoopPrmWeights {
+            coda_norm: mk_view(cn),
+            w1: mk_view(w1),
+            b1: mk_view(b1),
+            w2: w2.map(&mk_view),
+            b2: b2.map(&mk_view),
+            mlp_hidden,
+        });
+        let mhc = mhc_spans.map(|(ns, bps, bbs)| LoopMhcWeights {
+            norms: ns.into_iter().map(&mk_view).collect(),
+            beta_projs: bps.into_iter().map(&mk_view).collect(),
+            beta_biases: bbs.into_iter().map(&mk_view).collect(),
+        });
+
+        Ok(Self {
+            config,
+            loras,
+            attnres,
+            boundary,
+            ouro,
+            prm,
+            mhc,
+            gpu_bytes,
+            buffer,
+        })
+    }
+}
+
 pub struct GlimmerWeights {
     source: GlimmerWeightSource,
     _pack: Option<Arc<LoopyPack>>,
@@ -927,6 +1363,8 @@ pub struct GlimmerWeights {
     pub layers: Vec<GlimmerLayerWeights>,
     /// Double-buffered async layer streamer for layers `n_resident_layers() .. n_layers` (if any).
     pub streamer: Option<GlimmerLayerStreamer>,
+    /// Optional Muse v5 looped-transformer sidecar (`loop_sidecar.safetensors`).
+    pub loop_sidecar: Option<LoopSidecarWeights>,
 }
 
 #[derive(Clone, Debug)]
@@ -1443,13 +1881,17 @@ pub fn glimmer_config_from_exl3(ckpt: &Exl3Checkpoint) -> Result<GlimmerConfig> 
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_string);
-    let looped_v5 = fs::read_to_string(ckpt.dir().join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            let obj = v.get("looped_v5").or_else(|| v.get("muse_loop_v5"))?;
-            serde_json::from_value::<loopy_core::glimmer_config::LoopedV5Config>(obj.clone()).ok()
-        });
+    let looped_v5 = if let Some(sidecar_path) = ckpt.loop_sidecar_path() {
+        Some(LoopSidecarWeights::parse_config_from_safetensors(&sidecar_path)?)
+    } else {
+        fs::read_to_string(ckpt.dir().join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                let obj = v.get("looped_v5").or_else(|| v.get("muse_loop_v5"))?;
+                serde_json::from_value::<LoopedV5Config>(obj.clone()).ok()
+            })
+    };
     let cfg = GlimmerConfig {
         arch: if is_qwen3 {
             GlimmerConfig::QWEN3_ARCH.to_string()
@@ -3157,6 +3599,7 @@ impl GlimmerWeights {
             output_norm,
             layers,
             streamer,
+            loop_sidecar: None,
         })
     }
 
@@ -4047,7 +4490,18 @@ impl GlimmerWeights {
 
         gpu_bytes += extra_gpu_bytes;
 
+        let loop_sidecar = if let Some(sidecar_path) = ckpt.loop_sidecar_path() {
+            let sc = LoopSidecarWeights::load_from_safetensors(&device, &sidecar_path, &config)?;
+            gpu_bytes += sc.gpu_bytes;
+            Some(sc)
+        } else {
+            None
+        };
+
         let mut res_extra: Vec<&MetalBuffer> = Vec::new();
+        if let Some(ref sc) = loop_sidecar {
+            res_extra.push(sc.buffer().as_ref());
+        }
         if let Some(ref h1b) = output_1b {
             res_extra.push(h1b.w_bits.buffer.as_ref());
             res_extra.push(h1b.rnorm.buffer.as_ref());
@@ -4066,6 +4520,9 @@ impl GlimmerWeights {
         }
         let layer_residency = if mode == ResidencyMode::Pinned {
             let mut head = vec![&output_norm.buffer, &output.view.buffer];
+            if let Some(ref sc) = loop_sidecar {
+                head.push(sc.buffer());
+            }
             if let Some(ref meta) = output.exl3 {
                 head.extend([&meta.su.buffer, &meta.sv.buffer]);
             }
@@ -4111,11 +4568,12 @@ impl GlimmerWeights {
             total_params += (emb.logical_rows as u64) * (emb.logical_cols as u64);
             active_params += emb.logical_cols as u64;
         }
+        let sidecar_bytes = loop_sidecar.as_ref().map_or(0, |sc| sc.gpu_bytes);
         let param_stats = ParamStats {
             total_params,
             active_params,
-            total_tensor_bytes: total_all + token_embd.byte_size,
-            active_bytes_per_token: total_all,
+            total_tensor_bytes: total_all + token_embd.byte_size + sidecar_bytes,
+            active_bytes_per_token: total_all + sidecar_bytes,
         };
 
         Ok(Self {
@@ -4139,11 +4597,12 @@ impl GlimmerWeights {
             output_norm,
             layers,
             streamer,
+            loop_sidecar,
         })
     }
 
     /// Estimates total GPU weight bytes for an EXL3 checkpoint (all layers + `lm_head`,
-    /// excluding CPU-only `HAD128_IQ2_XXS` `embed_tokens`).
+    /// excluding CPU-only `HAD128_IQ2_XXS` `embed_tokens`, plus `loop_sidecar.safetensors` if present).
     pub fn estimate_all_resident_exl3_gpu_bytes(ckpt: &Exl3Checkpoint) -> usize {
         let n_layers = ckpt.config().n_layers;
         let layers_sum: usize = (0..n_layers)
@@ -4164,7 +4623,34 @@ impl GlimmerWeights {
         } else {
             0
         };
-        layers_sum + lm_head_bytes + (8 << 20)
+        let sidecar_bytes = ckpt
+            .loop_sidecar_path()
+            .and_then(|p| fs::metadata(p).ok())
+            .map_or(0, |m| m.len() as usize);
+        layers_sum + lm_head_bytes + sidecar_bytes + (8 << 20)
+    }
+
+    pub fn loop_sidecar(&self) -> Option<&LoopSidecarWeights> {
+        self.loop_sidecar.as_ref()
+    }
+
+    /// Attaches a `loop_sidecar.safetensors` to already-loaded target weights (updates
+    /// `config.looped_v5`, `gpu_bytes`, and `param_stats`).
+    pub fn attach_loop_sidecar(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let sc = LoopSidecarWeights::load_from_safetensors(&self.device, path.as_ref(), &self.config)?;
+        if let Some(old) = self.loop_sidecar.take() {
+            self.gpu_bytes = self.gpu_bytes.saturating_sub(old.gpu_bytes);
+            self.param_stats.total_tensor_bytes =
+                self.param_stats.total_tensor_bytes.saturating_sub(old.gpu_bytes);
+            self.param_stats.active_bytes_per_token =
+                self.param_stats.active_bytes_per_token.saturating_sub(old.gpu_bytes);
+        }
+        self.config.looped_v5 = Some(sc.config.clone());
+        self.gpu_bytes += sc.gpu_bytes;
+        self.param_stats.total_tensor_bytes += sc.gpu_bytes;
+        self.param_stats.active_bytes_per_token += sc.gpu_bytes;
+        self.loop_sidecar = Some(sc);
+        Ok(())
     }
 
     pub fn is_exl3(&self) -> bool {

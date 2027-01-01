@@ -85,6 +85,10 @@ typedef struct LoopyGlimmerStats {
     double target_res_ms;
     /** Streamed-layers (+ head GPU) wall time (ms) on one warm streamed verify pass (0 when all resident). */
     double target_io_ms;
+    /** Mean recurrent core passes per token for Muse v5 looped models (0 when unlooped). */
+    double loop_avg_passes;
+    /** Per-tier token counts `[T0, T1, T2, T3]` during the last reply (all zero when unlooped). */
+    uint32_t loop_tier_counts[4];
 } LoopyGlimmerStats;
 
 typedef struct LoopyChatMessage {

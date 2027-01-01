@@ -967,6 +967,10 @@ struct RawRopeParams {
 /// so the redundant `.safetensors` weight shards can be deleted on mobile devices.
 pub const EXL3_SLIM_MANIFEST: &str = "loopy_exl3_slim.json";
 
+/// Filename of the Muse 4B V4-Loop-Pro (v5) looped-transformer sidecar (`Q8_0` LoRAs + `FP16` control).
+/// Preserved during slim EXL3 weight-shard cleanup (`remove_weight_shards`).
+pub const LOOP_SIDECAR_FILENAME: &str = "loop_sidecar.safetensors";
+
 /// Zero-copy EXL3 checkpoint reader supporting both `ora-vllm` sharded checkpoints
 /// (`oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR`) and native `exllamav3/` checkpoints
 /// (both Muse-Glimmer and Qwen3 dense models), as well as slimmed EXL3 directories whose
@@ -1536,6 +1540,8 @@ impl Exl3Checkpoint {
 
     /// Removes redundant `.safetensors` weight shards and `model.safetensors.index.json` inside
     /// `dir` after `<fp>.lpack` and `loopy_exl3_slim.json` have been synced to disk.
+    ///
+    /// Preserves `loop_sidecar.safetensors` so Muse v5 looped checkpoints remain intact in slim mode.
     pub fn remove_weight_shards(dir: impl AsRef<Path>) -> Result<u64> {
         let dir = dir.as_ref();
         let mut removed = 0u64;
@@ -1546,6 +1552,9 @@ impl Exl3Checkpoint {
                 continue;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == LOOP_SIDECAR_FILENAME {
+                continue;
+            }
             if name.ends_with(".safetensors") || name == "model.safetensors.index.json" {
                 let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 std::fs::remove_file(&path)?;
@@ -1557,6 +1566,12 @@ impl Exl3Checkpoint {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Path to `loop_sidecar.safetensors` inside this checkpoint directory, if present.
+    pub fn loop_sidecar_path(&self) -> Option<PathBuf> {
+        let p = self.dir.join(LOOP_SIDECAR_FILENAME);
+        p.is_file().then_some(p)
     }
 
     /// Returns `true` when this EXL3 directory has been slimmed (weights live exclusively in
@@ -3003,5 +3018,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn slim_exl3_preserves_loop_sidecar_safetensors() {
+        let dir = std::env::temp_dir().join(format!("loopy_exl3_slim_sidecar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let d = 256usize;
+        let hd = 128usize;
+        let ff = 256usize;
+        let vocab = 16usize;
+        let mul1 = EXL3_MUL1_MULT.to_le_bytes().to_vec();
+        let make_bf16 = |n: usize, base: f32| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    let v = base + (i as f32) * 1e-3;
+                    ((v.to_bits() >> 16) as u16).to_le_bytes()
+                })
+                .collect()
+        };
+        let mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+        for (hf_name, r, c) in [
+            ("model.layers.0.self_attn.q_proj", 4 * hd, d),
+            ("model.layers.0.self_attn.k_proj", hd, d),
+            ("model.layers.0.self_attn.v_proj", hd, d),
+            ("model.layers.0.self_attn.o_proj", d, 4 * hd),
+            ("model.layers.0.mlp.gate_proj", ff, d),
+            ("model.layers.0.mlp.up_proj", ff, d),
+            ("model.layers.0.mlp.down_proj", d, ff),
+        ] {
+            let rate = Exl3Rate::K2;
+            let trellis = vec![0u8; (c / 16) * (r / 16) * 8 * rate.k2() * 2];
+            let su: Vec<u8> = (0..c).flat_map(|_| f16::from_f32(1.0).to_le_bytes()).collect();
+            let sv: Vec<u8> = (0..r).flat_map(|_| f16::from_f32(1.0).to_le_bytes()).collect();
+            tensors.push((format!("{hf_name}.trellis"), "I16", vec![c / 16, r / 16, 8 * rate.k2()], trellis));
+            tensors.push((format!("{hf_name}.suh"), "F16", vec![c], su));
+            tensors.push((format!("{hf_name}.svh"), "F16", vec![r], sv));
+            tensors.push((format!("{hf_name}.mul1"), "I32", vec![], mul1.clone()));
+        }
+        for (nm, len) in [
+            ("model.layers.0.input_layernorm.weight", d),
+            ("model.layers.0.post_attention_layernorm.weight", d),
+            ("model.layers.0.self_attn.q_norm.weight", hd),
+            ("model.layers.0.self_attn.k_norm.weight", hd),
+            ("model.norm.weight", d),
+        ] {
+            tensors.push((nm.into(), "BF16", vec![len], make_bf16(len, 1.0)));
+        }
+        tensors.push((
+            "model.embed_tokens.weight".into(),
+            "BF16",
+            vec![vocab, d],
+            make_bf16(vocab * d, 0.0),
+        ));
+        let borrowed: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone()))
+            .collect();
+        write_safetensors(&dir.join("model.safetensors"), &borrowed);
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "qwen3",
+                "num_hidden_layers": 1,
+                "hidden_size": d,
+                "intermediate_size": ff,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "head_dim": hd,
+                "vocab_size": vocab,
+                "tie_word_embeddings": true,
+                "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Write a real loop_sidecar.safetensors alongside model.safetensors.
+        let sidecar_path = dir.join(LOOP_SIDECAR_FILENAME);
+        let sidecar_bytes = b"dummy-sidecar-payload-preserved-across-slim";
+        std::fs::write(&sidecar_path, sidecar_bytes).unwrap();
+
+        let ckpt = Exl3Checkpoint::open(&dir).unwrap();
+        assert_eq!(ckpt.loop_sidecar_path(), Some(sidecar_path.clone()));
+        let fp = ckpt.fingerprint();
+        drop(ckpt);
+
+        // Slim the checkpoint: writes manifest and removes weight shards.
+        Exl3Checkpoint::write_slim_manifest(&dir, fp).unwrap();
+        let removed = Exl3Checkpoint::remove_weight_shards(&dir).unwrap();
+        assert!(removed > 0, "model.safetensors should be removed");
+        assert!(!dir.join("model.safetensors").exists());
+        assert!(
+            sidecar_path.is_file(),
+            "loop_sidecar.safetensors MUST be preserved by remove_weight_shards!"
+        );
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar_bytes);
+
+        // Reopen in slim mode and verify loop_sidecar_path is still auto-detected!
+        let slim_ckpt = Exl3Checkpoint::open(&dir).unwrap();
+        assert!(slim_ckpt.is_slim());
+        assert_eq!(slim_ckpt.fingerprint(), fp);
+        assert_eq!(slim_ckpt.loop_sidecar_path(), Some(sidecar_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

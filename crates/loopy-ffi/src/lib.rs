@@ -16,7 +16,7 @@ use loopy_engine::glimmer_residency::gpu_limit;
 use loopy_engine::{
     glimmer_config_from_exl3, prebuild_glimmer_head_1b, remove_saved_context,
     remove_unfinished_context, GlimmerHeadMode, GlimmerMetalOptions, GlimmerRunStats,
-    MetalGlimmerEngine,
+    LoopEffortMode, MetalGlimmerEngine,
 };
 use loopy_gguf::{
     glimmer_reasoning_strength, ChatMessage, ChatRole, DFlash2CompactPreset, Exl3Checkpoint,
@@ -73,6 +73,8 @@ pub struct LoopyGlimmerStats {
     pub hw_io_streaming: u8,
     pub target_res_ms: f64,
     pub target_io_ms: f64,
+    pub loop_avg_passes: f64,
+    pub loop_tier_counts: [u32; 4],
 }
 
 const FINISH_DONE: u32 = 0;
@@ -367,6 +369,8 @@ impl LoopyGlimmerHandle {
             st.selector_cache_misses = stats.selector_cache_misses.min(u32::MAX as usize) as u32;
             st.target_res_ms = stats.target_res_ms;
             st.target_io_ms = stats.target_io_ms;
+            st.loop_avg_passes = stats.loop_avg_passes;
+            st.loop_tier_counts = stats.loop_tier_counts;
         }
         Ok(())
     }
@@ -1142,6 +1146,7 @@ impl GlimmerFiles {
         } else {
             glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
         };
+        engine.set_loop_effort(LoopEffortMode::from_reasoning_strength(reasoning_strength));
         let mut prompt = ChatPrompt::new_for_arch(tokenizer, reasoning_strength, engine.config().is_qwen3());
         prompt.shorten_long = self.cfg.shorten_long_messages != 0;
         prompt.set_runtime_context(self.runtime_context.clone());
@@ -3606,6 +3611,298 @@ mod tests {
             assert_eq!(stats_slim.generated_tokens, 4);
             assert_eq!(stats_slim.head_disk_refine, 0);
             assert_eq!(out_slim, out);
+            assert_eq!(stats_slim.loop_tier_counts, [0, 0, 0, 0]);
+            assert_eq!(stats_slim.loop_avg_passes, 0.0);
+            loopy_glimmer_destroy(h_slim);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exl3_looped_v5_slim_prepare_preserves_sidecar_and_matches_full() {
+        let _pack_wr = lock_pack_dir_exclusive();
+        let dir = std::env::temp_dir().join(format!("loopy_ffi_exl3_v5_slim_{}", std::process::id()));
+        let model_dir = dir.join("model");
+        let pack_dir = dir.join("packs");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        let n_layers = 6usize;
+        let d = 256usize;
+        let hd = 128usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 2usize;
+        let ff = 256usize;
+        let vocab = 128usize;
+        let mul1 = loopy_gguf::EXL3_MUL1_MULT.to_le_bytes().to_vec();
+
+        let st_rng = std::cell::Cell::new(0x51DE_F00Du64);
+        let next_u64 = || {
+            let mut x = st_rng.get();
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            st_rng.set(x);
+            x
+        };
+        let make_bf16 = |len: usize, base: f32, amp: f32| -> Vec<u8> {
+            (0..len)
+                .flat_map(|_| {
+                    let u = ((next_u64() >> 40) as f32) / ((1u64 << 24) as f32);
+                    let v = base + (u * 2.0 - 1.0) * amp;
+                    ((v.to_bits() >> 16) as u16).to_le_bytes()
+                })
+                .collect()
+        };
+
+        let mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+        for il in 0..n_layers {
+            for (hf_name, r, c) in [
+                (format!("model.layers.{il}.self_attn.q_proj"), d, d),
+                (format!("model.layers.{il}.self_attn.k_proj"), d, d),
+                (format!("model.layers.{il}.self_attn.v_proj"), d, d),
+                (format!("model.layers.{il}.self_attn.o_proj"), d, d),
+                (format!("model.layers.{il}.mlp.gate_proj"), ff, d),
+                (format!("model.layers.{il}.mlp.up_proj"), ff, d),
+                (format!("model.layers.{il}.mlp.down_proj"), d, ff),
+            ] {
+                let rate = loopy_gguf::Exl3Rate::K2;
+                let n_words = (c / 16) * (r / 16) * 8 * rate.k2();
+                let trellis: Vec<u8> = (0..n_words)
+                    .flat_map(|_| ((next_u64() as i16) & 0x0FFF).to_le_bytes())
+                    .collect();
+                let su = loopy_gguf::quantize_row_f16(&vec![1.0f32; c]);
+                let sv = loopy_gguf::quantize_row_f16(&vec![0.05f32; r]);
+                tensors.push((format!("{hf_name}.trellis"), "I16", vec![c / 16, r / 16, 8 * rate.k2()], trellis));
+                tensors.push((format!("{hf_name}.suh"), "F16", vec![c], su));
+                tensors.push((format!("{hf_name}.svh"), "F16", vec![r], sv));
+                tensors.push((format!("{hf_name}.mul1"), "I32", vec![], mul1.clone()));
+            }
+            tensors.push((format!("model.layers.{il}.input_layernorm.weight"), "BF16", vec![d], make_bf16(d, 1.0, 0.05)));
+            tensors.push((format!("model.layers.{il}.post_attention_layernorm.weight"), "BF16", vec![d], make_bf16(d, 1.0, 0.05)));
+            tensors.push((format!("model.layers.{il}.self_attn.q_norm.weight"), "BF16", vec![hd], make_bf16(hd, 1.0, 0.05)));
+            tensors.push((format!("model.layers.{il}.self_attn.k_norm.weight"), "BF16", vec![hd], make_bf16(hd, 1.0, 0.05)));
+        }
+        tensors.push(("model.norm.weight".into(), "BF16", vec![d], make_bf16(d, 1.0, 0.05)));
+        tensors.push(("model.embed_tokens.weight".into(), "BF16", vec![vocab, d], make_bf16(vocab * d, 0.0, 0.2)));
+
+        let write_st = |path: &std::path::Path, meta: Option<&str>, ts: &[(String, &str, Vec<usize>, Vec<u8>)]| {
+            let mut hdr = String::from("{");
+            let mut first = true;
+            if let Some(m) = meta {
+                hdr.push_str("\"__metadata__\":");
+                hdr.push_str(m);
+                first = false;
+            }
+            let mut off = 0usize;
+            for (name, dt, sh, data) in ts {
+                if !first {
+                    hdr.push(',');
+                }
+                first = false;
+                let end = off + data.len();
+                let sh_s: Vec<String> = sh.iter().map(|s| s.to_string()).collect();
+                hdr.push_str(&format!(
+                    "\"{name}\":{{\"dtype\":\"{dt}\",\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+                    sh_s.join(",")
+                ));
+                off = end;
+            }
+            hdr.push('}');
+            while !hdr.len().is_multiple_of(8) {
+                hdr.push(' ');
+            }
+            let mut out = Vec::with_capacity(8 + hdr.len() + off);
+            out.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for (_, _, _, data) in ts {
+                out.extend_from_slice(data);
+            }
+            std::fs::write(path, out).unwrap();
+        };
+
+        write_st(&model_dir.join("model.safetensors"), None, &tensors);
+
+        // Build minimal valid loop_sidecar.safetensors (r32_qkvod, core L1..L5, Ouro forcing T2/T3)
+        let f16_bytes = |n: usize, val: f32| -> Vec<u8> {
+            loopy_gguf::quantize_row_f16(&vec![val; n])
+        };
+        let q8_scale = loopy_gguf::quantize_row_f16(&[0.01f32]);
+        let q8_bytes = |rows: usize, cols: usize| -> Vec<u8> {
+            let n_blk = (rows * cols).div_ceil(32);
+            let mut out = Vec::with_capacity(n_blk * 34);
+            for _ in 0..n_blk {
+                out.extend_from_slice(&q8_scale);
+                out.extend_from_slice(&[5u8; 32]);
+            }
+            out
+        };
+        let mut sc_tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+        for il in 1..5usize {
+            for (proj, of, inf) in [
+                ("q_proj", d, d),
+                ("k_proj", d, d),
+                ("v_proj", d, d),
+                ("o_proj", d, d),
+                ("down_proj", d, ff),
+            ] {
+                for ad in 1..=2usize {
+                    let ra = q8_bytes(32, inf);
+                    let rb = q8_bytes(of, 32);
+                    sc_tensors.push((format!("loop.lora.r{ad}.L{il}.{proj}.lora_A.q8_0"), "U8", vec![ra.len()], ra));
+                    sc_tensors.push((format!("loop.lora.r{ad}.L{il}.{proj}.lora_B.q8_0"), "U8", vec![rb.len()], rb));
+                }
+            }
+        }
+        sc_tensors.push(("loop.attnres.queries".into(), "F16", vec![4, d], f16_bytes(4 * d, 0.0)));
+        for s in 0..4 {
+            sc_tensors.push((format!("loop.attnres.norms.{s}.weight"), "F16", vec![d], f16_bytes(d, 1.0)));
+        }
+        sc_tensors.push(("loop.attnres.last_bias".into(), "F16", vec![4], f16_bytes(4, 2.0)));
+        sc_tensors.push(("loop.attnres.prior_biases".into(), "F16", vec![4, 4], f16_bytes(16, 0.0)));
+        sc_tensors.push(("loop.boundary.norm_prev.weight".into(), "F16", vec![d], f16_bytes(d, 1.0)));
+        sc_tensors.push(("loop.boundary.norm_pre.weight".into(), "F16", vec![d], f16_bytes(d, 1.0)));
+        sc_tensors.push(("loop.boundary.g_z".into(), "F16", vec![2, d], f16_bytes(2 * d, 0.0)));
+        sc_tensors.push(("loop.boundary.u_z".into(), "F16", vec![2, d], f16_bytes(2 * d, 0.0)));
+        sc_tensors.push(("loop.boundary.b_z".into(), "F16", vec![2, d], f16_bytes(2 * d, -2.0)));
+        sc_tensors.push(("loop.boundary.gamma".into(), "F16", vec![2, d], f16_bytes(2 * d, 0.1)));
+        for p in 0..2 {
+            sc_tensors.push((format!("loop.boundary.w_down.{p}.weight"), "F16", vec![16, d], f16_bytes(16 * d, 0.05)));
+            sc_tensors.push((format!("loop.boundary.w_up.{p}.weight"), "F16", vec![d, 16], f16_bytes(d * 16, 0.05)));
+        }
+        sc_tensors.push(("loop.ouro.norm0.weight".into(), "F16", vec![d], f16_bytes(d, 1.0)));
+        sc_tensors.push(("loop.ouro.norm1.weight".into(), "F16", vec![d], f16_bytes(d, 1.0)));
+        sc_tensors.push(("loop.ouro.gate0.weight".into(), "F16", vec![1, d], f16_bytes(d, 0.0)));
+        sc_tensors.push(("loop.ouro.gate0.bias".into(), "F16", vec![1], f16_bytes(1, -4.0)));
+        for i in 0..2 {
+            sc_tensors.push((format!("loop.ouro.gate1.{i}.weight"), "F16", vec![1, d], f16_bytes(d, 0.0)));
+            sc_tensors.push((format!("loop.ouro.gate1.{i}.bias"), "F16", vec![1], f16_bytes(1, -4.0)));
+        }
+        let cfg_inner = format!(
+            "{{\\\"n_layers\\\":{n_layers},\\\"hidden_size\\\":{d},\\\"intermediate_size\\\":{ff},\\\"num_attention_heads\\\":{n_heads},\\\"num_key_value_heads\\\":{n_kv_heads},\\\"head_dim\\\":{hd},\\\"vocab_size\\\":{vocab},\\\"topology\\\":\\\"core_24x2\\\",\\\"residual_mode\\\":\\\"attnres\\\",\\\"lora_preset\\\":\\\"r32_qkvod\\\",\\\"max_loops\\\":3,\\\"boundary_rank\\\":16,\\\"prm_hidden_dim\\\":0}}"
+        );
+        let sidecar_meta = format!(
+            "{{\"format\":\"muse_v5_loop_sidecar\",\"config_json\":\"{cfg_inner}\",\"lora_quant\":\"Q8_0\",\"control_dtype\":\"F16\"}}"
+        );
+        let sidecar_path = model_dir.join(loopy_gguf::LOOP_SIDECAR_FILENAME);
+        write_st(&sidecar_path, Some(&sidecar_meta), &sc_tensors);
+
+        let cfg_json = format!(
+            "{{\"model_type\":\"qwen3\",\"num_hidden_layers\":{n_layers},\"hidden_size\":{d},\"intermediate_size\":{ff},\"num_attention_heads\":{n_heads},\"num_key_value_heads\":{n_kv_heads},\"head_dim\":{hd},\"vocab_size\":{vocab},\"tie_word_embeddings\":true,\"quantization_config\":{{\"quant_method\":\"exl3\",\"codebook\":\"mul1\"}}}}"
+        );
+        std::fs::write(model_dir.join("config.json"), cfg_json).unwrap();
+
+        let mut vocab_entries = Vec::with_capacity(vocab);
+        for i in 0..vocab {
+            let ch = if (32..127).contains(&i) {
+                match i as u8 as char {
+                    '"' => "\\\"".to_string(),
+                    '\\' => "\\\\".to_string(),
+                    c => c.to_string(),
+                }
+            } else {
+                format!("<tok_{i}>")
+            };
+            vocab_entries.push(format!("\"{ch}\":{i}"));
+        }
+        std::fs::write(
+            model_dir.join("tokenizer.json"),
+            format!(
+                "{{\"version\":\"1.0\",\"added_tokens\":[],\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[]}}}}",
+                vocab_entries.join(",")
+            ),
+        )
+        .unwrap();
+        std::fs::write(model_dir.join("tokenizer_config.json"), "{}").unwrap();
+
+        let m_c = CString::new(model_dir.to_str().unwrap()).unwrap();
+        let p_c = CString::new(pack_dir.to_str().unwrap()).unwrap();
+        let mut err = [0i8; 512];
+
+        unsafe extern "C" fn collect_tok(text: *const c_char, _r: bool, ud: *mut c_void) -> bool {
+            let out = &mut *ud.cast::<String>();
+            if !text.is_null() {
+                out.push_str(&CStr::from_ptr(text).to_string_lossy());
+            }
+            true
+        }
+
+        unsafe {
+            let mut cfg = loopy_glimmer_default_config();
+            cfg.ctx_len = 64;
+            cfg.max_tok = 16;
+            cfg.raw_prompt = 1;
+            cfg.reasoning_strength = 256; // EffortMode::Max -> allows T3!
+            cfg.pack_dir = p_c.as_ptr();
+
+            let h = loopy_glimmer_create(m_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h.is_null(), "create failed: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            assert!((*h).engine.is_looped_v5(), "EXL3 dir with loop_sidecar must auto-enable looped v5");
+            let prompt = CString::new("hi").unwrap();
+            let mut out = String::new();
+            let mut st = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h,
+                    prompt.as_ptr(),
+                    3,
+                    Some(collect_tok),
+                    (&mut out as *mut String).cast::<c_void>(),
+                    &mut st,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "generate failed: {}",
+                CStr::from_ptr(err.as_ptr()).to_string_lossy()
+            );
+            assert_eq!(st.generated_tokens, 3);
+            assert!(st.loop_tier_counts[3] > 0, "EffortMode::Max with negative gate1 bias should reach T3, got {:?}", st.loop_tier_counts);
+            assert!((st.loop_avg_passes - 3.0).abs() < 1e-6);
+            loopy_glimmer_destroy(h);
+
+            // Slim EXL3 conversion MUST delete model.safetensors and PRESERVE loop_sidecar.safetensors!
+            assert_eq!(
+                loopy_glimmer_prepare_slim(
+                    m_c.as_ptr(),
+                    p_c.as_ptr(),
+                    m_c.as_ptr(),
+                    false,
+                    None,
+                    std::ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0,
+                "prepare_slim failed: {}",
+                CStr::from_ptr(err.as_ptr()).to_string_lossy()
+            );
+            assert!(!model_dir.join("model.safetensors").exists());
+            assert!(sidecar_path.is_file(), "loop_sidecar.safetensors MUST survive prepare_slim!");
+
+            let h_slim = loopy_glimmer_create(m_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h_slim.is_null(), "slim create failed: {}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+            assert!((*h_slim).engine.is_looped_v5(), "slim EXL3 must still auto-load loop_sidecar.safetensors!");
+            let mut out_slim = String::new();
+            let mut st_slim = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_slim,
+                    prompt.as_ptr(),
+                    3,
+                    Some(collect_tok),
+                    (&mut out_slim as *mut String).cast::<c_void>(),
+                    &mut st_slim,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!(out_slim, out, "slim looped EXL3 output must match full looped EXL3 bit-for-bit");
+            assert_eq!(st_slim.loop_tier_counts, st.loop_tier_counts);
+            assert!((st_slim.loop_avg_passes - st.loop_avg_passes).abs() < 1e-6);
             loopy_glimmer_destroy(h_slim);
         }
 

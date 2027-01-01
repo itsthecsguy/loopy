@@ -342,6 +342,16 @@ pub(crate) mod backend {
             stats.generated,
             stats.decode_tok_per_sec()
         );
+        if stats.loop_tier_counts.iter().any(|&c| c > 0) {
+            eprintln!(
+                "[loop] avg {:.2} passes (T0={}, T1={}, T2={}, T3={})",
+                stats.loop_avg_passes,
+                stats.loop_tier_counts[0],
+                stats.loop_tier_counts[1],
+                stats.loop_tier_counts[2],
+                stats.loop_tier_counts[3],
+            );
+        }
         if draft_len > 0 {
             eprintln!(
                 "[dflash2] {} verify steps, {:.2} tokens per step, {} / {} drafts accepted ({} / {} of them lookup tokens), accept hist {:?}, draft {:.1} ms, target {:.1} ms",

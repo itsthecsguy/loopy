@@ -32,6 +32,7 @@ pub struct SafetensorsFile {
     path: PathBuf,
     mmap: Arc<Mmap>,
     data_start: usize,
+    metadata: HashMap<String, String>,
     tensors: HashMap<String, SafetensorsTensorInfo>,
 }
 
@@ -69,10 +70,18 @@ impl SafetensorsFile {
         let raw_map: HashMap<String, serde_json::Value> = serde_json::from_str(header_str)
             .map_err(|e| GgufError::SafetensorsError(format!("invalid JSON header: {e}")))?;
 
+        let mut metadata = HashMap::new();
         let mut tensors = HashMap::with_capacity(raw_map.len());
         let payload_len = mmap.len() - data_start;
         for (name, val) in raw_map {
             if name == "__metadata__" {
+                if let Some(obj) = val.as_object() {
+                    for (mk, mv) in obj {
+                        if let Some(s) = mv.as_str() {
+                            metadata.insert(mk.clone(), s.to_string());
+                        }
+                    }
+                }
                 continue;
             }
             let entry: RawTensorEntry = serde_json::from_value(val).map_err(|e| {
@@ -98,8 +107,17 @@ impl SafetensorsFile {
             path: path_buf,
             mmap,
             data_start,
+            metadata,
             tensors,
         })
+    }
+
+    pub fn metadata(&self) -> &HashMap<String, String> {
+        &self.metadata
+    }
+
+    pub fn metadata_str(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).map(String::as_str)
     }
 
     pub fn path(&self) -> &Path {
@@ -163,6 +181,18 @@ impl SafetensorsFile {
     /// Returns raw F16 bytes after checking dtype, shape, and byte size.
     pub fn require_f16(&self, name: &str, expected_shape: &[usize]) -> Result<&[u8]> {
         self.require_typed(name, "F16", 2, expected_shape)
+    }
+
+    /// Returns raw U8 bytes after checking dtype (`"U8"`).
+    pub fn require_u8(&self, name: &str) -> Result<&[u8]> {
+        let info = self.tensor_info(name)?;
+        if info.dtype != "U8" {
+            return Err(GgufError::InvalidTensorShape {
+                name: name.to_string(),
+                reason: format!("expected dtype U8, got {}", info.dtype),
+            });
+        }
+        self.tensor_bytes(name)
     }
 
     fn require_typed(

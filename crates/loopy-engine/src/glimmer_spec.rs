@@ -58,6 +58,10 @@ pub struct GlimmerRunStats {
     pub head_cache_misses: usize,
     /// Total DFlash-2 selector (`prev` + `next`) row cache misses (`pread`s) during decode.
     pub selector_cache_misses: usize,
+    /// Mean recurrent core passes per token (0.0 for unlooped models; T0=0, T1=1, T2=2, T3=3).
+    pub loop_avg_passes: f64,
+    /// Per-tier token counts `[T0, T1, T2, T3]` during the reply (all zero for unlooped models).
+    pub loop_tier_counts: [u32; 4],
 }
 
 impl GlimmerRunStats {

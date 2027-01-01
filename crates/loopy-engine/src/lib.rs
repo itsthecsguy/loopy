@@ -63,11 +63,13 @@ pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput,
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use glimmer::{
     remove_saved_context, remove_unfinished_context, thermal_governor_policy, GlimmerMetalOptions,
-    GlimmerNax, HeadMode as GlimmerHeadMode, MetalGlimmerEngine, SavedContext, ThermalGovernorPolicy,
+    GlimmerNax, HeadMode as GlimmerHeadMode, LoopEffortMode, LoopTierOverride, MetalGlimmerEngine,
+    SavedContext, ThermalGovernorPolicy,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use glimmer_weights::{
     glimmer_config_from_exl3, prebuild_glimmer_head_1b, DFlash2Weights, GlimmerWeights,
+    LoopSidecarWeights,
 };
 pub use glimmer_spec::{GlimmerBatchRunStats, GlimmerRunStats, GLM_MAX_BATCH};
 #[cfg(any(target_os = "macos", target_os = "ios"))]

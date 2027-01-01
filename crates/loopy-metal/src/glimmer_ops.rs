@@ -283,6 +283,116 @@ pub struct GlmQ8LoraParams {
     pub _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmQ8LoraDirectParams {
+    pub n_tok: u32,
+    pub in_dim: u32,
+    pub out_dim: u32,
+    pub rank: u32,
+    pub x_stride: u32,
+    pub y_stride: u32,
+    pub scale: f32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmV5AttnResParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub stride: u32,
+    pub src_slot_stride: u32,
+    pub m: u32,
+    pub eps: f32,
+    pub bias0: f32,
+    pub bias1: f32,
+    pub bias2: f32,
+    pub bias3: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmV5BoundaryParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub rank: u32,
+    pub stride: u32,
+    pub eps: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmV5OuroGateParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub stride: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmV5PrmParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub mlp_hidden: u32,
+    pub stride: u32,
+    pub eps: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmV5MhcParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub stride: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmV5CopyParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub src_stride: u32,
+    pub dst_stride: u32,
+    pub match_val: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmKvExpressModeParams {
+    pub n_tok: u32,
+    pub n_kv_heads: u32,
+    pub hd: u32,
+    pub rope_dim: u32,
+    pub k_stride: u32,
+    pub v_stride: u32,
+    pub kv_dim: u32,
+    pub kv_slot_stride: u32,
+    pub pos0: u32,
+    pub slot0: u32,
+    pub mode: u32,
+    pub is_swa: u32,
+    pub rope_mode: u32,
+    pub eps: f32,
+    pub kv_format: u32,
+    pub n_sinks: u32,
+    pub shared_prefix_len: u32,
+    pub _pad0: u32,
+}
+
 #[derive(Clone)]
 pub struct GlimmerOps {
     cache: Arc<PipelineCache>,
@@ -1249,6 +1359,288 @@ impl GlimmerOps {
         cmd.dispatch_indirect(indirect_b_buf, indirect_b_offset, [256, 1, 1]);
         Ok(())
     }
+
+    /// Direct flat-packed Q8_0 LoRA residual addition (`y += scale * B_q8(A_q8(x))`),
+    /// matching `scripts/muse_distill/loop_arch.py::quantize_q8_0_pure` for any rank & dimension.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_lora_add_direct(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        lora_a_q8: &BufferView,
+        lora_b_q8: &BufferView,
+        tmp: &BufferView,
+        y: &BufferView,
+        p: GlmQ8LoraDirectParams,
+    ) -> Result<(), MetalError> {
+        let pso_a = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_q8_lora_a",
+        ))?;
+        cmd.set_pipeline(&pso_a);
+        cmd.set_view(0, x);
+        cmd.set_view(1, lora_a_q8);
+        cmd.set_view(2, tmp);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([p.rank.div_ceil(8), p.n_tok, 1], [256, 1, 1]);
+        cmd.memory_barrier_buffers();
+
+        let pso_b = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_q8_lora_b_add",
+        ))?;
+        cmd.set_pipeline(&pso_b);
+        cmd.set_view(0, tmp);
+        cmd.set_view(1, lora_b_q8);
+        cmd.set_view(2, y);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([p.out_dim.div_ceil(8), p.n_tok, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Exact `CrossLoopAttnRes` over `m` source hidden states (`m in 1..=4`).
+    pub fn v5_attnres(
+        &self,
+        cmd: &CommandBatch<'_>,
+        sources: &BufferView,
+        query: &BufferView,
+        norm_w: &BufferView,
+        out: &BufferView,
+        p: GlmV5AttnResParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_v5_attnres",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, sources);
+        cmd.set_view(1, query);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, out);
+        cmd.set_bytes(4, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Exact `DiagGatedRank64Boundary` injection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn v5_boundary_diag_r64(
+        &self,
+        cmd: &CommandBatch<'_>,
+        h_prev: &BufferView,
+        h_pre: &BufferView,
+        norm_prev: &BufferView,
+        norm_pre: &BufferView,
+        g_z: &BufferView,
+        u_z: &BufferView,
+        b_z: &BufferView,
+        gamma: &BufferView,
+        w_down: &BufferView,
+        w_up: &BufferView,
+        h_out: &BufferView,
+        p: GlmV5BoundaryParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_v5_boundary_diag_r64",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, h_prev);
+        cmd.set_view(1, h_pre);
+        cmd.set_view(2, norm_prev);
+        cmd.set_view(3, norm_pre);
+        cmd.set_view(4, g_z);
+        cmd.set_view(5, u_z);
+        cmd.set_view(6, b_z);
+        cmd.set_view(7, gamma);
+        cmd.set_view(8, w_down);
+        cmd.set_view(9, w_up);
+        cmd.set_view(10, h_out);
+        cmd.set_bytes(11, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Exact `OuroSurvivalExitGate` (Gate0 or Gate1) computing logits and exit probabilities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn v5_ouro_gate(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        norm_w: &BufferView,
+        gate_w: &BufferView,
+        gate_b: &BufferView,
+        out_logits: &BufferView,
+        out_probs: &BufferView,
+        p: GlmV5OuroGateParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_v5_ouro_gate",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, x);
+        cmd.set_view(1, norm_w);
+        cmd.set_view(2, gate_w);
+        cmd.set_view(3, gate_b);
+        cmd.set_view(4, out_logits);
+        cmd.set_view(5, out_probs);
+        cmd.set_bytes(6, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Exact `TinyPRMValueHead` scoring `RMSNorm(h_r2) - RMSNorm(h_r1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn v5_prm_score(
+        &self,
+        cmd: &CommandBatch<'_>,
+        h_r2: &BufferView,
+        h_r1: &BufferView,
+        coda_norm: &BufferView,
+        w1: &BufferView,
+        b1: &BufferView,
+        w2: &BufferView,
+        b2: &BufferView,
+        out_logits: &BufferView,
+        out_probs: &BufferView,
+        p: GlmV5PrmParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_v5_prm_score",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, h_r2);
+        cmd.set_view(1, h_r1);
+        cmd.set_view(2, coda_norm);
+        cmd.set_view(3, w1);
+        cmd.set_view(4, b1);
+        cmd.set_view(5, w2);
+        cmd.set_view(6, b2);
+        cmd.set_view(7, out_logits);
+        cmd.set_view(8, out_probs);
+        cmd.set_bytes(9, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Exact `TwoLaneBirkhoffMHC` closed-form doubly-stochastic mixing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn v5_mhc_2lane(
+        &self,
+        cmd: &CommandBatch<'_>,
+        lane0: &BufferView,
+        lane1: &BufferView,
+        norm_w: &BufferView,
+        beta_proj: &BufferView,
+        beta_bias: &BufferView,
+        p: GlmV5MhcParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_v5_mhc_2lane",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, lane0);
+        cmd.set_view(1, lane1);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, beta_proj);
+        cmd.set_view(4, beta_bias);
+        cmd.set_bytes(5, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Fast compute-encoder FP32 row copy (`dst[t, 0..d] = src[t, 0..d]`).
+    pub fn v5_copy_rows(
+        &self,
+        cmd: &CommandBatch<'_>,
+        src: &BufferView,
+        dst: &BufferView,
+        p: GlmV5CopyParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_v5_copy_rows",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, src);
+        cmd.set_view(1, dst);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Per-token masked row copy (`dst[t, 0..d] = src[t, 0..d]` iff `tok_mask[t] == p.match_val`).
+    pub fn v5_masked_copy_rows(
+        &self,
+        cmd: &CommandBatch<'_>,
+        src: &BufferView,
+        dst: &BufferView,
+        tok_mask: &BufferView,
+        p: GlmV5CopyParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_v5_masked_copy_rows",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, src);
+        cmd.set_view(1, dst);
+        cmd.set_view(2, tok_mask);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Mode-aware Tier-0 KV-Express writer (`mode=0` contiguous, `mode=1` batch, `mode=2` tree)
+    /// across FP16, Q8, and Asym INT4 (+ FP16 sinks 0..3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_express_write_mode(
+        &self,
+        cmd: &CommandBatch<'_>,
+        k_in: &BufferView,
+        v_in: &BufferView,
+        k_norm: &BufferView,
+        rope_freq: &BufferView,
+        kv_k_raw: &BufferView,
+        kv_v_raw: &BufferView,
+        kv_ks_raw: &BufferView,
+        kv_vs_raw: &BufferView,
+        kv_sink_k: &BufferView,
+        kv_sink_v: &BufferView,
+        node_k_raw: &BufferView,
+        node_v_raw: &BufferView,
+        node_ks_raw: &BufferView,
+        node_vs_raw: &BufferView,
+        meta: &BufferView,
+        p: GlmKvExpressModeParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_kv_express_write_mode",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, k_in);
+        cmd.set_view(1, v_in);
+        cmd.set_view(2, k_norm);
+        cmd.set_view(3, rope_freq);
+        cmd.set_view(4, kv_k_raw);
+        cmd.set_view(5, kv_v_raw);
+        cmd.set_view(6, kv_ks_raw);
+        cmd.set_view(7, kv_vs_raw);
+        cmd.set_view(8, kv_sink_k);
+        cmd.set_view(9, kv_sink_v);
+        cmd.set_view(10, node_k_raw);
+        cmd.set_view(11, node_v_raw);
+        cmd.set_view(12, node_ks_raw);
+        cmd.set_view(13, node_vs_raw);
+        cmd.set_view(14, meta);
+        cmd.set_bytes(15, &p);
+        cmd.dispatch_threadgroups([p.n_kv_heads, p.n_tok, 1], [32, 1, 1]);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1953,21 +2345,31 @@ mod tests {
     #[test]
     fn post_norm_res_skip_mode_and_metal_3_2_compile() {
         use objc2_foundation::NSString;
-        use objc2_metal::{MTLCompileOptions, MTLDevice, MTLLanguageVersion};
+        use objc2_metal::{MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLMathMode};
 
         let dev = MetalDevice::system_default().expect("Metal device");
 
-        // Verify glimmer_ops.metal compiles cleanly under Metal 3.2 (iOS 18 target).
+        // Verify glimmer_ops.metal compiles cleanly under Metal 3.2 (`-fno-fast-math` / Safe)
+        // AND Metal 4.0 (NAX target).
         let combined = format!(
             "{}\n{}",
             include_str!("../shaders/common.metal"),
             include_str!("../shaders/glimmer_ops.metal")
         );
-        let opts = MTLCompileOptions::new();
-        opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
+        let src_ns = NSString::from_str(&combined);
+        let opts32 = MTLCompileOptions::new();
+        opts32.setLanguageVersion(MTLLanguageVersion::Version3_2);
+        opts32.setMathMode(MTLMathMode::Safe);
         dev.raw()
-            .newLibraryWithSource_options_error(&NSString::from_str(&combined), Some(&opts))
-            .expect("glimmer_ops.metal must compile cleanly under Metal 3.2");
+            .newLibraryWithSource_options_error(&src_ns, Some(&opts32))
+            .expect("glimmer_ops.metal must compile cleanly under Metal 3.2 (-fno-fast-math)");
+
+        let opts40 = MTLCompileOptions::new();
+        opts40.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        opts40.setMathMode(MTLMathMode::Safe);
+        dev.raw()
+            .newLibraryWithSource_options_error(&src_ns, Some(&opts40))
+            .expect("glimmer_ops.metal must compile cleanly under Metal 4.0 (-fno-fast-math)");
 
         let cache = Arc::new(PipelineCache::new(dev.clone()));
         let ops = GlimmerOps::new(cache);
@@ -2479,6 +2881,138 @@ mod tests {
         let sv_got = sink_v.read_vec::<f16>(2 * kv_dim);
         for i in 0..2 * kv_dim {
             assert_eq!(sv_got[i].to_bits(), f16::from_f32(v_in[i]).to_bits(), "kv_express sink V[{i}] mismatch");
+        }
+    }
+
+    #[test]
+    fn v5_exact_sidecar_kernels_parity() {
+        let dev = MetalDevice::system_default().expect("Metal device");
+        let cache = Arc::new(PipelineCache::new(dev.clone()));
+        let ops = GlimmerOps::new(cache);
+        let mut rng = Rng::new(0x0505_CAFE);
+
+        // 1. Direct flat Q8_0 LoRA for BOTH r=24 (non-multiple-of-32) and r=32 (coalesced fast path).
+        let encode_flat_q8 = |vals: &[f32]| -> (Vec<u8>, Vec<f32>) {
+            let n_blk = vals.len().div_ceil(32);
+            let mut raw = Vec::with_capacity(n_blk * 34);
+            let mut deq = vec![0.0f32; vals.len()];
+            for b in 0..n_blk {
+                let mut blk = [0.0f32; 32];
+                for j in 0..32 {
+                    if b * 32 + j < vals.len() {
+                        blk[j] = vals[b * 32 + j];
+                    }
+                }
+                let amax = blk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                let d_h = f16::from_f32(if amax > 0.0 { amax / 127.0 } else { 0.0 });
+                let inv = if d_h.to_f32() > 0.0 { 1.0 / d_h.to_f32() } else { 0.0 };
+                raw.extend_from_slice(&d_h.to_le_bytes());
+                for j in 0..32 {
+                    let q = (blk[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                    raw.push(q as u8);
+                    if b * 32 + j < vals.len() {
+                        deq[b * 32 + j] = d_h.to_f32() * (q as f32);
+                    }
+                }
+            }
+            (raw, deq)
+        };
+
+        for rank in [24usize, 32usize] {
+            let n_tok = 3usize;
+            let in_dim = 128usize;
+            let out_dim = 64usize;
+            let scale = 1.25f32;
+            let x = rng.vec(n_tok * in_dim, 0.8);
+            let y0 = rng.vec(n_tok * out_dim, 0.5);
+            let (a_raw, a_deq) = encode_flat_q8(&rng.vec(rank * in_dim, 0.3));
+            let (b_raw, b_deq) = encode_flat_q8(&rng.vec(out_dim * rank, 0.3));
+            let xb = dev.alloc_shared_init(&x, None).unwrap();
+            let ab = dev.alloc_shared_init(&a_raw, None).unwrap();
+            let bb = dev.alloc_shared_init(&b_raw, None).unwrap();
+            let tb = dev.alloc_shared_zeroed(n_tok * rank * 4, None).unwrap();
+            let yb = dev.alloc_shared_init(&y0, None).unwrap();
+            let cmd = CommandBatch::begin(&dev, None, Some("v5_lora_direct")).unwrap();
+            ops.q8_lora_add_direct(
+                &cmd,
+                &xb.full_view(),
+                &ab.full_view(),
+                &bb.full_view(),
+                &tb.full_view(),
+                &yb.full_view(),
+                GlmQ8LoraDirectParams {
+                    n_tok: n_tok as u32,
+                    in_dim: in_dim as u32,
+                    out_dim: out_dim as u32,
+                    rank: rank as u32,
+                    x_stride: in_dim as u32,
+                    y_stride: out_dim as u32,
+                    scale,
+                    _pad0: 0,
+                },
+            )
+            .unwrap();
+            cmd.commit_and_wait().unwrap();
+            let got = yb.read_vec::<f32>(n_tok * out_dim);
+            for t in 0..n_tok {
+                let mut z = vec![0.0f32; rank];
+                for r in 0..rank {
+                    for i in 0..in_dim {
+                        z[r] += a_deq[r * in_dim + i] * x[t * in_dim + i];
+                    }
+                }
+                for o in 0..out_dim {
+                    let mut delta = 0.0f32;
+                    for r in 0..rank {
+                        delta += b_deq[o * rank + r] * z[r];
+                    }
+                    let want = y0[t * out_dim + o] + scale * delta;
+                    assert!((got[t * out_dim + o] - want).abs() < 1e-4, "direct lora r={rank} mismatch");
+                }
+            }
+        }
+
+        // 2. Exact TwoLaneBirkhoffMHC parity
+        let n_tok = 2usize;
+        let d = 128usize;
+        let eps = 1e-6f32;
+        let l0 = rng.vec(n_tok * d, 0.7);
+        let l1 = rng.vec(n_tok * d, 0.7);
+        let nw: Vec<f16> = (0..d).map(|_| f16::from_f32(1.0 + rng.sym(0.1))).collect();
+        let bp: Vec<f16> = (0..d).map(|_| f16::from_f32(rng.sym(0.2))).collect();
+        let bb = [f16::from_f32(-0.5)];
+        let l0b = dev.alloc_shared_init(&l0, None).unwrap();
+        let l1b = dev.alloc_shared_init(&l1, None).unwrap();
+        let nwb = dev.alloc_shared_init(&nw, None).unwrap();
+        let bpb = dev.alloc_shared_init(&bp, None).unwrap();
+        let bbb = dev.alloc_shared_init(&bb, None).unwrap();
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_mhc")).unwrap();
+        ops.v5_mhc_2lane(
+            &cmd,
+            &l0b.full_view(),
+            &l1b.full_view(),
+            &nwb.full_view(),
+            &bpb.full_view(),
+            &bbb.full_view(),
+            GlmV5MhcParams { n_tok: n_tok as u32, d: d as u32, stride: d as u32, eps },
+        )
+        .unwrap();
+        cmd.commit_and_wait().unwrap();
+        let g0 = l0b.read_vec::<f32>(n_tok * d);
+        let g1 = l1b.read_vec::<f32>(n_tok * d);
+        for t in 0..n_tok {
+            let ss: f32 = l0[t * d..(t + 1) * d].iter().map(|v| v * v).sum();
+            let inv = 1.0 / (ss / d as f32 + eps).sqrt();
+            let dot: f32 = (0..d)
+                .map(|i| l0[t * d + i] * inv * nw[i].to_f32() * bp[i].to_f32())
+                .sum();
+            let beta = 1.0 / (1.0 + (-(dot + bb[0].to_f32())).exp());
+            for i in 0..d {
+                let w0 = (1.0 - beta) * l0[t * d + i] + beta * l1[t * d + i];
+                let w1 = beta * l0[t * d + i] + (1.0 - beta) * l1[t * d + i];
+                assert!((g0[t * d + i] - w0).abs() < 1e-4);
+                assert!((g1[t * d + i] - w1).abs() < 1e-4);
+            }
         }
     }
 }

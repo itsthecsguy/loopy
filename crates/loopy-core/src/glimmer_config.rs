@@ -121,8 +121,8 @@ pub fn glimmer_fake_quant(x: &mut [f32], mode: GlimmerActQuant) {
     }
 }
 
-/// Optional Muse 4B V4-Loop-Pro (v5) looped-transformer metadata parsed from checkpoint config.
-/// All fields default cleanly for standard unlooped checkpoints (`looped_v5: None`).
+/// Optional Muse 4B V4-Loop-Pro (v5) looped-transformer metadata parsed from `loop_sidecar.safetensors`
+/// or checkpoint config. All fields default cleanly for standard unlooped checkpoints (`looped_v5: None`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoopedV5Config {
     /// First layer index of the recurrent core (inclusive, e.g. `6` for L6..L29).
@@ -131,23 +131,87 @@ pub struct LoopedV5Config {
     pub core_end: usize,
     /// Maximum recurrent core passes (`R=1..=max_loop_passes`, e.g. `3`).
     pub max_loop_passes: usize,
-    /// Q8_0 LoRA rank for Verifier (`r=1`) and Critic (`r=2`) passes (e.g. `24`).
+    /// Q8_0 LoRA rank for Verifier (`r=1`) and Critic (`r=2`) passes (e.g. `24` or `32`).
     pub lora_rank: usize,
+    /// LoRA alpha scaling factor (`0.0` defaults to `lora_rank as f32` -> `scaling = 1.0`).
+    #[serde(default)]
+    pub lora_alpha: f32,
+    /// Linear projections carrying recursive LoRAs (default: `q_proj, k_proj, v_proj, o_proj, down_proj`).
+    #[serde(default = "default_v5_lora_targets")]
+    pub lora_targets: Vec<String>,
     /// Cross-loop AttnRes depth-mixing weights enabled.
     #[serde(default)]
     pub has_attnres: bool,
     /// Diagonal + Rank-64 boundary residual adapter enabled.
     #[serde(default)]
     pub has_diag_r64: bool,
+    /// Rank of the boundary low-rank projection (default `64`).
+    #[serde(default = "default_v5_boundary_rank")]
+    pub boundary_rank: usize,
+    /// Whether `w_down` / `w_up` boundary projections are shared across passes `r=1,2`.
+    #[serde(default)]
+    pub share_boundary_proj: bool,
     /// Step-level PRM verification head enabled.
     #[serde(default)]
     pub has_prm_head: bool,
+    /// Hidden width of the PRM MLP (`128` for MLP_128, `0` for linear head).
+    #[serde(default = "default_v5_prm_hidden")]
+    pub prm_hidden_dim: usize,
     /// Ouroboros Gate0/Gate1 early-exit router enabled.
     #[serde(default)]
     pub has_ouro_gate: bool,
-    /// Tier-0 KV-only Express Lane enabled (bypassing MLP on easy tokens).
+    /// Tier-0 KV-only Express Lane enabled (bypassing MLP & Q/O on `kv_express_layers`).
     #[serde(default)]
     pub kv_express_enabled: bool,
+    /// End layer index (exclusive) of Core-A where Ouro Gate0 runs (e.g. `14` -> after L13).
+    /// `0` derives from `kv_express_layers` or `core_start + (core_end - core_start) / 3`.
+    #[serde(default)]
+    pub core_a_end: usize,
+    /// Core-B layer indices that execute KV-Only Express in Tier-0 (e.g. `14..30`).
+    #[serde(default)]
+    pub kv_express_layers: Vec<usize>,
+    /// Loop topology preset (`"core_24x2"`, `"late_12x3"`, `"stacked_2x12"`).
+    #[serde(default = "default_v5_topology")]
+    pub core_topology: String,
+    /// Residual mixing mode (`"attnres"`, `"block_attnres"`, `"mhc_2lane"`).
+    #[serde(default = "default_v5_residual_mode")]
+    pub residual_mode: String,
+    /// Stride for `"block_attnres"` intra-core mixing.
+    #[serde(default = "default_v5_block_stride")]
+    pub block_attnres_stride: usize,
+    /// Whether A4 zero-byte `<|pause|>` vocab slots are enabled.
+    #[serde(default)]
+    pub use_pause_tokens: bool,
+    /// Vocab IDs of `<|pause|>` tokens (e.g. `[151669, 151670, 151671, 151672]`).
+    #[serde(default)]
+    pub pause_token_ids: Vec<u32>,
+}
+
+fn default_v5_lora_targets() -> Vec<String> {
+    ["q_proj", "k_proj", "v_proj", "o_proj", "down_proj"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+
+const fn default_v5_boundary_rank() -> usize {
+    64
+}
+
+const fn default_v5_prm_hidden() -> usize {
+    128
+}
+
+fn default_v5_topology() -> String {
+    "core_24x2".to_string()
+}
+
+fn default_v5_residual_mode() -> String {
+    "attnres".to_string()
+}
+
+const fn default_v5_block_stride() -> usize {
+    4
 }
 
 impl Default for LoopedV5Config {
@@ -157,12 +221,195 @@ impl Default for LoopedV5Config {
             core_end: 30,
             max_loop_passes: 3,
             lora_rank: 24,
+            lora_alpha: 24.0,
+            lora_targets: default_v5_lora_targets(),
             has_attnres: true,
             has_diag_r64: true,
+            boundary_rank: 64,
+            share_boundary_proj: false,
             has_prm_head: true,
+            prm_hidden_dim: 128,
             has_ouro_gate: true,
             kv_express_enabled: true,
+            core_a_end: 14,
+            kv_express_layers: (14..30).collect(),
+            core_topology: default_v5_topology(),
+            residual_mode: default_v5_residual_mode(),
+            block_attnres_stride: 4,
+            use_pause_tokens: false,
+            pause_token_ids: Vec::new(),
         }
+    }
+}
+
+impl LoopedV5Config {
+    /// Parses `LoopArchConfig.to_dict()` JSON stored in `loop_sidecar.safetensors`
+    /// `__metadata__.config_json`, matching `scripts/muse_distill/loop_arch.py` partition rules.
+    pub fn from_loop_arch_json(json_str: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct RawLoopArch {
+            #[serde(default = "default_raw_n_layers")]
+            n_layers: usize,
+            #[serde(default = "default_v5_topology")]
+            topology: String,
+            #[serde(default = "default_v5_residual_mode")]
+            residual_mode: String,
+            #[serde(default = "default_raw_preset")]
+            lora_preset: String,
+            #[serde(default)]
+            use_pause_tokens: bool,
+            #[serde(default)]
+            pause_token_ids: Vec<u32>,
+            #[serde(default = "default_raw_max_loops")]
+            max_loops: usize,
+            #[serde(default = "default_v5_boundary_rank")]
+            boundary_rank: usize,
+            #[serde(default)]
+            share_boundary_proj: bool,
+            #[serde(default = "default_v5_prm_hidden")]
+            prm_hidden_dim: usize,
+            #[serde(default = "default_v5_block_stride")]
+            block_attnres_stride: usize,
+            #[serde(default)]
+            lora_rank_override: usize,
+            #[serde(default)]
+            lora_alpha_override: f32,
+        }
+        const fn default_raw_n_layers() -> usize {
+            36
+        }
+        fn default_raw_preset() -> String {
+            "r24_qkvod".to_string()
+        }
+        const fn default_raw_max_loops() -> usize {
+            3
+        }
+
+        let raw: RawLoopArch = serde_json::from_str(json_str).map_err(|e| {
+            CoreError::InvalidConfig(format!("invalid loop_sidecar config_json: {e}"))
+        })?;
+        let (preset_rank, targets): (usize, Vec<String>) = match raw.lora_preset.as_str() {
+            "r24_qkvod" => (24, default_v5_lora_targets()),
+            "r32_qkvod" => (32, default_v5_lora_targets()),
+            "r24_all7" => (
+                24,
+                [
+                    "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ),
+            other => {
+                return Err(CoreError::InvalidConfig(format!(
+                    "unsupported loop_sidecar lora_preset '{other}'"
+                )));
+            }
+        };
+        let lora_rank = if raw.lora_rank_override > 0 {
+            raw.lora_rank_override
+        } else {
+            preset_rank
+        };
+        let lora_alpha = if raw.lora_alpha_override > 0.0 {
+            raw.lora_alpha_override
+        } else {
+            lora_rank as f32
+        };
+
+        // Exact layer partition rules matching `LoopArchConfig.layer_partitions()` in loop_arch.py.
+        let n = raw.n_layers;
+        let (core_start, core_end, core_a_end) = if n == 36 {
+            match raw.topology.as_str() {
+                "core_24x2" | "stacked_2x12" => (6, 30, 14),
+                "late_12x3" => (18, 30, 22),
+                other => {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "unsupported loop_sidecar topology '{other}'"
+                    )));
+                }
+            }
+        } else {
+            if n < 4 {
+                return Err(CoreError::InvalidConfig(format!(
+                    "loop_sidecar requires n_layers >= 4, got {n}"
+                )));
+            }
+            let mut p_len = if raw.topology == "late_12x3" {
+                (n / 2).max(1)
+            } else {
+                (n / 6).max(1)
+            };
+            let mut coda_len = (n / 6).max(1);
+            if n.saturating_sub(p_len + coda_len) < 2 {
+                p_len = 1;
+                coda_len = 1;
+            }
+            let c_start = p_len;
+            let c_end = n - coda_len;
+            let split = ((c_end - c_start) / 3).max(1);
+            (c_start, c_end, c_start + split)
+        };
+        let kv_express_layers: Vec<usize> = (core_a_end..core_end).collect();
+
+        Ok(Self {
+            core_start,
+            core_end,
+            max_loop_passes: raw.max_loops.clamp(1, 4),
+            lora_rank,
+            lora_alpha,
+            lora_targets: targets,
+            has_attnres: true,
+            has_diag_r64: true,
+            boundary_rank: raw.boundary_rank,
+            share_boundary_proj: raw.share_boundary_proj,
+            has_prm_head: true,
+            prm_hidden_dim: raw.prm_hidden_dim,
+            has_ouro_gate: true,
+            kv_express_enabled: !kv_express_layers.is_empty(),
+            core_a_end,
+            kv_express_layers,
+            core_topology: raw.topology,
+            residual_mode: raw.residual_mode,
+            block_attnres_stride: raw.block_attnres_stride.max(1),
+            use_pause_tokens: raw.use_pause_tokens,
+            pause_token_ids: raw.pause_token_ids,
+        })
+    }
+
+    pub fn effective_lora_alpha(&self) -> f32 {
+        if self.lora_alpha > 0.0 {
+            self.lora_alpha
+        } else {
+            self.lora_rank as f32
+        }
+    }
+
+    pub fn lora_scaling(&self) -> f32 {
+        self.effective_lora_alpha() / (self.lora_rank.max(1) as f32)
+    }
+
+    pub fn effective_core_a_end(&self) -> usize {
+        if self.core_a_end > self.core_start && self.core_a_end <= self.core_end {
+            self.core_a_end
+        } else if let Some(&first_b) = self.kv_express_layers.first() {
+            first_b.clamp(self.core_start, self.core_end)
+        } else {
+            let split = ((self.core_end.saturating_sub(self.core_start)) / 3).max(1);
+            (self.core_start + split).min(self.core_end)
+        }
+    }
+
+    pub fn effective_kv_express_layers(&self) -> Vec<usize> {
+        if !self.kv_express_layers.is_empty() {
+            self.kv_express_layers.clone()
+        } else {
+            (self.effective_core_a_end()..self.core_end).collect()
+        }
+    }
+
+    pub fn has_lora_target(&self, name: &str) -> bool {
+        self.lora_targets.iter().any(|t| t == name)
     }
 }
 
