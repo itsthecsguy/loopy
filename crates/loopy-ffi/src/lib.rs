@@ -115,7 +115,7 @@ pub struct LoopyGlimmerHandle {
 impl LoopyGlimmerHandle {
     /// Applies any lock-free thermal update posted via `loopy_glimmer_set_thermal_state`.
     fn sync_thermal_level(&mut self) -> u32 {
-        let level = self.thermal_level.load(std::sync::atomic::Ordering::Relaxed);
+        let level = self.thermal_level.load(std::sync::atomic::Ordering::Acquire);
         if level != self.applied_thermal_level {
             self.engine.set_thermal_level(level);
             self.applied_thermal_level = level;
@@ -1123,6 +1123,7 @@ impl GlimmerFiles {
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         engine.set_cancel_flag(Some(cancel.clone()));
+        let thermal_level = engine.thermal_level_handle();
 
         // `<|eom|>` only ends one message of the turn (reasoning), so it must not stop generation.
         let tokenizer = self.tokenizer.clone();
@@ -1154,7 +1155,7 @@ impl GlimmerFiles {
             unsaved: None,
             context_report: String::new(),
             cancel,
-            thermal_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            thermal_level,
             applied_thermal_level: 0,
             before_load: self.before_load,
         })
@@ -1678,7 +1679,7 @@ pub unsafe extern "C" fn loopy_glimmer_set_thermal_state(
     if !handle.is_null() {
         (*handle)
             .thermal_level
-            .store(thermal_state, std::sync::atomic::Ordering::Relaxed);
+            .store(thermal_state, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1883,10 +1884,16 @@ mod tests {
 
             loopy_glimmer_memory_warning(h);
             loopy_glimmer_set_thermal_state(h, 2);
-            assert_eq!((*h).thermal_level.load(std::sync::atomic::Ordering::Relaxed), 2);
+            assert_eq!((*h).thermal_level.load(std::sync::atomic::Ordering::Acquire), 2);
+            assert_eq!(
+                (*h).engine.thermal_level(),
+                2,
+                "loopy_glimmer_set_thermal_state must update engine thermal level lock-free before sync_thermal_level"
+            );
             assert_eq!((*h).sync_thermal_level(), 2);
             assert_eq!((*h).applied_thermal_level, 2);
             loopy_glimmer_set_thermal_state(h, 3);
+            assert_eq!((*h).engine.thermal_level(), 3);
             // Concurrent thread-safe atomic update mirrors loopy_glimmer_cancel.
             let h_addr = h as usize;
             std::thread::spawn(move || {
@@ -1894,7 +1901,8 @@ mod tests {
             })
             .join()
             .unwrap();
-            assert_eq!((*h).thermal_level.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!((*h).thermal_level.load(std::sync::atomic::Ordering::Acquire), 1);
+            assert_eq!((*h).engine.thermal_level(), 1);
             loopy_glimmer_reset(h);
             loopy_glimmer_destroy(h);
         }
