@@ -170,7 +170,7 @@ impl ChatPrompt {
         if self.is_qwen3 {
             let mut full = Vec::with_capacity(messages.len() + 1);
             full.push(ChatMessage::system(format!(
-                "You are a helpful assistant. Today's date is {date}."
+                "You are Muse, a helpful on-device AI assistant distilled from Muse Glimmer 1.5. Today's date is {date}."
             )));
             full.extend_from_slice(messages);
             let opts = ChatFormatOptions {
@@ -706,6 +706,29 @@ mod tests {
         let ids = p.fit(&chat, 4096).unwrap();
         assert!(text_of(&p, &ids).starts_with(&new), "a new conversation starts with today's date");
         assert_eq!(p.date.as_deref(), Some(local_date_today().as_str()));
+    }
+
+    #[test]
+    fn qwen3_prompt_uses_muse_identity_with_today_date() {
+        let gguf = GgufFile::from_bytes(build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        let mut p = ChatPrompt::new_for_arch(Tokenizer::from_gguf(&gguf).unwrap(), 8, true);
+
+        let chat = [(ChatRole::User, "Who are you?")];
+        let ids = p.fit(&chat, 4096).unwrap();
+        let today = p.date.clone().expect("fit records today's local date");
+        assert_eq!(today, local_date_today());
+
+        let expected_system = format!(
+            "<|im_start|>system\nYou are Muse, a helpful on-device AI assistant distilled from Muse Glimmer 1.5. Today's date is {today}.<|im_end|>\n"
+        );
+        let rendered_fit = text_of(&p, &ids);
+        assert!(rendered_fit.contains(&expected_system), "unexpected fit prompt: {rendered_fit:?}");
+        assert!(rendered_fit.ends_with("<|im_start|>user\nWho are you?<|im_end|>\n<|im_start|>assistant\n<think>"));
+
+        let chat_ids = p.chat_ids(&[ChatMessage::user("Hi")], true).unwrap();
+        let rendered_chat = text_of(&p, &chat_ids);
+        assert!(rendered_chat.contains(&expected_system), "unexpected chat_ids prompt: {rendered_chat:?}");
+        assert!(!rendered_chat.contains("You are a helpful assistant."));
     }
 
     #[test]
