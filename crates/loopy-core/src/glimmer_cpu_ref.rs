@@ -85,6 +85,28 @@ pub fn glimmer_rope_inplace(head: &mut [f32], pos: usize, theta: f32, n_rot: usi
     }
 }
 
+/// Split-half NeoX RoPE (`GGML_ROPE_TYPE_NEOX`, used by Qwen3): pairs `(x[i], x[i + n_rot / 2])`
+/// rotate by `pos * theta^(-2i / n_rot)`.
+pub fn glimmer_rope_neox_inplace(head: &mut [f32], pos: usize, theta: f32, n_rot: usize) {
+    debug_assert!(head.len() >= n_rot);
+    let half = n_rot / 2;
+    let f64_mode = ref_f64_accum();
+    for i in 0..half {
+        let (sin, cos) = if f64_mode {
+            let freq = (theta as f64).powf(-2.0 * i as f64 / n_rot as f64);
+            let (s, c) = (pos as f64 * freq).sin_cos();
+            (s as f32, c as f32)
+        } else {
+            let freq = theta.powf(-2.0 * i as f32 / n_rot as f32);
+            (pos as f32 * freq).sin_cos()
+        };
+        let x0 = head[i];
+        let x1 = head[i + half];
+        head[i] = x0 * cos - x1 * sin;
+        head[i + half] = x0 * sin + x1 * cos;
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TensorRef {
     ggml_type: GgmlType,
@@ -156,15 +178,15 @@ fn load_vec(gguf: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>> {
 #[derive(Clone, Debug)]
 struct Layer {
     attn_norm: Vec<f32>,
-    attn_post_norm: Vec<f32>,
+    attn_post_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
-    ffn_post_norm: Vec<f32>,
+    ffn_post_norm: Option<Vec<f32>>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     wq: Mat,
     wk: Mat,
     wv: Mat,
-    wgate: Mat,
+    wgate: Option<Mat>,
     wo: Mat,
     ffn_gate: Mat,
     ffn_up: Mat,
@@ -258,7 +280,11 @@ impl CpuGlimmerModel {
             ));
         }
         let token_embd = TensorRef::from_info(embd_info);
-        let output = Mat::load(&gguf, "output.weight", d, config.vocab_size)?;
+        let output = if gguf.tensor("output.weight").is_some() {
+            Mat::load(&gguf, "output.weight", d, config.vocab_size)?
+        } else {
+            Mat::load(&gguf, "token_embd.weight", d, config.vocab_size)?
+        };
         let output_norm = load_vec(&gguf, "output_norm.weight", d)?;
 
         let mut layers = Vec::with_capacity(config.n_layers);
@@ -266,15 +292,27 @@ impl CpuGlimmerModel {
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             layers.push(Layer {
                 attn_norm: load_vec(&gguf, &n("attn_norm"), d)?,
-                attn_post_norm: load_vec(&gguf, &n("post_attention_norm"), d)?,
+                attn_post_norm: if config.has_post_norms {
+                    Some(load_vec(&gguf, &n("post_attention_norm"), d)?)
+                } else {
+                    None
+                },
                 ffn_norm: load_vec(&gguf, &n("ffn_norm"), d)?,
-                ffn_post_norm: load_vec(&gguf, &n("post_ffw_norm"), d)?,
+                ffn_post_norm: if config.has_post_norms {
+                    Some(load_vec(&gguf, &n("post_ffw_norm"), d)?)
+                } else {
+                    None
+                },
                 q_norm: load_vec(&gguf, &n("attn_q_norm"), hd)?,
                 k_norm: load_vec(&gguf, &n("attn_k_norm"), hd)?,
                 wq: Mat::load(&gguf, &n("attn_q"), d, q_dim)?,
                 wk: Mat::load(&gguf, &n("attn_k"), d, kv_dim)?,
                 wv: Mat::load(&gguf, &n("attn_v"), d, kv_dim)?,
-                wgate: Mat::load(&gguf, &n("attn_gate"), d, q_dim)?,
+                wgate: if config.has_attn_gate {
+                    Some(Mat::load(&gguf, &n("attn_gate"), d, q_dim)?)
+                } else {
+                    None
+                },
                 wo: Mat::load(&gguf, &n("attn_output"), q_dim, d)?,
                 ffn_gate: Mat::load(&gguf, &n("ffn_gate"), d, ff)?,
                 ffn_up: Mat::load(&gguf, &n("ffn_up"), d, ff)?,
@@ -473,10 +511,15 @@ impl CpuGlimmerModel {
             t.layer_inputs = vec![Vec::new(); tap_layers.len()];
         }
 
-        // Embedding, then a weightless RMS norm.
+        // Embedding, then an optional weightless RMS norm (`muse-glimmer` only).
         let emb = self.embedding_vector(token_id)?;
-        let mut x = vec![0.0f32; d];
-        rms_norm(&emb, None, cfg.rms_norm_eps, &mut x);
+        let mut x = if cfg.has_embd_norm {
+            let mut normed = vec![0.0f32; d];
+            rms_norm(&emb, None, cfg.rms_norm_eps, &mut normed);
+            normed
+        } else {
+            emb
+        };
 
         let mut h = vec![0.0f32; d];
         let mut q = vec![0.0f32; q_dim];
@@ -501,30 +544,40 @@ impl CpuGlimmerModel {
                 }
             }
 
-            // Attention input, shared by Q, K, V and the output gate.
+            // Attention input, shared by Q, K, V and optional output gate.
             rms_norm(&x, Some(&layer.attn_norm), cfg.rms_norm_eps, &mut h);
             glimmer_fake_quant(&mut h, self.act_quant);
             layer.wq.matvec(gguf, &h, &mut q)?;
             layer.wk.matvec(gguf, &h, &mut k)?;
             layer.wv.matvec(gguf, &h, &mut v)?;
-            layer.wgate.matvec(gguf, &h, &mut gate)?;
+            if let Some(ref wgate) = layer.wgate {
+                wgate.matvec(gguf, &h, &mut gate)?;
+            }
 
-            // QK norm per head, then RoPE on sliding layers.
-            let is_swa = cfg.layer_is_swa[il];
+            // QK norm per head, then RoPE (interleaved on SWA layers for glimmer, NeoX on all layers for qwen3).
+            let apply_rope = cfg.layer_has_rope(il);
             for hh in 0..nh {
                 let s = &mut q[hh * hd..(hh + 1) * hd];
                 rms_norm(s, Some(&layer.q_norm), cfg.rms_norm_eps, &mut tmp_head);
                 s.copy_from_slice(&tmp_head);
-                if is_swa {
-                    glimmer_rope_inplace(s, pos, cfg.rope_theta, cfg.rope_dim);
+                if apply_rope {
+                    if cfg.rope_neox {
+                        glimmer_rope_neox_inplace(s, pos, cfg.rope_theta, cfg.rope_dim);
+                    } else {
+                        glimmer_rope_inplace(s, pos, cfg.rope_theta, cfg.rope_dim);
+                    }
                 }
             }
             for c in 0..n_kv {
                 let s = &mut k[c * hd..(c + 1) * hd];
                 rms_norm(s, Some(&layer.k_norm), cfg.rms_norm_eps, &mut tmp_head);
                 s.copy_from_slice(&tmp_head);
-                if is_swa {
-                    glimmer_rope_inplace(s, pos, cfg.rope_theta, cfg.rope_dim);
+                if apply_rope {
+                    if cfg.rope_neox {
+                        glimmer_rope_neox_inplace(s, pos, cfg.rope_theta, cfg.rope_dim);
+                    } else {
+                        glimmer_rope_inplace(s, pos, cfg.rope_theta, cfg.rope_dim);
+                    }
                 }
             }
             if kv_f16 {
@@ -585,18 +638,26 @@ impl CpuGlimmerModel {
                 }
             }
 
-            // Output gate, output projection, post norm, residual.
-            for (a, &gt) in attn.iter_mut().zip(&gate) {
-                *a *= sigmoid(gt);
+            // Optional output gate, output projection, optional post norm, residual.
+            if layer.wgate.is_some() {
+                for (a, &gt) in attn.iter_mut().zip(&gate) {
+                    *a *= sigmoid(gt);
+                }
             }
             glimmer_fake_quant(&mut attn, self.act_quant);
             layer.wo.matvec(gguf, &attn, &mut y)?;
-            rms_norm(&y, Some(&layer.attn_post_norm), cfg.post_norm_eps, &mut yn);
-            for i in 0..d {
-                f[i] = x[i] + yn[i];
+            if let Some(ref pn) = layer.attn_post_norm {
+                rms_norm(&y, Some(pn), cfg.post_norm_eps, &mut yn);
+                for i in 0..d {
+                    f[i] = x[i] + yn[i];
+                }
+            } else {
+                for i in 0..d {
+                    f[i] = x[i] + y[i];
+                }
             }
 
-            // SwiGLU FFN, post norm, residual.
+            // SwiGLU FFN, optional post norm, residual.
             rms_norm(&f, Some(&layer.ffn_norm), cfg.rms_norm_eps, &mut h);
             glimmer_fake_quant(&mut h, self.act_quant);
             layer.ffn_gate.matvec(gguf, &h, &mut g)?;
@@ -606,9 +667,15 @@ impl CpuGlimmerModel {
             }
             glimmer_fake_quant(&mut g, self.act_quant);
             layer.ffn_down.matvec(gguf, &g, &mut y)?;
-            rms_norm(&y, Some(&layer.ffn_post_norm), cfg.post_norm_eps, &mut yn);
-            for i in 0..d {
-                x[i] = f[i] + yn[i];
+            if let Some(ref pn) = layer.ffn_post_norm {
+                rms_norm(&y, Some(pn), cfg.post_norm_eps, &mut yn);
+                for i in 0..d {
+                    x[i] = f[i] + yn[i];
+                }
+            } else {
+                for i in 0..d {
+                    x[i] = f[i] + y[i];
+                }
             }
         }
 

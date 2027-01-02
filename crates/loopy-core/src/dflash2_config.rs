@@ -53,7 +53,8 @@ impl DFlash2Config {
     /// `true` if `gguf` is a DFlash-2 drafter (a `dflash` model with selector tensors).
     pub fn matches(gguf: &GgufFile) -> bool {
         gguf.get_str("general.architecture") == Some(Self::ARCH)
-            && gguf.tensor("selector_hidden.weight").is_some()
+            && (gguf.tensor("selector_hidden.weight").is_some()
+                || gguf.tensor("selector_predecessor.weight").is_some())
     }
 
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
@@ -61,9 +62,11 @@ impl DFlash2Config {
         if arch != Self::ARCH {
             return Err(CoreError::UnsupportedArchitecture(arch.to_string()));
         }
-        if gguf.tensor("selector_hidden.weight").is_none() {
+        if gguf.tensor("selector_hidden.weight").is_none()
+            && gguf.tensor("selector_predecessor.weight").is_none()
+        {
             return Err(CoreError::InvalidConfig(
-                "dflash: not a DFlash-2 drafter (no selector_hidden.weight)".into(),
+                "dflash: not a DFlash-2 drafter (no selector tensors)".into(),
             ));
         }
         let p = Self::ARCH;

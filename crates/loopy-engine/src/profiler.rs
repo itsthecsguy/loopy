@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use loopy_metal::{CommandTiming, ProfileReport};
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +69,7 @@ impl EngineProfile {
         entry.bytes = entry.bytes.saturating_add(bytes);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn record_batch(
         &mut self,
         timing: CommandTiming,
@@ -118,7 +118,7 @@ impl EngineProfile {
         self.total_wall_ms += wall_ms;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn record_mtp_draft(
         &mut self,
         timing: CommandTiming,

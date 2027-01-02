@@ -9,8 +9,11 @@ use memmap2::{Mmap, MmapMut};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GgufError, Result};
+use crate::exl3::{
+    dequantize_exl3_matrix_f32, dequantize_row_had128_iq2_xxs, Exl3Checkpoint, Exl3Rate,
+};
 use crate::gguf::GgufFile;
-use crate::quant::{dequantize_row, dequantize_row_q4_0, dequantize_row_q6_k, GgmlType};
+use crate::quant::{dequantize_row, dequantize_row_q4_0, dequantize_row_q6_k, quantize_row, GgmlType};
 
 pub const LOOPY_PACK_MAGIC: [u8; 4] = *b"LPK1";
 pub const LOOPY_PACK_VERSION: u32 = 1;
@@ -214,6 +217,17 @@ pub enum PackedLayout {
         offset: usize,
         byte_size: usize,
     },
+    /// Zero-padding paired 4-row interleaved IQ layout (`FC_ILV_PAIR`, 16B aligned, 0% bloat).
+    /// Requires even `n_blocks = n_cols / 256` (`n_cols % 512 == 0`). Each pair `(2p, 2p+1)` of
+    /// a 4-row group stores `[d_even, d_odd]` per row in the first 16 bytes, followed by the
+    /// 16B-aligned interleaved 32-bit payload words of block `2p`, then block `2p+1`.
+    Q4qIlv4Pair {
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        offset: usize,
+        byte_size: usize,
+    },
     /// Packed Inkling 2 routed IQ4_NL down expert slabs (`blk.{layer_idx}.moe_down_packed`).
     Inkling2MoeDownIq4Nl {
         layer_idx: usize,
@@ -224,6 +238,33 @@ pub enum PackedLayout {
         d_plane_stride: usize,
         expert_stride: usize,
         base_offset: usize,
+    },
+    /// Strip-major unrotated EXL3 `mul1` trellis projection (`wire`, `su`, `sv` all 64B-aligned).
+    /// - `wire`: `u32[n_rows/128][n_cols/256][8][16][4 * rate.k2()]` (`n_rows * n_cols * k2 / 16` B).
+    /// - `su`: `F16[n_cols]` input Hadamard scale vector (`2 * n_cols` B).
+    /// - `sv`: `F16[n_rows]` output Hadamard scale vector (`2 * n_rows` B).
+    /// - `logical_rows`: `<= n_rows` (e.g. `202048` vs `202112` for padded `lm_head`).
+    Exl3 {
+        rate: Exl3Rate,
+        n_rows: usize,
+        n_cols: usize,
+        logical_rows: usize,
+        wire_offset: usize,
+        wire_bytes: usize,
+        su_offset: usize,
+        su_bytes: usize,
+        sv_offset: usize,
+        sv_bytes: usize,
+    },
+    /// `HAD128_IQ2_XXS` embedding table (`weight` U8 `[n_rows, row_bytes]` + `had128_su` F16 `[n_cols]`).
+    Had128Iq2Xxs {
+        n_rows: usize,
+        n_cols: usize,
+        row_bytes: usize,
+        weight_offset: usize,
+        weight_bytes: usize,
+        su_offset: usize,
+        su_bytes: usize,
     },
 }
 
@@ -277,7 +318,20 @@ impl PackedLayout {
             | Self::RouterF16 { byte_size, .. }
             | Self::Inkling2Bf16Mat { byte_size, .. }
             | Self::Q4qIlv4 { byte_size, .. }
+            | Self::Q4qIlv4Pair { byte_size, .. }
             | Self::Raw { byte_size, .. } => byte_size,
+            Self::Exl3 {
+                wire_offset,
+                sv_offset,
+                sv_bytes,
+                ..
+            } => (sv_offset - wire_offset) + sv_bytes,
+            Self::Had128Iq2Xxs {
+                weight_offset,
+                su_offset,
+                su_bytes,
+                ..
+            } => (su_offset - weight_offset) + su_bytes,
         }
     }
 
@@ -296,7 +350,10 @@ impl PackedLayout {
             | Self::RouterF16 { offset, .. }
             | Self::Inkling2Bf16Mat { offset, .. }
             | Self::Q4qIlv4 { offset, .. }
+            | Self::Q4qIlv4Pair { offset, .. }
             | Self::Raw { offset, .. } => offset,
+            Self::Exl3 { wire_offset, .. } => wire_offset,
+            Self::Had128Iq2Xxs { weight_offset, .. } => weight_offset,
         }
     }
 }
@@ -361,9 +418,158 @@ impl PackBacking {
     }
 }
 
+/// Result of upgrading a `.lpack` file from legacy `Q4qIlv4` (and/or requantizing entries)
+/// into zero-padding `Q4qIlv4Pair`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackUpgradeReport {
+    pub upgraded: bool,
+    pub tensors_upgraded: usize,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    pub bytes_saved: u64,
+}
+
+/// Compact requantization presets for DFlash-2 speculative drafter `.lpack` files.
+/// Because target verification is mathematically exact, tighter drafter quantization has zero
+/// effect on target output distribution; only acceptance rate (`tok/step`) changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DFlash2CompactPreset {
+    /// Requantize `fc.weight` (`Q4_K -> IQ2_XXS`) and `attn_{q,k,v,output}` / `conv_proj`
+    /// (`IQ2_S`/`IQ3_S -> IQ2_XXS`), keeping FFN at `IQ2_XXS` (~652 MiB GPU, -90 MiB vs Q3_K slim).
+    BalancedIq2xxs,
+    /// `fc.weight` + attention/conv in `IQ2_XXS`, FFN `{gate,up,down}` in `IQ1_S`
+    /// (~533 MiB GPU, -209 MiB vs Q3_K slim).
+    CompactIq1sFfn,
+    /// `fc.weight` + all 5 layers' attention/conv/FFN in `IQ1_S`
+    /// (~501 MiB GPU, -241 MiB vs Q3_K slim).
+    UltraIq1s,
+}
+
+/// Returns the target `GgmlType` for a DFlash-2 tensor under `preset`, if it should be
+/// requantized during `.lpack` build or upgrade.
+pub fn dflash2_preset_target_type(
+    name: &str,
+    src_type: GgmlType,
+    n_cols: usize,
+    n_rows: usize,
+    preset: DFlash2CompactPreset,
+) -> Option<GgmlType> {
+    if !n_cols.is_multiple_of(512) || !n_rows.is_multiple_of(4) {
+        return None;
+    }
+    let target = if name == "fc.weight" {
+        match preset {
+            DFlash2CompactPreset::BalancedIq2xxs | DFlash2CompactPreset::CompactIq1sFfn => {
+                GgmlType::IQ2_XXS
+            }
+            DFlash2CompactPreset::UltraIq1s => GgmlType::IQ1_S,
+        }
+    } else if let Some((_, suffix)) = parse_blk_layer_suffix(name) {
+        match suffix {
+            "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight" => match preset {
+                DFlash2CompactPreset::BalancedIq2xxs => GgmlType::IQ2_XXS,
+                DFlash2CompactPreset::CompactIq1sFfn | DFlash2CompactPreset::UltraIq1s => {
+                    GgmlType::IQ1_S
+                }
+            },
+            "attn_q.weight"
+            | "attn_k.weight"
+            | "attn_v.weight"
+            | "attn_output.weight"
+            | "attn_conv_proj.weight"
+            | "ffn_conv_proj.weight" => match preset {
+                DFlash2CompactPreset::BalancedIq2xxs | DFlash2CompactPreset::CompactIq1sFfn => {
+                    GgmlType::IQ2_XXS
+                }
+                DFlash2CompactPreset::UltraIq1s => GgmlType::IQ1_S,
+            },
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let Ok(src_row) = src_type.row_byte_size(n_cols as u64) else {
+        return None;
+    };
+    let Ok(dst_row) = target.row_byte_size(n_cols as u64) else {
+        return None;
+    };
+    if src_type == target || dst_row >= src_row {
+        return None;
+    }
+    Some(target)
+}
+
+/// Builds a tensor requantization map for a DFlash-2 GGUF under `preset`.
+pub fn dflash2_requant_map(
+    gguf: &GgufFile,
+    preset: DFlash2CompactPreset,
+) -> HashMap<String, GgmlType> {
+    let mut out = HashMap::new();
+    for t in gguf.tensors() {
+        let is_2d = t.ndims == 2 || ((2..=4).contains(&t.ndims) && t.dims[2] == 1 && t.dims[3] == 1);
+        if !is_2d {
+            continue;
+        }
+        if let Some(target) = dflash2_preset_target_type(
+            &t.name,
+            t.ggml_type,
+            t.dims[0] as usize,
+            t.dims[1] as usize,
+            preset,
+        ) {
+            out.insert(t.name.clone(), target);
+        }
+    }
+    out
+}
+
+/// Builds a tensor requantization map from an existing `.lpack`'s manifest entries under `preset`
+/// (allows upgrading an on-device drafter `.lpack` without the original full GGUF).
+pub fn dflash2_requant_map_for_entries(
+    entries: &[PackedEntry],
+    preset: DFlash2CompactPreset,
+) -> HashMap<String, GgmlType> {
+    let mut out = HashMap::new();
+    for e in entries {
+        let info = match e.layout {
+            PackedLayout::Q4qIlv4 {
+                ggml_type,
+                n_rows,
+                n_cols,
+                ..
+            }
+            | PackedLayout::Q4qIlv4Pair {
+                ggml_type,
+                n_rows,
+                n_cols,
+                ..
+            } => Some((ggml_type, n_cols, n_rows)),
+            PackedLayout::Raw {
+                ggml_type,
+                dims,
+                ndims,
+                ..
+            } if ndims == 2 || ((2..=4).contains(&ndims) && dims[2] == 1 && dims[3] == 1) => {
+                Some((ggml_type, dims[0] as usize, dims[1] as usize))
+            }
+            _ => None,
+        };
+        if let Some((src_ty, n_cols, n_rows)) = info {
+            if let Some(target) = dflash2_preset_target_type(&e.name, src_ty, n_cols, n_rows, preset)
+            {
+                out.insert(e.name.clone(), target);
+            }
+        }
+    }
+    out
+}
+
 /// Zero-copy 16 KiB page-aligned `.loopy-pack` v1 repacked tensor store.
 pub struct LoopyPack {
     backing: PackBacking,
+    file: Option<File>,
+    path: Option<PathBuf>,
     data_offset: usize,
     data_len: usize,
     source_fingerprint: [u8; 16],
@@ -448,6 +654,28 @@ impl LoopyPack {
         s
     }
 
+    pub fn parse_fingerprint_hex(hex: &str) -> Option<[u8; 16]> {
+        let b = hex.trim().as_bytes();
+        if b.len() != 32 {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            let hi = (b[2 * i] as char).to_digit(16)?;
+            let lo = (b[2 * i + 1] as char).to_digit(16)?;
+            out[i] = ((hi << 4) | lo) as u8;
+        }
+        Some(out)
+    }
+
+    /// Returns the explicit `loopy.pack.fingerprint` KV when `gguf` is a slimmed GGUF paired with
+    /// a lean `.lpack`, otherwise hashes `gguf` directly via [`Self::fingerprint_gguf`].
+    pub fn effective_fingerprint(gguf: &GgufFile) -> [u8; 16] {
+        gguf.get_str("loopy.pack.fingerprint")
+            .and_then(Self::parse_fingerprint_hex)
+            .unwrap_or_else(|| Self::fingerprint_gguf(gguf))
+    }
+
     /// Directory for cached packs: `$LOOPY_PACK_DIR`, else `~/.cache/loopy/packs`.
     ///
     /// Fails when neither is known. A shared temp directory is not used, because another
@@ -473,20 +701,25 @@ impl LoopyPack {
     }
 
     pub fn default_cache_path(gguf: &GgufFile) -> Result<PathBuf> {
-        let fp = Self::fingerprint_gguf(gguf);
-        let hex = Self::fingerprint_hex(&fp);
+        let fp = Self::effective_fingerprint(gguf);
+        Self::default_cache_path_for_fingerprint(&fp)
+    }
+
+    pub fn default_cache_path_for_fingerprint(fp: &[u8; 16]) -> Result<PathBuf> {
+        let hex = Self::fingerprint_hex(fp);
         Ok(Self::default_cache_dir()?.join(format!("{hex}.lpack")))
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf)?;
         // Safety: `.lpack` files are immutable once atomically renamed into place.
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::parse(PackBacking::Mmap(mmap))
+        Self::parse(PackBacking::Mmap(mmap), Some(file), Some(path_buf))
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        Self::parse(PackBacking::Owned(bytes))
+        Self::parse(PackBacking::Owned(bytes), None, None)
     }
 
     /// Opens an existing `.lpack` matching `gguf`'s fingerprint, or builds it atomically
@@ -552,7 +785,675 @@ impl LoopyPack {
         renamed
     }
 
-    fn parse(backing: PackBacking) -> Result<Self> {
+    /// Like [`Self::build_to_path`] but writes with plain file writes instead of a writable mapping of
+    /// the whole output, so memory use stays at one job per thread. Meant for phones.
+    ///
+    /// `progress(done_bytes, total_bytes)` is called after each piece; returning `false` cancels.
+    #[cfg(unix)]
+    pub fn build_to_path_low_memory(
+        gguf: &GgufFile,
+        out_path: impl AsRef<Path>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<()> {
+        let empty: HashSet<&str> = HashSet::new();
+        Self::build_to_path_low_memory_excluding(gguf, out_path, &empty, progress)
+    }
+
+    /// Low-memory pack builder that omits tensors named in `exclude` (e.g. `token_embd.weight` and
+    /// `output.weight` on iOS, which stay in the slim GGUF instead of being duplicated into `.lpack`).
+    #[cfg(unix)]
+    pub fn build_to_path_low_memory_excluding(
+        gguf: &GgufFile,
+        out_path: impl AsRef<Path>,
+        exclude: &HashSet<&str>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<()> {
+        let empty_req: HashMap<&str, GgmlType> = HashMap::new();
+        Self::build_to_path_low_memory_with_requant(gguf, out_path, exclude, &empty_req, progress)
+    }
+
+    /// Low-memory pack builder that omits tensors in `exclude` and requantizes tensors listed in
+    /// `requant` on-the-fly (into `Q4qIlv4Pair` when eligible, else `Raw`) with bounded per-thread
+    /// memory. Writes atomically via temp file + `fs::rename`.
+    #[cfg(unix)]
+    pub fn build_to_path_low_memory_with_requant(
+        gguf: &GgufFile,
+        out_path: impl AsRef<Path>,
+        exclude: &HashSet<&str>,
+        requant: &HashMap<&str, GgmlType>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicBool;
+        const COPY_CHUNK: usize = 8 << 20;
+
+        let out_path = out_path.as_ref();
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let plan = build_plan_with_options(gguf, exclude, requant)?;
+        let total = (plan.data_offset + plan.data_len) as u64;
+        let (file, tmp_path) = create_temp_file(out_path)?;
+
+        let done = AtomicU64::new(plan.data_offset as u64);
+        let next = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let report = |n: usize| -> Result<()> {
+            let now = done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if !progress(now.min(total), total) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::other("cancelled").into());
+            }
+            Ok(())
+        };
+        let src = gguf.gguf_data_slice();
+        let worker = || -> Result<()> {
+            let mut buf = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                let Some(job) = plan.jobs.get(i) else { break };
+                let base = (plan.data_offset + job.range_start) as u64;
+                if let JobKind::CopyRaw { src_offset, byte_size } = job.kind {
+                    for (c, piece) in src[src_offset..src_offset + byte_size].chunks(COPY_CHUNK).enumerate() {
+                        file.write_all_at(piece, base + (c * COPY_CHUNK) as u64)?;
+                        report(piece.len())?;
+                    }
+                } else {
+                    buf.clear();
+                    buf.resize(job.range_end - job.range_start, 0);
+                    run_job(src, &job.kind, &mut buf);
+                    file.write_all_at(&buf, base)?;
+                    report(buf.len())?;
+                }
+            }
+            Ok(())
+        };
+
+        let written = (|| -> Result<()> {
+            // The gaps between jobs stay zero, as `set_len` leaves them.
+            file.set_len(total)?;
+            let mut header = vec![0u8; plan.data_offset];
+            write_header_and_manifest(&mut header, &plan)?;
+            file.write_all_at(&header, 0)?;
+            let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..n_threads)
+                    .map(|_| {
+                        s.spawn(|| worker().inspect_err(|_| stop.store(true, Ordering::Relaxed)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .try_for_each(|h| h.join().expect("pack worker panicked"))
+            })?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, out_path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed
+    }
+
+    /// In-memory pack builder with optional tensor exclusions and on-the-fly requantization.
+    pub fn build_to_bytes_with_requant(
+        gguf: &GgufFile,
+        exclude: &HashSet<&str>,
+        requant: &HashMap<&str, GgmlType>,
+    ) -> Result<Vec<u8>> {
+        let plan = build_plan_with_options(gguf, exclude, requant)?;
+        let total = plan.data_offset + plan.data_len;
+        let mut buf = vec![0u8; total];
+        write_header_and_manifest(&mut buf[..plan.data_offset], &plan)?;
+        execute_pack_jobs(gguf, &plan, &mut buf[plan.data_offset..]);
+        Ok(buf)
+    }
+
+    /// Opens an existing EXL3 `.lpack` matching `ckpt.fingerprint()`, or builds it atomically
+    /// if absent or stale. Returns `(pack, path, was_built)`.
+    pub fn open_or_build_exl3(
+        ckpt: &Exl3Checkpoint,
+        custom_path: Option<&Path>,
+    ) -> Result<(Self, PathBuf, bool)> {
+        let fp = ckpt.fingerprint();
+        let path = match custom_path {
+            Some(p) => p.to_path_buf(),
+            None => Self::default_cache_path_for_fingerprint(&fp)?,
+        };
+        if path.exists() {
+            if let Ok(pack) = Self::open(&path) {
+                if pack.source_fingerprint == fp {
+                    return Ok((pack, path, false));
+                }
+            }
+        }
+        Self::build_exl3_to_path(ckpt, &path)?;
+        let pack = Self::open(&path)?;
+        Ok((pack, path, true))
+    }
+
+    /// Builds an EXL3 `.lpack` (strip-major exact-wire + `HAD128_IQ2_XXS` embed + norms) in memory.
+    pub fn build_exl3_to_bytes(ckpt: &Exl3Checkpoint) -> Result<Vec<u8>> {
+        let plan = build_exl3_plan(ckpt)?;
+        let total = plan.data_offset + plan.data_len;
+        let mut buf = vec![0u8; total];
+        write_exl3_header_and_manifest(&mut buf[..plan.data_offset], &plan)?;
+        execute_exl3_jobs(ckpt, &plan, &mut buf[plan.data_offset..])?;
+        Ok(buf)
+    }
+
+    /// Builds an EXL3 `.lpack` atomically on disk using parallel threads.
+    pub fn build_exl3_to_path(ckpt: &Exl3Checkpoint, out_path: impl AsRef<Path>) -> Result<()> {
+        let out_path = out_path.as_ref();
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let plan = build_exl3_plan(ckpt)?;
+        let total = plan.data_offset + plan.data_len;
+        let (file, tmp_path) = create_temp_file(out_path)?;
+
+        let written = (|| -> Result<()> {
+            file.set_len(total as u64)?;
+            // Safety: `create_temp_file` created a brand new file; no other process maps it.
+            let mut mmap = unsafe { MmapMut::map_mut(&file)? };
+            write_exl3_header_and_manifest(&mut mmap[..plan.data_offset], &plan)?;
+            execute_exl3_jobs(ckpt, &plan, &mut mmap[plan.data_offset..])?;
+            mmap.flush()?;
+            Ok(())
+        })();
+        drop(file);
+
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, out_path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed
+    }
+
+    /// Low-memory EXL3 `.lpack` builder (streams one tensor per worker thread via `write_all_at`
+    /// without mapping the whole output file). Suitable for mobile devices.
+    #[cfg(unix)]
+    pub fn build_exl3_to_path_low_memory(
+        ckpt: &Exl3Checkpoint,
+        out_path: impl AsRef<Path>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicBool;
+        const COPY_CHUNK: usize = 8 << 20;
+
+        let out_path = out_path.as_ref();
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let plan = build_exl3_plan(ckpt)?;
+        let total = (plan.data_offset + plan.data_len) as u64;
+        let (file, tmp_path) = create_temp_file(out_path)?;
+
+        let done = AtomicU64::new(plan.data_offset as u64);
+        let next = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let report = |n: usize| -> Result<()> {
+            let now = done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if !progress(now.min(total), total) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::other("cancelled").into());
+            }
+            Ok(())
+        };
+
+        let worker = || -> Result<()> {
+            let mut buf = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                let Some(job) = plan.jobs.get(i) else { break };
+                let base = (plan.data_offset + job.range_start) as u64;
+                match &job.kind {
+                    Exl3JobKind::CopyTensor { tensor_name } => {
+                        let bytes = ckpt.shards().tensor_bytes(tensor_name)?;
+                        for (c, piece) in bytes.chunks(COPY_CHUNK).enumerate() {
+                            if stop.load(Ordering::Relaxed) {
+                                return Err(std::io::Error::other("cancelled").into());
+                            }
+                            file.write_all_at(piece, base + (c * COPY_CHUNK) as u64)?;
+                            report(piece.len())?;
+                        }
+                    }
+                    Exl3JobKind::PackExl3 { .. } | Exl3JobKind::PackExl3Embed => {
+                        let len = job.range_end - job.range_start;
+                        buf.resize(len, 0);
+                        run_exl3_job(ckpt, &job.kind, &mut buf)?;
+                        file.write_all_at(&buf, base)?;
+                        report(len)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let written = (|| -> Result<()> {
+            file.set_len(total)?;
+            let mut header = vec![0u8; plan.data_offset];
+            write_exl3_header_and_manifest(&mut header, &plan)?;
+            file.write_all_at(&header, 0)?;
+            let n_threads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(1, 4);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..n_threads)
+                    .map(|_| {
+                        s.spawn(|| worker().inspect_err(|_| stop.store(true, Ordering::Relaxed)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .try_for_each(|h| h.join().expect("exl3 pack worker panicked"))
+            })?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, out_path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed
+    }
+
+    /// Exact byte savings from upgrading every eligible legacy `Q4qIlv4` entry in this pack to
+    /// zero-padding `Q4qIlv4Pair`. Returns `0` if already upgraded.
+    pub fn ilv4_pair_upgrade_savings(&self) -> usize {
+        manifest_ilv4_pair_savings(&self.entries)
+    }
+
+    /// Returns `true` when this pack contains legacy `Q4qIlv4` entries that can be losslessly
+    /// upgraded to zero-padding `Q4qIlv4Pair`.
+    pub fn needs_ilv4_pair_upgrade(&self) -> bool {
+        self.ilv4_pair_upgrade_savings() > 0
+    }
+
+    /// Fast manifest-only check (reads only header + JSON manifest, no mmap) returning the exact
+    /// byte savings from upgrading `path` from legacy `Q4qIlv4` to `Q4qIlv4Pair`.
+    pub fn inspect_ilv4_pair_upgrade_savings(path: impl AsRef<Path>) -> Result<usize> {
+        let mut file = File::open(path.as_ref())?;
+        let (_, _, manifest) = read_pack_header_and_manifest(&mut file)?;
+        Ok(manifest_ilv4_pair_savings(&manifest.entries))
+    }
+
+    /// Fast manifest-only check returning the byte savings from upgrading a DFlash-2 `.lpack`
+    /// under `preset` (combining `Q4qIlv4 -> Q4qIlv4Pair` and preset requantization).
+    pub fn inspect_dflash2_compact_savings(
+        path: impl AsRef<Path>,
+        preset: DFlash2CompactPreset,
+    ) -> Result<usize> {
+        let mut file = File::open(path.as_ref())?;
+        let (_, _, manifest) = read_pack_header_and_manifest(&mut file)?;
+        let req = dflash2_requant_map_for_entries(&manifest.entries, preset);
+        let mut saved = 0usize;
+        for e in &manifest.entries {
+            if let Some(&dst_ty) = req.get(&e.name) {
+                let old_bytes = e.layout.total_bytes();
+                let n_cols = match e.layout {
+                    PackedLayout::Q4qIlv4 { n_cols, .. }
+                    | PackedLayout::Q4qIlv4Pair { n_cols, .. } => n_cols,
+                    PackedLayout::Raw { dims, .. } => dims[0] as usize,
+                    _ => continue,
+                };
+                let n_rows = match e.layout {
+                    PackedLayout::Q4qIlv4 { n_rows, .. }
+                    | PackedLayout::Q4qIlv4Pair { n_rows, .. } => n_rows,
+                    PackedLayout::Raw { dims, .. } => dims[1] as usize,
+                    _ => continue,
+                };
+                let new_bytes = n_rows * dst_ty.row_byte_size(n_cols as u64)?;
+                saved += old_bytes.saturating_sub(new_bytes);
+            } else if let PackedLayout::Q4qIlv4 {
+                ggml_type,
+                n_rows,
+                n_cols,
+                byte_size,
+                ..
+            } = e.layout
+            {
+                let n_blocks = n_cols / 256;
+                let bb = q4q_ilv4_block_bytes(ggml_type);
+                if n_blocks.is_multiple_of(2) && n_rows.is_multiple_of(4) && bb > 0 {
+                    saved += byte_size.saturating_sub(n_rows * n_blocks * bb);
+                }
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Atomic, crash-safe, low-memory DFlash-2 `.lpack` upgrader: upgrades legacy `Q4qIlv4` entries
+    /// to `Q4qIlv4Pair` and requantizes eligible tensors according to `preset` directly from the
+    /// existing `.lpack` (no source GGUF required!).
+    #[cfg(unix)]
+    pub fn upgrade_dflash2_compact(
+        path: impl AsRef<Path>,
+        preset: DFlash2CompactPreset,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<PackUpgradeReport> {
+        let mut file = File::open(path.as_ref())?;
+        let (_, _, manifest) = read_pack_header_and_manifest(&mut file)?;
+        drop(file);
+        let req_owned = dflash2_requant_map_for_entries(&manifest.entries, preset);
+        let req_ref: HashMap<&str, GgmlType> =
+            req_owned.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        Self::upgrade_pack_with_requant(path, &req_ref, progress)
+    }
+
+    /// Fast, atomic, crash-safe, low-memory `.lpack` upgrader: converts every eligible legacy
+    /// `Q4qIlv4` entry (even `n_blocks`) to zero-padding `Q4qIlv4Pair` directly from the existing
+    /// `.lpack` file (no source GGUF required!), preserving `source_fingerprint` and all other
+    /// entries bit-identically. Writes to a sibling temp file, `fsync`s, and atomically renames.
+    #[cfg(unix)]
+    pub fn upgrade_ilv4_to_pair(
+        path: impl AsRef<Path>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<PackUpgradeReport> {
+        let empty: HashMap<&str, GgmlType> = HashMap::new();
+        Self::upgrade_pack_with_requant(path, &empty, progress)
+    }
+
+    /// Atomic, crash-safe, low-memory `.lpack` upgrader that converts legacy `Q4qIlv4` entries to
+    /// `Q4qIlv4Pair` AND optionally requantizes named entries on-the-fly directly from the
+    /// existing `.lpack` (no source GGUF required!).
+    #[cfg(unix)]
+    pub fn upgrade_pack_with_requant(
+        path: impl AsRef<Path>,
+        requant: &HashMap<&str, GgmlType>,
+        progress: &(dyn Fn(u64, u64) -> bool + Sync),
+    ) -> Result<PackUpgradeReport> {
+        use std::os::unix::fs::FileExt;
+        use std::sync::atomic::AtomicBool;
+        const COPY_CHUNK: usize = 8 << 20;
+
+        let path = path.as_ref();
+        let mut src_file = File::open(path)?;
+        let old_bytes = src_file.metadata()?.len();
+        let (src_data_offset, src_fp, manifest) = read_pack_header_and_manifest(&mut src_file)?;
+
+        let uplan = build_upgrade_plan(&manifest, src_fp, requant)?;
+        if uplan.tensors_upgraded == 0 {
+            return Ok(PackUpgradeReport {
+                upgraded: false,
+                tensors_upgraded: 0,
+                old_bytes,
+                new_bytes: old_bytes,
+                bytes_saved: 0,
+            });
+        }
+
+        let total = (uplan.plan.data_offset + uplan.plan.data_len) as u64;
+        let (dst_file, tmp_path) = create_temp_file(path)?;
+
+        let done = AtomicU64::new(uplan.plan.data_offset as u64);
+        let next = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let report = |n: usize| -> Result<()> {
+            let now = done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if !progress(now.min(total), total) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::other("cancelled").into());
+            }
+            Ok(())
+        };
+
+        let worker = || -> Result<()> {
+            let mut src_buf = Vec::new();
+            let mut dst_buf = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                let Some(job) = uplan.jobs.get(i) else { break };
+                let dst_base = (uplan.plan.data_offset + job.dst_start) as u64;
+                match job.kind {
+                    UpgradeJobKind::CopyVerbatim { src_offset, byte_size } => {
+                        let mut copied = 0usize;
+                        while copied < byte_size {
+                            if stop.load(Ordering::Relaxed) {
+                                return Err(std::io::Error::other("cancelled").into());
+                            }
+                            let chunk = (byte_size - copied).min(COPY_CHUNK);
+                            src_buf.resize(chunk, 0);
+                            src_file.read_exact_at(
+                                &mut src_buf,
+                                (src_data_offset + src_offset + copied) as u64,
+                            )?;
+                            dst_file.write_all_at(&src_buf, dst_base + copied as u64)?;
+                            copied += chunk;
+                            report(chunk)?;
+                        }
+                    }
+                    UpgradeJobKind::Ilv4ToPairChunk {
+                        src_offset,
+                        block_bytes,
+                        n_blocks,
+                        words,
+                        group_start,
+                        group_count,
+                    } => {
+                        let src_group_bytes = n_blocks * words * 16;
+                        let dst_group_bytes = 4 * n_blocks * block_bytes;
+                        let s_len = group_count * src_group_bytes;
+                        let d_len = group_count * dst_group_bytes;
+                        src_buf.resize(s_len, 0);
+                        dst_buf.resize(d_len, 0);
+                        src_file.read_exact_at(
+                            &mut src_buf,
+                            (src_data_offset + src_offset + group_start * src_group_bytes) as u64,
+                        )?;
+                        convert_q4q_ilv4_to_pair_groups(
+                            &src_buf,
+                            block_bytes,
+                            n_blocks,
+                            words,
+                            group_count,
+                            &mut dst_buf,
+                        );
+                        dst_file.write_all_at(&dst_buf, dst_base)?;
+                        report(d_len)?;
+                    }
+                    UpgradeJobKind::RequantPackChunk {
+                        src_offset,
+                        src_layout_kind,
+                        src_type,
+                        dst_type,
+                        n_cols,
+                        group_start,
+                        group_count,
+                        dst_is_pair,
+                    } => {
+                        let rows = group_count * 4;
+                        let src_span = match src_layout_kind {
+                            UpgradeSrcKind::Raw => {
+                                let rb = src_type.row_byte_size(n_cols as u64)?;
+                                (group_start * 4 * rb, rows * rb)
+                            }
+                            UpgradeSrcKind::Ilv4 { words } => {
+                                let gb = (n_cols / 256) * words * 16;
+                                (group_start * gb, group_count * gb)
+                            }
+                            UpgradeSrcKind::Ilv4Pair => {
+                                let gb = 4 * (n_cols / 256) * q4q_ilv4_block_bytes(src_type);
+                                (group_start * gb, group_count * gb)
+                            }
+                        };
+                        src_buf.resize(src_span.1, 0);
+                        src_file.read_exact_at(
+                            &mut src_buf,
+                            (src_data_offset + src_offset + src_span.0) as u64,
+                        )?;
+                        let d_len = job.dst_end - job.dst_start;
+                        dst_buf.resize(d_len, 0);
+                        requantize_pack_groups(
+                            &src_buf,
+                            src_layout_kind,
+                            src_type,
+                            dst_type,
+                            n_cols,
+                            group_count,
+                            dst_is_pair,
+                            &mut dst_buf,
+                        )?;
+                        dst_file.write_all_at(&dst_buf, dst_base)?;
+                        report(d_len)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let written = (|| -> Result<()> {
+            dst_file.set_len(total)?;
+            let mut header = vec![0u8; uplan.plan.data_offset];
+            write_header_and_manifest(&mut header, &uplan.plan)?;
+            dst_file.write_all_at(&header, 0)?;
+            let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..n_threads)
+                    .map(|_| {
+                        s.spawn(|| worker().inspect_err(|_| stop.store(true, Ordering::Relaxed)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .try_for_each(|h| h.join().expect("pack upgrade worker panicked"))
+            })?;
+            dst_file.sync_all()?;
+            Ok(())
+        })();
+        drop(dst_file);
+        drop(src_file);
+
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed?;
+
+        Ok(PackUpgradeReport {
+            upgraded: true,
+            tensors_upgraded: uplan.tensors_upgraded,
+            old_bytes,
+            new_bytes: total,
+            bytes_saved: old_bytes.saturating_sub(total),
+        })
+    }
+
+    /// Portable in-memory `.lpack` upgrader (`Q4qIlv4 -> Q4qIlv4Pair`).
+    pub fn upgrade_ilv4_to_pair_bytes(bytes: &[u8]) -> Result<(Vec<u8>, PackUpgradeReport)> {
+        let empty: HashMap<&str, GgmlType> = HashMap::new();
+        Self::upgrade_pack_bytes_with_requant(bytes, &empty)
+    }
+
+    /// Portable in-memory `.lpack` upgrader with optional tensor requantization.
+    pub fn upgrade_pack_bytes_with_requant(
+        bytes: &[u8],
+        requant: &HashMap<&str, GgmlType>,
+    ) -> Result<(Vec<u8>, PackUpgradeReport)> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        let (src_data_offset, src_fp, manifest) = read_pack_header_and_manifest(&mut cursor)?;
+        let old_bytes = bytes.len() as u64;
+        let uplan = build_upgrade_plan(&manifest, src_fp, requant)?;
+        if uplan.tensors_upgraded == 0 {
+            return Ok((
+                bytes.to_vec(),
+                PackUpgradeReport {
+                    upgraded: false,
+                    tensors_upgraded: 0,
+                    old_bytes,
+                    new_bytes: old_bytes,
+                    bytes_saved: 0,
+                },
+            ));
+        }
+        let total = uplan.plan.data_offset + uplan.plan.data_len;
+        let mut out = vec![0u8; total];
+        write_header_and_manifest(&mut out[..uplan.plan.data_offset], &uplan.plan)?;
+        let src_data = &bytes[src_data_offset..];
+        let dst_data = &mut out[uplan.plan.data_offset..];
+        for job in &uplan.jobs {
+            let dst = &mut dst_data[job.dst_start..job.dst_end];
+            match job.kind {
+                UpgradeJobKind::CopyVerbatim { src_offset, byte_size } => {
+                    dst.copy_from_slice(&src_data[src_offset..src_offset + byte_size]);
+                }
+                UpgradeJobKind::Ilv4ToPairChunk {
+                    src_offset,
+                    block_bytes,
+                    n_blocks,
+                    words,
+                    group_start,
+                    group_count,
+                } => {
+                    let src_group_bytes = n_blocks * words * 16;
+                    let s0 = src_offset + group_start * src_group_bytes;
+                    let s1 = s0 + group_count * src_group_bytes;
+                    convert_q4q_ilv4_to_pair_groups(
+                        &src_data[s0..s1],
+                        block_bytes,
+                        n_blocks,
+                        words,
+                        group_count,
+                        dst,
+                    );
+                }
+                UpgradeJobKind::RequantPackChunk {
+                    src_offset,
+                    src_layout_kind,
+                    src_type,
+                    dst_type,
+                    n_cols,
+                    group_start,
+                    group_count,
+                    dst_is_pair,
+                } => {
+                    let rows = group_count * 4;
+                    let (rel, len) = match src_layout_kind {
+                        UpgradeSrcKind::Raw => {
+                            let rb = src_type.row_byte_size(n_cols as u64)?;
+                            (group_start * 4 * rb, rows * rb)
+                        }
+                        UpgradeSrcKind::Ilv4 { words } => {
+                            let gb = (n_cols / 256) * words * 16;
+                            (group_start * gb, group_count * gb)
+                        }
+                        UpgradeSrcKind::Ilv4Pair => {
+                            let gb = 4 * (n_cols / 256) * q4q_ilv4_block_bytes(src_type);
+                            (group_start * gb, group_count * gb)
+                        }
+                    };
+                    requantize_pack_groups(
+                        &src_data[src_offset + rel..src_offset + rel + len],
+                        src_layout_kind,
+                        src_type,
+                        dst_type,
+                        n_cols,
+                        group_count,
+                        dst_is_pair,
+                        dst,
+                    )?;
+                }
+            }
+        }
+        Ok((
+            out,
+            PackUpgradeReport {
+                upgraded: true,
+                tensors_upgraded: uplan.tensors_upgraded,
+                old_bytes,
+                new_bytes: total as u64,
+                bytes_saved: old_bytes.saturating_sub(total as u64),
+            },
+        ))
+    }
+
+    fn parse(backing: PackBacking, file: Option<File>, path: Option<PathBuf>) -> Result<Self> {
         let data = backing.as_slice();
         if data.len() < HEADER_FIXED_BYTES {
             return Err(GgufError::UnexpectedEof {
@@ -606,12 +1507,22 @@ impl LoopyPack {
 
         Ok(Self {
             backing,
+            file,
+            path,
             data_offset,
             data_len,
             source_fingerprint,
             entries: manifest.entries,
             entry_index,
         })
+    }
+
+    pub fn backing_file(&self) -> Option<&File> {
+        self.file.as_ref()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn data_offset(&self) -> usize {
@@ -734,6 +1645,24 @@ impl LoopyPack {
                 }
                 Ok(out)
             }
+            PackedLayout::Q4qIlv4Pair {
+                ggml_type,
+                n_rows,
+                n_cols,
+                offset,
+                byte_size,
+            } => {
+                let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+                let n_blocks = n_cols / 256;
+                let packed = &data[offset..offset + byte_size];
+                let mut raw = vec![0u8; n_blocks * block_bytes];
+                let mut out = Vec::with_capacity(n_rows * n_cols);
+                for row in 0..n_rows {
+                    unpack_q4q_ilv4_pair_row(packed, block_bytes, n_blocks, row, &mut raw);
+                    out.extend(crate::quant::dequantize_tensor_to_f32(ggml_type, &raw, n_cols)?);
+                }
+                Ok(out)
+            }
             PackedLayout::Raw {
                 ggml_type,
                 dims,
@@ -809,6 +1738,46 @@ impl LoopyPack {
             | PackedLayout::Inkling2MoeDownIq4Nl { .. } => Err(GgufError::BufferSizeMismatch(
                 "use dequantize_inkling2_moe_* for packed Inkling 2 MoE entries".into(),
             )),
+            PackedLayout::Exl3 {
+                rate,
+                n_rows,
+                n_cols,
+                wire_offset,
+                wire_bytes,
+                su_offset,
+                su_bytes,
+                sv_offset,
+                sv_bytes,
+                ..
+            } => dequantize_exl3_matrix_f32(
+                &data[wire_offset..wire_offset + wire_bytes],
+                &data[su_offset..su_offset + su_bytes],
+                &data[sv_offset..sv_offset + sv_bytes],
+                n_rows,
+                n_cols,
+                rate,
+            ),
+            PackedLayout::Had128Iq2Xxs {
+                n_rows,
+                n_cols,
+                row_bytes,
+                weight_offset,
+                weight_bytes,
+                su_offset,
+                su_bytes,
+            } => {
+                let table = &data[weight_offset..weight_offset + weight_bytes];
+                let su = &data[su_offset..su_offset + su_bytes];
+                let mut out = vec![0.0f32; n_rows * n_cols];
+                for r in 0..n_rows {
+                    dequantize_row_had128_iq2_xxs(
+                        &table[r * row_bytes..(r + 1) * row_bytes],
+                        su,
+                        &mut out[r * n_cols..(r + 1) * n_cols],
+                    )?;
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -1204,6 +2173,29 @@ enum JobKind {
         group_start: usize,
         group_count: usize,
     },
+    Q4qIlv4PairChunk {
+        src_offset: usize,
+        block_bytes: usize,
+        n_blocks: usize,
+        group_start: usize,
+        group_count: usize,
+    },
+    RequantQ4qIlv4PairChunk {
+        src_offset: usize,
+        src_type: GgmlType,
+        dst_type: GgmlType,
+        n_cols: usize,
+        group_start: usize,
+        group_count: usize,
+    },
+    RequantRawChunk {
+        src_offset: usize,
+        src_type: GgmlType,
+        dst_type: GgmlType,
+        n_cols: usize,
+        row_start: usize,
+        row_count: usize,
+    },
     RouterF16 {
         src_offset: usize,
         n_elems: usize,
@@ -1341,12 +2333,24 @@ fn parse_blk_layer_suffix(name: &str) -> Option<(usize, &str)> {
 }
 
 fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
-    if let Some(arch) = gguf.get_str("general.architecture") {
-        if arch.starts_with("qwen4") {
-            return build_qwen4_plan(gguf);
-        }
-        if matches!(arch, "inkling2" | "inkling2_loop") {
-            return build_inkling2_plan(gguf);
+    let empty: HashSet<&str> = HashSet::new();
+    let empty_req: HashMap<&str, GgmlType> = HashMap::new();
+    build_plan_with_options(gguf, &empty, &empty_req)
+}
+
+fn build_plan_with_options(
+    gguf: &GgufFile,
+    exclude: &HashSet<&str>,
+    requant: &HashMap<&str, GgmlType>,
+) -> Result<PackPlan> {
+    if exclude.is_empty() && requant.is_empty() {
+        if let Some(arch) = gguf.get_str("general.architecture") {
+            if arch.starts_with("qwen4") {
+                return build_qwen4_plan(gguf);
+            }
+            if matches!(arch, "inkling2" | "inkling2_loop") {
+                return build_inkling2_plan(gguf);
+            }
         }
     }
     let mut moe_map: HashMap<usize, MoeLayerSources> = HashMap::new();
@@ -1407,6 +2411,9 @@ fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
     let mut emitted_moe_layers = HashSet::new();
 
     for t in gguf.tensors() {
+        if exclude.contains(t.name.as_str()) {
+            continue;
+        }
         if consumed_moe_tensors.contains(&t.name) {
             let (layer_idx, _) = parse_blk_layer_suffix(&t.name).unwrap();
             if emitted_moe_layers.insert(layer_idx) {
@@ -1540,13 +2547,107 @@ fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
             continue;
         }
 
-        // Dense IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices -> Q4qIlv4
+        // On-the-fly requantization (e.g. compact DFlash-2 drafter weights into IQ1_S / IQ2_XXS
+        // Q4qIlv4Pair or Q3_K Raw) without creating an intermediate GGUF.
+        if let Some(&dst_type) = requant.get(t.name.as_str()) {
+            let is_2d = t.ndims == 2 || ((2..=4).contains(&t.ndims) && t.dims[2] == 1 && t.dims[3] == 1);
+            if is_2d && dst_type != t.ggml_type {
+                let n_cols = t.dims[0] as usize;
+                let n_rows = t.dims[1] as usize;
+                if q4q_ilv4_words(dst_type).is_some()
+                    && q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)
+                    && (n_cols / 256).is_multiple_of(2)
+                {
+                    let n_blocks = n_cols / 256;
+                    let n_groups = n_rows / 4;
+                    let block_bytes = q4q_ilv4_block_bytes(dst_type);
+                    let group_bytes = 4 * n_blocks * block_bytes;
+                    let offset = cur_off;
+                    let byte_size = n_groups * group_bytes;
+                    let chunk_groups = 64usize;
+                    let mut gs = 0usize;
+                    while gs < n_groups {
+                        let gc = (n_groups - gs).min(chunk_groups);
+                        jobs.push(PlannedJob {
+                            range_start: offset + gs * group_bytes,
+                            range_end: offset + (gs + gc) * group_bytes,
+                            kind: JobKind::RequantQ4qIlv4PairChunk {
+                                src_offset: t.byte_offset as usize,
+                                src_type: t.ggml_type,
+                                dst_type,
+                                n_cols,
+                                group_start: gs,
+                                group_count: gc,
+                            },
+                        });
+                        gs += gc;
+                    }
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Q4qIlv4Pair {
+                            ggml_type: dst_type,
+                            n_rows,
+                            n_cols,
+                            offset,
+                            byte_size,
+                        },
+                    });
+                    cur_off = offset + byte_size;
+                    continue;
+                } else if n_cols.is_multiple_of(dst_type.block_size()) {
+                    let dst_row_bytes = dst_type.row_byte_size(n_cols as u64)?;
+                    let offset = cur_off;
+                    let byte_size = n_rows * dst_row_bytes;
+                    let chunk_rows = 256usize;
+                    let mut rs = 0usize;
+                    while rs < n_rows {
+                        let rc = (n_rows - rs).min(chunk_rows);
+                        jobs.push(PlannedJob {
+                            range_start: offset + rs * dst_row_bytes,
+                            range_end: offset + (rs + rc) * dst_row_bytes,
+                            kind: JobKind::RequantRawChunk {
+                                src_offset: t.byte_offset as usize,
+                                src_type: t.ggml_type,
+                                dst_type,
+                                n_cols,
+                                row_start: rs,
+                                row_count: rc,
+                            },
+                        });
+                        rs += rc;
+                    }
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Raw {
+                            ggml_type: dst_type,
+                            dims: t.dims,
+                            ndims: t.ndims,
+                            offset,
+                            byte_size,
+                        },
+                    });
+                    cur_off = offset + byte_size;
+                    continue;
+                }
+            }
+        }
+
+        // Dense IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S layer matrices ->
+        // Q4qIlv4Pair (0% padding, 16B aligned) when n_cols % 512 == 0, else Q4qIlv4.
         if let Some(words) = q4q_ilv4_words(t.ggml_type).filter(|_| q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)) {
             let n_cols = t.dims[0] as usize;
             let n_rows = t.dims[1] as usize;
             let n_blocks = n_cols / 256;
             let n_groups = n_rows / 4;
-            let group_bytes = n_blocks * words * 16;
+            let block_bytes = q4q_ilv4_block_bytes(t.ggml_type);
+            let force_legacy_ilv4 = std::env::var("LOOPY_PACK_ILV4_LEGACY")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            let use_pair = !force_legacy_ilv4 && n_blocks.is_multiple_of(2);
+            let group_bytes = if use_pair {
+                4 * n_blocks * block_bytes
+            } else {
+                n_blocks * words * 16
+            };
             let offset = cur_off;
             let byte_size = n_groups * group_bytes;
             let chunk_groups = 1024usize;
@@ -1556,26 +2657,46 @@ fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
                 jobs.push(PlannedJob {
                     range_start: offset + gs * group_bytes,
                     range_end: offset + (gs + gc) * group_bytes,
-                    kind: JobKind::Q4qIlv4Chunk {
-                        src_offset: t.byte_offset as usize,
-                        block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
-                        n_blocks,
-                        words,
-                        group_start: gs,
-                        group_count: gc,
+                    kind: if use_pair {
+                        JobKind::Q4qIlv4PairChunk {
+                            src_offset: t.byte_offset as usize,
+                            block_bytes,
+                            n_blocks,
+                            group_start: gs,
+                            group_count: gc,
+                        }
+                    } else {
+                        JobKind::Q4qIlv4Chunk {
+                            src_offset: t.byte_offset as usize,
+                            block_bytes,
+                            n_blocks,
+                            words,
+                            group_start: gs,
+                            group_count: gc,
+                        }
                     },
                 });
                 gs += gc;
             }
             entries.push(PackedEntry {
                 name: t.name.clone(),
-                layout: PackedLayout::Q4qIlv4 {
-                    ggml_type: t.ggml_type,
-                    n_rows,
-                    n_cols,
-                    words,
-                    offset,
-                    byte_size,
+                layout: if use_pair {
+                    PackedLayout::Q4qIlv4Pair {
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        offset,
+                        byte_size,
+                    }
+                } else {
+                    PackedLayout::Q4qIlv4 {
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        words,
+                        offset,
+                        byte_size,
+                    }
                 },
             });
             cur_off = offset + byte_size;
@@ -1885,6 +3006,70 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
             let src = &gguf_data[src_offset + group_start * 4 * row_bytes..src_offset + (group_start + group_count) * 4 * row_bytes];
             pack_q4q_ilv4_groups(src, block_bytes, n_blocks, words, group_count, dst);
         }
+        JobKind::Q4qIlv4PairChunk {
+            src_offset,
+            block_bytes,
+            n_blocks,
+            group_start,
+            group_count,
+        } => {
+            let row_bytes = n_blocks * block_bytes;
+            let src = &gguf_data[src_offset + group_start * 4 * row_bytes..src_offset + (group_start + group_count) * 4 * row_bytes];
+            pack_q4q_ilv4_pair_groups(src, block_bytes, n_blocks, group_count, dst);
+        }
+        JobKind::RequantQ4qIlv4PairChunk {
+            src_offset,
+            src_type,
+            dst_type,
+            n_cols,
+            group_start,
+            group_count,
+        } => {
+            let src_row_bytes = src_type.row_byte_size(n_cols as u64).expect("valid src row size");
+            let dst_block_bytes = q4q_ilv4_block_bytes(dst_type);
+            let n_blocks = n_cols / 256;
+            let dst_row_bytes = n_blocks * dst_block_bytes;
+            let mut f32_row = vec![0.0f32; n_cols];
+            let mut raw_group = vec![0u8; 4 * dst_row_bytes];
+            let dst_group_bytes = 4 * dst_row_bytes;
+            for g in 0..group_count {
+                for r in 0..4 {
+                    let row_idx = (group_start + g) * 4 + r;
+                    let s0 = src_offset + row_idx * src_row_bytes;
+                    dequantize_row(src_type, &gguf_data[s0..s0 + src_row_bytes], &mut f32_row)
+                        .expect("valid source row dequant");
+                    let q = quantize_row(dst_type, &f32_row).expect("valid target row quant");
+                    raw_group[r * dst_row_bytes..(r + 1) * dst_row_bytes].copy_from_slice(&q);
+                }
+                pack_q4q_ilv4_pair_groups(
+                    &raw_group,
+                    dst_block_bytes,
+                    n_blocks,
+                    1,
+                    &mut dst[g * dst_group_bytes..(g + 1) * dst_group_bytes],
+                );
+            }
+        }
+        JobKind::RequantRawChunk {
+            src_offset,
+            src_type,
+            dst_type,
+            n_cols,
+            row_start,
+            row_count,
+        } => {
+            let src_row_bytes = src_type.row_byte_size(n_cols as u64).expect("valid src row size");
+            let dst_row_bytes = dst_type.row_byte_size(n_cols as u64).expect("valid dst row size");
+            let mut f32_row = vec![0.0f32; n_cols];
+            for r in 0..row_count {
+                let row_idx = row_start + r;
+                let s0 = src_offset + row_idx * src_row_bytes;
+                dequantize_row(src_type, &gguf_data[s0..s0 + src_row_bytes], &mut f32_row)
+                    .expect("valid source row dequant");
+                let q = quantize_row(dst_type, &f32_row).expect("valid target row quant");
+                dst[r * dst_row_bytes..(r + 1) * dst_row_bytes].copy_from_slice(&q);
+            }
+        }
         JobKind::Q6kPlaneChunk {
             src_offset,
             n_rows,
@@ -2177,6 +3362,8 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
 /// after d / 4), for the types the Qwen4 quant kernels read through `FC_ILV`.
 pub const fn q4q_ilv4_words(ggml_type: GgmlType) -> Option<usize> {
     match ggml_type {
+        GgmlType::IQ1_S => Some(13),
+        GgmlType::IQ2_XXS => Some(17),
         GgmlType::IQ2_XS => Some(19),
         GgmlType::IQ2_S => Some(21),
         GgmlType::IQ3_XXS => Some(25),
@@ -2187,6 +3374,8 @@ pub const fn q4q_ilv4_words(ggml_type: GgmlType) -> Option<usize> {
 
 const fn q4q_ilv4_block_bytes(ggml_type: GgmlType) -> usize {
     match ggml_type {
+        GgmlType::IQ1_S => 50,
+        GgmlType::IQ2_XXS => 66,
         GgmlType::IQ2_XS => 74,
         GgmlType::IQ2_S => 82,
         GgmlType::IQ3_XXS => 98,
@@ -2198,7 +3387,7 @@ const fn q4q_ilv4_block_bytes(ggml_type: GgmlType) -> usize {
 /// Dense layer matrices (attention, MLP, and standalone output head), with
 /// whole 4-row groups and 256-column blocks.
 fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
-    const SUFFIXES: [&str; 8] = [
+    const SUFFIXES: [&str; 10] = [
         "attn_q.weight",
         "attn_k.weight",
         "attn_v.weight",
@@ -2207,12 +3396,15 @@ fn q4q_ilv4_eligible(name: &str, ndims: u32, dims: &[u64; 4]) -> bool {
         "ffn_gate.weight",
         "ffn_up.weight",
         "ffn_down.weight",
+        "attn_conv_proj.weight",
+        "ffn_conv_proj.weight",
     ];
-    let is_2d = ndims == 2 || (ndims >= 2 && ndims <= 4 && dims[2] == 1 && dims[3] == 1);
+    let is_2d = ndims == 2 || ((2..=4).contains(&ndims) && dims[2] == 1 && dims[3] == 1);
     is_2d
         && dims[0].is_multiple_of(256)
         && dims[1].is_multiple_of(4)
         && (name == "output.weight"
+            || name == "fc.weight"
             || parse_blk_layer_suffix(name).is_some_and(|(_, suffix)| SUFFIXES.contains(&suffix)))
 }
 
@@ -2251,6 +3443,1166 @@ pub fn unpack_q4q_ilv4_row(packed: &[u8], block_bytes: usize, n_blocks: usize, w
             blk[2 + 4 * (w - 1)..6 + 4 * (w - 1)].copy_from_slice(&packed[o..o + 4]);
         }
     }
+}
+
+/// Packs `group_count` 4-row groups of raw GGUF rows (`src`, even `n_blocks` blocks of
+/// `block_bytes` each per row) into the zero-padding 16B-aligned `PackedLayout::Q4qIlv4Pair` layout.
+pub fn pack_q4q_ilv4_pair_groups(
+    src: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    group_count: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2), "Q4qIlv4Pair requires even n_blocks, got {n_blocks}");
+    assert!(block_bytes >= 6 && (block_bytes - 2).is_multiple_of(4));
+    let w_body = (block_bytes - 2) / 4;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    let row_bytes = n_blocks * block_bytes;
+    debug_assert!(dst.len() >= group_count * n_pairs * pair_bytes);
+    for g in 0..group_count {
+        for p in 0..n_pairs {
+            let pb = (g * n_pairs + p) * pair_bytes;
+            for r in 0..4 {
+                let b0 = &src[(g * 4 + r) * row_bytes + (2 * p) * block_bytes..][..block_bytes];
+                let b1 = &src[(g * 4 + r) * row_bytes + (2 * p + 1) * block_bytes..][..block_bytes];
+                let ho = pb + 4 * r;
+                dst[ho..ho + 2].copy_from_slice(&b0[0..2]);
+                dst[ho + 2..ho + 4].copy_from_slice(&b1[0..2]);
+                let body0 = pb + 16;
+                let body1 = pb + 16 + w_body * 16;
+                for w in 0..w_body {
+                    let o0 = body0 + w * 16 + 4 * r;
+                    let o1 = body1 + w * 16 + 4 * r;
+                    dst[o0..o0 + 4].copy_from_slice(&b0[2 + 4 * w..6 + 4 * w]);
+                    dst[o1..o1 + 4].copy_from_slice(&b1[2 + 4 * w..6 + 4 * w]);
+                }
+            }
+        }
+    }
+}
+
+/// Inverse of `pack_q4q_ilv4_pair_groups`: recovers raw GGUF bytes of `row`.
+pub fn unpack_q4q_ilv4_pair_row(
+    packed: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    row: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2));
+    let w_body = (block_bytes - 2) / 4;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    let (g, r) = (row / 4, row % 4);
+    for p in 0..n_pairs {
+        let pb = (g * n_pairs + p) * pair_bytes;
+        let b0 = &mut dst[(2 * p) * block_bytes..][..block_bytes];
+        b0[0..2].copy_from_slice(&packed[pb + 4 * r..pb + 4 * r + 2]);
+        let body0 = pb + 16;
+        for w in 0..w_body {
+            let o0 = body0 + w * 16 + 4 * r;
+            b0[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o0..o0 + 4]);
+        }
+        let b1 = &mut dst[(2 * p + 1) * block_bytes..][..block_bytes];
+        b1[0..2].copy_from_slice(&packed[pb + 4 * r + 2..pb + 4 * r + 4]);
+        let body1 = pb + 16 + w_body * 16;
+        for w in 0..w_body {
+            let o1 = body1 + w * 16 + 4 * r;
+            b1[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o1..o1 + 4]);
+        }
+    }
+}
+
+/// Converts `group_count` 4-row groups directly from legacy `Q4qIlv4` layout into zero-padding
+/// `Q4qIlv4Pair` layout without unpacking to raw GGUF rows. Bit-identical to unpacking and
+/// repacking.
+pub fn convert_q4q_ilv4_to_pair_groups(
+    src: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    words: usize,
+    group_count: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2), "Q4qIlv4Pair requires even n_blocks, got {n_blocks}");
+    assert!(block_bytes >= 6 && (block_bytes - 2).is_multiple_of(4));
+    let w_body = (block_bytes - 2) / 4;
+    assert_eq!(words, 1 + w_body);
+    let blk_stride = words * 16;
+    let body_bytes = w_body * 16;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    debug_assert!(src.len() >= group_count * n_blocks * blk_stride);
+    debug_assert!(dst.len() >= group_count * n_pairs * pair_bytes);
+    for g in 0..group_count {
+        for p in 0..n_pairs {
+            let sb0 = (g * n_blocks + 2 * p) * blk_stride;
+            let sb1 = sb0 + blk_stride;
+            let pb = (g * n_pairs + p) * pair_bytes;
+            for r in 0..4 {
+                let ho = pb + 4 * r;
+                dst[ho..ho + 2].copy_from_slice(&src[sb0 + 4 * r..sb0 + 4 * r + 2]);
+                dst[ho + 2..ho + 4].copy_from_slice(&src[sb1 + 4 * r..sb1 + 4 * r + 2]);
+            }
+            dst[pb + 16..pb + 16 + body_bytes]
+                .copy_from_slice(&src[sb0 + 16..sb0 + 16 + body_bytes]);
+            dst[pb + 16 + body_bytes..pb + 16 + 2 * body_bytes]
+                .copy_from_slice(&src[sb1 + 16..sb1 + 16 + body_bytes]);
+        }
+    }
+}
+
+fn read_pack_header_and_manifest<R: std::io::Read>(
+    reader: &mut R,
+) -> Result<(usize, [u8; 16], PackManifest)> {
+    let mut hdr = [0u8; HEADER_FIXED_BYTES];
+    reader.read_exact(&mut hdr)?;
+    if hdr[0..4] != LOOPY_PACK_MAGIC {
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&hdr[0..4]);
+        return Err(GgufError::InvalidMagic(magic));
+    }
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != LOOPY_PACK_VERSION {
+        return Err(GgufError::UnsupportedVersion(version));
+    }
+    let page_align = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if page_align == 0 || !page_align.is_power_of_two() {
+        return Err(GgufError::InvalidAlignment(page_align));
+    }
+    let mut source_fingerprint = [0u8; 16];
+    source_fingerprint.copy_from_slice(&hdr[16..32]);
+    let meta_len = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+    let data_offset = u64::from_le_bytes(hdr[40..48].try_into().unwrap()) as usize;
+    let meta_end = HEADER_FIXED_BYTES.checked_add(meta_len);
+    if !matches!(meta_end, Some(m) if m <= data_offset) {
+        return Err(GgufError::UnexpectedEof {
+            offset: HEADER_FIXED_BYTES,
+            need: meta_len,
+        });
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    reader.read_exact(&mut meta_buf)?;
+    let manifest_json = std::str::from_utf8(&meta_buf)?;
+    let manifest: PackManifest = serde_json::from_str(manifest_json)
+        .map_err(|e| GgufError::BufferSizeMismatch(format!("invalid lpack manifest: {e}")))?;
+    Ok((data_offset, source_fingerprint, manifest))
+}
+
+fn manifest_ilv4_pair_savings(entries: &[PackedEntry]) -> usize {
+    let mut saved = 0usize;
+    for e in entries {
+        if let PackedLayout::Q4qIlv4 {
+            ggml_type,
+            n_rows,
+            n_cols,
+            byte_size,
+            ..
+        } = e.layout
+        {
+            let n_blocks = n_cols / 256;
+            if n_blocks.is_multiple_of(2) && n_rows.is_multiple_of(4) {
+                let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+                if block_bytes > 0 {
+                    let pair_bytes = n_rows * n_blocks * block_bytes;
+                    saved += byte_size.saturating_sub(pair_bytes);
+                }
+            }
+        }
+    }
+    saved
+}
+
+fn relocate_layout(layout: &PackedLayout, new_base: usize) -> PackedLayout {
+    match *layout {
+        PackedLayout::LoopyQ4_0 {
+            n_rows,
+            n_cols,
+            row_tiles,
+            n_blocks,
+            qs_offset,
+            qs_bytes,
+            scales_offset,
+            scales_bytes,
+        } => PackedLayout::LoopyQ4_0 {
+            n_rows,
+            n_cols,
+            row_tiles,
+            n_blocks,
+            qs_offset: new_base,
+            qs_bytes,
+            scales_offset: new_base + (scales_offset - qs_offset),
+            scales_bytes,
+        },
+        PackedLayout::LoopyMoeQ4_0 {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            base_offset: _,
+            expert_slab_stride,
+            gate_qs_off,
+            up_qs_off,
+            down_qs_off,
+            gate_scales_off,
+            up_scales_off,
+            down_scales_off,
+            gate_row_tiles,
+            gate_n_blocks,
+            down_row_tiles,
+            down_n_blocks,
+        } => PackedLayout::LoopyMoeQ4_0 {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            base_offset: new_base,
+            expert_slab_stride,
+            gate_qs_off,
+            up_qs_off,
+            down_qs_off,
+            gate_scales_off,
+            up_scales_off,
+            down_scales_off,
+            gate_row_tiles,
+            gate_n_blocks,
+            down_row_tiles,
+            down_n_blocks,
+        },
+        PackedLayout::LoopyQ6_K {
+            n_rows,
+            n_cols,
+            row_tiles,
+            n_blocks,
+            ql_offset,
+            ql_bytes,
+            qh_offset,
+            qh_bytes,
+            scales_offset,
+            scales_bytes,
+            d_offset,
+            d_bytes,
+        } => PackedLayout::LoopyQ6_K {
+            n_rows,
+            n_cols,
+            row_tiles,
+            n_blocks,
+            ql_offset: new_base,
+            ql_bytes,
+            qh_offset: new_base + (qh_offset - ql_offset),
+            qh_bytes,
+            scales_offset: new_base + (scales_offset - ql_offset),
+            scales_bytes,
+            d_offset: new_base + (d_offset - ql_offset),
+            d_bytes,
+        },
+        PackedLayout::RouterF16 {
+            n_rows,
+            n_cols,
+            offset: _,
+            byte_size,
+        } => PackedLayout::RouterF16 {
+            n_rows,
+            n_cols,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Qwen4HcDownStream {
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            stream_row_bytes,
+            stream_stride,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Qwen4HcDownStream {
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            stream_row_bytes,
+            stream_stride,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Qwen4HcUpColMajor {
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            d,
+            row_bytes,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Qwen4HcUpColMajor {
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            d,
+            row_bytes,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Qwen4MoeGateUpPair {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Qwen4MoeGateUpPair {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Qwen4MoeDownPacked {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Qwen4MoeDownPacked {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Raw {
+            ggml_type,
+            dims,
+            ndims,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Raw {
+            ggml_type,
+            dims,
+            ndims,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Inkling2Bf16Mat {
+            n_rows,
+            n_cols,
+            transposed,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Inkling2Bf16Mat {
+            n_rows,
+            n_cols,
+            transposed,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Inkling2MoeGateUpPair {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Inkling2MoeGateUpPair {
+            layer_idx,
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Inkling2MoeDownNvfp4 {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Inkling2MoeDownNvfp4 {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Q4qIlv4 {
+            ggml_type,
+            n_rows,
+            n_cols,
+            words,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Q4qIlv4 {
+            ggml_type,
+            n_rows,
+            n_cols,
+            words,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Q4qIlv4Pair {
+            ggml_type,
+            n_rows,
+            n_cols,
+            offset: _,
+            byte_size,
+        } => PackedLayout::Q4qIlv4Pair {
+            ggml_type,
+            n_rows,
+            n_cols,
+            offset: new_base,
+            byte_size,
+        },
+        PackedLayout::Inkling2MoeDownIq4Nl {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            expert_stride,
+            base_offset: _,
+        } => PackedLayout::Inkling2MoeDownIq4Nl {
+            layer_idx,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            expert_stride,
+            base_offset: new_base,
+        },
+        PackedLayout::Exl3 {
+            rate,
+            n_rows,
+            n_cols,
+            logical_rows,
+            wire_offset,
+            wire_bytes,
+            su_offset,
+            su_bytes,
+            sv_offset,
+            sv_bytes,
+        } => PackedLayout::Exl3 {
+            rate,
+            n_rows,
+            n_cols,
+            logical_rows,
+            wire_offset: new_base,
+            wire_bytes,
+            su_offset: new_base + (su_offset - wire_offset),
+            su_bytes,
+            sv_offset: new_base + (sv_offset - wire_offset),
+            sv_bytes,
+        },
+        PackedLayout::Had128Iq2Xxs {
+            n_rows,
+            n_cols,
+            row_bytes,
+            weight_offset,
+            weight_bytes,
+            su_offset,
+            su_bytes,
+        } => PackedLayout::Had128Iq2Xxs {
+            n_rows,
+            n_cols,
+            row_bytes,
+            weight_offset: new_base,
+            weight_bytes,
+            su_offset: new_base + (su_offset - weight_offset),
+            su_bytes,
+        },
+    }
+}
+
+// ============================================================================
+// EXL3 `.lpack` planner & executor
+// ============================================================================
+
+struct Exl3PackPlan {
+    source_file_len: usize,
+    source_fingerprint: [u8; 16],
+    n_entries: usize,
+    manifest_bytes: Vec<u8>,
+    data_offset: usize,
+    data_len: usize,
+    jobs: Vec<Exl3PlannedJob>,
+}
+
+struct Exl3PlannedJob {
+    range_start: usize,
+    range_end: usize,
+    kind: Exl3JobKind,
+}
+
+enum Exl3JobKind {
+    PackExl3 { matrix_idx: usize },
+    PackExl3Embed,
+    CopyTensor { tensor_name: String },
+}
+
+fn build_exl3_plan(ckpt: &Exl3Checkpoint) -> Result<Exl3PackPlan> {
+    let _ = ckpt.try_shards()?;
+    let mut entries = Vec::new();
+    let mut jobs = Vec::new();
+    let mut cur_off = 0usize;
+
+    // 1. Embeddings: HAD128_IQ2_XXS, EXL3 trellis, or raw BF16/F16/F32
+    if let Some(emb) = ckpt.embed_had128() {
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+        let weight_offset = cur_off;
+        let weight_bytes = emb.vocab_size * emb.row_bytes;
+        jobs.push(Exl3PlannedJob {
+            range_start: weight_offset,
+            range_end: weight_offset + weight_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: emb.weight_tensor.clone(),
+            },
+        });
+        cur_off = align_up(weight_offset + weight_bytes, LOOPY_PACK_TENSOR_ALIGN);
+        let su_offset = cur_off;
+        let su_bytes = emb.hidden_size * 2;
+        jobs.push(Exl3PlannedJob {
+            range_start: su_offset,
+            range_end: su_offset + su_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: emb.su_tensor.clone(),
+            },
+        });
+        cur_off = su_offset + su_bytes;
+        entries.push(PackedEntry {
+            name: emb.loopy_name.clone(),
+            layout: PackedLayout::Had128Iq2Xxs {
+                n_rows: emb.vocab_size,
+                n_cols: emb.hidden_size,
+                row_bytes: emb.row_bytes,
+                weight_offset,
+                weight_bytes,
+                su_offset,
+                su_bytes,
+            },
+        });
+    } else if let Some(mat) = ckpt.embed_exl3() {
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+        let wire_offset = cur_off;
+        let wire_bytes = mat.rate.wire_bytes(mat.n_rows, mat.n_cols)?;
+        jobs.push(Exl3PlannedJob {
+            range_start: wire_offset,
+            range_end: wire_offset + wire_bytes,
+            kind: Exl3JobKind::PackExl3Embed,
+        });
+        cur_off = align_up(wire_offset + wire_bytes, LOOPY_PACK_TENSOR_ALIGN);
+        let su_offset = cur_off;
+        let su_bytes = mat.n_cols * 2;
+        jobs.push(Exl3PlannedJob {
+            range_start: su_offset,
+            range_end: su_offset + su_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: mat.su_tensor.clone(),
+            },
+        });
+        cur_off = align_up(su_offset + su_bytes, LOOPY_PACK_TENSOR_ALIGN);
+        let sv_offset = cur_off;
+        let sv_bytes = mat.n_rows * 2;
+        jobs.push(Exl3PlannedJob {
+            range_start: sv_offset,
+            range_end: sv_offset + sv_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: mat.sv_tensor.clone(),
+            },
+        });
+        cur_off = sv_offset + sv_bytes;
+        entries.push(PackedEntry {
+            name: mat.loopy_name.clone(),
+            layout: PackedLayout::Exl3 {
+                rate: mat.rate,
+                n_rows: mat.n_rows,
+                n_cols: mat.n_cols,
+                logical_rows: mat.logical_rows,
+                wire_offset,
+                wire_bytes,
+                su_offset,
+                su_bytes,
+                sv_offset,
+                sv_bytes,
+            },
+        });
+    } else if let Some(emb) = ckpt.embed_raw() {
+        let byte_size = emb.vocab_size * emb.row_bytes;
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+        let offset = cur_off;
+        jobs.push(Exl3PlannedJob {
+            range_start: offset,
+            range_end: offset + byte_size,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: emb.weight_tensor.clone(),
+            },
+        });
+        cur_off = offset + byte_size;
+        entries.push(PackedEntry {
+            name: emb.loopy_name.clone(),
+            layout: PackedLayout::Raw {
+                ggml_type: emb.ggml_type,
+                dims: [emb.hidden_size as u64, emb.vocab_size as u64, 1, 1],
+                ndims: 2,
+                offset,
+                byte_size,
+            },
+        });
+    }
+
+    // 2. Norms (verbatim Raw BF16/F16/F32)
+    for norm in ckpt.norms() {
+        let info = ckpt.shards().tensor_info(&norm.hf_tensor)?;
+        let ggml_type = match info.dtype.as_str() {
+            "BF16" => GgmlType::BF16,
+            "F16" => GgmlType::F16,
+            "F32" => GgmlType::F32,
+            other => {
+                return Err(GgufError::InvalidTensorShape {
+                    name: norm.hf_tensor.clone(),
+                    reason: format!("unsupported norm dtype {other} for EXL3 lpack"),
+                });
+            }
+        };
+        let byte_size = ckpt.shards().tensor_bytes(&norm.hf_tensor)?.len();
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+        let offset = cur_off;
+        jobs.push(Exl3PlannedJob {
+            range_start: offset,
+            range_end: offset + byte_size,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: norm.hf_tensor.clone(),
+            },
+        });
+        cur_off = offset + byte_size;
+        entries.push(PackedEntry {
+            name: norm.loopy_name.clone(),
+            layout: PackedLayout::Raw {
+                ggml_type,
+                dims: [norm.len as u64, 1, 1, 1],
+                ndims: 1,
+                offset,
+                byte_size,
+            },
+        });
+    }
+
+    // 3. EXL3 matrices (strip-major exact-wire + su + sv, all 64B-aligned)
+    for (idx, mat) in ckpt.matrices().iter().enumerate() {
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+        let wire_offset = cur_off;
+        let wire_bytes = mat.rate.wire_bytes(mat.n_rows, mat.n_cols)?;
+        jobs.push(Exl3PlannedJob {
+            range_start: wire_offset,
+            range_end: wire_offset + wire_bytes,
+            kind: Exl3JobKind::PackExl3 { matrix_idx: idx },
+        });
+        cur_off = align_up(wire_offset + wire_bytes, LOOPY_PACK_TENSOR_ALIGN);
+        let su_offset = cur_off;
+        let su_bytes = mat.n_cols * 2;
+        jobs.push(Exl3PlannedJob {
+            range_start: su_offset,
+            range_end: su_offset + su_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: mat.su_tensor.clone(),
+            },
+        });
+        cur_off = align_up(su_offset + su_bytes, LOOPY_PACK_TENSOR_ALIGN);
+        let sv_offset = cur_off;
+        let sv_bytes = mat.n_rows * 2;
+        jobs.push(Exl3PlannedJob {
+            range_start: sv_offset,
+            range_end: sv_offset + sv_bytes,
+            kind: Exl3JobKind::CopyTensor {
+                tensor_name: mat.sv_tensor.clone(),
+            },
+        });
+        cur_off = sv_offset + sv_bytes;
+        entries.push(PackedEntry {
+            name: mat.loopy_name.clone(),
+            layout: PackedLayout::Exl3 {
+                rate: mat.rate,
+                n_rows: mat.n_rows,
+                n_cols: mat.n_cols,
+                logical_rows: mat.logical_rows,
+                wire_offset,
+                wire_bytes,
+                su_offset,
+                su_bytes,
+                sv_offset,
+                sv_bytes,
+            },
+        });
+    }
+
+    let source_fingerprint = ckpt.fingerprint();
+    let source_file_len = ckpt.shards().total_bytes() as usize;
+    let n_entries = entries.len();
+    let manifest = PackManifest {
+        version: LOOPY_PACK_VERSION,
+        source_file_len,
+        source_fingerprint: LoopyPack::fingerprint_hex(&source_fingerprint),
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| GgufError::BufferSizeMismatch(format!("failed to serialize EXL3 manifest: {e}")))?;
+    let data_offset = align_up(HEADER_FIXED_BYTES + manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+    let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+
+    Ok(Exl3PackPlan {
+        source_file_len,
+        source_fingerprint,
+        n_entries,
+        manifest_bytes,
+        data_offset,
+        data_len,
+        jobs,
+    })
+}
+
+fn write_exl3_header_and_manifest(header_area: &mut [u8], plan: &Exl3PackPlan) -> Result<()> {
+    header_area.fill(0);
+    header_area[0..4].copy_from_slice(&LOOPY_PACK_MAGIC);
+    header_area[4..8].copy_from_slice(&LOOPY_PACK_VERSION.to_le_bytes());
+    header_area[8..12].copy_from_slice(&(LOOPY_PACK_PAGE_ALIGN as u32).to_le_bytes());
+    header_area[12..16].copy_from_slice(&(plan.n_entries as u32).to_le_bytes());
+    header_area[16..32].copy_from_slice(&plan.source_fingerprint);
+    header_area[32..40].copy_from_slice(&(plan.manifest_bytes.len() as u64).to_le_bytes());
+    header_area[40..48].copy_from_slice(&(plan.data_offset as u64).to_le_bytes());
+    header_area[48..56].copy_from_slice(&(plan.data_len as u64).to_le_bytes());
+    header_area[56..64].copy_from_slice(&(plan.source_file_len as u64).to_le_bytes());
+    header_area[HEADER_FIXED_BYTES..HEADER_FIXED_BYTES + plan.manifest_bytes.len()]
+        .copy_from_slice(&plan.manifest_bytes);
+    Ok(())
+}
+
+fn run_exl3_job(ckpt: &Exl3Checkpoint, kind: &Exl3JobKind, dst: &mut [u8]) -> Result<()> {
+    match kind {
+        Exl3JobKind::PackExl3 { matrix_idx } => {
+            let desc = &ckpt.matrices()[*matrix_idx];
+            ckpt.pack_matrix_wire_into(desc, dst)
+        }
+        Exl3JobKind::PackExl3Embed => {
+            let desc = ckpt
+                .embed_exl3()
+                .ok_or_else(|| GgufError::MissingTensor("EXL3 embed_tokens".into()))?;
+            ckpt.pack_matrix_wire_into(desc, dst)
+        }
+        Exl3JobKind::CopyTensor { tensor_name } => {
+            let src = ckpt.shards().tensor_bytes(tensor_name)?;
+            if src.len() != dst.len() {
+                return Err(GgufError::BufferSizeMismatch(format!(
+                    "EXL3 copy tensor '{tensor_name}': src len {} != dst len {}",
+                    src.len(),
+                    dst.len()
+                )));
+            }
+            dst.copy_from_slice(src);
+            Ok(())
+        }
+    }
+}
+
+fn execute_exl3_jobs(
+    ckpt: &Exl3Checkpoint,
+    plan: &Exl3PackPlan,
+    data_out: &mut [u8],
+) -> Result<()> {
+    let mut slices: Vec<(&Exl3JobKind, &mut [u8])> = Vec::with_capacity(plan.jobs.len());
+    let mut rem = data_out;
+    let mut cursor = 0usize;
+    for job in &plan.jobs {
+        let skip = job.range_start - cursor;
+        let (_, after_skip) = rem.split_at_mut(skip);
+        let len = job.range_end - job.range_start;
+        let (job_slice, rest) = after_skip.split_at_mut(len);
+        slices.push((&job.kind, job_slice));
+        rem = rest;
+        cursor = job.range_end;
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    if n_threads <= 1 || slices.len() <= 2 {
+        for (kind, dst) in slices {
+            run_exl3_job(ckpt, kind, dst)?;
+        }
+        return Ok(());
+    }
+
+    let queue = Mutex::new(slices.into_iter());
+    let first_err: Mutex<Option<GgufError>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..n_threads {
+            s.spawn(|| loop {
+                if first_err.lock().unwrap().is_some() {
+                    break;
+                }
+                let next = queue.lock().unwrap().next();
+                let Some((kind, dst)) = next else { break };
+                if let Err(e) = run_exl3_job(ckpt, kind, dst) {
+                    let mut guard = first_err.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[derive(Copy, Clone)]
+enum UpgradeSrcKind {
+    Raw,
+    Ilv4 { words: usize },
+    Ilv4Pair,
+}
+
+enum UpgradeJobKind {
+    CopyVerbatim {
+        src_offset: usize,
+        byte_size: usize,
+    },
+    Ilv4ToPairChunk {
+        src_offset: usize,
+        block_bytes: usize,
+        n_blocks: usize,
+        words: usize,
+        group_start: usize,
+        group_count: usize,
+    },
+    RequantPackChunk {
+        src_offset: usize,
+        src_layout_kind: UpgradeSrcKind,
+        src_type: GgmlType,
+        dst_type: GgmlType,
+        n_cols: usize,
+        group_start: usize,
+        group_count: usize,
+        dst_is_pair: bool,
+    },
+}
+
+struct UpgradeJob {
+    dst_start: usize,
+    dst_end: usize,
+    kind: UpgradeJobKind,
+}
+
+struct UpgradePlan {
+    plan: PackPlan,
+    jobs: Vec<UpgradeJob>,
+    tensors_upgraded: usize,
+}
+
+fn build_upgrade_plan(
+    manifest: &PackManifest,
+    source_fingerprint: [u8; 16],
+    requant: &HashMap<&str, GgmlType>,
+) -> Result<UpgradePlan> {
+    let mut entries = Vec::with_capacity(manifest.entries.len());
+    let mut jobs = Vec::new();
+    let mut cur_off = 0usize;
+    let mut tensors_upgraded = 0usize;
+
+    for e in &manifest.entries {
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+
+        // 1. Optional on-the-fly requantization of existing pack entries.
+        if let Some(&dst_type) = requant.get(e.name.as_str()) {
+            let src_desc = match e.layout {
+                PackedLayout::Q4qIlv4 {
+                    ggml_type,
+                    n_rows,
+                    n_cols,
+                    words,
+                    offset,
+                    ..
+                } => Some((UpgradeSrcKind::Ilv4 { words }, ggml_type, n_rows, n_cols, offset, [n_cols as u64, n_rows as u64, 1, 1], 2u32)),
+                PackedLayout::Q4qIlv4Pair {
+                    ggml_type,
+                    n_rows,
+                    n_cols,
+                    offset,
+                    ..
+                } => Some((UpgradeSrcKind::Ilv4Pair, ggml_type, n_rows, n_cols, offset, [n_cols as u64, n_rows as u64, 1, 1], 2u32)),
+                PackedLayout::Raw {
+                    ggml_type,
+                    dims,
+                    ndims,
+                    offset,
+                    ..
+                } if ndims == 2 || ((2..=4).contains(&ndims) && dims[2] == 1 && dims[3] == 1) => {
+                    Some((UpgradeSrcKind::Raw, ggml_type, dims[1] as usize, dims[0] as usize, offset, dims, ndims))
+                }
+                _ => None,
+            };
+            if let Some((src_layout_kind, src_type, n_rows, n_cols, src_offset, dims, ndims)) = src_desc {
+                if dst_type != src_type && n_rows.is_multiple_of(4) && n_cols.is_multiple_of(dst_type.block_size()) {
+                    let dst_is_pair = q4q_ilv4_words(dst_type).is_some()
+                        && q4q_ilv4_eligible(&e.name, ndims, &dims)
+                        && (n_cols / 256).is_multiple_of(2);
+                    let n_groups = n_rows / 4;
+                    let group_bytes = if dst_is_pair {
+                        4 * (n_cols / 256) * q4q_ilv4_block_bytes(dst_type)
+                    } else {
+                        4 * dst_type.row_byte_size(n_cols as u64)?
+                    };
+                    let offset = cur_off;
+                    let byte_size = n_groups * group_bytes;
+                    let chunk_groups = 64usize;
+                    let mut gs = 0usize;
+                    while gs < n_groups {
+                        let gc = (n_groups - gs).min(chunk_groups);
+                        jobs.push(UpgradeJob {
+                            dst_start: offset + gs * group_bytes,
+                            dst_end: offset + (gs + gc) * group_bytes,
+                            kind: UpgradeJobKind::RequantPackChunk {
+                                src_offset,
+                                src_layout_kind,
+                                src_type,
+                                dst_type,
+                                n_cols,
+                                group_start: gs,
+                                group_count: gc,
+                                dst_is_pair,
+                            },
+                        });
+                        gs += gc;
+                    }
+                    entries.push(PackedEntry {
+                        name: e.name.clone(),
+                        layout: if dst_is_pair {
+                            PackedLayout::Q4qIlv4Pair {
+                                ggml_type: dst_type,
+                                n_rows,
+                                n_cols,
+                                offset,
+                                byte_size,
+                            }
+                        } else {
+                            PackedLayout::Raw {
+                                ggml_type: dst_type,
+                                dims,
+                                ndims,
+                                offset,
+                                byte_size,
+                            }
+                        },
+                    });
+                    cur_off = offset + byte_size;
+                    tensors_upgraded += 1;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Lossless legacy Q4qIlv4 -> zero-padding Q4qIlv4Pair upgrade.
+        if let PackedLayout::Q4qIlv4 {
+            ggml_type,
+            n_rows,
+            n_cols,
+            words,
+            offset: src_offset,
+            ..
+        } = e.layout
+        {
+            let n_blocks = n_cols / 256;
+            let block_bytes = q4q_ilv4_block_bytes(ggml_type);
+            if n_blocks.is_multiple_of(2) && n_rows.is_multiple_of(4) && block_bytes > 0 {
+                let n_groups = n_rows / 4;
+                let group_bytes = 4 * n_blocks * block_bytes;
+                let offset = cur_off;
+                let byte_size = n_groups * group_bytes;
+                // Keep per-job buffers <= ~8 MiB for low-memory iOS streaming.
+                let chunk_groups = ((8 << 20) / group_bytes.max(1)).clamp(1, 1024);
+                let mut gs = 0usize;
+                while gs < n_groups {
+                    let gc = (n_groups - gs).min(chunk_groups);
+                    jobs.push(UpgradeJob {
+                        dst_start: offset + gs * group_bytes,
+                        dst_end: offset + (gs + gc) * group_bytes,
+                        kind: UpgradeJobKind::Ilv4ToPairChunk {
+                            src_offset,
+                            block_bytes,
+                            n_blocks,
+                            words,
+                            group_start: gs,
+                            group_count: gc,
+                        },
+                    });
+                    gs += gc;
+                }
+                entries.push(PackedEntry {
+                    name: e.name.clone(),
+                    layout: PackedLayout::Q4qIlv4Pair {
+                        ggml_type,
+                        n_rows,
+                        n_cols,
+                        offset,
+                        byte_size,
+                    },
+                });
+                cur_off = offset + byte_size;
+                tensors_upgraded += 1;
+                continue;
+            }
+        }
+
+        // 3. Copy all other entries verbatim at tightly aligned offsets.
+        let src_offset = e.layout.base_offset();
+        let byte_size = e.layout.total_bytes();
+        let offset = cur_off;
+        jobs.push(UpgradeJob {
+            dst_start: offset,
+            dst_end: offset + byte_size,
+            kind: UpgradeJobKind::CopyVerbatim {
+                src_offset,
+                byte_size,
+            },
+        });
+        entries.push(PackedEntry {
+            name: e.name.clone(),
+            layout: relocate_layout(&e.layout, offset),
+        });
+        cur_off = offset + byte_size;
+    }
+
+    let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+    let n_entries = entries.len();
+    let new_manifest = PackManifest {
+        version: LOOPY_PACK_VERSION,
+        source_file_len: manifest.source_file_len,
+        source_fingerprint: manifest.source_fingerprint.clone(),
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec(&new_manifest)
+        .map_err(|e| GgufError::BufferSizeMismatch(format!("manifest serialize failed: {e}")))?;
+    let data_offset = align_up(HEADER_FIXED_BYTES + manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+
+    Ok(UpgradePlan {
+        plan: PackPlan {
+            source_file_len: manifest.source_file_len,
+            source_fingerprint,
+            n_entries,
+            manifest_bytes,
+            data_offset,
+            data_len,
+            jobs: Vec::new(),
+        },
+        jobs,
+        tensors_upgraded,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn requantize_pack_groups(
+    src_chunk: &[u8],
+    src_kind: UpgradeSrcKind,
+    src_type: GgmlType,
+    dst_type: GgmlType,
+    n_cols: usize,
+    group_count: usize,
+    dst_is_pair: bool,
+    dst: &mut [u8],
+) -> Result<()> {
+    let src_row_bytes = src_type.row_byte_size(n_cols as u64)?;
+    let dst_row_bytes = dst_type.row_byte_size(n_cols as u64)?;
+    let mut raw_src_row = vec![0u8; src_row_bytes];
+    let mut f32_row = vec![0.0f32; n_cols];
+    let mut raw_dst_group = vec![0u8; 4 * dst_row_bytes];
+    let dst_group_bytes = 4 * dst_row_bytes;
+
+    for g in 0..group_count {
+        for r in 0..4 {
+            let src_slice: &[u8] = match src_kind {
+                UpgradeSrcKind::Raw => {
+                    let s0 = (g * 4 + r) * src_row_bytes;
+                    &src_chunk[s0..s0 + src_row_bytes]
+                }
+                UpgradeSrcKind::Ilv4 { words } => {
+                    unpack_q4q_ilv4_row(
+                        src_chunk,
+                        q4q_ilv4_block_bytes(src_type),
+                        n_cols / 256,
+                        words,
+                        g * 4 + r,
+                        &mut raw_src_row,
+                    );
+                    &raw_src_row
+                }
+                UpgradeSrcKind::Ilv4Pair => {
+                    unpack_q4q_ilv4_pair_row(
+                        src_chunk,
+                        q4q_ilv4_block_bytes(src_type),
+                        n_cols / 256,
+                        g * 4 + r,
+                        &mut raw_src_row,
+                    );
+                    &raw_src_row
+                }
+            };
+            dequantize_row(src_type, src_slice, &mut f32_row)?;
+            let q = quantize_row(dst_type, &f32_row)?;
+            raw_dst_group[r * dst_row_bytes..(r + 1) * dst_row_bytes].copy_from_slice(&q);
+        }
+        let d_out = &mut dst[g * dst_group_bytes..(g + 1) * dst_group_bytes];
+        if dst_is_pair {
+            pack_q4q_ilv4_pair_groups(
+                &raw_dst_group,
+                q4q_ilv4_block_bytes(dst_type),
+                n_cols / 256,
+                1,
+                d_out,
+            );
+        } else {
+            d_out.copy_from_slice(&raw_dst_group);
+        }
+    }
+    Ok(())
 }
 
 fn pack_q4_0_qs_range(
@@ -3770,6 +6122,29 @@ mod cache_tests {
 
     #[cfg(unix)]
     #[test]
+    fn low_memory_build_is_identical_and_can_be_cancelled() {
+        let gguf =
+            GgufFile::from_bytes(build_mini_gemma4_moe_gguf(&MiniGemma4MoeSpec::default())).unwrap();
+        let dir = unique_dir("lowmem");
+        let out = dir.join("model.lpack");
+        let last = AtomicU64::new(0);
+        LoopyPack::build_to_path_low_memory(&gguf, &out, &|done, total| {
+            assert!(done <= total);
+            last.fetch_max(done, Ordering::Relaxed);
+            true
+        })
+        .unwrap();
+        assert_eq!(fs::read(&out).unwrap(), LoopyPack::build_to_bytes(&gguf).unwrap());
+        assert!(last.load(Ordering::Relaxed) > 0);
+
+        fs::remove_file(&out).unwrap();
+        assert!(LoopyPack::build_to_path_low_memory(&gguf, &out, &|_, _| false).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn build_does_not_write_through_a_planted_symlink() {
         let gguf =
             GgufFile::from_bytes(build_mini_gemma4_moe_gguf(&MiniGemma4MoeSpec::default())).unwrap();
@@ -3804,6 +6179,751 @@ mod cache_tests {
                 bad[field..field + 8].copy_from_slice(&value.to_le_bytes());
                 assert!(LoopyPack::from_bytes(bad).is_err(), "field {field} value {value}");
             }
+        }
+    }
+
+    #[test]
+    fn q4q_ilv4_pair_pack_roundtrip_all_iq_types() {
+        use crate::synthetic::GgufBuilder;
+
+        let types = [
+            GgmlType::IQ1_S,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+        ];
+        let mut b = GgufBuilder::new().kv_str("general.architecture", "glimmer");
+        let rows = 8usize;
+        let cols_even = 512usize;
+        let cols_odd = 256usize;
+        let mut raw_even: Vec<(String, GgmlType, Vec<u8>)> = Vec::new();
+        for (idx, &ty) in types.iter().enumerate() {
+            let bb = q4q_ilv4_block_bytes(ty);
+            let mut data = vec![0u8; rows * (cols_even / 256) * bb];
+            for (k, byte) in data.iter_mut().enumerate() {
+                // Keep f16 d fields finite/non-NaN (exponent < 0x1f).
+                let in_blk = k % bb;
+                *byte = if in_blk == 1 {
+                    0x38 | ((idx as u8) & 0x03)
+                } else {
+                    ((k * 31 + idx * 17 + 7) & 0xff) as u8
+                };
+            }
+            let name = format!("blk.{idx}.attn_q.weight");
+            b.add_raw_tensor(&name, &[cols_even as u64, rows as u64], ty, data.clone());
+            raw_even.push((name, ty, data));
+        }
+        // Odd n_blocks (cols = 256) must fall back to legacy Q4qIlv4.
+        let bb_odd = q4q_ilv4_block_bytes(GgmlType::IQ3_XXS);
+        let mut data_odd = vec![0u8; rows * bb_odd];
+        for (k, byte) in data_odd.iter_mut().enumerate() {
+            *byte = if k % bb_odd == 1 { 0x3c } else { (k as u8).wrapping_mul(13) };
+        }
+        b.add_raw_tensor("blk.99.attn_k.weight", &[cols_odd as u64, rows as u64], GgmlType::IQ3_XXS, data_odd.clone());
+
+        let gguf = GgufFile::from_bytes(b.build()).unwrap();
+        let packed_bytes = LoopyPack::build_to_bytes(&gguf).unwrap();
+        let pack = LoopyPack::from_bytes(packed_bytes).unwrap();
+
+        for (name, ty, raw) in &raw_even {
+            let entry = pack.entry(name).expect("entry in pack");
+            match entry.layout {
+                PackedLayout::Q4qIlv4Pair { ggml_type, n_rows, n_cols, byte_size, .. } => {
+                    assert_eq!(ggml_type, *ty);
+                    assert_eq!((n_rows, n_cols), (rows, cols_even));
+                    assert_eq!(byte_size, raw.len(), "{ty:?} Q4qIlv4Pair must have 0 bytes padding");
+                }
+                ref other => panic!("expected Q4qIlv4Pair for {name}, got {other:?}"),
+            }
+            let expected = crate::quant::dequantize_tensor_to_f32(*ty, raw, rows * cols_even).unwrap();
+            let got = pack.dequantize_entry_to_f32(name).unwrap();
+            assert_eq!(got.len(), expected.len());
+            for (i, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{name} elem {i}: {a} != {b}");
+            }
+        }
+
+        let odd_entry = pack.entry("blk.99.attn_k.weight").expect("odd entry");
+        assert!(
+            matches!(odd_entry.layout, PackedLayout::Q4qIlv4 { .. }),
+            "odd n_blocks should fall back to Q4qIlv4, got {:?}",
+            odd_entry.layout
+        );
+        let expected_odd =
+            crate::quant::dequantize_tensor_to_f32(GgmlType::IQ3_XXS, &data_odd, rows * cols_odd)
+                .unwrap();
+        let got_odd = pack.dequantize_entry_to_f32("blk.99.attn_k.weight").unwrap();
+        for (i, (a, b)) in got_odd.iter().zip(expected_odd.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "odd elem {i}: {a} != {b}");
+        }
+    }
+
+    #[test]
+    fn quantize_q3_k_iq2_xxs_iq1_s_high_cosine_and_zeros() {
+        let n = 1024usize;
+        // Deterministic pseudo-Gaussian weight row (Box-Muller-like sum of sinusoids).
+        let mut row = vec![0.0f32; n];
+        for (i, v) in row.iter_mut().enumerate() {
+            let x = i as f32;
+            *v = 0.04 * (x * 0.37).sin()
+                + 0.03 * (x * 1.13 + 0.5).cos()
+                + 0.02 * (x * 2.71 - 1.1).sin();
+        }
+        let cos = |a: &[f32], b: &[f32]| -> f64 {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt())
+        };
+
+        for (ty, min_cos) in [
+            (GgmlType::Q3_K, 0.985f64),
+            (GgmlType::IQ2_XXS, 0.945f64),
+            (GgmlType::IQ1_S, 0.900f64),
+        ] {
+            let q = crate::quant::quantize_row(ty, &row).unwrap();
+            assert_eq!(q.len(), ty.row_byte_size(n as u64).unwrap());
+            let mut dq = vec![0.0f32; n];
+            crate::quant::dequantize_row(ty, &q, &mut dq).unwrap();
+            let c = cos(&row, &dq);
+            assert!(c >= min_cos, "{ty:?} cosine {c:.4} < {min_cos}");
+
+            let zeros = vec![0.0f32; n];
+            let qz = crate::quant::quantize_row(ty, &zeros).unwrap();
+            let mut dqz = vec![1.0f32; n];
+            crate::quant::dequantize_row(ty, &qz, &mut dqz).unwrap();
+            assert!(
+                dqz.iter().all(|&v| v == 0.0),
+                "{ty:?} zero row did not round-trip to zero"
+            );
+        }
+    }
+
+    #[test]
+    fn upgrade_legacy_ilv4_pack_to_pair_is_bit_exact_and_atomic() {
+        use crate::synthetic::GgufBuilder;
+
+        let types = [
+            GgmlType::IQ1_S,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+        ];
+        let mut b = GgufBuilder::new().kv_str("general.architecture", "glimmer");
+        let rows = 12usize;
+        let cols_even = 512usize;
+        let cols_odd = 256usize;
+        for (idx, &ty) in types.iter().enumerate() {
+            let bb = q4q_ilv4_block_bytes(ty);
+            let mut data = vec![0u8; rows * (cols_even / 256) * bb];
+            for (k, byte) in data.iter_mut().enumerate() {
+                *byte = if k % bb == 1 {
+                    0x38 | ((idx as u8) & 0x03)
+                } else {
+                    ((k * 29 + idx * 19 + 3) & 0xff) as u8
+                };
+            }
+            b.add_raw_tensor(
+                format!("blk.{idx}.ffn_gate.weight"),
+                &[cols_even as u64, rows as u64],
+                ty,
+                data,
+            );
+        }
+        // Include an odd-block IQ tensor (must remain Q4qIlv4) and a Raw F32 tensor.
+        let bb_odd = q4q_ilv4_block_bytes(GgmlType::IQ2_XXS);
+        let mut data_odd = vec![0u8; rows * bb_odd];
+        for (k, byte) in data_odd.iter_mut().enumerate() {
+            *byte = if k % bb_odd == 1 { 0x3a } else { (k as u8).wrapping_mul(7) };
+        }
+        b.add_raw_tensor("blk.9.attn_k.weight", &[cols_odd as u64, rows as u64], GgmlType::IQ2_XXS, data_odd);
+        let norm_bytes: Vec<u8> = (0..64u32).flat_map(|i| (0.5 + i as f32 * 0.01).to_le_bytes()).collect();
+        b.add_raw_tensor("output_norm.weight", &[64], GgmlType::F32, norm_bytes);
+
+        let gguf = GgufFile::from_bytes(b.build()).unwrap();
+        // Force a legacy Q4qIlv4 pack using the internal helper (without mutating global env).
+        let legacy_bytes = {
+            let mut plan = build_plan(&gguf).unwrap();
+            // Build legacy Q4qIlv4 bytes directly via `pack_q4q_ilv4_groups`.
+            let mut entries = Vec::new();
+            let mut jobs = Vec::new();
+            let mut cur_off = 0usize;
+            for t in gguf.tensors() {
+                cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+                if let Some(words) = q4q_ilv4_words(t.ggml_type).filter(|_| q4q_ilv4_eligible(&t.name, t.ndims, &t.dims)) {
+                    let n_cols = t.dims[0] as usize;
+                    let n_rows = t.dims[1] as usize;
+                    let n_blocks = n_cols / 256;
+                    let n_groups = n_rows / 4;
+                    let byte_size = n_groups * n_blocks * words * 16;
+                    jobs.push(PlannedJob {
+                        range_start: cur_off,
+                        range_end: cur_off + byte_size,
+                        kind: JobKind::Q4qIlv4Chunk {
+                            src_offset: t.byte_offset as usize,
+                            block_bytes: q4q_ilv4_block_bytes(t.ggml_type),
+                            n_blocks,
+                            words,
+                            group_start: 0,
+                            group_count: n_groups,
+                        },
+                    });
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Q4qIlv4 {
+                            ggml_type: t.ggml_type,
+                            n_rows,
+                            n_cols,
+                            words,
+                            offset: cur_off,
+                            byte_size,
+                        },
+                    });
+                    cur_off += byte_size;
+                } else {
+                    jobs.push(PlannedJob {
+                        range_start: cur_off,
+                        range_end: cur_off + t.byte_size,
+                        kind: JobKind::CopyRaw {
+                            src_offset: t.byte_offset as usize,
+                            byte_size: t.byte_size,
+                        },
+                    });
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Raw {
+                            ggml_type: t.ggml_type,
+                            dims: t.dims,
+                            ndims: t.ndims,
+                            offset: cur_off,
+                            byte_size: t.byte_size,
+                        },
+                    });
+                    cur_off += t.byte_size;
+                }
+            }
+            let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+            let manifest = PackManifest {
+                version: LOOPY_PACK_VERSION,
+                source_file_len: gguf.file_len(),
+                source_fingerprint: LoopyPack::fingerprint_hex(&plan.source_fingerprint),
+                entries,
+            };
+            plan.manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+            plan.n_entries = manifest.entries.len();
+            plan.data_offset = align_up(HEADER_FIXED_BYTES + plan.manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+            plan.data_len = data_len;
+            plan.jobs = jobs;
+            let mut out = vec![0u8; plan.data_offset + plan.data_len];
+            write_header_and_manifest(&mut out[..plan.data_offset], &plan).unwrap();
+            execute_pack_jobs(&gguf, &plan, &mut out[plan.data_offset..]);
+            out
+        };
+
+        let legacy_pack = LoopyPack::from_bytes(legacy_bytes.clone()).unwrap();
+        assert!(legacy_pack.needs_ilv4_pair_upgrade());
+        // 6 tensors * 12 rows * 2 blocks * 2 bytes wasted per block = 288 bytes saved.
+        assert_eq!(legacy_pack.ilv4_pair_upgrade_savings(), 6 * rows * 2 * 2);
+
+        // 1. In-memory upgrade check
+        let (upgraded_bytes, rep) = LoopyPack::upgrade_ilv4_to_pair_bytes(&legacy_bytes).unwrap();
+        assert!(rep.upgraded);
+        assert_eq!(rep.tensors_upgraded, 6);
+        let upgraded = LoopyPack::from_bytes(upgraded_bytes).unwrap();
+        assert!(!upgraded.needs_ilv4_pair_upgrade());
+        assert_eq!(upgraded.source_fingerprint(), legacy_pack.source_fingerprint());
+        for t in gguf.tensors() {
+            let a = legacy_pack.dequantize_entry_to_f32(&t.name).unwrap();
+            let b = upgraded.dequantize_entry_to_f32(&t.name).unwrap();
+            assert_eq!(a.len(), b.len());
+            for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "{} elem {i} mismatch", t.name);
+            }
+        }
+
+        // 2. On-disk atomic upgrade + cancel safety check
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("loopy_upgrade_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("legacy.lpack");
+            fs::write(&path, &legacy_bytes).unwrap();
+
+            assert_eq!(
+                LoopyPack::inspect_ilv4_pair_upgrade_savings(&path).unwrap(),
+                6 * rows * 2 * 2
+            );
+
+            // Cancelled upgrade must leave the original file intact with no leftover tmp files.
+            let cancelled = LoopyPack::upgrade_ilv4_to_pair(&path, &|_, _| false);
+            assert!(cancelled.is_err());
+            assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+            // Real upgrade succeeds atomically and leaves no temp files.
+            let report = LoopyPack::upgrade_ilv4_to_pair(&path, &|_, _| true).unwrap();
+            assert!(report.upgraded);
+            assert_eq!(report.tensors_upgraded, 6);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            assert_eq!(LoopyPack::inspect_ilv4_pair_upgrade_savings(&path).unwrap(), 0);
+
+            let disk_pack = LoopyPack::open(&path).unwrap();
+            assert_eq!(disk_pack.source_fingerprint(), legacy_pack.source_fingerprint());
+            for t in gguf.tensors() {
+                let a = legacy_pack.dequantize_entry_to_f32(&t.name).unwrap();
+                let b = disk_pack.dequantize_entry_to_f32(&t.name).unwrap();
+                for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "disk {} elem {i} mismatch", t.name);
+                }
+            }
+
+            // Second call is an idempotent no-op.
+            let second = LoopyPack::upgrade_ilv4_to_pair(&path, &|_, _| true).unwrap();
+            assert!(!second.upgraded);
+            assert_eq!(second.tensors_upgraded, 0);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn requantize_dflash2_preset_build_and_upgrade() {
+        use crate::synthetic::GgufBuilder;
+
+        let mut b = GgufBuilder::new().kv_str("general.architecture", "dflash");
+        let n_cols = 512usize;
+        let n_rows = 8usize;
+        let mut weights = vec![0.0f32; n_rows * n_cols];
+        for (i, v) in weights.iter_mut().enumerate() {
+            *v = 0.05 * ((i as f32) * 0.41).sin() + 0.02 * ((i as f32) * 1.19).cos();
+        }
+        let q4k_bytes: Vec<u8> = weights
+            .chunks_exact(n_cols)
+            .flat_map(|r| crate::quant::quantize_row_q4_k(r).unwrap())
+            .collect();
+        let iq2xxs_bytes: Vec<u8> = weights
+            .chunks_exact(n_cols)
+            .flat_map(|r| crate::quant::quantize_row_iq2_xxs(r).unwrap())
+            .collect();
+        b.add_raw_tensor("fc.weight", &[n_cols as u64, n_rows as u64], GgmlType::Q4_K, q4k_bytes);
+        b.add_raw_tensor("blk.0.ffn_gate.weight", &[n_cols as u64, n_rows as u64], GgmlType::IQ2_XXS, iq2xxs_bytes);
+
+        let gguf = GgufFile::from_bytes(b.build()).unwrap();
+        let map = dflash2_requant_map(&gguf, DFlash2CompactPreset::CompactIq1sFfn);
+        assert_eq!(map.get("fc.weight"), Some(&GgmlType::IQ2_XXS));
+        assert_eq!(map.get("blk.0.ffn_gate.weight"), Some(&GgmlType::IQ1_S));
+
+        let req_ref: HashMap<&str, GgmlType> = map.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+        let empty: HashSet<&str> = HashSet::new();
+        let compact_bytes = LoopyPack::build_to_bytes_with_requant(&gguf, &empty, &req_ref).unwrap();
+        let compact_pack = LoopyPack::from_bytes(compact_bytes).unwrap();
+        assert!(matches!(
+            compact_pack.entry("fc.weight").unwrap().layout,
+            PackedLayout::Q4qIlv4Pair { ggml_type: GgmlType::IQ2_XXS, .. }
+        ));
+        assert!(matches!(
+            compact_pack.entry("blk.0.ffn_gate.weight").unwrap().layout,
+            PackedLayout::Q4qIlv4Pair { ggml_type: GgmlType::IQ1_S, .. }
+        ));
+
+        // Also test upgrading an already-built standard pack into compact form without the GGUF.
+        let std_bytes = LoopyPack::build_to_bytes(&gguf).unwrap();
+        let (up_bytes, rep) = LoopyPack::upgrade_pack_bytes_with_requant(&std_bytes, &req_ref).unwrap();
+        assert!(rep.upgraded);
+        assert_eq!(rep.tensors_upgraded, 2);
+        let up_pack = LoopyPack::from_bytes(up_bytes).unwrap();
+        assert!(matches!(
+            up_pack.entry("fc.weight").unwrap().layout,
+            PackedLayout::Q4qIlv4Pair { ggml_type: GgmlType::IQ2_XXS, .. }
+        ));
+        assert!(matches!(
+            up_pack.entry("blk.0.ffn_gate.weight").unwrap().layout,
+            PackedLayout::Q4qIlv4Pair { ggml_type: GgmlType::IQ1_S, .. }
+        ));
+        assert!(dflash2_requant_map_for_entries(up_pack.entries(), DFlash2CompactPreset::CompactIq1sFfn).is_empty());
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("loopy_dfl_compact_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("dflash.lpack");
+            fs::write(&path, &std_bytes).unwrap();
+            assert!(
+                LoopyPack::inspect_dflash2_compact_savings(&path, DFlash2CompactPreset::CompactIq1sFfn)
+                    .unwrap()
+                    > 0
+            );
+            let rep = LoopyPack::upgrade_dflash2_compact(
+                &path,
+                DFlash2CompactPreset::CompactIq1sFfn,
+                &|_, _| true,
+            )
+            .unwrap();
+            assert!(rep.upgraded);
+            assert_eq!(rep.tensors_upgraded, 2);
+            assert_eq!(
+                LoopyPack::inspect_dflash2_compact_savings(&path, DFlash2CompactPreset::CompactIq1sFfn)
+                    .unwrap(),
+                0
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn exl3_lpack_build_open_and_dequant_roundtrip() {
+        use crate::exl3::{
+            dequantize_exl3_matrix_f32, had128_iq2_xxs_row_bytes, Exl3Checkpoint, Exl3Rate,
+        };
+        use crate::quant::quantize_row_iq2_xxs;
+        use std::io::Write;
+
+        let dir = unique_dir("exl3_lpack");
+        fs::create_dir_all(&dir).unwrap();
+
+        let d = 256usize;
+        let vocab_logical = 192usize;
+        let vocab_padded = 256usize;
+        let row_bytes = had128_iq2_xxs_row_bytes(d).unwrap();
+
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+
+        let mut gen_ora_mat = |rows: usize, cols: usize, rate: Exl3Rate| {
+            let n_bytes = rate.wire_bytes(rows, cols).unwrap();
+            let mut w = vec![0u8; n_bytes];
+            for ch in w.as_chunks_mut::<4>().0 {
+                *ch = next_u32().to_le_bytes();
+            }
+            let mut su = Vec::with_capacity(cols * 2);
+            for _ in 0..cols {
+                let v = ((next_u32() as f64 / u32::MAX as f64) * 0.2 - 0.1) as f32;
+                su.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+            }
+            let mut sv = Vec::with_capacity(rows * 2);
+            for _ in 0..rows {
+                let v = ((next_u32() as f64 / u32::MAX as f64) * 4.0 - 2.0) as f32;
+                sv.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+            }
+            let mut ws = Vec::with_capacity(rows * 2);
+            for _ in 0..rows {
+                ws.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+            }
+            (w, su, sv, ws)
+        };
+
+        let (q_w, q_su, q_sv, q_ws) = gen_ora_mat(d, d, Exl3Rate::K2_5);
+        let (h_w, h_su, h_sv, h_ws) = gen_ora_mat(vocab_padded, d, Exl3Rate::K2);
+        let mut emb_table = Vec::with_capacity(vocab_logical * row_bytes);
+        for _ in 0..vocab_logical {
+            let row: Vec<f32> = (0..d)
+                .map(|_| ((next_u32() as f64 / u32::MAX as f64) - 0.5) as f32)
+                .collect();
+            emb_table.extend_from_slice(&quantize_row_iq2_xxs(&row).unwrap());
+        }
+        let mut emb_su = Vec::with_capacity(d * 2);
+        for _ in 0..d {
+            let s = if (next_u32() & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            emb_su.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+        }
+        let mut norm_bf16 = Vec::with_capacity(d * 2);
+        for _ in 0..d {
+            norm_bf16.extend_from_slice(&((1.0f32.to_bits() >> 16) as u16).to_le_bytes());
+        }
+
+        let tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+            ("model.language_model.embed_tokens.weight", "U8", vec![vocab_logical, row_bytes], emb_table),
+            ("model.language_model.embed_tokens.had128_su", "F16", vec![d], emb_su),
+            ("model.language_model.layers.0.input_layernorm.weight", "BF16", vec![d], norm_bf16.clone()),
+            ("model.language_model.norm.weight", "BF16", vec![d], norm_bf16),
+            ("model.language_model.layers.0.self_attn.q_proj.weight", "I32", vec![d / 16, (d * Exl3Rate::K2_5.k2()) / 4], q_w),
+            ("model.language_model.layers.0.self_attn.q_proj.qtip_su", "F16", vec![d], q_su),
+            ("model.language_model.layers.0.self_attn.q_proj.qtip_sv", "F16", vec![d], q_sv),
+            ("model.language_model.layers.0.self_attn.q_proj.weight_scale", "F16", vec![d, 1], q_ws),
+            ("lm_head.weight", "I32", vec![d / 16, (vocab_padded * Exl3Rate::K2.k2()) / 4], h_w),
+            ("lm_head.qtip_su", "F16", vec![d], h_su),
+            ("lm_head.qtip_sv", "F16", vec![vocab_padded], h_sv),
+            ("lm_head.weight_scale", "F16", vec![vocab_padded, 1], h_ws),
+        ];
+        let mut hmap = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, data) in &tensors {
+            let lo = payload.len();
+            payload.extend_from_slice(data);
+            hmap.insert(
+                (*name).to_string(),
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [lo, payload.len()]}),
+            );
+        }
+        let header = serde_json::Value::Object(hmap).to_string();
+        {
+            let mut f = File::create(dir.join("model.safetensors")).unwrap();
+            f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(header.as_bytes()).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "muse_glimmer",
+                "text_config": {
+                    "num_hidden_layers": 1,
+                    "hidden_size": d,
+                    "intermediate_size": d,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 128,
+                    "vocab_size": vocab_logical
+                },
+                "quantization_config": {
+                    "quant_method": "ora",
+                    "use_qtip_trellis": true,
+                    "qtip_codebook": "mul1",
+                    "qtip_hadamard_block": 128,
+                    "lm_head_trellis": {
+                        "logical_vocab_size": vocab_logical,
+                        "padded_vocab_size": vocab_padded,
+                        "padding_rows": vocab_padded - vocab_logical,
+                        "hidden_size": d,
+                        "rate": 2,
+                        "codebook": "mul1"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ckpt = Exl3Checkpoint::open(&dir).unwrap();
+        let mem_bytes = LoopyPack::build_exl3_to_bytes(&ckpt).unwrap();
+        let pack = LoopyPack::from_bytes(mem_bytes.clone()).unwrap();
+        assert_eq!(pack.source_fingerprint(), ckpt.fingerprint());
+
+        // Check 64B alignment and exact dequant parity on EXL3 matrices and HAD128_IQ2_XXS embed.
+        let q_entry = pack.entry("blk.0.attn_q.weight").unwrap();
+        match q_entry.layout {
+            PackedLayout::Exl3 {
+                rate,
+                n_rows,
+                n_cols,
+                logical_rows,
+                wire_offset,
+                su_offset,
+                sv_offset,
+                ..
+            } => {
+                assert_eq!(rate, Exl3Rate::K2_5);
+                assert_eq!((n_rows, n_cols, logical_rows), (d, d, d));
+                assert_eq!(wire_offset % LOOPY_PACK_TENSOR_ALIGN, 0);
+                assert_eq!(su_offset % LOOPY_PACK_TENSOR_ALIGN, 0);
+                assert_eq!(sv_offset % LOOPY_PACK_TENSOR_ALIGN, 0);
+            }
+            ref other => panic!("expected PackedLayout::Exl3, got {other:?}"),
+        }
+        let q_desc = ckpt.matrix_by_loopy_name("blk.0.attn_q.weight").unwrap();
+        let q_wire = ckpt.pack_matrix_wire(q_desc).unwrap();
+        let q_ref = dequantize_exl3_matrix_f32(
+            &q_wire,
+            ckpt.matrix_su_bytes(q_desc).unwrap(),
+            ckpt.matrix_sv_bytes(q_desc).unwrap(),
+            d,
+            d,
+            Exl3Rate::K2_5,
+        )
+        .unwrap();
+        assert_eq!(pack.dequantize_entry_to_f32("blk.0.attn_q.weight").unwrap(), q_ref);
+
+        let h_entry = pack.entry("output.weight").unwrap();
+        assert!(matches!(
+            h_entry.layout,
+            PackedLayout::Exl3 {
+                rate: Exl3Rate::K2,
+                n_rows: 256,
+                logical_rows: 192,
+                ..
+            }
+        ));
+
+        let emb_all = pack.dequantize_entry_to_f32("token_embd.weight").unwrap();
+        let mut row7 = vec![0.0f32; d];
+        ckpt.read_embed_row_f32(7, &mut row7).unwrap();
+        assert_eq!(&emb_all[7 * d..8 * d], row7.as_slice());
+
+        // Disk build + open_or_build_exl3 cache hit + low_memory parity.
+        let lpack_path = dir.join("model.lpack");
+        let (p1, _, built1) = LoopyPack::open_or_build_exl3(&ckpt, Some(&lpack_path)).unwrap();
+        assert!(built1);
+        assert_eq!(p1.raw_bytes(), mem_bytes.as_slice());
+        let (_, _, built2) = LoopyPack::open_or_build_exl3(&ckpt, Some(&lpack_path)).unwrap();
+        assert!(!built2);
+
+        #[cfg(unix)]
+        {
+            let lm_path = dir.join("model_lowmem.lpack");
+            LoopyPack::build_exl3_to_path_low_memory(&ckpt, &lm_path, &|_, _| true).unwrap();
+            let lm_pack = LoopyPack::open(&lm_path).unwrap();
+            assert_eq!(lm_pack.raw_bytes(), mem_bytes.as_slice());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exl3_qwen3_lpack_raw_and_exl3_embed_roundtrip() {
+        use crate::exl3::{Exl3Checkpoint, Exl3Rate, EXL3_MUL1_MULT};
+        use std::io::Write;
+
+        let d = 256usize;
+        let vocab_logical = 192usize;
+        let vocab_padded = 256usize;
+        let mul1 = EXL3_MUL1_MULT.to_le_bytes().to_vec();
+
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+
+        let mut make_nat = |rows: usize, cols: usize, rate: Exl3Rate| {
+            let mut nat = Vec::with_capacity((cols / 16) * (rows / 16) * 8 * rate.k2() * 2);
+            for _ in 0..((cols / 16) * (rows / 16) * 8 * rate.k2()) {
+                nat.extend_from_slice(&((next_u32() & 0xFFFF) as u16).to_le_bytes());
+            }
+            let su: Vec<u8> = (0..cols)
+                .flat_map(|_| f16::from_f32(if (next_u32() & 1) == 0 { 1.0 } else { -1.0 }).to_le_bytes())
+                .collect();
+            let sv: Vec<u8> = (0..rows)
+                .flat_map(|_| f16::from_f32(if (next_u32() & 1) == 0 { 0.2 } else { -0.2 }).to_le_bytes())
+                .collect();
+            (nat, su, sv)
+        };
+
+        let write_st = |path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]| {
+            let mut hmap = serde_json::Map::new();
+            let mut payload = Vec::new();
+            for (name, dtype, shape, data) in tensors {
+                let lo = payload.len();
+                payload.extend_from_slice(data);
+                hmap.insert(
+                    (*name).to_string(),
+                    serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [lo, payload.len()]}),
+                );
+            }
+            let hbytes = serde_json::to_vec(&hmap).unwrap();
+            let mut f = fs::File::create(path).unwrap();
+            f.write_all(&(hbytes.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&hbytes).unwrap();
+            f.write_all(&payload).unwrap();
+        };
+
+        let norm_bf16: Vec<u8> = (0..d)
+            .flat_map(|_| ((1.0f32.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let qk_norm_bf16: Vec<u8> = (0..128)
+            .flat_map(|_| ((1.25f32.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+
+        for use_exl3_embed in [false, true] {
+            let dir = unique_dir(if use_exl3_embed { "exl3_qwen3_emb_trellis" } else { "exl3_qwen3_emb_bf16" });
+            fs::create_dir_all(&dir).unwrap();
+            let (q_nat, q_su, q_sv) = make_nat(d, d, Exl3Rate::K1_5);
+            let mut tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+                ("model.layers.0.input_layernorm.weight", "BF16", vec![d], norm_bf16.clone()),
+                ("model.layers.0.post_attention_layernorm.weight", "BF16", vec![d], norm_bf16.clone()),
+                ("model.layers.0.self_attn.q_norm.weight", "BF16", vec![128], qk_norm_bf16.clone()),
+                ("model.layers.0.self_attn.k_norm.weight", "BF16", vec![128], qk_norm_bf16.clone()),
+                ("model.norm.weight", "BF16", vec![d], norm_bf16.clone()),
+                ("model.layers.0.self_attn.q_proj.trellis", "I16", vec![d / 16, d / 16, 8 * Exl3Rate::K1_5.k2()], q_nat),
+                ("model.layers.0.self_attn.q_proj.suh", "F16", vec![d], q_su),
+                ("model.layers.0.self_attn.q_proj.svh", "F16", vec![d], q_sv),
+                ("model.layers.0.self_attn.q_proj.mul1", "I32", vec![], mul1.clone()),
+            ];
+            if use_exl3_embed {
+                let (e_nat, e_su, e_sv) = make_nat(vocab_padded, d, Exl3Rate::K4);
+                tensors.push(("model.embed_tokens.trellis", "I16", vec![d / 16, vocab_padded / 16, 8 * Exl3Rate::K4.k2()], e_nat));
+                tensors.push(("model.embed_tokens.suh", "F16", vec![d], e_su));
+                tensors.push(("model.embed_tokens.svh", "F16", vec![vocab_padded], e_sv));
+                tensors.push(("model.embed_tokens.mul1", "I32", vec![], mul1.clone()));
+            } else {
+                let raw_emb: Vec<u8> = (0..vocab_logical * d)
+                    .flat_map(|i| {
+                        let v = (i as f32 * 1e-4) - 0.25;
+                        ((v.to_bits() >> 16) as u16).to_le_bytes()
+                    })
+                    .collect();
+                tensors.push(("model.embed_tokens.weight", "BF16", vec![vocab_logical, d], raw_emb));
+            }
+            write_st(&dir.join("model.safetensors"), &tensors);
+            fs::write(
+                dir.join("config.json"),
+                serde_json::json!({
+                    "model_type": "qwen3",
+                    "num_hidden_layers": 1,
+                    "hidden_size": d,
+                    "intermediate_size": 512,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "head_dim": 128,
+                    "vocab_size": vocab_logical,
+                    "tie_word_embeddings": true,
+                    "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let ckpt = Exl3Checkpoint::open(&dir).unwrap();
+            let mem_bytes = LoopyPack::build_exl3_to_bytes(&ckpt).unwrap();
+            let pack = LoopyPack::from_bytes(mem_bytes.clone()).unwrap();
+            assert!(pack.entry("blk.0.attn_q_norm.weight").is_some());
+            assert!(pack.entry("blk.0.attn_k_norm.weight").is_some());
+            assert!(pack.entry("blk.0.ffn_norm.weight").is_some());
+            let emb_entry = pack.entry("token_embd.weight").unwrap();
+            if use_exl3_embed {
+                assert!(matches!(
+                    emb_entry.layout,
+                    PackedLayout::Exl3 {
+                        rate: Exl3Rate::K4,
+                        n_rows: 256,
+                        logical_rows: 192,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    emb_entry.layout,
+                    PackedLayout::Raw {
+                        ggml_type: GgmlType::BF16,
+                        ..
+                    }
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let lm_path = dir.join("qwen3_lowmem.lpack");
+                LoopyPack::build_exl3_to_path_low_memory(&ckpt, &lm_path, &|_, _| true).unwrap();
+                let lm_pack = LoopyPack::open(&lm_path).unwrap();
+                assert_eq!(lm_pack.raw_bytes(), mem_bytes.as_slice());
+            }
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

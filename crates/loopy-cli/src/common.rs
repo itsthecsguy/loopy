@@ -244,8 +244,11 @@ impl LoadedRuntime {
     }
 }
 
-/// Detects model architecture family from GGUF `general.architecture`.
+/// Detects model architecture family from GGUF `general.architecture` or EXL3 checkpoint directory.
 pub fn detect_model_arch(model_path: &Path) -> anyhow::Result<ModelArch> {
+    if loopy_gguf::Exl3Checkpoint::is_exl3_dir(model_path) {
+        return Ok(ModelArch::Glimmer);
+    }
     let gguf = GgufFile::open(model_path)?;
     Ok(detect_architecture(&gguf)?)
 }

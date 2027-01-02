@@ -589,7 +589,7 @@ inline void qkv_map_output(
     device float* q_out,
     device float* k_out,
     device float* v_out,
-    thread device float*& outp,
+    device float* thread& outp,
     thread uint& lr,
     thread uint& out_stride)
 {

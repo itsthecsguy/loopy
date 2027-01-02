@@ -54,6 +54,10 @@ impl GgufBuilder {
         self
     }
 
+    pub fn push_kv(&mut self, k: impl Into<String>, v: GgufValue) {
+        self.kv.push((k.into(), v));
+    }
+
     pub fn add_f32_tensor(&mut self, name: impl Into<String>, dims: &[u64], values: &[f32]) {
         let mut bytes = Vec::with_capacity(values.len() * 4);
         for &v in values {
@@ -2048,6 +2052,8 @@ pub struct MiniGlimmerSpec {
     /// `true` stores every matrix as Q4_K in G256 form (one scale and offset per 256 weights),
     /// like the real INT4 file. `false` stores ordinary Q4_K.
     pub g256: bool,
+    /// Store the output head separately in Q8_0, as in the merged WSP target.
+    pub q8_head: bool,
 }
 
 impl Default for MiniGlimmerSpec {
@@ -2070,6 +2076,7 @@ impl Default for MiniGlimmerSpec {
             logit_scale: 0.35,
             final_logit_softcap: 20.0,
             g256: true,
+            q8_head: false,
         }
     }
 }
@@ -2187,7 +2194,12 @@ pub fn build_mini_glimmer_gguf(spec: &MiniGlimmerSpec) -> Vec<u8> {
     let mut rng = DetRng(spec.seed);
     let v = spec.vocab_size;
     add_q4k_matrix(&mut b, "token_embd.weight".into(), d, v, &rng.vec(d * v, 0.25), spec.g256);
-    add_q4k_matrix(&mut b, "output.weight".into(), d, v, &rng.vec(d * v, 0.5), spec.g256);
+    let head = rng.vec(d * v, 0.5);
+    if spec.q8_head {
+        b.add_quantized_tensor("output.weight", &[d as u64, v as u64], GgmlType::Q8_0, &head);
+    } else {
+        add_q4k_matrix(&mut b, "output.weight".into(), d, v, &head, spec.g256);
+    }
     b.add_f32_tensor("output_norm.weight", &[d as u64], &rng.norm_vec(d));
 
     for il in 0..spec.n_layers {

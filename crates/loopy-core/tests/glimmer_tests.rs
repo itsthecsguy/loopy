@@ -8,13 +8,15 @@
 use std::sync::Arc;
 
 use loopy_core::{
-    detect_architecture, glimmer_quantize_act_i16, glimmer_quantize_act_i8, greedy_argmax,
-    CpuGlimmerModel, GlimmerActQuant, GlimmerConfig, ModelArch,
+    detect_architecture, generate_greedy_dflash2, glimmer_quantize_act_i16,
+    glimmer_quantize_act_i8, greedy_argmax, CpuDFlash2Drafter, CpuGlimmerModel, GlimmerActQuant,
+    GlimmerConfig, ModelArch,
 };
 use loopy_gguf::{
-    build_mini_glimmer_gguf, dequantize_row_q4_k, q4_k_block_codes, q4_k_g256_block,
-    q4_k_is_g256, quantize_row_q4_k, quantize_row_q4_k_g256, GgmlType, GgufArray, GgufBuilder,
-    GgufFile, MiniGlimmerSpec, Tokenizer, MINI_GLIMMER_BOS, MINI_GLIMMER_EOT,
+    build_mini_dflash2_gguf, build_mini_glimmer_gguf, dequantize_row_q4_k, q4_k_block_codes,
+    q4_k_g256_block, q4_k_is_g256, quantize_row_q4_k, quantize_row_q4_k_g256, GgmlType, GgufArray,
+    GgufBuilder, GgufFile, MiniDFlash2Spec, MiniGlimmerSpec, Tokenizer, MINI_GLIMMER_BOS,
+    MINI_GLIMMER_EOT,
 };
 
 fn open(spec: &MiniGlimmerSpec) -> Arc<GgufFile> {
@@ -600,4 +602,361 @@ fn taps_no_logits_and_greedy() {
     let stopped = model.generate_greedy(prompt, 6, &[gen[2]], &mut st).unwrap();
     let cut = gen.iter().position(|&t| t == gen[2]).unwrap();
     assert_eq!(stopped, gen[..=cut]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Qwen3 Dense Mode (Qwen3-4B & Qwen3-1.7B)
+// ---------------------------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_qwen3_gguf(
+    n_layers: usize,
+    hidden_size: usize,
+    ff_dim: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    vocab_size: usize,
+    tied_embeddings: bool,
+    seed: u64,
+) -> Vec<u8> {
+    let mut rng = seed ^ 0xA076_1D64_78BD_642F;
+    fn next_f32(rng: &mut u64, scale: f32) -> f32 {
+        *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((*rng >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    }
+    fn make_q4k(rng: &mut u64, cols: usize, rows: usize, scale: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * (cols / 256) * 144);
+        let mut row = vec![0.0f32; cols];
+        for _ in 0..rows {
+            for v in &mut row {
+                *v = next_f32(rng, scale);
+            }
+            out.extend_from_slice(&quantize_row_q4_k(&row).unwrap());
+        }
+        out
+    }
+    fn make_norm(rng: &mut u64, len: usize) -> Vec<f32> {
+        (0..len).map(|_| 1.0 + next_f32(rng, 0.15)).collect()
+    }
+
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+
+    let mut b = GgufBuilder::new()
+        .kv_str("general.architecture", "qwen3")
+        .kv_str("general.name", "Synthetic-Qwen3")
+        .kv_u32("qwen3.block_count", n_layers as u32)
+        .kv_u32("qwen3.context_length", 40_960)
+        .kv_u32("qwen3.embedding_length", hidden_size as u32)
+        .kv_u32("qwen3.feed_forward_length", ff_dim as u32)
+        .kv_u32("qwen3.attention.head_count", n_heads as u32)
+        .kv_u32("qwen3.attention.head_count_kv", n_kv_heads as u32)
+        .kv_u32("qwen3.attention.key_length", head_dim as u32)
+        .kv_u32("qwen3.attention.value_length", head_dim as u32)
+        .kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
+        .kv_f32("qwen3.rope.freq_base", 1_000_000.0)
+        .kv_u32("tokenizer.ggml.eos_token_id", 151_645.min(vocab_size as u32 - 1));
+
+    let embd = make_q4k(&mut rng, hidden_size, vocab_size, 0.25);
+    b.add_raw_tensor(
+        "token_embd.weight",
+        &[hidden_size as u64, vocab_size as u64],
+        GgmlType::Q4_K,
+        embd,
+    );
+    if !tied_embeddings {
+        let out_w = make_q4k(&mut rng, hidden_size, vocab_size, 0.25);
+        b.add_raw_tensor(
+            "output.weight",
+            &[hidden_size as u64, vocab_size as u64],
+            GgmlType::Q4_K,
+            out_w,
+        );
+    }
+    let out_norm = make_norm(&mut rng, hidden_size);
+    b.add_f32_tensor("output_norm.weight", &[hidden_size as u64], &out_norm);
+
+    for il in 0..n_layers {
+        let n = |s: &str| format!("blk.{il}.{s}.weight");
+        b.add_f32_tensor(n("attn_norm"), &[hidden_size as u64], &make_norm(&mut rng, hidden_size));
+        b.add_f32_tensor(n("attn_q_norm"), &[head_dim as u64], &make_norm(&mut rng, head_dim));
+        b.add_f32_tensor(n("attn_k_norm"), &[head_dim as u64], &make_norm(&mut rng, head_dim));
+        b.add_f32_tensor(n("ffn_norm"), &[hidden_size as u64], &make_norm(&mut rng, hidden_size));
+
+        b.add_raw_tensor(
+            n("attn_q"),
+            &[hidden_size as u64, q_dim as u64],
+            GgmlType::Q4_K,
+            make_q4k(&mut rng, hidden_size, q_dim, 0.12),
+        );
+        b.add_raw_tensor(
+            n("attn_k"),
+            &[hidden_size as u64, kv_dim as u64],
+            GgmlType::Q4_K,
+            make_q4k(&mut rng, hidden_size, kv_dim, 0.12),
+        );
+        b.add_raw_tensor(
+            n("attn_v"),
+            &[hidden_size as u64, kv_dim as u64],
+            GgmlType::Q4_K,
+            make_q4k(&mut rng, hidden_size, kv_dim, 0.12),
+        );
+        b.add_raw_tensor(
+            n("attn_output"),
+            &[q_dim as u64, hidden_size as u64],
+            GgmlType::Q4_K,
+            make_q4k(&mut rng, q_dim, hidden_size, 0.12),
+        );
+        b.add_raw_tensor(
+            n("ffn_gate"),
+            &[hidden_size as u64, ff_dim as u64],
+            GgmlType::Q4_K,
+            make_q4k(&mut rng, hidden_size, ff_dim, 0.12),
+        );
+        b.add_raw_tensor(
+            n("ffn_up"),
+            &[hidden_size as u64, ff_dim as u64],
+            GgmlType::Q4_K,
+            make_q4k(&mut rng, hidden_size, ff_dim, 0.12),
+        );
+        b.add_raw_tensor(
+            n("ffn_down"),
+            &[ff_dim as u64, hidden_size as u64],
+            GgmlType::Q4_K,
+            make_q4k(&mut rng, ff_dim, hidden_size, 0.12),
+        );
+    }
+    b.build()
+}
+
+fn qwen3_seq_reference(g: &GgufFile, tokens: &[u32]) -> Seq {
+    let u = |s: &str| g.get_u32(&format!("qwen3.{s}")).unwrap() as usize;
+    let f = |s: &str| g.get_f32(&format!("qwen3.{s}")).unwrap() as f64;
+    let n_layers = u("block_count");
+    let d = u("embedding_length");
+    let nh = u("attention.head_count");
+    let n_kv = u("attention.head_count_kv");
+    let hd = u("attention.key_length");
+    let eps = f("attention.layer_norm_rms_epsilon");
+    let theta = f("rope.freq_base");
+    let q_dim = nh * hd;
+    let n = tokens.len();
+
+    let embd = dense(g, "token_embd.weight");
+    // Qwen3 has NO weightless embedding RMSNorm.
+    let mut x: Seq = tokens
+        .iter()
+        .map(|&t| embd[t as usize * d..(t as usize + 1) * d].to_vec())
+        .collect();
+
+    let rope_neox = |head: &mut [f64], pos: usize| {
+        let half = hd / 2;
+        for i in 0..half {
+            let freq = theta.powf(-2.0 * i as f64 / hd as f64);
+            let (s, c) = (pos as f64 * freq).sin_cos();
+            let (x0, x1) = (head[i], head[i + half]);
+            head[i] = x0 * c - x1 * s;
+            head[i + half] = x0 * s + x1 * c;
+        }
+    };
+
+    for il in 0..n_layers {
+        let t = |s: &str| dense(g, &format!("blk.{il}.{s}.weight"));
+        let (attn_norm, ffn_norm) = (t("attn_norm"), t("ffn_norm"));
+        let (q_norm, k_norm) = (t("attn_q_norm"), t("attn_k_norm"));
+        let (wq, wk, wv, wo) = (t("attn_q"), t("attn_k"), t("attn_v"), t("attn_output"));
+        let (w_gate, w_up, w_down) = (t("ffn_gate"), t("ffn_up"), t("ffn_down"));
+
+        let mut qs = Vec::with_capacity(n);
+        let mut ks = Vec::with_capacity(n);
+        let mut vs = Vec::with_capacity(n);
+        for (pos, x_pos) in x.iter().enumerate() {
+            let h = rms(x_pos, Some(&attn_norm), eps);
+            let mut q = matvec(&wq, d, &h);
+            let mut k = matvec(&wk, d, &h);
+            let v = matvec(&wv, d, &h);
+            for hh in 0..nh {
+                let sl = &mut q[hh * hd..(hh + 1) * hd];
+                sl.copy_from_slice(&rms(sl, Some(&q_norm), eps));
+                rope_neox(sl, pos);
+            }
+            for c in 0..n_kv {
+                let sl = &mut k[c * hd..(c + 1) * hd];
+                sl.copy_from_slice(&rms(sl, Some(&k_norm), eps));
+                rope_neox(sl, pos);
+            }
+            qs.push(q);
+            ks.push(k);
+            vs.push(v);
+        }
+
+        let group = nh / n_kv;
+        let kq_scale = 1.0 / (hd as f64).sqrt();
+        for pos in 0..n {
+            let mut attn = vec![0.0f64; q_dim];
+            for hh in 0..nh {
+                let c = hh / group;
+                let qh = &qs[pos][hh * hd..(hh + 1) * hd];
+                let mut scores = Vec::with_capacity(pos + 1);
+                let mut max_s = f64::NEG_INFINITY;
+                for ks_j in ks.iter().take(pos + 1) {
+                    let kh = &ks_j[c * hd..(c + 1) * hd];
+                    let sc: f64 = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f64>() * kq_scale;
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut sum = 0.0;
+                for sc in &mut scores {
+                    *sc = (*sc - max_s).exp();
+                    sum += *sc;
+                }
+                let out = &mut attn[hh * hd..(hh + 1) * hd];
+                for (j, &p) in scores.iter().enumerate() {
+                    let w = p / sum;
+                    let vh = &vs[j][c * hd..(c + 1) * hd];
+                    for (o, &vv) in out.iter_mut().zip(vh) {
+                        *o += w * vv;
+                    }
+                }
+            }
+            // Ungated wo + plain residual (no post-attention norm).
+            let y = matvec(&wo, q_dim, &attn);
+            let f: Vec<f64> = x[pos].iter().zip(&y).map(|(a, b)| a + b).collect();
+
+            // SwiGLU FFN + plain residual (no post-FFN norm).
+            let h2 = rms(&f, Some(&ffn_norm), eps);
+            let g_vec = matvec(&w_gate, d, &h2);
+            let u_vec = matvec(&w_up, d, &h2);
+            let mid: Vec<f64> = g_vec
+                .iter()
+                .zip(&u_vec)
+                .map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv)
+                .collect();
+            let down = matvec(&w_down, mid.len(), &mid);
+            x[pos] = f.iter().zip(&down).map(|(a, b)| a + b).collect();
+        }
+    }
+
+    let out_norm = dense(g, "output_norm.weight");
+    let w_out = if g.tensor("output.weight").is_some() {
+        dense(g, "output.weight")
+    } else {
+        embd
+    };
+    x.iter()
+        .map(|row| {
+            let normed = rms(row, Some(&out_norm), eps);
+            matvec(&w_out, d, &normed)
+        })
+        .collect()
+}
+
+#[test]
+fn qwen3_4b_and_1_7b_real_metadata_configs() {
+    for (name, layers, d, ff, nh, nkv, exp_gqa) in [
+        ("Qwen3-4B", 36u32, 2560u32, 9728u32, 32u32, 8u32, 4usize),
+        ("Qwen3-1.7B", 28u32, 2048u32, 6144u32, 16u32, 8u32, 2usize),
+    ] {
+        let mut b = GgufBuilder::new()
+            .kv_str("general.architecture", "qwen3")
+            .kv_str("general.name", name)
+            .kv_u32("qwen3.block_count", layers)
+            .kv_u32("qwen3.context_length", 40_960)
+            .kv_u32("qwen3.embedding_length", d)
+            .kv_u32("qwen3.feed_forward_length", ff)
+            .kv_u32("qwen3.attention.head_count", nh)
+            .kv_u32("qwen3.attention.head_count_kv", nkv)
+            .kv_u32("qwen3.attention.key_length", 128)
+            .kv_u32("qwen3.attention.value_length", 128)
+            .kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
+            .kv_f32("qwen3.rope.freq_base", 1_000_000.0)
+            .kv_u32("qwen3.vocab_size", 151_936)
+            .kv_u32("tokenizer.ggml.eos_token_id", 151_645);
+        b.add_f32_tensor("output_norm.weight", &[4], &[1.0; 4]);
+        let g = GgufFile::from_bytes(b.build()).unwrap();
+
+        assert_eq!(detect_architecture(&g).unwrap(), ModelArch::Glimmer);
+        let cfg = GlimmerConfig::from_gguf(&g).unwrap();
+        assert!(cfg.is_qwen3());
+        assert_eq!(cfg.n_layers, layers as usize);
+        assert_eq!((cfg.hidden_size, cfg.ff_dim), (d as usize, ff as usize));
+        assert_eq!((cfg.n_heads, cfg.n_kv_heads, cfg.head_dim), (nh as usize, nkv as usize, 128));
+        assert_eq!(cfg.gqa_group(), exp_gqa);
+        assert_eq!(cfg.vocab_size, 151_936);
+        assert!(!cfg.has_embd_norm);
+        assert!(!cfg.has_attn_gate);
+        assert!(!cfg.has_post_norms);
+        assert!(cfg.rope_neox);
+        assert!(cfg.rope_on_global);
+        assert_eq!(cfg.swa_window(), None);
+        assert_eq!(cfg.n_swa_layers(), 0);
+        assert_eq!(cfg.logit_scale, 1.0);
+        assert_eq!(cfg.final_logit_softcap, 0.0);
+        assert_eq!(cfg.final_logit_softcap_opt(), None);
+        assert_eq!(cfg.rope_theta, 1_000_000.0);
+        assert!((0..cfg.n_layers).all(|il| cfg.layer_has_rope(il) && cfg.first_visible(il, 10_000) == 0));
+    }
+}
+
+#[test]
+fn qwen3_cpu_ref_matches_independent_math_and_2l_dflash2_greedy_parity() {
+    // Test both Qwen3-4B (GQA-4) and Qwen3-1.7B (GQA-2) topologies with tied embeddings + 2L DFlash-2!
+    for (tag, n_heads, n_kv_heads, seed) in [("qwen3_gqa4", 8, 2, 101u64), ("qwen3_gqa2", 4, 2, 202u64)] {
+        let n_layers = 4;
+        let hidden_size = 256;
+        let ff_dim = 512;
+        let head_dim = 128;
+        let vocab_size = 320;
+        let bytes = build_synthetic_qwen3_gguf(
+            n_layers,
+            hidden_size,
+            ff_dim,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            vocab_size,
+            true, // tied embeddings (no output.weight)
+            seed,
+        );
+        let g = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        assert!(g.tensor("output.weight").is_none());
+        assert_eq!(detect_architecture(&g).unwrap(), ModelArch::Glimmer);
+
+        let tokens = test_tokens(8, vocab_size);
+        let ref_logits = qwen3_seq_reference(&g, &tokens);
+        let model = CpuGlimmerModel::from_gguf_with(Arc::clone(&g), GlimmerActQuant::None).unwrap();
+        let mut st = model.new_state();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let out = model.forward_token(tok, pos, &mut st).unwrap();
+            let diff = max_abs_diff(&out.logits, &ref_logits[pos]);
+            assert!(diff < 2e-4, "{tag} pos {pos}: cpu_ref vs independent Qwen3 ref diff {diff}");
+        }
+
+        // Verify 2L DFlash-2 drafter loads against tied Qwen3 target and achieves 100% exact greedy parity!
+        let dspec = MiniDFlash2Spec {
+            n_layers: 2,
+            hidden_size,
+            ff_dim: 512,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 64,
+            target_layers: vec![0, 1, 2, 3],
+            block_size: 8,
+            selector_rank: 32,
+            vocab_size,
+            sliding_window: 0,
+            ..MiniDFlash2Spec::default()
+        };
+        let dg = Arc::new(GgufFile::from_bytes(build_mini_dflash2_gguf(&dspec)).unwrap());
+        let drafter = CpuDFlash2Drafter::from_gguf(dg, Arc::clone(&g)).unwrap();
+
+        let prompt = &tokens[..4];
+        let mut plain_st = model.new_state();
+        let plain_gen = model.generate_greedy(prompt, 8, &[], &mut plain_st).unwrap();
+        let (spec_gen, _) =
+            generate_greedy_dflash2(&model, &drafter, prompt, 8, &[], 7).unwrap();
+        assert_eq!(spec_gen, plain_gen, "{tag}: 2L DFlash-2 greedy diverged from plain Qwen3");
+    }
 }

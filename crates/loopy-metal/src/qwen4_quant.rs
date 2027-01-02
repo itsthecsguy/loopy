@@ -18,6 +18,7 @@ use std::sync::Arc;
 use crate::buffer::BufferView;
 use crate::command::CommandBatch;
 use crate::error::MetalError;
+use crate::q4q_nax::NaxQuant;
 use crate::pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};
 
 /// Token group of the n-token kernels. Weights are read once per group of `Q4Q_NT` tokens.
@@ -366,6 +367,8 @@ fn check_ty(op: &str, ty: QuantType) -> Result<(), MetalError> {
         | QuantType::Q4K
         | QuantType::Q5K
         | QuantType::Q6K
+        | QuantType::IQ1S
+        | QuantType::IQ2XXS
         | QuantType::IQ2XS
         | QuantType::IQ2S
         | QuantType::IQ3XXS
@@ -379,6 +382,8 @@ fn check_ty(op: &str, ty: QuantType) -> Result<(), MetalError> {
 /// Bytes of threadgroup memory for the IQ grid of `ty` (16 when the type has none).
 pub fn grid_bytes(ty: QuantType) -> usize {
     match ty {
+        QuantType::IQ1S => 4096,
+        QuantType::IQ2XXS => 2048,
         QuantType::IQ2XS => 4096,
         QuantType::IQ2S => 8192,
         QuantType::IQ3XXS => 1024,
@@ -389,9 +394,11 @@ pub fn grid_bytes(ty: QuantType) -> usize {
 
 /// Threadgroup bytes of the half-float table `q4q_load_hgrid` fills: 8 per uint grid word for
 /// IQ3_S and 16 for IQ3_XXS, a 2 KB value table plus 2 bytes per grid entry for the IQ2 types,
-/// 2 KB for Q3_K.
-fn hgrid_bytes(ty: QuantType) -> usize {
+/// 4 KB grid copy for IQ1_S, and 2 KB for Q3_K.
+pub(crate) fn hgrid_bytes(ty: QuantType) -> usize {
     match ty {
+        QuantType::IQ1S => 4096,
+        QuantType::IQ2XXS => 2048 + 2 * 256,
         QuantType::IQ2XS => 2048 + 2 * 512,
         QuantType::IQ2S => 2048 + 2 * 1024,
         QuantType::Q3K => 2048,
@@ -408,6 +415,8 @@ fn row_bytes(ty: QuantType, cols: u32) -> u32 {
 /// holds d and the rest the GGUF block after d. `None` for types without the layout.
 pub fn ilv_words(ty: QuantType) -> Option<u32> {
     match ty {
+        QuantType::IQ1S => Some(13),
+        QuantType::IQ2XXS => Some(17),
         QuantType::IQ2XS => Some(19),
         QuantType::IQ2S => Some(21),
         QuantType::IQ3XXS => Some(25),
@@ -416,27 +425,134 @@ pub fn ilv_words(ty: QuantType) -> Option<u32> {
     }
 }
 
-/// Row stride the kernels see: in the interleaved layout a 4-row group spans 4 times this.
-fn mat_row_bytes(m: &Q4Mat) -> u32 {
+/// Byte size of the zero-padding paired 4-row interleaved layout (`Q4qIlv4Pair`, `FC_ILV_PAIR`),
+/// equal to raw GGUF bytes (`rows * n_blocks * block_bytes`) when `ty` supports `ilv_words`,
+/// `rows` is a multiple of 4, and `cols` is a multiple of 512 (even `n_blocks`).
+pub fn ilv_pair_bytes(ty: QuantType, rows: u32, cols: u32) -> Option<usize> {
+    if ilv_words(ty).is_some() && rows.is_multiple_of(4) && cols.is_multiple_of(512) {
+        Some(rows as usize * row_bytes(ty, cols) as usize)
+    } else {
+        None
+    }
+}
+
+/// Byte size of the legacy padded 4-row interleaved layout (`Q4qIlv4`, `FC_ILV`).
+pub fn ilv4_bytes(ty: QuantType, rows: u32, cols: u32) -> Option<usize> {
+    ilv_words(ty).filter(|_| rows.is_multiple_of(4) && cols.is_multiple_of(256)).map(|w| {
+        (rows as usize / 4) * (cols as usize / 256) * w as usize * 16
+    })
+}
+
+/// Packs `group_count` 4-row groups of raw GGUF rows (`src`, even `n_blocks` blocks of
+/// `block_bytes` each per row) into the zero-padding 16B-aligned `Q4qIlv4Pair` layout.
+/// Each pair `(2p, 2p+1)` stores `[d_even, d_odd]` per row in the first 16 bytes, followed by
+/// the 16B-aligned interleaved 32-bit payload words of block `2p`, then block `2p+1`.
+pub fn pack_q4q_ilv4_pair_groups(
+    src: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    group_count: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2), "Q4qIlv4Pair requires even n_blocks, got {n_blocks}");
+    assert!(block_bytes >= 6 && (block_bytes - 2).is_multiple_of(4));
+    let w_body = (block_bytes - 2) / 4;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    let row_bytes = n_blocks * block_bytes;
+    assert!(dst.len() >= group_count * n_pairs * pair_bytes);
+    for g in 0..group_count {
+        for p in 0..n_pairs {
+            let pb = (g * n_pairs + p) * pair_bytes;
+            for r in 0..4 {
+                let b0 = &src[(g * 4 + r) * row_bytes + (2 * p) * block_bytes..][..block_bytes];
+                let b1 = &src[(g * 4 + r) * row_bytes + (2 * p + 1) * block_bytes..][..block_bytes];
+                // 16B scale header: [d_even, d_odd] for row r at pb + 4*r
+                let ho = pb + 4 * r;
+                dst[ho..ho + 2].copy_from_slice(&b0[0..2]);
+                dst[ho + 2..ho + 4].copy_from_slice(&b1[0..2]);
+                // Interleaved body words for block 2p, then 2p+1
+                let body0 = pb + 16;
+                let body1 = pb + 16 + w_body * 16;
+                for w in 0..w_body {
+                    let o0 = body0 + w * 16 + 4 * r;
+                    let o1 = body1 + w * 16 + 4 * r;
+                    dst[o0..o0 + 4].copy_from_slice(&b0[2 + 4 * w..6 + 4 * w]);
+                    dst[o1..o1 + 4].copy_from_slice(&b1[2 + 4 * w..6 + 4 * w]);
+                }
+            }
+        }
+    }
+}
+
+/// Inverse of `pack_q4q_ilv4_pair_groups`: recovers raw GGUF bytes of `row`.
+pub fn unpack_q4q_ilv4_pair_row(
+    packed: &[u8],
+    block_bytes: usize,
+    n_blocks: usize,
+    row: usize,
+    dst: &mut [u8],
+) {
+    assert!(n_blocks.is_multiple_of(2));
+    let w_body = (block_bytes - 2) / 4;
+    let pair_bytes = 8 * block_bytes;
+    let n_pairs = n_blocks / 2;
+    let (g, r) = (row / 4, row % 4);
+    for p in 0..n_pairs {
+        let pb = (g * n_pairs + p) * pair_bytes;
+        let b0 = &mut dst[(2 * p) * block_bytes..][..block_bytes];
+        b0[0..2].copy_from_slice(&packed[pb + 4 * r..pb + 4 * r + 2]);
+        let body0 = pb + 16;
+        for w in 0..w_body {
+            let o0 = body0 + w * 16 + 4 * r;
+            b0[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o0..o0 + 4]);
+        }
+        let b1 = &mut dst[(2 * p + 1) * block_bytes..][..block_bytes];
+        b1[0..2].copy_from_slice(&packed[pb + 4 * r + 2..pb + 4 * r + 4]);
+        let body1 = pb + 16 + w_body * 16;
+        for w in 0..w_body {
+            let o1 = body1 + w * 16 + 4 * r;
+            b1[2 + 4 * w..6 + 4 * w].copy_from_slice(&packed[o1..o1 + 4]);
+        }
+    }
+}
+
+/// True when `m` is backed by the zero-padding paired layout (`Q4qIlv4Pair`, `FC_ILV_PAIR`),
+/// detected unambiguously from `m.ilv` + `m.w.len` (`pair_bytes <= len < ilv4_bytes`).
+pub(crate) fn is_ilv_pair(m: &Q4Mat) -> bool {
+    if !m.ilv {
+        return false;
+    }
+    match (ilv_pair_bytes(m.ty, m.rows, m.cols), ilv4_bytes(m.ty, m.rows, m.cols)) {
+        (Some(pb), Some(ib)) => m.w.len >= pb && m.w.len < ib,
+        _ => false,
+    }
+}
+
+/// Row stride the kernels see: in `Q4qIlv4` / `Q4qIlv4Pair`, a 4-row group spans 4 times this.
+pub(crate) fn mat_row_bytes(m: &Q4Mat) -> u32 {
+    if is_ilv_pair(m) {
+        return row_bytes(m.ty, m.cols);
+    }
     match (m.ilv, ilv_words(m.ty)) {
         (true, Some(w)) => (m.cols / 256) * 4 * w,
         _ => row_bytes(m.ty, m.cols),
     }
 }
 
-/// Layout of a call's matrices: all raw or all interleaved (types with `ilv_words`, rows a
-/// multiple of 4).
-fn mats_ilv(op: &str, mats: &[Q4Mat]) -> Result<bool, MetalError> {
-    let ilv = mats.first().is_some_and(|m| m.ilv);
+/// Layout of a call's matrices: `(ilv, ilv_pair)` — all raw, all `Q4qIlv4`, or all `Q4qIlv4Pair`.
+fn mats_ilv_mode(op: &str, mats: &[Q4Mat]) -> Result<(bool, bool), MetalError> {
+    let any_ilv = mats.first().is_some_and(|m| m.ilv);
+    let pair = mats.first().is_some_and(is_ilv_pair);
     for m in mats {
-        if m.ilv != ilv {
-            return Err(invalid(format!("{op}: interleaved and raw matrices in one call")));
+        if m.ilv != any_ilv || is_ilv_pair(m) != pair {
+            return Err(invalid(format!("{op}: mixed raw/Q4qIlv4/Q4qIlv4Pair matrices in one call")));
         }
         if m.ilv && (ilv_words(m.ty).is_none() || !m.rows.is_multiple_of(4)) {
             return Err(invalid(format!("{op}: no interleaved layout for {:?} with {} rows", m.ty, m.rows)));
         }
     }
-    Ok(ilv)
+    Ok((any_ilv && !pair, pair))
 }
 
 fn invalid(msg: String) -> MetalError {
@@ -481,9 +597,10 @@ pub fn gemv_ks(rows: u32, cols: u32) -> u32 {
 
 /// `gemv_ks` for kernels whose halves own `rows_per_half` rows.
 fn ks_for(rows: u32, cols: u32, rows_per_half: u32) -> u32 {
+    let min_tg = if cfg!(target_os = "ios") { 96 } else { 256 };
     let nblk = cols / 256;
     let mut ks = 1u32;
-    while ks < 8 && ks * 2 <= nblk && rows.div_ceil(rows_per_half * (8 / ks)) < 256 {
+    while ks < 8 && ks * 2 <= nblk && rows.div_ceil(rows_per_half * (8 / ks)) < min_tg {
         ks *= 2;
     }
     ks
@@ -585,11 +702,19 @@ pub struct Qwen4QuantKernels {
     /// Whether callers should split the columns of few-row matrices on `mmh_multi`
     /// (`LOOPY_Q4Q_MMH_SPLIT=0` turns it off).
     pub half_split: bool,
+    /// Neural accelerator kernels for windows of 9 tokens and more, if the engine checked them.
+    pub nax: Option<Arc<NaxQuant>>,
     dev_grid: BufferView,
 }
 
 impl Qwen4QuantKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
+        Self::try_new(cache).expect("compile q4q_init_dev_grids")
+    }
+
+    /// Initializes the Qwen4/Glimmer quant kernels without panicking if shader compilation or
+    /// pipeline creation fails (important on iOS so the app can report the Metal error cleanly).
+    pub fn try_new(cache: Arc<PipelineCache>) -> Result<Self, MetalError> {
         let grid_const = std::env::var("LOOPY_Q4_GRIDC").map_or(true, |v| v.trim() != "0");
         let grid_dev = std::env::var("LOOPY_QWEN4_GRID_DEV").is_ok_and(|v| v.trim() == "1");
         let grouped_fit = std::env::var("LOOPY_Q4_GROUPED_FIT").map_or(true, |v| v.trim() != "0");
@@ -599,8 +724,7 @@ impl Qwen4QuantKernels {
         let dev_grid_bytes = 3328 * 4;
         let dev_grid = cache
             .device()
-            .alloc_shared_zeroed(dev_grid_bytes, Some("q4q_dev_grid"))
-            .expect("allocate q4q_dev_grid")
+            .alloc_shared_zeroed(dev_grid_bytes, Some("q4q_dev_grid"))?
             .full_view();
         {
             let key = PipelineKey {
@@ -614,17 +738,16 @@ impl Qwen4QuantKernels {
                 separate_gu: exp & 4 != 0,
                 ..Default::default()
             };
-            let pso = cache.get_pipeline(key).expect("compile q4q_init_dev_grids");
-            let cmd = CommandBatch::begin(cache.device(), None, Some("q4q_init_dev_grids"))
-                .expect("begin q4q_init_dev_grids");
+            let pso = cache.get_pipeline(key)?;
+            let cmd = CommandBatch::begin(cache.device(), None, Some("q4q_init_dev_grids"))?;
             cmd.set_pipeline(&pso);
             cmd.set_view(0, &dev_grid);
             cmd.dispatch_threadgroups([13, 1, 1], [256, 1, 1]);
-            cmd.commit_and_wait().expect("commit q4q_init_dev_grids");
+            cmd.commit_and_wait()?;
         }
         let half_prefill = !std::env::var("LOOPY_Q4Q_PREFILL_F32").is_ok_and(|v| v.trim() == "1");
         let half_split = !std::env::var("LOOPY_Q4Q_MMH_SPLIT").is_ok_and(|v| v.trim() == "0");
-        Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, half_prefill, half_split, dev_grid }
+        Ok(Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, half_prefill, half_split, nax: None, dev_grid })
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
@@ -833,7 +956,7 @@ impl Qwen4QuantKernels {
                 return Err(invalid(format!("gemv_multi: x_stride {x_stride} < cols {}", m.cols)));
             }
         }
-        let ilv = mats_ilv("gemv_multi", mats)?;
+        let (ilv, ilv_pair) = mats_ilv_mode("gemv_multi", mats)?;
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
         let mut tg = 0u32;
         for (i, m) in mats.iter().enumerate() {
@@ -872,6 +995,7 @@ impl Qwen4QuantKernels {
         pk.fp16_acc = wide;
         pk.use_softcap = pe;
         pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -946,10 +1070,31 @@ impl Qwen4QuantKernels {
                 return Err(invalid(format!("mma_multi: x_stride {x_stride} < cols {}", m.cols)));
             }
         }
+        // For RT=2 (T=9..16) with FP16 MMA on deferred-scale IQ*/Q6_K or Q4_K, NR=4 spills
+        // registers while NR=2 fits cleanly with identical output bits (~1.8x faster).
+        let eff_nr = if half && nr == 4 && rt == 2 && mats.iter().all(|m| {
+            matches!(
+                m.ty,
+                QuantType::IQ1S
+                    | QuantType::IQ2XXS
+                    | QuantType::IQ2XS
+                    | QuantType::IQ2S
+                    | QuantType::IQ3XXS
+                    | QuantType::IQ3S
+                    | QuantType::IQ4XS
+                    | QuantType::Q3K
+                    | QuantType::Q6K
+                    | QuantType::Q4K
+            )
+        }) {
+            2
+        } else {
+            nr
+        };
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
         let mut tg = 0u32;
         for (i, m) in mats.iter().enumerate() {
-            let count = m.rows.div_ceil(8 * nr);
+            let count = m.rows.div_ceil(8 * eff_nr);
             p.m[i] = Q4qMatDesc {
                 rows: m.rows,
                 cols: m.cols,
@@ -962,9 +1107,11 @@ impl Qwen4QuantKernels {
             };
             tg += count;
         }
-        let mut pk = self.key("q4q_mma", qt, qt2, nr + 16 * rt);
+        let mut pk = self.key("q4q_mma", qt, qt2, eff_nr + 16 * rt);
+        let (ilv, ilv_pair) = mats_ilv_mode("mma_multi", mats)?;
         pk.fp16_acc = half;
-        pk.ilv = mats_ilv("mma_multi", mats)?;
+        pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -975,7 +1122,7 @@ impl Qwen4QuantKernels {
         cmd.set_view(4, x);
         cmd.set_bytes(10, &p);
         cmd.set_threadgroup_memory(0, hgrid_bytes(qt).max(hgrid_bytes(qt2)));
-        cmd.set_threadgroup_memory(1, (nsg * nr * rt * 64 * 4) as usize);
+        cmd.set_threadgroup_memory(1, (nsg * eff_nr * rt * 64 * 4) as usize);
         cmd.dispatch_threadgroups([tg, n_tok.div_ceil(8 * rt), 1], [32 * nsg, 1, 1]);
         Ok(())
     }
@@ -991,12 +1138,15 @@ impl Qwen4QuantKernels {
     pub fn mmh_supports(ty: QuantType) -> bool {
         matches!(
             ty,
-            QuantType::IQ2XS
+            QuantType::IQ1S
+                | QuantType::IQ2XXS
+                | QuantType::IQ2XS
                 | QuantType::IQ2S
                 | QuantType::IQ3XXS
                 | QuantType::IQ3S
                 | QuantType::IQ4XS
                 | QuantType::Q4_0
+                | QuantType::Q3K
                 | QuantType::Q4K
                 | QuantType::BF16
                 | QuantType::F32
@@ -1114,7 +1264,9 @@ impl Qwen4QuantKernels {
             tg += count;
         }
         let mut pk = self.key("q4q_mmh", qt, qt2, rg + 16 * ks + 256 * (tt - 1));
-        pk.ilv = mats_ilv("mmh_multi", mats)?;
+        let (ilv, ilv_pair) = mats_ilv_mode("mmh_multi", mats)?;
+        pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -1196,7 +1348,9 @@ impl Qwen4QuantKernels {
             tg += count;
         }
         let mut pk = self.key("q4q_mmh", qt, qt2, mode_id);
-        pk.ilv = mats_ilv("mmh_small_multi", mats)?;
+        let (ilv, ilv_pair) = mats_ilv_mode("mmh_small_multi", mats)?;
+        pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         for i in 0..4 {
@@ -1231,7 +1385,7 @@ impl Qwen4QuantKernels {
     /// `ty` with `cols` columns.
     pub fn xmoe_type_ok(ty: QuantType, cols: u32) -> bool {
         match ty {
-            QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S | QuantType::IQ4XS => cols.is_multiple_of(256),
+            QuantType::IQ1S | QuantType::IQ2XXS | QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S | QuantType::IQ4XS => cols.is_multiple_of(256),
             QuantType::IQ4NL | QuantType::Q8_0 => cols.is_multiple_of(64),
             _ => false,
         }
@@ -3184,11 +3338,11 @@ impl Qwen4QuantKernels {
         let (nt_blk, lut_bytes) = if n_tok == 1 {
             (1u32, 2 * 256 * 4)
         } else if n_tok <= 4 {
-            (4u32, 2 * 256 * 8)
+            (4u32, 2 * 328 * 8)
         } else if n_tok <= 8 {
-            (8u32, 2 * 2 * 256 * 8)
+            (8u32, 2 * 2 * 328 * 8)
         } else {
-            (16u32, 2 * 4 * 256 * 8)
+            (16u32, 4 * 328 * 8)
         };
         self.bind(cmd, "q4q_head_coarse_1b", QuantType::F32, QuantType::F32, nt_blk)?;
         cmd.set_view(0, w_bits);
@@ -3196,13 +3350,16 @@ impl Qwen4QuantKernels {
         cmd.set_view(2, x);
         cmd.set_view(3, cand_ids);
         cmd.set_bytes(4, &p);
+        cmd.set_view(5, cand_logits);
         cmd.set_threadgroup_memory(0, lut_bytes);
         cmd.dispatch_threadgroups([n_tg, n_tok.div_ceil(nt_blk), 1], [128, 1, 1]);
         cmd.memory_barrier_buffers();
 
         // 2. Exact quantized dot product ONLY on shortlisted candidate rows.
+        let (ilv, ilv_pair) = mats_ilv_mode("head_2stage_1b", std::slice::from_ref(w_exact))?;
         let mut pk = self.key("q4q_head_refine_exact", w_exact.ty, w_exact.ty, 1);
-        pk.ilv = w_exact.ilv;
+        pk.ilv = ilv;
+        pk.ilv_pair = ilv_pair;
         let pso = self.cache.get_pipeline(pk)?;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, &w_exact.w);
@@ -3215,6 +3372,133 @@ impl Qwen4QuantKernels {
         cmd.memory_barrier_buffers();
 
         // 3. Final exact top-k / argmax reduction with logit_scale + softcap.
+        self.bind(cmd, "q4q_head_select_topk", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, cand_ids);
+        cmd.set_view(1, cand_logits);
+        cmd.set_view(2, out_tok);
+        cmd.set_view(3, out_val);
+        cmd.set_bytes(4, &p);
+        cmd.dispatch_threadgroups([n_tok, 1, 1], [128, 1, 1]);
+        Ok(())
+    }
+
+    /// Stage 1 only of the 2-stage 1-bit LM head: writes `cand_ids[n_tok][n_tg * k_tg]` and
+    /// their coarse 1-bit scores `cand_vals[n_tok][n_tg * k_tg]`.
+    /// Used when `output.weight` is disk-backed (not resident in GPU RAM) so the host can
+    /// shortlist the global top-M candidates and refine only those rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_coarse_1b(
+        &self,
+        cmd: &CommandBatch<'_>,
+        vocab: u32,
+        cols: u32,
+        w_bits: &BufferView,
+        rnorm: &BufferView,
+        x: &BufferView,
+        cand_ids: &BufferView,
+        cand_vals: &BufferView,
+        n_tok: u32,
+        x_stride: u32,
+        n_tg: u32,
+        k_tg: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || !cols.is_multiple_of(256) || k_tg == 0 || k_tg > 8 || n_tg == 0 {
+            return Err(invalid(format!(
+                "head_coarse_1b: invalid shape n_tok={n_tok} cols={cols} n_tg={n_tg} k_tg={k_tg}"
+            )));
+        }
+        let m_cand = n_tg * k_tg;
+        let p = Q4qHead1bParams {
+            vocab,
+            cols,
+            vocab_pad: vocab.next_multiple_of(128),
+            n_tok,
+            x_stride,
+            n_tg,
+            k_tg,
+            row_bytes: 0,
+            m_cand,
+            top_k: 1,
+            logit_scale: 0.0,
+            softcap: 0.0,
+        };
+        let (nt_blk, lut_bytes) = if n_tok == 1 {
+            (1u32, 2 * 256 * 4)
+        } else if n_tok <= 4 {
+            (4u32, 2 * 328 * 8)
+        } else if n_tok <= 8 {
+            (8u32, 2 * 2 * 328 * 8)
+        } else {
+            (16u32, 4 * 328 * 8)
+        };
+        self.bind(cmd, "q4q_head_coarse_1b", QuantType::F32, QuantType::F32, nt_blk)?;
+        cmd.set_view(0, w_bits);
+        cmd.set_view(1, rnorm);
+        cmd.set_view(2, x);
+        cmd.set_view(3, cand_ids);
+        cmd.set_bytes(4, &p);
+        cmd.set_view(5, cand_vals);
+        cmd.set_threadgroup_memory(0, lut_bytes);
+        cmd.dispatch_threadgroups([n_tg, n_tok.div_ceil(nt_blk), 1], [128, 1, 1]);
+        Ok(())
+    }
+
+    /// Stage 2 + Stage 3 of the disk-backed 2-stage 1-bit LM head.
+    /// `w_stage` holds only the unique quantized rows packed sequentially (raw GGUF row layout,
+    /// `row_bytes` per row) and `compact_ids[tok * m_cand + cidx]` gives the row index in `w_stage`
+    /// (`u32::MAX` for invalid entries). `cand_ids` holds the original vocab IDs for `select_topk`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_refine_compact_and_select(
+        &self,
+        cmd: &CommandBatch<'_>,
+        ty: QuantType,
+        vocab: u32,
+        cols: u32,
+        row_bytes: u32,
+        w_stage: &BufferView,
+        x: &BufferView,
+        cand_ids: &BufferView,
+        compact_ids: &BufferView,
+        cand_logits: &BufferView,
+        out_tok: &BufferView,
+        out_val: &BufferView,
+        n_tok: u32,
+        x_stride: u32,
+        n_tg: u32,
+        k_tg: u32,
+        top_k: u32,
+        logit_scale: f32,
+        softcap: f32,
+    ) -> Result<(), MetalError> {
+        check_ty("head_refine_compact_and_select", ty)?;
+        let m_cand = n_tg * k_tg;
+        let p = Q4qHead1bParams {
+            vocab,
+            cols,
+            vocab_pad: vocab.next_multiple_of(128),
+            n_tok,
+            x_stride,
+            n_tg,
+            k_tg,
+            row_bytes,
+            m_cand,
+            top_k,
+            logit_scale,
+            softcap,
+        };
+        let mut pk = self.key("q4q_head_refine_compact", ty, ty, 1);
+        pk.ilv = false;
+        let pso = self.cache.get_pipeline(pk)?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, w_stage);
+        cmd.set_view(1, x);
+        cmd.set_view(2, compact_ids);
+        cmd.set_view(3, cand_logits);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, hgrid_bytes(ty));
+        cmd.dispatch_threadgroups([m_cand.div_ceil(8), n_tok, 1], [128, 1, 1]);
+        cmd.memory_barrier_buffers();
+
         self.bind(cmd, "q4q_head_select_topk", QuantType::F32, QuantType::F32, 1)?;
         cmd.set_view(0, cand_ids);
         cmd.set_view(1, cand_logits);

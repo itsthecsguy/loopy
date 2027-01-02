@@ -9,3 +9,10 @@ __pycache__/
 .loopy/
 .claude/
 .DS_Store
+
+# Local demo videos and the internal benchmark-box dashboard
+bench/results/*.mp4
+bench/dashboard/
+ios/build/
+ios/Local.xcconfig
+ios/**/xcuserdata/

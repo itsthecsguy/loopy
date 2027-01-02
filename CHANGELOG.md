@@ -7,7 +7,22 @@ All notable changes to loopy live in this file.
 ### Added
 
 - Muse Glimmer 1.5 30B on CUDA for `loopy run` and `loopy bench`, with its DFlash-2 drafter, draft trees and a copy lookup for repeated text. On one RTX 5090 it decodes at 335.0 tok/s over 120 public prompts, 1.44x `llama.cpp` with the same drafter, and its drafted output equals plain greedy output on all 120. See [the benchmarks](BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090).
+- Muse Glimmer 1.5 reads prompts on the GPU neural accelerators of the A19, M5 and later (iOS / macOS 26), 2.1x to 2.4x faster on an M6. `LOOPY_GLIMMER_NAX=0` turns this off.
 - A benchmark summary table on the README front page with the best result for each model and its speedup over `llama.cpp` and Ollama.
+- The iOS sample app goes on with a chat after iOS closed it without reading it again: the KV cache of the chat is kept in one protected file that is left out of backups and deleted with the chat.
+
+### Changed
+
+- In the iOS bindings, a new chat keeps the system prompt in the KV cache, and the date in the prompt is the local date on which the chat began.
+
+### Fixed
+
+- In the iOS bindings, sending a message in a very long chat no longer tokenizes the whole chat once per dropped turn. The new `shorten_long_messages` setting, off by default, shortens a very long message in the turns after it instead of dropping it with everything before the newest message.
+- The GPT-2 style tokenizers no longer take seconds for long runs of spaces, symbols or Chinese text without punctuation.
+### Fixed
+
+- Loading a streaming Muse Glimmer model more than 8 times in one process no longer hangs the GPU. All streamers now share one Metal I/O queue.
+- A streamed layer that could not be read is read again once and then reported as an error. A weight file that got shorter is reported too. Both could give wrong tokens before.
 
 ## [0.2.0] - 2026-12-18
 

@@ -85,9 +85,64 @@ impl MetalDevice {
         self.recommended_max_working_set
     }
 
+    /// Bytes of all Metal resources this app holds right now, mapped weight files included.
+    #[inline]
+    pub fn current_allocated_size(&self) -> usize {
+        self.raw.currentAllocatedSize()
+    }
+
     #[inline]
     pub fn page_size(&self) -> usize {
         self.page_size
+    }
+
+    /// Available memory budget in bytes for weight + KV allocations.
+    ///
+    /// - Respects `LOOPY_MEM_BUDGET_MB` when set (also useful on macOS to simulate iOS Jetsam limits).
+    /// - On iOS, queries `os_proc_available_memory()` (the live Jetsam headroom) and caps to
+    ///   `recommendedMaxWorkingSetSize()` when non-zero.
+    /// - On macOS, returns `recommendedMaxWorkingSetSize()`.
+    pub fn available_memory_bytes(&self) -> usize {
+        if let Ok(v) = std::env::var("LOOPY_MEM_BUDGET_MB") {
+            if let Ok(mb) = v.trim().parse::<usize>() {
+                if mb > 0 {
+                    return mb << 20;
+                }
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            extern "C" {
+                fn os_proc_available_memory() -> usize;
+            }
+            let avail = unsafe { os_proc_available_memory() };
+            if avail > 0 {
+                return if self.recommended_max_working_set > 0 {
+                    avail.min(self.recommended_max_working_set)
+                } else {
+                    avail
+                };
+            }
+        }
+        self.recommended_max_working_set
+    }
+
+    /// Memory that can still be allocated now, unlike `available_memory_bytes`, which sizes the
+    /// weights before they are loaded. `LOOPY_MEM_HEADROOM_MB` overrides it to simulate a full phone.
+    pub fn memory_headroom_bytes(&self) -> usize {
+        if let Some(mb) = std::env::var("LOOPY_MEM_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            return mb << 20;
+        }
+        #[cfg(target_os = "ios")]
+        {
+            extern "C" {
+                fn os_proc_available_memory() -> usize;
+            }
+            // Safety: takes no arguments and only reads the limit of this process.
+            unsafe { os_proc_available_memory() }
+        }
+        #[cfg(not(target_os = "ios"))]
+        self.recommended_max_working_set.saturating_sub(self.raw.currentAllocatedSize())
     }
 
     /// Whether the device can create `MTLResidencySet`s. The paravirtual GPU of a macOS VM cannot.
@@ -258,6 +313,43 @@ impl MetalDevice {
             return Err(MetalError::CommandExecution { status: cb.status().0, message: format!("touch_resident: {msg}") });
         }
         Ok(t0.elapsed().as_secs_f64() * 1e3)
+    }
+
+    /// Blit-copies `(src, src_offset, dst, dst_offset, byte_len)` regions in a single GPU command buffer.
+    pub fn copy_regions(&self, copies: &[(&MetalBuffer, usize, &MetalBuffer, usize, usize)]) -> Result<(), MetalError> {
+        if copies.iter().all(|c| c.4 == 0) {
+            return Ok(());
+        }
+        debug_assert!(copies.iter().all(|&(s, so, d, dof, n)| so + n <= s.len() && dof + n <= d.len()));
+        let cb = self.queue.commandBuffer().ok_or(MetalError::CommandBufferCreation)?;
+        let blit = cb.blitCommandEncoder().ok_or(MetalError::CommandBufferCreation)?;
+        for &(src, src_offset, dst, dst_offset, len) in copies {
+            if len > 0 {
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        src.raw(),
+                        src_offset,
+                        dst.raw(),
+                        dst_offset,
+                        len,
+                    );
+                }
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if cb.status() != objc2_metal::MTLCommandBufferStatus::Completed {
+            let msg = cb
+                .error()
+                .map(|e| e.localizedDescription().to_string())
+                .unwrap_or_default();
+            return Err(MetalError::CommandExecution {
+                status: cb.status().0,
+                message: format!("copy_regions: {msg}"),
+            });
+        }
+        Ok(())
     }
 
     pub fn new_residency_set(

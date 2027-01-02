@@ -32,7 +32,7 @@ pub fn detect_architecture(gguf: &GgufFile) -> Result<ModelArch> {
     match arch {
         "qwen4exp" => Ok(ModelArch::Qwen4),
         "inkling2" | "inkling2_loop" => Ok(ModelArch::Inkling2),
-        "muse-glimmer" => Ok(ModelArch::Glimmer),
+        "muse-glimmer" | "qwen3" => Ok(ModelArch::Glimmer),
         "gemma3" | "gemma4" | "gemma4-assistant" => Ok(ModelArch::Gemma4),
         other => Err(CoreError::UnsupportedArchitecture(other.to_string())),
     }

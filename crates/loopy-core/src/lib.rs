@@ -37,7 +37,9 @@ pub use glimmer_config::{
     glimmer_fake_quant, glimmer_quantize_act_i16, glimmer_quantize_act_i8, GlimmerActQuant,
     GlimmerConfig, GLIMMER_ACT16_MAX, GLIMMER_ACT_SCALE_MIN, GLIMMER_POST_NORM_EPS,
 };
-pub use glimmer_cpu_ref::{glimmer_rope_inplace, CpuGlimmerModel, CpuGlimmerState, GlimmerTaps};
+pub use glimmer_cpu_ref::{
+    glimmer_rope_inplace, glimmer_rope_neox_inplace, CpuGlimmerModel, CpuGlimmerState, GlimmerTaps,
+};
 pub use inkling2_config::{
     Inkling2Config, Inkling2Visit, INKLING2_CTRL_COUNT, INKLING2_CTRL_FFN, INKLING2_CTRL_K,
     INKLING2_CTRL_NAMES, INKLING2_CTRL_Q, INKLING2_CTRL_V, INKLING2_ROUTER_NORM_EPS,

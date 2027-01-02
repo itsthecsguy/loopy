@@ -55,6 +55,7 @@ fn to_ggml(ty: QuantType) -> GgmlType {
         QuantType::NVFP4 => GgmlType::NVFP4,
         QuantType::Q2K => GgmlType::Q2_K,
         QuantType::Q3K => GgmlType::Q3_K,
+        QuantType::IQ1S => GgmlType::IQ1_S,
     }
 }
 

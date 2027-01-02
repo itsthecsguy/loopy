@@ -1,13 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use half::f16;
 use memmap2::Mmap;
 use serde::Deserialize;
 
 use crate::error::{GgufError, Result};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
+const SHARD_FINGERPRINT_SAMPLES: usize = 64;
+const SHARD_FINGERPRINT_SAMPLE_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafetensorsTensorInfo {
@@ -25,7 +29,8 @@ struct RawTensorEntry {
 
 /// Zero-copy mmap reader for HuggingFace `.safetensors` checkpoints.
 pub struct SafetensorsFile {
-    mmap: Mmap,
+    path: PathBuf,
+    mmap: Arc<Mmap>,
     data_start: usize,
     tensors: HashMap<String, SafetensorsTensorInfo>,
 }
@@ -33,8 +38,9 @@ pub struct SafetensorsFile {
 impl SafetensorsFile {
     /// Memory-maps a `.safetensors` file and parses its tensor directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path.as_ref())?;
-        let mmap = unsafe { Mmap::map(&file)? };
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf)?;
+        let mmap = Arc::new(unsafe { Mmap::map(&file)? });
         if mmap.len() < 8 {
             return Err(GgufError::SafetensorsError(format!(
                 "file too short ({} bytes)",
@@ -89,10 +95,35 @@ impl SafetensorsFile {
         }
 
         Ok(Self {
+            path: path_buf,
             mmap,
             data_start,
             tensors,
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn mmap(&self) -> &Arc<Mmap> {
+        &self.mmap
+    }
+
+    pub fn data_start(&self) -> usize {
+        self.data_start
+    }
+
+    pub fn file_len(&self) -> usize {
+        self.mmap.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tensors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tensors.is_empty()
     }
 
     pub fn tensor_info(&self, name: &str) -> Result<&SafetensorsTensorInfo> {
@@ -109,6 +140,14 @@ impl SafetensorsFile {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// Returns `(file_offset, byte_len)` of `name` inside this safetensors file.
+    pub fn tensor_file_offset(&self, name: &str) -> Result<(usize, usize)> {
+        let info = self.tensor_info(name)?;
+        let lo = self.data_start + info.data_offsets[0];
+        let len = info.data_offsets[1] - info.data_offsets[0];
+        Ok((lo, len))
+    }
+
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let info = self.tensor_info(name)?;
         let lo = self.data_start + info.data_offsets[0];
@@ -118,11 +157,26 @@ impl SafetensorsFile {
 
     /// Returns raw BF16 bytes after checking dtype, shape, and byte size.
     pub fn require_bf16(&self, name: &str, expected_shape: &[usize]) -> Result<&[u8]> {
+        self.require_typed(name, "BF16", 2, expected_shape)
+    }
+
+    /// Returns raw F16 bytes after checking dtype, shape, and byte size.
+    pub fn require_f16(&self, name: &str, expected_shape: &[usize]) -> Result<&[u8]> {
+        self.require_typed(name, "F16", 2, expected_shape)
+    }
+
+    fn require_typed(
+        &self,
+        name: &str,
+        expected_dtype: &str,
+        elem_bytes: usize,
+        expected_shape: &[usize],
+    ) -> Result<&[u8]> {
         let info = self.tensor_info(name)?;
-        if info.dtype != "BF16" {
+        if info.dtype != expected_dtype {
             return Err(GgufError::InvalidTensorShape {
                 name: name.to_string(),
-                reason: format!("expected dtype BF16, got {}", info.dtype),
+                reason: format!("expected dtype {expected_dtype}, got {}", info.dtype),
             });
         }
         if info.shape.as_slice() != expected_shape {
@@ -132,12 +186,18 @@ impl SafetensorsFile {
             });
         }
         let bytes = self.tensor_bytes(name)?;
-        let expected_bytes = expected_shape.iter().product::<usize>() * 2;
+        let expected_bytes = expected_shape
+            .iter()
+            .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| GgufError::InvalidTensorShape {
+                name: name.to_string(),
+                reason: "byte size overflow".into(),
+            })?;
         if bytes.len() != expected_bytes {
             return Err(GgufError::InvalidTensorShape {
                 name: name.to_string(),
                 reason: format!(
-                    "expected {expected_bytes} bytes for BF16 {expected_shape:?}, got {}",
+                    "expected {expected_bytes} bytes for {expected_dtype} {expected_shape:?}, got {}",
                     bytes.len()
                 ),
             });
@@ -154,6 +214,310 @@ impl SafetensorsFile {
             out.push(f32::from_bits((bits as u32) << 16));
         }
         Ok(out)
+    }
+
+    /// Reads an F16 tensor into F32 values.
+    pub fn read_f16_as_f32(&self, name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {
+        let bytes = self.require_f16(name, expected_shape)?;
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for &chunk in bytes.as_chunks::<2>().0 {
+            out.push(f16::from_le_bytes(chunk).to_f32());
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Deserialize)]
+struct SafetensorsIndexJson {
+    weight_map: HashMap<String, String>,
+}
+
+/// Zero-copy mmap reader spanning either a multi-shard HuggingFace safetensors directory
+/// (`model.safetensors.index.json`) or a single `.safetensors` file/directory.
+pub struct ShardedSafetensors {
+    dir: PathBuf,
+    shards: Vec<SafetensorsFile>,
+    tensor_to_shard: HashMap<String, usize>,
+    total_bytes: u64,
+}
+
+impl ShardedSafetensors {
+    /// Opens a sharded or single-file safetensors checkpoint from a directory, an index JSON file,
+    /// or a `.safetensors` file path.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        let (dir, shard_paths, explicit_map) = if p.is_dir() {
+            let index_path = p.join("model.safetensors.index.json");
+            let single_path = p.join("model.safetensors");
+            if index_path.is_file() {
+                let (paths, map) = Self::parse_index(p, &index_path)?;
+                (p.to_path_buf(), paths, Some(map))
+            } else if single_path.is_file() {
+                (p.to_path_buf(), vec![single_path], None)
+            } else {
+                return Err(GgufError::SafetensorsError(format!(
+                    "no model.safetensors.index.json or model.safetensors in {}",
+                    p.display()
+                )));
+            }
+        } else if p.file_name().and_then(|s| s.to_str()) == Some("model.safetensors.index.json") {
+            let parent = p.parent().unwrap_or_else(|| Path::new("."));
+            let (paths, map) = Self::parse_index(parent, p)?;
+            (parent.to_path_buf(), paths, Some(map))
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+        {
+            let parent = p.parent().unwrap_or_else(|| Path::new("."));
+            (parent.to_path_buf(), vec![p.to_path_buf()], None)
+        } else {
+            return Err(GgufError::SafetensorsError(format!(
+                "{} is not a safetensors directory, index, or .safetensors file",
+                p.display()
+            )));
+        };
+
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut total_bytes = 0u64;
+        for sp in &shard_paths {
+            let sf = SafetensorsFile::open(sp)?;
+            total_bytes = total_bytes.saturating_add(sf.file_len() as u64);
+            shards.push(sf);
+        }
+
+        let mut tensor_to_shard = HashMap::new();
+        if let Some(map) = explicit_map {
+            let mut name_to_idx: HashMap<String, usize> = HashMap::with_capacity(shards.len());
+            for (idx, sp) in shard_paths.iter().enumerate() {
+                if let Some(fname) = sp.file_name().and_then(|s| s.to_str()) {
+                    name_to_idx.insert(fname.to_string(), idx);
+                }
+            }
+            for (tensor_name, shard_file) in map {
+                let Some(&idx) = name_to_idx.get(&shard_file) else {
+                    return Err(GgufError::SafetensorsError(format!(
+                        "index references unknown shard '{shard_file}' for tensor '{tensor_name}'"
+                    )));
+                };
+                if !shards[idx].contains_tensor(&tensor_name) {
+                    return Err(GgufError::SafetensorsError(format!(
+                        "tensor '{tensor_name}' listed in index for '{shard_file}' is missing from shard"
+                    )));
+                }
+                tensor_to_shard.insert(tensor_name, idx);
+            }
+        } else {
+            for (idx, sf) in shards.iter().enumerate() {
+                for name in sf.tensor_names() {
+                    if tensor_to_shard.insert(name.to_string(), idx).is_some() {
+                        return Err(GgufError::DuplicateTensor(name.to_string()));
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            dir,
+            shards,
+            tensor_to_shard,
+            total_bytes,
+        })
+    }
+
+    fn parse_index(
+        dir: &Path,
+        index_path: &Path,
+    ) -> Result<(Vec<PathBuf>, HashMap<String, String>)> {
+        let raw = std::fs::read_to_string(index_path)?;
+        let parsed: SafetensorsIndexJson = serde_json::from_str(&raw).map_err(|e| {
+            GgufError::SafetensorsError(format!("invalid {}: {e}", index_path.display()))
+        })?;
+        if parsed.weight_map.is_empty() {
+            return Err(GgufError::SafetensorsError(format!(
+                "empty weight_map in {}",
+                index_path.display()
+            )));
+        }
+        let unique: BTreeSet<&str> = parsed.weight_map.values().map(String::as_str).collect();
+        let mut paths = Vec::with_capacity(unique.len());
+        for fname in unique {
+            let candidate = Path::new(fname);
+            if candidate.is_absolute()
+                || candidate
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(GgufError::SafetensorsError(format!(
+                    "unsafe shard path '{fname}' in {}",
+                    index_path.display()
+                )));
+            }
+            paths.push(dir.join(fname));
+        }
+        Ok((paths, parsed.weight_map))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn num_shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn shard(&self, idx: usize) -> &SafetensorsFile {
+        &self.shards[idx]
+    }
+
+    pub fn shard_mmap(&self, idx: usize) -> &Arc<Mmap> {
+        self.shards[idx].mmap()
+    }
+
+    pub fn shard_path(&self, idx: usize) -> &Path {
+        self.shards[idx].path()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.tensor_to_shard.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tensor_to_shard.is_empty()
+    }
+
+    pub fn contains_tensor(&self, name: &str) -> bool {
+        self.tensor_to_shard.contains_key(name)
+    }
+
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensor_to_shard.keys().map(String::as_str)
+    }
+
+    pub fn tensor_info(&self, name: &str) -> Result<&SafetensorsTensorInfo> {
+        let &idx = self
+            .tensor_to_shard
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        self.shards[idx].tensor_info(name)
+    }
+
+    /// Returns `(shard_idx, file_offset, byte_len)` for zero-copy Metal wrapping or `pread`.
+    pub fn tensor_location(&self, name: &str) -> Result<(usize, usize, usize)> {
+        let &idx = self
+            .tensor_to_shard
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        let (off, len) = self.shards[idx].tensor_file_offset(name)?;
+        Ok((idx, off, len))
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        let &idx = self
+            .tensor_to_shard
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        self.shards[idx].tensor_bytes(name)
+    }
+
+    pub fn require_bf16(&self, name: &str, expected_shape: &[usize]) -> Result<&[u8]> {
+        let &idx = self
+            .tensor_to_shard
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        self.shards[idx].require_bf16(name, expected_shape)
+    }
+
+    pub fn require_f16(&self, name: &str, expected_shape: &[usize]) -> Result<&[u8]> {
+        let &idx = self
+            .tensor_to_shard
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        self.shards[idx].require_f16(name, expected_shape)
+    }
+
+    pub fn read_bf16_as_f32(&self, name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {
+        let &idx = self
+            .tensor_to_shard
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        self.shards[idx].read_bf16_as_f32(name, expected_shape)
+    }
+
+    pub fn read_f16_as_f32(&self, name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {
+        let &idx = self
+            .tensor_to_shard
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        self.shards[idx].read_f16_as_f32(name, expected_shape)
+    }
+
+    /// Computes a fast deterministic 128-bit fingerprint across all shards' tensor tables and
+    /// evenly spaced payload samples (at most ~256 KiB read per shard).
+    pub fn fingerprint(&self) -> [u8; 16] {
+        let mut h0: u64 = 0xCBF2_9CE4_8422_2325;
+        let mut h1: u64 = 0x9E37_79B9_7F4A_7C15;
+
+        let mix_bytes = |h0: &mut u64, h1: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h0 ^= b as u64;
+                *h0 = h0.wrapping_mul(0x0000_0100_0000_01B3);
+                *h1 = h1.rotate_left(7) ^ (b as u64);
+                *h1 = h1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            }
+        };
+        let mix_u64 = |h0: &mut u64, h1: &mut u64, v: u64| {
+            mix_bytes(h0, h1, &v.to_le_bytes());
+        };
+
+        mix_bytes(&mut h0, &mut h1, b"ST_SHARD_FP_V1");
+        mix_u64(&mut h0, &mut h1, self.shards.len() as u64);
+        mix_u64(&mut h0, &mut h1, self.total_bytes);
+
+        let mut names: Vec<&str> = self.tensor_names().collect();
+        names.sort_unstable();
+        mix_u64(&mut h0, &mut h1, names.len() as u64);
+        for name in names {
+            let idx = self.tensor_to_shard[name];
+            let info = &self.shards[idx].tensors[name];
+            mix_bytes(&mut h0, &mut h1, name.as_bytes());
+            mix_bytes(&mut h0, &mut h1, info.dtype.as_bytes());
+            mix_u64(&mut h0, &mut h1, idx as u64);
+            mix_u64(&mut h0, &mut h1, info.shape.len() as u64);
+            for &d in &info.shape {
+                mix_u64(&mut h0, &mut h1, d as u64);
+            }
+            mix_u64(&mut h0, &mut h1, info.data_offsets[0] as u64);
+            mix_u64(&mut h0, &mut h1, info.data_offsets[1] as u64);
+        }
+
+        for sf in &self.shards {
+            let payload = &sf.mmap[sf.data_start..];
+            mix_u64(&mut h0, &mut h1, sf.file_len() as u64);
+            if payload.len() <= SHARD_FINGERPRINT_SAMPLES * SHARD_FINGERPRINT_SAMPLE_BYTES {
+                mix_bytes(&mut h0, &mut h1, payload);
+            } else {
+                let span = (payload.len() - SHARD_FINGERPRINT_SAMPLE_BYTES) as u128;
+                for i in 0..SHARD_FINGERPRINT_SAMPLES {
+                    let off = (span * i as u128 / (SHARD_FINGERPRINT_SAMPLES - 1) as u128) as usize;
+                    mix_u64(&mut h0, &mut h1, off as u64);
+                    mix_bytes(
+                        &mut h0,
+                        &mut h1,
+                        &payload[off..off + SHARD_FINGERPRINT_SAMPLE_BYTES],
+                    );
+                }
+            }
+        }
+
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&h0.to_le_bytes());
+        out[8..16].copy_from_slice(&h1.to_le_bytes());
+        out
     }
 }
 

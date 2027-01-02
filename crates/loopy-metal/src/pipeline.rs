@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSString, NSURL};
 use objc2_metal::{
     MTLCompileOptions, MTLComputePipelineState, MTLDataType, MTLDevice, MTLFunctionConstantValues,
     MTLLanguageVersion, MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode,
@@ -29,6 +30,7 @@ pub enum QuantType {
     IQ2XXS = 16,
     IQ2XS = 17,
     IQ3XXS = 18,
+    IQ1S = 19,
     IQ4NL = 20,
     IQ3S = 21,
     IQ2S = 22,
@@ -52,6 +54,7 @@ impl QuantType {
             16 => Ok(Self::IQ2XXS),
             17 => Ok(Self::IQ2XS),
             18 => Ok(Self::IQ3XXS),
+            19 => Ok(Self::IQ1S),
             20 => Ok(Self::IQ4NL),
             21 => Ok(Self::IQ3S),
             22 => Ok(Self::IQ2S),
@@ -72,6 +75,7 @@ impl QuantType {
             | Self::Q4K
             | Self::Q5K
             | Self::Q6K
+            | Self::IQ1S
             | Self::IQ2XXS
             | Self::IQ2XS
             | Self::IQ3XXS
@@ -92,6 +96,7 @@ impl QuantType {
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::IQ1S => 50,
             Self::IQ2XXS => 66,
             Self::IQ2XS => 74,
             Self::IQ3XXS => 98,
@@ -142,6 +147,20 @@ pub enum ShaderSuite {
     GlimmerOps,
     /// Muse Glimmer 1.5 DFlash-2 drafter kernels: `shaders/glimmer_dflash2.metal`, `src/glimmer_dflash2.rs`.
     GlimmerDFlash2,
+    /// Dense matmuls on the GPU neural accelerators, iOS / macOS 26.0: `shaders/q4q_nax.metal`,
+    /// `src/q4q_nax.rs`.
+    Q4qNaxTile,
+    /// The register-decode kernel of the same file, iOS / macOS 26.2.
+    Q4qNaxReg,
+    /// EXL3 procedural trellis (`mul1`, K1.5..K4) + HAD128_IQ2_XXS embeddings:
+    /// `shaders/exl3_trellis.metal`, `src/exl3_trellis.rs`.
+    Exl3Trellis,
+    /// EXL3 trellis matmul2d on GPU neural accelerators (tile-staged, iOS / macOS 26.0):
+    /// `shaders/exl3_nax.metal`, `src/exl3_trellis.rs`.
+    Exl3NaxTile,
+    /// EXL3 trellis matmul2d on GPU neural accelerators (register-decoded, iOS / macOS 26.2):
+    /// `shaders/exl3_nax.metal`, `src/exl3_trellis.rs`.
+    Exl3NaxReg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -159,6 +178,12 @@ pub struct PipelineKey {
     pub indirect_pos: bool,
     /// Function constant 9 (`FC_ILV`): dense Qwen4 quant weights in the 4-row interleaved layout.
     pub ilv: bool,
+    /// Function constant 10 (`FC_ILV_PAIR`): zero-pad 2-block paired 4-row interleaved layout.
+    pub ilv_pair: bool,
+    /// Optional raw override for function constant 0 (`FC_QUANT_TYPE`), used e.g. for EXL3 `k2`.
+    pub fc0_override: Option<u32>,
+    /// Optional raw override for function constant 5 (`FC_QUANT_TYPE_2`), used e.g. for EXL3 `k2`.
+    pub fc5_override: Option<u32>,
 }
 
 impl Default for PipelineKey {
@@ -176,6 +201,9 @@ impl Default for PipelineKey {
             use_softcap: false,
             indirect_pos: false,
             ilv: false,
+            ilv_pair: false,
+            fc0_override: None,
+            fc5_override: None,
         }
     }
 }
@@ -216,10 +244,15 @@ static SRC_INKLING2_DSPARK: &str = include_str!("../shaders/inkling2_dspark.meta
 static SRC_GLIMMER_OPS: &str = include_str!("../shaders/glimmer_ops.metal");
 static SRC_GLIMMER_DFLASH2: &str = include_str!("../shaders/glimmer_dflash2.metal");
 
-const N_SUITES: usize = 15;
+static SRC_Q4Q_NAX: &str = include_str!("../shaders/q4q_nax.metal");
+static SRC_EXL3_TRELLIS: &str = include_str!("../shaders/exl3_trellis.metal");
+static SRC_EXL3_NAX: &str = include_str!("../shaders/exl3_nax.metal");
+
+const N_SUITES: usize = 20;
 
 pub struct PipelineCache {
     device: MetalDevice,
+    metallib_dir: Option<PathBuf>,
     libs: [OnceLock<Retained<ProtocolObject<dyn MTLLibrary>>>; N_SUITES],
     pipelines: Mutex<HashMap<PipelineKey, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
 }
@@ -231,14 +264,23 @@ impl std::fmt::Debug for PipelineCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipelineCache")
             .field("device", &self.device.name())
+            .field("metallib_dir", &self.metallib_dir)
             .finish()
     }
 }
 
 impl PipelineCache {
     pub fn new(device: MetalDevice) -> Self {
+        let metallib_dir = std::env::var_os("LOOPY_METALLIB_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Self::with_metallib_dir(device, metallib_dir)
+    }
+
+    pub fn with_metallib_dir(device: MetalDevice, metallib_dir: Option<PathBuf>) -> Self {
         Self {
             device,
+            metallib_dir,
             libs: Default::default(),
             pipelines: Mutex::new(HashMap::new()),
         }
@@ -265,6 +307,11 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => 12,
             ShaderSuite::GlimmerOps => 13,
             ShaderSuite::GlimmerDFlash2 => 14,
+            ShaderSuite::Q4qNaxTile => 15,
+            ShaderSuite::Q4qNaxReg => 16,
+            ShaderSuite::Exl3Trellis => 17,
+            ShaderSuite::Exl3NaxTile => 18,
+            ShaderSuite::Exl3NaxReg => 19,
         }
     }
 
@@ -285,6 +332,11 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => "inkling2_dspark.metal",
             ShaderSuite::GlimmerOps => "glimmer_ops.metal",
             ShaderSuite::GlimmerDFlash2 => "glimmer_dflash2.metal",
+            ShaderSuite::Q4qNaxTile => "q4q_nax_tile.metal",
+            ShaderSuite::Q4qNaxReg => "q4q_nax_reg.metal",
+            ShaderSuite::Exl3Trellis => "exl3_trellis.metal",
+            ShaderSuite::Exl3NaxTile => "exl3_nax_tile.metal",
+            ShaderSuite::Exl3NaxReg => "exl3_nax_reg.metal",
         }
     }
 
@@ -312,6 +364,19 @@ impl PipelineCache {
             ShaderSuite::Inkling2DSpark => format!("{SRC_COMMON}\n{SRC_INKLING2_DSPARK}"),
             ShaderSuite::GlimmerOps => format!("{SRC_COMMON}\n{SRC_GLIMMER_OPS}"),
             ShaderSuite::GlimmerDFlash2 => format!("{SRC_COMMON}\n{SRC_GLIMMER_DFLASH2}"),
+            ShaderSuite::Q4qNaxTile => {
+                format!("#define LOOPY_DECODE_ONLY 1\n{SRC_COMMON}\n{SRC_QWEN4_QUANT}\n{SRC_Q4Q_NAX}")
+            }
+            ShaderSuite::Q4qNaxReg => format!(
+                "#define LOOPY_DECODE_ONLY 1\n#define LOOPY_NAX_REG 1\n{SRC_COMMON}\n{SRC_QWEN4_QUANT}\n{SRC_Q4Q_NAX}"
+            ),
+            ShaderSuite::Exl3Trellis => format!("{SRC_COMMON}\n{SRC_EXL3_TRELLIS}"),
+            ShaderSuite::Exl3NaxTile => format!(
+                "#define LOOPY_EXL3_DECODE_ONLY 1\n{SRC_COMMON}\n{SRC_EXL3_TRELLIS}\n{SRC_EXL3_NAX}"
+            ),
+            ShaderSuite::Exl3NaxReg => format!(
+                "#define LOOPY_EXL3_DECODE_ONLY 1\n#define LOOPY_EXL3_NAX_REG 1\n{SRC_COMMON}\n{SRC_EXL3_TRELLIS}\n{SRC_EXL3_NAX}"
+            ),
         }
     }
 
@@ -346,6 +411,9 @@ impl PipelineCache {
                 _ => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Precise),
             };
         }
+        if matches!(suite, ShaderSuite::Exl3Trellis) {
+            return (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Precise);
+        }
         if !matches!(suite, ShaderSuite::Qwen4Quant | ShaderSuite::Qwen4Ops) {
             return (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast);
         }
@@ -368,6 +436,44 @@ impl PipelineCache {
         if let Some(lib) = self.libs[idx].get() {
             return Ok(lib);
         }
+        let nax = matches!(
+            suite,
+            ShaderSuite::Q4qNaxTile
+                | ShaderSuite::Q4qNaxReg
+                | ShaderSuite::Exl3NaxTile
+                | ShaderSuite::Exl3NaxReg
+        );
+        // Prefer precompiled AOT `.metallib` when available (avoids runtime Metal compiler
+        // latency and 200-300 MiB RSS spikes on iOS).
+        if let Some(ref dir) = self.metallib_dir {
+            let stem = Self::suite_name(suite).trim_end_matches(".metal");
+            let path = dir.join(format!("{stem}.metallib"));
+            if path.is_file() {
+                let ns_path = NSString::from_str(&path.to_string_lossy());
+                let url = NSURL::fileURLWithPath(&ns_path);
+                match self.device.raw().newLibraryWithURL_error(&url) {
+                    Ok(lib) => {
+                        let _ = self.libs[idx].set(lib);
+                        return Ok(self.libs[idx].get().unwrap());
+                    }
+                    Err(e) if nax || cfg!(target_os = "ios") => {
+                        return Err(MetalError::ShaderCompile {
+                            library: Self::suite_name(suite),
+                            message: format!("failed to load {}: {}", path.display(), e.localizedDescription()),
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if nax && cfg!(target_os = "ios") {
+            // Built with an SDK that lacks the neural accelerator headers. The other kernels cost
+            // less than running the shader compiler on the phone.
+            return Err(MetalError::ShaderCompile {
+                library: Self::suite_name(suite),
+                message: "not in this build".into(),
+            });
+        }
         let src = Self::suite_source(suite);
         let ns_src = NSString::from_str(&src);
         let opts = MTLCompileOptions::new();
@@ -378,6 +484,10 @@ impl PipelineCache {
             && std::env::var("LOOPY_QWEN4_HC_COHERENT").is_ok_and(|v| v.trim() == "1")
         {
             opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
+        }
+        if nax {
+            // First version with cooperative tensors and matmul2d.
+            opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
         }
         let lib = self
             .device
@@ -426,8 +536,8 @@ impl PipelineCache {
 
         let lib = self.get_or_compile_library(key.suite)?;
         let fc = MTLFunctionConstantValues::new();
-        let qt1 = key.quant_type as u32;
-        let qt2 = key.quant_type_2 as u32;
+        let qt1 = key.fc0_override.unwrap_or(key.quant_type as u32);
+        let qt2 = key.fc5_override.unwrap_or(key.quant_type_2 as u32);
         let k_eq_v = key.k_eq_v;
         let fp16_acc = key.fp16_acc;
         let is_swa = key.is_swa;
@@ -436,6 +546,7 @@ impl PipelineCache {
         let softcap = key.use_softcap;
         let indirect_pos = key.indirect_pos;
         let ilv = key.ilv;
+        let ilv_pair = key.ilv_pair;
 
         unsafe {
             fc.setConstantValue_type_atIndex(
@@ -488,6 +599,11 @@ impl PipelineCache {
                 MTLDataType::Bool,
                 9,
             );
+            fc.setConstantValue_type_atIndex(
+                NonNull::from(&ilv_pair).cast::<c_void>(),
+                MTLDataType::Bool,
+                10,
+            );
         }
 
         let ns_name = NSString::from_str(key.fn_name);
@@ -510,5 +626,48 @@ impl PipelineCache {
         let mut guard = self.pipelines.lock().unwrap();
         let entry = guard.entry(key).or_insert(pso);
         Ok(entry.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An app's default Metal language version follows its deployment target, so an app built for
+    /// a new OS compiles these sources with a stricter compiler than the `loopy` binary does.
+    #[test]
+    fn all_suites_compile_as_metal_4_1() {
+        let device = MetalDevice::system_default().unwrap();
+        let compile = |src: &str| {
+            let opts = MTLCompileOptions::new();
+            opts.setLanguageVersion(MTLLanguageVersion((4 << 16) + 1));
+            device.raw().newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
+        };
+        if compile("kernel void probe() {}").is_err() {
+            eprintln!("Metal 4.1 is not available on this OS, skipping");
+            return;
+        }
+        for suite in [
+            ShaderSuite::Quant,
+            ShaderSuite::GemvFused,
+            ShaderSuite::Attention,
+            ShaderSuite::Moe,
+            ShaderSuite::LmHead,
+            ShaderSuite::Prefill,
+            ShaderSuite::Assistant,
+            ShaderSuite::QuantPacked,
+            ShaderSuite::Qwen4Quant,
+            ShaderSuite::Qwen4Ops,
+            ShaderSuite::Inkling2Quant,
+            ShaderSuite::Inkling2Ops,
+            ShaderSuite::Inkling2DSpark,
+            ShaderSuite::GlimmerOps,
+            ShaderSuite::GlimmerDFlash2,
+            ShaderSuite::Exl3Trellis,
+        ] {
+            if let Err(e) = compile(&PipelineCache::suite_source(suite)) {
+                panic!("{}: {}", PipelineCache::suite_name(suite), e.localizedDescription());
+            }
+        }
     }
 }

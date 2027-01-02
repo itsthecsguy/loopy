@@ -264,7 +264,7 @@ pub fn step_elems(cols: u32, ty: QuantType) -> u32 {
                 16
             }
         }
-        QuantType::Q4_0 | QuantType::Q2K | QuantType::Q3K | QuantType::IQ3S | QuantType::IQ4XS => 256,
+        QuantType::Q4_0 | QuantType::Q2K | QuantType::Q3K | QuantType::IQ1S | QuantType::IQ3S | QuantType::IQ4XS => 256,
     }
 }
 

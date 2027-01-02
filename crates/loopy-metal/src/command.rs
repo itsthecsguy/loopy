@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::Instant;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -14,6 +15,9 @@ use objc2_metal::{
 use crate::buffer::{BufferView, MetalBuffer};
 use crate::device::{MetalDevice, ResidencySet};
 use crate::error::MetalError;
+use crate::io::{EventChain, MetalSharedEvent};
+use crate::pass_trace::PassTrace;
+use crate::sysmem::host_time;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CommandTiming {
@@ -51,6 +55,11 @@ pub struct CommandBatch<'a> {
     concurrent: bool,
     profile: ProfileReport,
     suppress: std::cell::Cell<bool>,
+    trace: Option<&'a PassTrace>,
+    /// Sets given to the current command buffer by `use_residency_set`.
+    used_sets: std::cell::RefCell<Vec<*const c_void>>,
+    /// Buffers committed by `flush_async`, whose status nobody has looked at yet.
+    flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
 }
 
 impl<'a> CommandBatch<'a> {
@@ -90,6 +99,24 @@ impl<'a> CommandBatch<'a> {
         }
     }
 
+    /// Records the command buffers of this batch in `trace` from now on.
+    #[inline]
+    pub fn set_trace(&mut self, trace: &'a PassTrace) {
+        self.trace = Some(trace);
+    }
+
+    /// Makes `set` resident for the current command buffer only; the ones `flush_async`,
+    /// `sync_point` or `end_stage` open later do not get it. Repeated calls do nothing.
+    pub fn use_residency_set(&self, set: &'a ResidencySet) {
+        let (Some(cb), Some(raw)) = (self.cb.as_ref(), set.raw()) else { return };
+        let id = std::ptr::from_ref(raw).cast::<c_void>();
+        let mut used = self.used_sets.borrow_mut();
+        if !used.contains(&id) {
+            used.push(id);
+            cb.useResidencySet(raw);
+        }
+    }
+
     #[inline]
     pub fn is_concurrent(&self) -> bool {
         self.concurrent
@@ -114,6 +141,9 @@ impl<'a> CommandBatch<'a> {
             concurrent,
             profile: ProfileReport::default(),
             suppress: std::cell::Cell::new(false),
+            trace: None,
+            used_sets: std::cell::RefCell::new(Vec::new()),
+            flushed: Vec::new(),
         })
     }
 
@@ -214,6 +244,9 @@ impl<'a> CommandBatch<'a> {
         if self.suppress.get() {
             return;
         }
+        if let Some(t) = self.trace {
+            t.note_dispatch();
+        }
         let g = MTLSize {
             width: grid[0] as usize,
             height: grid[1] as usize,
@@ -237,6 +270,9 @@ impl<'a> CommandBatch<'a> {
     ) {
         if self.suppress.get() {
             return;
+        }
+        if let Some(t) = self.trace {
+            t.note_dispatch();
         }
         let t = MTLSize {
             width: threads_per_tg[0] as usize,
@@ -280,6 +316,49 @@ impl<'a> CommandBatch<'a> {
         Ok(())
     }
 
+    /// Ends the current compute encoder, encodes a GPU wait on `event >= value`, and opens a
+    /// fresh compute encoder on the same `MTLCommandBuffer`. A traced batch first commits the work it
+    /// already holds, so that the wait is not hidden inside that work's GPU time.
+    pub fn encode_wait_event(&mut self, event: &MetalSharedEvent, value: u64) -> Result<(), MetalError> {
+        if let Some(t) = self.trace {
+            if t.has_work() {
+                self.flush_async("glm_wait")?;
+            }
+            t.watch_event(event, value);
+        }
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let cb = self.cb.as_ref().expect("command buffer active");
+        cb.encodeWaitForEvent_value(event.as_event(), value);
+        let enc = if self.concurrent {
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or(MetalError::ComputeEncoderCreation)?;
+        self.enc = Some(enc);
+        Ok(())
+    }
+
+    /// Ends the current compute encoder, encodes a GPU signal of `event = value`, and opens a
+    /// fresh compute encoder on the same `MTLCommandBuffer`.
+    pub fn encode_signal_event(&mut self, event: &MetalSharedEvent, value: u64) -> Result<(), MetalError> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let cb = self.cb.as_ref().expect("command buffer active");
+        cb.encodeSignalEvent_value(event.as_event(), value);
+        let enc = if self.concurrent {
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or(MetalError::ComputeEncoderCreation)?;
+        self.enc = Some(enc);
+        Ok(())
+    }
+
     /// Record a stage timing boundary when profiling is enabled; zero-cost no-op otherwise.
     pub fn end_stage(&mut self, stage_name: &str) -> Result<(), MetalError> {
         if !self.profile_stages {
@@ -312,6 +391,7 @@ impl<'a> CommandBatch<'a> {
             }
         }
         self.cb = Some(cb);
+        self.used_sets.borrow_mut().clear();
         self.enc = Some(enc);
         self.start_instant = Instant::now();
         Ok(())
@@ -343,8 +423,62 @@ impl<'a> CommandBatch<'a> {
             }
         }
         self.cb = Some(cb);
+        self.used_sets.borrow_mut().clear();
         self.enc = Some(enc);
         Ok(())
+    }
+
+    /// Commits the current command buffer asynchronously (no CPU wait) and opens a fresh command
+    /// buffer on the same serial queue. Required between `encode_signal_event` and a later
+    /// `encode_wait_event` that depends on an external queue (e.g. `MTLIOCommandQueue`).
+    pub fn flush_async(&mut self, label: &str) -> Result<(), MetalError> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        if let Some(cb) = self.cb.take() {
+            let t0 = host_time();
+            cb.commit();
+            if let Some(t) = self.trace {
+                t.committed(&cb, t0);
+                if t.step_by_step() {
+                    cb.waitUntilCompleted();
+                    t.cpu_resumed();
+                    Self::check_cb_status(&cb)?;
+                }
+            }
+            self.flushed.push(cb);
+        }
+        let (cb, enc) = Self::new_cb_and_encoder(self.device, self.residency_set, Some(label), self.concurrent)?;
+        if let Some(extra) = self.extra_residency {
+            if let Some(raw) = extra.raw() {
+                cb.useResidencySet(raw);
+            }
+        }
+        self.cb = Some(cb);
+        self.used_sets.borrow_mut().clear();
+        self.enc = Some(enc);
+        Ok(())
+    }
+
+    /// `flush_async` for a command buffer that ends with `encode_signal_event(event, value)`.
+    /// Its result goes to `chain`, which also signals `value` when the buffer failed.
+    pub fn flush_async_chained(
+        &mut self,
+        label: &str,
+        event: &MetalSharedEvent,
+        value: u64,
+        chain: &EventChain,
+    ) -> Result<(), MetalError> {
+        if let Some(cb) = &self.cb {
+            let (event, chain) = (event.share(), chain.clone());
+            let done = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // Safety: Metal passes the live command buffer that completed.
+                let error = Self::check_cb_status(unsafe { cb.as_ref() }).err().map(|e| e.to_string());
+                chain.complete(&event, value, error);
+            });
+            unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        }
+        self.flush_async(label)
     }
 
     fn check_cb_status(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
@@ -374,6 +508,7 @@ impl<'a> CommandBatch<'a> {
         let cb = self.cb.take().expect("command buffer active");
         PreparedCommandBatch {
             cb,
+            flushed: std::mem::take(&mut self.flushed),
             profile: std::mem::take(&mut self.profile),
         }
     }
@@ -385,16 +520,26 @@ impl<'a> CommandBatch<'a> {
             enc.endEncoding();
         }
         let cb = self.cb.take().expect("command buffer active");
+        let t0 = host_time();
         cb.commit();
+        if let Some(t) = self.trace {
+            t.committed(&cb, t0);
+        }
         Ok(PendingCommandBatch {
             cb,
+            flushed: std::mem::take(&mut self.flushed),
             start_instant: self.start_instant,
             profile: std::mem::take(&mut self.profile),
         })
     }
 
     pub fn commit_and_wait(self) -> Result<(CommandTiming, ProfileReport), MetalError> {
-        self.commit_async()?.wait()
+        let trace = self.trace;
+        let done = self.commit_async()?.wait();
+        if let Some(t) = trace {
+            t.cpu_resumed();
+        }
+        done
     }
 }
 
@@ -402,6 +547,7 @@ impl<'a> CommandBatch<'a> {
 /// immediate submission via `commit_async`.
 pub struct PreparedCommandBatch {
     cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     profile: ProfileReport,
 }
 
@@ -411,6 +557,7 @@ impl PreparedCommandBatch {
         self.cb.commit();
         Ok(PendingCommandBatch {
             cb: self.cb,
+            flushed: self.flushed,
             start_instant,
             profile: self.profile,
         })
@@ -428,6 +575,7 @@ impl Drop for CommandBatch<'_> {
 /// In-flight Metal command buffer submitted via `CommandBatch::commit_async`.
 pub struct PendingCommandBatch {
     cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     start_instant: Instant,
     profile: ProfileReport,
 }
@@ -440,6 +588,12 @@ impl PendingCommandBatch {
 
     pub fn wait(self) -> Result<(CommandTiming, ProfileReport), MetalError> {
         self.cb.waitUntilCompleted();
+        // A buffer that ran out of memory does not stop the ones after it: without this check a pass
+        // that skipped layers would look like a success.
+        for cb in &self.flushed {
+            cb.waitUntilCompleted();
+            CommandBatch::check_cb_status(cb)?;
+        }
         CommandBatch::check_cb_status(&self.cb)?;
         let gpu_ms = (self.cb.GPUEndTime() - self.cb.GPUStartTime()).max(0.0) * 1000.0;
         let kernel_ms = (self.cb.kernelEndTime() - self.cb.kernelStartTime()).max(0.0) * 1000.0;

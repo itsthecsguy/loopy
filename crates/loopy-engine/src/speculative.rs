@@ -19,9 +19,9 @@ const AUTO_MTP_EARLY_MAX_MEAN_LEN: f64 = 1.65;
 const AUTO_MTP_MIN_MEAN_LEN_K2: f64 = 1.72;
 const AUTO_MTP_MIN_MEAN_LEN_K3: f64 = 1.80;
 const AUTO_MTP_REPROBE_MIN_MEAN_LEN: f64 = 1.85;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const AUTO_MTP_DEFAULT_OFF_MS_PER_TOK: f64 = 12.6;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 const AUTO_MTP_DEFAULT_OFF_MS_PER_TOK: f64 = 2.80;
 const AUTO_MTP_SPEEDUP_RATIO: f64 = 1.02;
 const AUTO_SUFFIX_MIN_EMA: f32 = 0.60;
@@ -112,9 +112,9 @@ pub struct GenerateConfig {
 
 impl Default for GenerateConfig {
     fn default() -> Self {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let default_chunk = 256;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let default_chunk = 2048;
         Self {
             max_tokens: 128,
