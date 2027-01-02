@@ -1425,18 +1425,17 @@ if HAS_TORCH:
             }
 
         def gradient_checkpointing_enable(self, **kwargs: Any) -> None:
-            """Enables per-layer non-reentrant gradient checkpointing on `MuseV5LoopedCausalLM`."""
+            """Enables per-layer non-reentrant gradient checkpointing on `MuseV5LoopedCausalLM`.
+
+            Explicitly disables HF `base_model` gradient checkpointing to prevent nested
+            checkpointing on top of `_run_decoder_layer_maybe_ckpt()`.
+            """
             self.cfg.gradient_checkpointing = True
+            if hasattr(self.base_model, "gradient_checkpointing_disable"):
+                self.base_model.gradient_checkpointing_disable()
             cfg_obj = getattr(self.base_model, "config", None)
             if cfg_obj is not None and hasattr(cfg_obj, "use_cache"):
                 cfg_obj.use_cache = False
-            if hasattr(self.base_model, "gradient_checkpointing_enable"):
-                try:
-                    self.base_model.gradient_checkpointing_enable(
-                        gradient_checkpointing_kwargs=kwargs.get("gradient_checkpointing_kwargs", {"use_reentrant": False})
-                    )
-                except TypeError:
-                    self.base_model.gradient_checkpointing_enable()
 
         def gradient_checkpointing_disable(self) -> None:
             self.cfg.gradient_checkpointing = False

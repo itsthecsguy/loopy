@@ -1642,7 +1642,7 @@ def _load_loop_sidecar_bf16(
         )
 
     loaded = 0
-    if HAS_TORCH:
+    if HAS_TORCH and expected_params and isinstance(next(iter(expected_params.values())), torch.Tensor):
         with torch.no_grad():
             for name, param in expected_params.items():
                 src = sd[name]
