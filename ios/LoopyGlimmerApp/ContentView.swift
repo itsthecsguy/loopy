@@ -363,7 +363,9 @@ struct SetupView: View {
                 Text("\(store.target.familyTitle) · \(store.target.title)").font(.title2.bold())
                 switch store.phase {
                 case .missing:
-                    if store.target == .muse4b {
+                    if store.target == .muse4bLoop {
+                        Text("Looped 4B V4 reasoning model (4.0-bit Tied EXL3 + 53 MB V5 Loop sidecar, ~2.0 GB). Adaptive multi-pass reasoning depth with a 118 MB on-policy 3-layer DFlash-2 drafter.")
+                    } else if store.target == .muse4b {
                         Text("Distilled 4B V4 reasoning model (4.0-bit Tied EXL3, ~1.9 GB). Stronger factual calibration, math, Python, Rust, and on-device identity with a 118 MB on-policy 3-layer DFlash-2 drafter.")
                     } else if store.target == .muse4bMini {
                         Text("Ultra-compact 4B reasoning model (2.07-bit EXL3, ~1.2 GB). Fits easily on any \(DeviceCatalog.current.deviceNoun) with a 118 MB 3-layer DFlash-2 drafter.")
@@ -412,7 +414,7 @@ struct SetupView: View {
         if drafter == .glimmer30B {
             return "\(base) Shares a \(drafter.displaySize) accelerator with other 30B models."
         }
-        if drafter == .muse4BV4 || drafter == .muse4BV3 {
+        if drafter == .muse4BV4Loop || drafter == .muse4BV4 || drafter == .muse4BV3 {
             return "\(base) Includes a \(drafter.displaySize) on-policy 3-layer fast drafter."
         }
         if drafter == .muse4BV2 {

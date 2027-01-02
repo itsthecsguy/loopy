@@ -449,6 +449,9 @@ private struct RuntimeTelemetrySheet: View {
                     if bridge.telemetry.specTokPerStep > 1.2 {
                         LabeledContent("Speculation", value: String(format: "%.2f tok/step", bridge.telemetry.specTokPerStep))
                     }
+                    if bridge.telemetry.loopTierCounts.reduce(0, +) > 0 {
+                        LabeledContent("Loop Depth", value: String(format: "%.2f avg passes", bridge.telemetry.loopAvgPasses))
+                    }
                     LabeledContent("Thermal State", value: ProcessInfo.processInfo.heat.capitalized)
                     LabeledContent(
                         "Effort Mode",

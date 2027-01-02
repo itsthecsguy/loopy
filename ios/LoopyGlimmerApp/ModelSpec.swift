@@ -57,13 +57,21 @@ struct DrafterSpec: Equatable, Hashable {
         return "\(mb) MB"
     }
 
+    /// Returns `true` when two specs refer to the exact same on-disk drafter artifact
+    /// (same filename and SHA-256, even if hosted in different pinned HuggingFace repos).
+    func sharesArtifact(with other: DrafterSpec) -> Bool {
+        fileName == other.fileName && fileSHA256 == other.fileSHA256
+    }
+
     /// Returns `true` when another installed target still references `spec` so its files are kept.
     static func shouldRetain(
         _ spec: DrafterSpec,
         excludingTargetID: String,
         installedTargets: [(id: String, drafter: DrafterSpec?)]
     ) -> Bool {
-        installedTargets.contains { $0.id != excludingTargetID && $0.drafter == spec }
+        installedTargets.contains {
+            $0.id != excludingTargetID && ($0.drafter.map { $0.sharesArtifact(with: spec) } ?? false)
+        }
     }
 
     /// Shared 5-layer DFlash-2 drafter for Muse Glimmer 1.5 30B (`ora19`, `ora`, and `wsp`).
@@ -75,6 +83,18 @@ struct DrafterSpec: Equatable, Hashable {
             "https://huggingface.co/prakharprasad/Muse-Glimmer-1.5-30B-DFlash2-Q2_K_S-MIX-GGUF/resolve/5b446eed53fd6feff4dbba4136fed7ef65015035/dflash-Muse-Glimmer-1.5-30B-Q2_K_S-MIX.gguf")!,
         verifiedKey: "verifiedDrafter",
         leanPackSize: 880_000_000
+    )
+
+    /// 3-layer on-policy KL DFlash-2 drafter for Muse-Distill-4B-V4-Loop-Pro (`muse4bLoop`).
+    /// Bit-identical artifact to `muse4BV4`, pinned to the `Muse-Distill-4B-V4-Loop-EXL3` release commit.
+    static let muse4BV4Loop = DrafterSpec(
+        fileName: "dflash-muse-v4-4b-3L-Q3_K-MIX.gguf",
+        fileSize: 118_019_328,
+        fileSHA256: "07b6f2c72506e5945d0bba081154c5e3190ca59633f49acc00f63e0e847f615c",
+        source: URL(string:
+            "https://huggingface.co/thecsguy/Muse-Distill-4B-V4-Loop-EXL3/resolve/ab3352b4617ebfcf0ff3cc9adf39e563cf290df2/dflash-muse-v4-4b-3L-Q3_K-MIX.gguf")!,
+        verifiedKey: "verifiedDrafterMuse4BV4",
+        leanPackSize: 112_000_000
     )
 
     /// 3-layer on-policy KL DFlash-2 drafter for Muse-Distill-4B-V4 (`muse4b`).
@@ -128,8 +148,9 @@ struct RemoteFile: Equatable, Hashable {
     let size: Int64
     let sha256: String
     let source: URL
-    /// Weight shards (`*.safetensors` + index) are deleted after `.lpack` slimming;
-    /// config and tokenizer files remain on disk for runtime loading.
+    /// Base weight shards (`model*.safetensors`, `embed_*.safetensors` + index) are deleted after
+    /// `.lpack` slimming; config, tokenizer, and runtime sidecars (such as `loop_sidecar.safetensors`)
+    /// remain on disk for runtime loading.
     let isWeightShard: Bool
 }
 
@@ -137,6 +158,7 @@ struct RemoteFile: Equatable, Hashable {
 /// packed into a zero-copy `.lpack`, and slimmed by deleting its redundant `.safetensors` shards.
 struct Exl3PackageSpec: Equatable, Hashable {
     static let slimManifestName = "loopy_exl3_slim.json"
+    static let loopSidecarName = "loop_sidecar.safetensors"
 
     let directoryName: String
     let files: [RemoteFile]
@@ -151,6 +173,38 @@ struct Exl3PackageSpec: Equatable, Hashable {
 
     var requiredRuntimeFiles: [String] {
         files.filter { !$0.isWeightShard }.map(\.name)
+    }
+
+    /// Base weight shards deleted after `.lpack` slimming (never includes config/tokenizer or
+    /// `loop_sidecar.safetensors`).
+    var weightShardFiles: [String] {
+        files.filter(\.isWeightShard).map(\.name)
+    }
+
+    /// Returns any missing required runtime files in `dir` (and `loopy_exl3_slim.json` when
+    /// `requireSlimManifest` is `true`). Preserved sidecars like `loop_sidecar.safetensors`
+    /// are included automatically whenever present in `requiredRuntimeFiles`.
+    func missingRuntimeFiles(
+        in dir: URL,
+        requireSlimManifest: Bool = true,
+        fileManager: FileManager = .default
+    ) -> [String] {
+        var missing: [String] = []
+        if requireSlimManifest,
+           !fileManager.fileExists(atPath: dir.appendingPathComponent(Self.slimManifestName).path) {
+            missing.append(Self.slimManifestName)
+        }
+        for name in requiredRuntimeFiles {
+            if !fileManager.fileExists(atPath: dir.appendingPathComponent(name).path) {
+                missing.append(name)
+            }
+        }
+        return missing
+    }
+
+    /// Returns `true` when `dir` has the slim manifest and every required runtime file on disk.
+    func isSlimDirectoryComplete(in dir: URL, fileManager: FileManager = .default) -> Bool {
+        missingRuntimeFiles(in: dir, requireSlimManifest: true, fileManager: fileManager).isEmpty
     }
 
     func verifiedKey(prefix: String, file: RemoteFile) -> String {
@@ -181,6 +235,35 @@ struct Exl3PackageSpec: Equatable, Hashable {
                 f("model.safetensors.index.json", 186_674, "7f25a74ba97cf36e5a9ec518e091250c01484bb2164f843373ff6aebc9d8d4c4", weight: true),
                 f("model-00002-of-00002.safetensors", 1_265_003_464, "b84b4940228e6eae780d6d4a0ad7182147f22aaaef6a98db3d924d10b28326b4", weight: true),
                 f("model-00001-of-00002.safetensors", 5_341_626_112, "80885102d029bf9363bc1039545870aa22ed569e289eff787e9895ceb56880a5", weight: true),
+            ]
+        )
+    }()
+
+    /// `thecsguy/Muse-Distill-4B-V4-Loop-EXL3` (`4b-1.94g`, 4.00 bpw Tied EXL3 K4 + 53.04 MiB
+    /// `Q8_0+FP16` V5 looped sidecar) pinned at commit `ab3352b4617ebfcf0ff3cc9adf39e563cf290df2`.
+    static let muse4BV4Loop: Exl3PackageSpec = {
+        let base = "https://huggingface.co/thecsguy/Muse-Distill-4B-V4-Loop-EXL3/resolve/ab3352b4617ebfcf0ff3cc9adf39e563cf290df2/4b-1.94g"
+        func f(_ name: String, _ size: Int64, _ sha256: String, weight: Bool) -> RemoteFile {
+            RemoteFile(
+                name: name,
+                size: size,
+                sha256: sha256,
+                source: URL(string: "\(base)/\(name)")!,
+                isWeightShard: weight
+            )
+        }
+        return Exl3PackageSpec(
+            directoryName: "Muse-Distill-4B-V4-Loop-1.94G",
+            files: [
+                f("config.json", 1_998, "fca2888dcd4ed9acc528ad65f9d888de5c9088f06540166232c2b4e7cbf1b063", weight: false),
+                f("generation_config.json", 214, "028f9b08bebcba78d1e94fc0ab292061dac9560f6d21f019a7f48a3a7caeb8af", weight: false),
+                f("chat_template.jinja", 4_049, "3802169b2a02b81e6adb7ab4f64f91ff02db753c8c3a64a01c35192d3a61d8d7", weight: false),
+                f("tokenizer_config.json", 693, "928c3c44a7d2168cede835051a5f630c22b9ef4c6f6bd672d2ba8677af2343b3", weight: false),
+                f("tokenizer.json", 11_422_650, "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506", weight: false),
+                f("quantization_config.json", 348, "7d60e3f065cb21d72021f5031ad6f5948650d0791035200a946a0595d4aced5f", weight: false),
+                // Runtime sidecar is preserved by `loopy_glimmer_prepare_slim` and required after slimming.
+                f("loop_sidecar.safetensors", 55_620_634, "02b319df930b4c0d61032f54bdcdc18675a1522d95e0ccd07f512c4529a44975", weight: false),
+                f("model.safetensors", 2_016_092_124, "20ee927e78ea0700cf6f2e12a2099f14161e4c7525b287b93ec0f096a9694da8", weight: true),
             ]
         )
     }()

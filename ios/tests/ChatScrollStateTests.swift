@@ -55,7 +55,9 @@ struct ChatScrollStateTests {
         precondition(EffortMode.auto.effective(thermalLevel: 3) == .auto)
         precondition(!EffortMode.auto.isThermallyCapped(thermalLevel: 3))
 
-        // 4. RAM-fit badge classification.
+        // 4. RAM-fit badge classification (including Muse 4B V4-Loop-Pro 2.31 GiB on 6 GB & 8 GB devices).
+        precondition(MemoryFitLevel.evaluate(estimatedGiB: 2.31, availableGiB: 3.4, workingSetGiB: 3.8) == .fitsRAM)
+        precondition(MemoryFitLevel.evaluate(estimatedGiB: 2.31, availableGiB: 5.5, workingSetGiB: 5.8) == .fitsRAM)
         precondition(MemoryFitLevel.evaluate(estimatedGiB: 2.45, availableGiB: 5.5, workingSetGiB: 8.0) == .fitsRAM)
         precondition(MemoryFitLevel.evaluate(estimatedGiB: 7.0, availableGiB: 5.5, workingSetGiB: 8.0) == .tightRAM)
         precondition(MemoryFitLevel.evaluate(estimatedGiB: 9.8, availableGiB: 5.5, workingSetGiB: 8.0) == .streamed)

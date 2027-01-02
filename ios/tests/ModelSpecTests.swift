@@ -162,5 +162,75 @@ struct ModelSpecTests {
         precondition(!DrafterSpec.shouldRetain(dm4v4, excludingTargetID: "muse4b", installedTargets: [("muse4b", dm4v4), ("muse17b", dm17)]))
         precondition(!DrafterSpec.shouldRetain(dm4v3, excludingTargetID: "muse4b", installedTargets: [("muse4b", dm4v3), ("muse4bMini", dm4)]))
         precondition(DrafterSpec.shouldRetain(dm4, excludingTargetID: "muse4b", installedTargets: [("muse4b", dm4), ("muse4bMini", dm4)]))
+
+        // 7. Muse 4B V4-Loop-Pro (pinned commit ab3352b4617ebfcf0ff3cc9adf39e563cf290df2,
+        //    1.94 GiB EXL3 K4 + 53.04 MiB loop_sidecar.safetensors + 3L DFlash-2 drafter).
+        let dm4v4Loop = DrafterSpec.muse4BV4Loop
+        precondition(dm4v4Loop.fileName == "dflash-muse-v4-4b-3L-Q3_K-MIX.gguf")
+        precondition(dm4v4Loop.fileSize == 118_019_328)
+        precondition(dm4v4Loop.displaySize == "118 MB")
+        precondition(dm4v4Loop.fileSHA256 == "07b6f2c72506e5945d0bba081154c5e3190ca59633f49acc00f63e0e847f615c")
+        precondition(dm4v4Loop.source.absoluteString ==
+            "https://huggingface.co/thecsguy/Muse-Distill-4B-V4-Loop-EXL3/resolve/ab3352b4617ebfcf0ff3cc9adf39e563cf290df2/dflash-muse-v4-4b-3L-Q3_K-MIX.gguf")
+        precondition(dm4v4Loop.sharesArtifact(with: dm4v4))
+        precondition(!dm4v4Loop.sharesArtifact(with: dm4))
+        // Deleting muse4bLoop keeps the shared 3L drafter when muse4b (V4) is still installed, and vice versa.
+        precondition(DrafterSpec.shouldRetain(dm4v4Loop, excludingTargetID: "muse4bLoop", installedTargets: [("muse4bLoop", dm4v4Loop), ("muse4b", dm4v4)]))
+        precondition(DrafterSpec.shouldRetain(dm4v4, excludingTargetID: "muse4b", installedTargets: [("muse4bLoop", dm4v4Loop), ("muse4b", dm4v4)]))
+        precondition(!DrafterSpec.shouldRetain(dm4v4Loop, excludingTargetID: "muse4bLoop", installedTargets: [("muse4bLoop", dm4v4Loop), ("muse4bMini", dm4)]))
+
+        let p4bv4Loop = Exl3PackageSpec.muse4BV4Loop
+        precondition(p4bv4Loop.directoryName == "Muse-Distill-4B-V4-Loop-1.94G")
+        precondition(p4bv4Loop.files.count == 8)
+        precondition(p4bv4Loop.totalDownloadSize == 2_083_142_710)
+        precondition(p4bv4Loop.metadataSize == 67_050_586)
+        precondition(p4bv4Loop.requiredRuntimeFiles.count == 7)
+        precondition(p4bv4Loop.requiredRuntimeFiles.contains(Exl3PackageSpec.loopSidecarName))
+        precondition(p4bv4Loop.weightShardFiles == ["model.safetensors"])
+        precondition(!p4bv4Loop.weightShardFiles.contains(Exl3PackageSpec.loopSidecarName))
+        for file in p4bv4Loop.files {
+            precondition(file.sha256.count == 64)
+            precondition(file.source.absoluteString.contains("thecsguy/Muse-Distill-4B-V4-Loop-EXL3/resolve/ab3352b4617ebfcf0ff3cc9adf39e563cf290df2/4b-1.94g"))
+        }
+
+        let loopModel = p4bv4Loop.files.first { $0.name == "model.safetensors" }!
+        precondition(loopModel.size == 2_016_092_124)
+        precondition(loopModel.sha256 == "20ee927e78ea0700cf6f2e12a2099f14161e4c7525b287b93ec0f096a9694da8")
+        precondition(loopModel.isWeightShard)
+
+        let loopSidecar = p4bv4Loop.files.first { $0.name == "loop_sidecar.safetensors" }!
+        precondition(loopSidecar.size == 55_620_634)
+        precondition(loopSidecar.sha256 == "02b319df930b4c0d61032f54bdcdc18675a1522d95e0ccd07f512c4529a44975")
+        precondition(!loopSidecar.isWeightShard, "loop_sidecar.safetensors must NOT be treated as a deletable weight shard")
+
+        // 8. Slim directory completeness check preserves and requires `loop_sidecar.safetensors`.
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("loopy-loop-spec-test-\(UUID().uuidString)")
+        try! fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // Populate slimmed checkpoint directory: manifest + all required runtime files (including loop_sidecar.safetensors),
+        // with `model.safetensors` removed after packing into `.lpack`.
+        try! Data("{\"fingerprint\":\"deadbeef\"}\n".utf8)
+            .write(to: tmpDir.appendingPathComponent(Exl3PackageSpec.slimManifestName))
+        for name in p4bv4Loop.requiredRuntimeFiles {
+            try! Data("ok".utf8).write(to: tmpDir.appendingPathComponent(name))
+        }
+        precondition(p4bv4Loop.isSlimDirectoryComplete(in: tmpDir))
+        precondition(p4bv4Loop.missingRuntimeFiles(in: tmpDir).isEmpty)
+
+        // Removing `loop_sidecar.safetensors` must immediately flag the slim directory incomplete.
+        let sidecarURL = tmpDir.appendingPathComponent(Exl3PackageSpec.loopSidecarName)
+        try! fm.removeItem(at: sidecarURL)
+        precondition(!p4bv4Loop.isSlimDirectoryComplete(in: tmpDir))
+        precondition(p4bv4Loop.missingRuntimeFiles(in: tmpDir) == [Exl3PackageSpec.loopSidecarName])
+
+        // Restoring `loop_sidecar.safetensors` and removing slim manifest must flag manifest missing.
+        try! Data("ok".utf8).write(to: sidecarURL)
+        let manifestURL = tmpDir.appendingPathComponent(Exl3PackageSpec.slimManifestName)
+        try! fm.removeItem(at: manifestURL)
+        precondition(!p4bv4Loop.isSlimDirectoryComplete(in: tmpDir))
+        precondition(p4bv4Loop.missingRuntimeFiles(in: tmpDir) == [Exl3PackageSpec.slimManifestName])
+        precondition(p4bv4Loop.missingRuntimeFiles(in: tmpDir, requireSlimManifest: false).isEmpty)
     }
 }

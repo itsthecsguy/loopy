@@ -24,7 +24,7 @@ final class ModelStore: NSObject, ObservableObject {
     }
 
     enum Target: String, CaseIterable {
-        case muse4b, muse4bMini, muse17b, ora19, ora, wsp
+        case muse4bLoop, muse4b, muse4bMini, muse17b, ora19, ora, wsp
 
         static var selected: Target {
             if let saved = UserDefaults.standard.string(forKey: "glimmerTarget"),
@@ -32,17 +32,18 @@ final class ModelStore: NSObject, ObservableObject {
                 return parsed
             }
             // Keep existing Build <=19 testers on their installed Ora 2.5bpw seamlessly;
-            // fresh installs default to Muse 4B V2 (2.1 GB, fast on-device reasoning).
+            // fresh installs default to Muse 4B V4-Loop-Pro (2.1 GB, adaptive looped reasoning).
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             let legacyOraPresent = [Target.ora.slimFileName, Target.ora.fileName].contains {
                 FileManager.default.fileExists(atPath: docs.appendingPathComponent($0).path)
             }
-            return legacyOraPresent ? .ora : .muse4b
+            return legacyOraPresent ? .ora : .muse4bLoop
         }
 
         var otherTargets: [Target] { Self.allCases.filter { $0 != self } }
         var exl3Package: Exl3PackageSpec? {
             switch self {
+            case .muse4bLoop: return .muse4BV4Loop
             case .muse4b: return .muse4BV4
             case .muse4bMini: return .muse4BMini
             case .ora19: return .ora19Bpw
@@ -51,6 +52,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var familyTitle: String {
             switch self {
+            case .muse4bLoop: return "Muse 4B V4-Loop-Pro"
             case .muse4b: return "Muse Distill 4B V4"
             case .muse4bMini: return "Muse Distill 4B V2"
             case .muse17b: return "Muse Distill 1.7B"
@@ -59,6 +61,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var shortName: String {
             switch self {
+            case .muse4bLoop: return "Muse 4B V4 Loop"
             case .muse4b: return "Muse 4B V4"
             case .muse4bMini: return "Muse 4B Mini"
             case .muse17b: return "Muse 1.7B"
@@ -69,6 +72,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var title: String {
             switch self {
+            case .muse4bLoop: return "Muse 4B V4-Loop-Pro (2.0 GB)"
             case .muse4b: return "Muse 4B V4 (1.9 GB)"
             case .muse4bMini: return "Muse 4B Mini (1.1 GB)"
             case .muse17b: return "Muse 1.7B (1 GB)"
@@ -79,6 +83,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var navigationTitle: String {
             switch self {
+            case .muse4bLoop: return "Loopy · 4B V4 Loop"
             case .muse4b: return "Loopy · Muse 4B V4"
             case .muse4bMini: return "Loopy · 4B Mini"
             case .muse17b: return "Loopy · Muse 1.7B"
@@ -89,6 +94,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var fileName: String {
             switch self {
+            case .muse4bLoop: return Exl3PackageSpec.muse4BV4Loop.directoryName
             case .muse4b: return Exl3PackageSpec.muse4BV4.directoryName
             case .muse4bMini: return Exl3PackageSpec.muse4BMini.directoryName
             case .muse17b: return "Muse-Distill-1.7B-Ora-Q4_K.gguf"
@@ -102,6 +108,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var fileSize: Int64 {
             switch self {
+            case .muse4bLoop: return Exl3PackageSpec.muse4BV4Loop.totalDownloadSize
             case .muse4b: return Exl3PackageSpec.muse4BV4.totalDownloadSize
             case .muse4bMini: return Exl3PackageSpec.muse4BMini.totalDownloadSize
             case .muse17b: return 1_023_621_024
@@ -112,7 +119,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var fileSHA256: String {
             switch self {
-            case .muse4b, .muse4bMini, .ora19: return ""
+            case .muse4bLoop, .muse4b, .muse4bMini, .ora19: return ""
             case .muse17b: return "37f0bd5212ff31514e74285608f56cad81c17899f51e673636ab4f4e09ece0a7"
             case .ora: return "4d89510f733a0d9ef08eda22157f7ac7df6e1fdd0c3c3186085c9bb68a6567f8"
             case .wsp: return "e8e2b47def4ff68817aa3a04807532d5aa098a33a96b53d68b6126b062d744a2"
@@ -120,6 +127,8 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var source: URL {
             switch self {
+            case .muse4bLoop:
+                return Exl3PackageSpec.muse4BV4Loop.files[0].source
             case .muse4b:
                 return Exl3PackageSpec.muse4BV4.files[0].source
             case .muse4bMini:
@@ -136,6 +145,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var leanPackSize: Int64 {
             switch self {
+            case .muse4bLoop: return 2_017_000_000
             case .muse4b: return 2_017_000_000
             case .muse4bMini: return 1_168_000_000
             case .muse17b: return 860_000_000
@@ -144,9 +154,10 @@ final class ModelStore: NSObject, ObservableObject {
             case .wsp: return 9_500_000_000
             }
         }
-        // Layers, embeddings, output, tokenizer and shortlist.
+        // Layers, embeddings, output, tokenizer, shortlist, and runtime sidecars (~2.06 GiB incl. drafter for Loop-Pro).
         var retained: Int64 {
             switch self {
+            case .muse4bLoop: return 2_085_000_000
             case .muse4b: return 2_030_000_000
             case .muse4bMini: return 1_180_000_000
             case .muse17b: return 1_050_000_000
@@ -157,13 +168,14 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var defaultContextLength: UInt32 {
             switch self {
-            case .muse4b, .muse4bMini, .muse17b: return 8192
+            case .muse4bLoop, .muse4b, .muse4bMini, .muse17b: return 8192
             case .ora19, .ora, .wsp: return 4096
             }
         }
-        /// Estimated resident GPU working set (weights + drafter + KV + scratch) in GiB.
+        /// Estimated resident GPU working set (weights + sidecar + drafter + Q8 KV + scratch) in GiB.
         var estimatedWorkingSetGiB: Double {
             switch self {
+            case .muse4bLoop: return 2.31
             case .muse4b: return 2.45
             case .muse4bMini: return 1.65
             case .muse17b: return 1.45
@@ -174,6 +186,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var shortSummary: String {
             switch self {
+            case .muse4bLoop: return "4.0-bit Tied EXL3 + V5 Loop · adaptive depth reasoning"
             case .muse4b: return "4.0-bit Tied EXL3 · calibrated reasoning & knowledge"
             case .muse4bMini: return "2.07-bit EXL3 · ultra-compact 4B"
             case .muse17b: return "Q4_K GGUF · pocket speed & lowest RAM"
@@ -187,6 +200,7 @@ final class ModelStore: NSObject, ObservableObject {
         var migrationFreeSpace: Int64 { leanPackSize + setupHeadroom }
         var verifiedKey: String {
             switch self {
+            case .muse4bLoop: return "verifiedMuse4BV4Loop"
             case .muse4b: return "verifiedMuse4BV4"
             case .muse4bMini: return "verifiedMuse4BMini"
             case .muse17b: return "verifiedMuse17B"
@@ -197,6 +211,7 @@ final class ModelStore: NSObject, ObservableObject {
         }
         var resumeFile: String {
             switch self {
+            case .muse4bLoop: return "muse4bV4Loop.resume"
             case .muse4b: return "muse4bV4.resume"
             case .muse4bMini: return "muse4bMini.resume"
             case .muse17b: return "muse17b.resume"
@@ -206,10 +221,11 @@ final class ModelStore: NSObject, ObservableObject {
             }
         }
 
-        /// Per-target optional DFlash-2 speculative drafter. Targets that share an equal
-        /// `DrafterSpec` share one installed drafter on disk.
+        /// Per-target optional DFlash-2 speculative drafter. Targets that share an artifact
+        /// (`fileName` + `fileSHA256`) share one installed drafter on disk.
         var drafter: DrafterSpec? {
             switch self {
+            case .muse4bLoop: return .muse4BV4Loop
             case .muse4b: return .muse4BV4
             case .muse4bMini: return .muse4BV2
             case .muse17b: return .muse17B
@@ -296,13 +312,13 @@ final class ModelStore: NSObject, ObservableObject {
         }
     }
 
-    /// Returns true if `candidate` already has a prepared slim target on disk.
+    /// Returns true if `candidate` already has a complete prepared slim target on disk
+    /// (including preserved runtime sidecars like `loop_sidecar.safetensors` for looped EXL3 packages).
     func isInstalled(_ candidate: Target) -> Bool {
         let fm = FileManager.default
         if let pkg = candidate.exl3Package {
             let dir = folder.appendingPathComponent(pkg.directoryName)
-            let manifest = dir.appendingPathComponent(Exl3PackageSpec.slimManifestName)
-            return fm.fileExists(atPath: manifest.path)
+            return pkg.isSlimDirectoryComplete(in: dir, fileManager: fm)
         }
         return fm.fileExists(atPath: folder.appendingPathComponent(candidate.slimFileName).path)
             || fm.fileExists(atPath: folder.appendingPathComponent(candidate.fileName).path)
@@ -311,7 +327,12 @@ final class ModelStore: NSObject, ObservableObject {
     /// Called after the engine has let go of the former model and the transfer queues are idle.
     func select(_ new: Target) {
         guard new != target, canSwitch else { return }
-        let drafterChanged = new.drafter != target.drafter
+        let drafterChanged: Bool
+        switch (new.drafter, target.drafter) {
+        case let (a?, b?): drafterChanged = !a.sharesArtifact(with: b)
+        case (nil, nil): drafterChanged = false
+        default: drafterChanged = true
+        }
         UserDefaults.standard.set(new.rawValue, forKey: "glimmerTarget")
         target = new
         attemptedTargetMigration = false
@@ -860,11 +881,7 @@ final class ModelStore: NSObject, ObservableObject {
     private func hasReadySlimTarget() -> Bool {
         if let pkg = target.exl3Package {
             let dir = folder.appendingPathComponent(pkg.directoryName)
-            let manifest = dir.appendingPathComponent(Exl3PackageSpec.slimManifestName)
-            guard FileManager.default.fileExists(atPath: manifest.path) else { return false }
-            guard pkg.requiredRuntimeFiles.allSatisfy({
-                FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path)
-            }) else { return false }
+            guard pkg.isSlimDirectoryComplete(in: dir) else { return false }
             if let fp = packFingerprint(of: dir) {
                 return FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(fp).lpack").path)
             }

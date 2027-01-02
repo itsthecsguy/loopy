@@ -172,7 +172,7 @@ final class LoopyGlimmerBridge: ObservableObject {
     ]
     private static var profiles: [LoadProfile] {
         switch ModelStore.Target.selected {
-        case .muse4b, .muse4bMini: return muse4BProfiles
+        case .muse4bLoop, .muse4b, .muse4bMini: return muse4BProfiles
         case .muse17b: return muse17BProfiles
         case .ora19: return ora19Profiles
         case .ora: return oraProfiles
@@ -426,7 +426,7 @@ final class LoopyGlimmerBridge: ObservableObject {
         cfg.reasoning_strength = effectiveEffortMode.reasoningStrength
         let residency: String
         switch target {
-        case .muse4b, .muse4bMini, .muse17b:
+        case .muse4bLoop, .muse4b, .muse4bMini, .muse17b:
             residency = "\(ModelStore.gb(target.retained)) resident"
         case .ora19, .ora, .wsp:
             residency = "\(layers)L resident, \(ModelStore.gb(target.retained))"
