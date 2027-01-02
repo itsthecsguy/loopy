@@ -267,7 +267,7 @@ struct SetupView: View {
         if drafter == .glimmer30B {
             return "\(base) Shares a \(drafter.displaySize) accelerator with other 30B models."
         }
-        if drafter == .muse4BV3 {
+        if drafter == .muse4BV4 || drafter == .muse4BV3 {
             return "\(base) Includes a \(drafter.displaySize) on-policy 3-layer fast drafter."
         }
         if drafter == .muse4BV2 {

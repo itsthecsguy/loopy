@@ -84,7 +84,25 @@ struct ModelSpecTests {
         precondition(DrafterSpec.shouldRetain(d30, excludingTargetID: "ora19", installedTargets: ora19AndOra))
         precondition(!DrafterSpec.shouldRetain(d30, excludingTargetID: "ora19", installedTargets: [("ora19", d30), ("distill4b", d4b)]))
 
-        // 6. Real Muse-Distill-4B-V3 / V2 EXL3 + Muse-Distill-1.7B GGUF drafters & packages.
+        // 6. Real Muse-Distill-4B-V4 / V3 / V2 EXL3 + Muse-Distill-1.7B GGUF drafters & packages.
+        let dm4v4 = DrafterSpec.muse4BV4
+        precondition(dm4v4.fileName == "dflash-muse-v4-4b-3L-Q3_K-MIX.gguf")
+        precondition(dm4v4.fileSize == 118_019_328)
+        precondition(dm4v4.displaySize == "118 MB")
+        precondition(dm4v4.fileSHA256.count == 64)
+        precondition(dm4v4.source.absoluteString.contains("thecsguy/Muse-Distill-4B-V4-EXL3"))
+
+        let p4bv4 = Exl3PackageSpec.muse4BV4
+        precondition(p4bv4.directoryName == "Muse-Distill-4B-V4-1.89G")
+        precondition(p4bv4.files.count == 7)
+        precondition(p4bv4.totalDownloadSize == 2_027_522_076)
+        precondition(p4bv4.requiredRuntimeFiles.count == 6)
+        precondition(p4bv4.files.filter(\.isWeightShard).count == 1)
+        for file in p4bv4.files {
+            precondition(file.sha256.count == 64)
+            precondition(file.source.absoluteString.contains("6c286bd88df7cc7b4978aca12443e45244d97ead/4b-1.89g"))
+        }
+
         let dm4v3 = DrafterSpec.muse4BV3
         precondition(dm4v3.fileName == "dflash-muse-v3-4b-3L-Q3_K-MIX.gguf")
         precondition(dm4v3.fileSize == 118_019_328)

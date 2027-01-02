@@ -5,9 +5,9 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
 
-Run GGUF language models locally on Apple Silicon Macs or Linux machines with NVIDIA GPUs. Chat in a terminal or browser, or connect an OpenAI or Anthropic client.
+Run GGUF and EXL3 language models locally on Apple Silicon Macs, iPhone (iOS), or Linux machines with NVIDIA GPUs. Chat in a terminal, native iOS app, or browser, or connect an OpenAI or Anthropic client.
 
-[Quickstart](#quickstart) · [Models](#choose-a-model) · [API](#call-the-api) · [Docker](docs/usage.md#docker) · [Benchmark gains](#benchmark-gains) · [Full benchmarks](BENCHMARKS.md)
+[Quickstart](#quickstart) · [Muse 4B V4 (1.89 GB EXL3)](#muse-4b-v4-189-gb-exl3) · [Models](#choose-a-model) · [API](#call-the-api) · [Docker](docs/usage.md#docker) · [Benchmark gains](#benchmark-gains) · [Full benchmarks](BENCHMARKS.md)
 
 ## Benchmark gains
 
@@ -19,6 +19,7 @@ Best measured `loopy` throughput for each supported model, with the speedup over
 | Qwen4-35B-A3B `IQ2_XS` | M4 Pro, Metal | 73.8 MTP | **1.63x** | n/a | 566.6 pp512 | **1.80x** | 118.6 B=8 | **1.50x** |
 | Muse Glimmer 1.5 30B `INT4 Q4_K` | RTX 5090, CUDA | 433.8 DFlash-2⁷ | **1.86x**⁷ | n/a | 6,890 pp2048 | **1.45x** | 4,634 B=64⁸ | **3.29x**⁸ |
 | Muse Glimmer 1.5 30B `UD-IQ2_XS` | Apple M6 (16 GB), Metal | 35.3 DFlash-2⁹ | **30.7x**⁹ | n/a | 89.7 pp512 | **3.36x**⁹ | 74.7 B=16⁹ | n/a |
+| [Muse 4B V4 `Tied EXL3 K4`](https://huggingface.co/thecsguy/Muse-Distill-4B-V4-EXL3) | Apple Silicon, Metal | 100–130+ DFlash-2¹⁰ | n/a | n/a | — | n/a | — | n/a |
 | Inkling 2 Mini `NVFP4` | RTX 5090, CUDA | 304.9 DSpark² | **2.41x**² | n/a | 20,026 pp2048 | **3.08x** | 1,217 B=16² | **3.75x**² |
 | Inkling 2 Mini Base `NVFP4` | RTX 5090, CUDA | 182.5 plain² | **1.58x**² | n/a | 17,573 pp2048 | **3.39x** | 1,028 B=16² | **3.37x**² |
 | Inkling 2 Mini `UD-IQ3_XXS` | M4 Pro, Metal | 39.8 DSpark | **2.82x** | n/a | 350.3 pp512 | **1.35x** | 75.9 B=8 | n/a³ |
@@ -37,6 +38,22 @@ Best measured `loopy` throughput for each supported model, with the speedup over
 7. The [RTX 5090 preset](scripts/glimmer_5090.sh) reached `433.8 tok/s` sustained across 120 prompts (80 MT-Bench at `378.3`, 20 CanItEdit at `530.1`, and 20 CNN/DailyMail at `693.8`), up to 1,024 tokens each. The saved `llama.cpp` result with the same DFlash-2 drafter was `233.2 tok/s`. Plain decode averages `101.8 tok/s` on the 4-prompt suite (`105.7 tok/s` `tg128` vs `88.6` on `llama.cpp`). Loopy matched its own fresh greedy output on all 120/120 prompts (114,403 tokens), with WikiText-2 PPL `9.00165` (vs `9.00979` original). See [Muse Glimmer 1.5 30B on one RTX 5090](BENCHMARKS.md#muse-glimmer-15-30b-on-one-rtx-5090) for the 3×3,000-token orbital run (`302.6 tok/s`), `int16` parity run, and timing controls.
 8. Paired continuous-batching HTTP streaming (`loopy serve --parallel B` vs `llama-server -np B`, distinct prompts, 256 tokens/user, median of 3) on 2026-12-20: steady-state decode reached `4,634.1 tok/s` at `B=64` (`72.4/user`, `ctx=2048`/slot, `3.29x` vs `1,408.2`), `2,821.2 tok/s` at `B=32` (`88.2/user`, `ctx=4096`/slot, `2.40x` vs `1,175.5`), and `1,534.6 tok/s` at `B=16` (`95.9/user`, `1.76x` vs `872.4`), fitting 131K KV tokens in `22.2 GiB` VRAM (`~9.6 GiB` free on 32 GB) with `128/128` exact greedy parity against `B=1` in `loopy bench --batch`. See [Multi-user serving](BENCHMARKS.md#multi-user-serving-continuous-batching).
 9. Apple M6 VM (16 GB unified memory, 14 GiB Metal working set, `unsloth/Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf` + `ggml-org/dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf`, `12.60 GiB` total GPU memory, zero swap) on 2026-12-22: `35.3 tok/s` is the 4-prompt DFlash-2 mean (`2.98x` plain `loopy` at `11.84 tok/s`, `13.1x` `llama.cpp` `tg128` at `2.69 tok/s`; `4/4` exact greedy parity, `long_context` `64.3 tok/s`). The `30.7x` ratio is from the paired `short_qa` DFlash-2 run (`23.93` vs `0.78 tok/s` on `llama.cpp` build 13041 / `56354d960`); `tg128` is `12.04` vs `2.69 tok/s` (`4.48x`, `128 GB/s` sustained = 84% of M6 DRAM peak), `pp512` is `89.7` vs `26.7 tok/s` (`3.36x`, `4.76 TFLOP/s` ≈ 99% of M6 FP16 tensor peak), and `pp2048` is `83.9` vs `25.7 tok/s` (`3.26x`). Caveat: this VM exposes `Apple Paravirtual device` (`MTLGPUFamilyApple5`), where stock `llama.cpp` disables Metal simdgroup reduction and simdgroup MMA while `loopy` runs them natively. Multi-user batching (`11.64 GiB`, `31/31` exact greedy parity) reaches `68.2 tok/s` at `B=8` (`8.52/user`, `ctx=2048`/slot) and `74.7 tok/s` at `B=16` (`4.67/user`, `ctx=1024`/slot). See [Muse Glimmer 1.5 30B on Apple M6](BENCHMARKS.md#muse-glimmer-15-30b-ud-iq2_xs-on-apple-m6-16-gb-metal).
+10. [`thecsguy/Muse-Distill-4B-V4-EXL3`](https://huggingface.co/thecsguy/Muse-Distill-4B-V4-EXL3) (`1.89 GiB` Native Tied `EXL3 K4` + `112.55 MiB` on-policy `3L` DFlash-2 drafter, `2.21 GiB` GPU RAM, 100% greedy parity): `100+ tok/s` on Apple Silicon Metal (`129–130 tok/s` math, `82–103 tok/s` Rust, `190.6 tok/s` identity) and `20+ tok/s` offline on iPhone via the native [iOS app](ios/README.md). Passes **81.0%** of our 290-prompt execution-verified math, Python (`exec`), Rust (`rustc --test`), and instruction suite (~85–90% of full 55.7 GB Muse 30B accuracy at 29x smaller size).
+
+## Muse 4B V4 (1.89 GB EXL3)
+
+[`thecsguy/Muse-Distill-4B-V4-EXL3`](https://huggingface.co/thecsguy/Muse-Distill-4B-V4-EXL3) is our custom-distilled 4-bit Tied EXL3 reasoning model (**29× smaller** than full 55.7 GB Muse 30B), paired with a `112.55 MiB` on-policy 3-layer DFlash-2 speculative drafter.
+
+- **Accuracy:** **81.0%** pass rate across 290 real math, unit-tested Python/Rust, and instruction tests (`90%` GSM8K, `80%` Python, `76%` MATH-500, `70%` Rust `rustc --test`, `86.7%` instruction, `80%` Specialist Med/STEM QA — ~85–90% of full 30B accuracy on everyday math, code & chat).
+- **Speed & footprint:** **1.89 GiB** on disk (`2.21 GiB` GPU RAM), **100+ tok/s** on Apple Silicon Metal, and **20+ tok/s** 100% offline on iPhone ([`ios/`](ios/README.md)).
+- **Training & quantization pipeline:** Full distillation, Top-64 logit GKD, 6-domain RLVR, Tied EXL3 quantization, and evaluation scripts live in [`scripts/muse_distill/`](scripts/muse_distill/README.md).
+
+Run Muse 4B V4 locally on Apple Silicon:
+
+```sh
+huggingface-cli download thecsguy/Muse-Distill-4B-V4-EXL3 --local-dir ./muse-4b-v4
+loopy run ./muse-4b-v4/4b-1.89g --assistant ./muse-4b-v4/dflash-muse-v4-4b-3L-Q3_K-MIX.gguf --chat
+```
 
 ## Quickstart
 
