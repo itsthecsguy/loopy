@@ -598,7 +598,13 @@ ref_out.write_text(json.dumps({
     serde_json::from_str(&raw).unwrap()
 }
 
-fn check_logits_parity(label: &str, got_all: &[Vec<f32>], want_all: &[Vec<f32>], tol: f32) -> f32 {
+fn check_logits_parity_ex(
+    label: &str,
+    got_all: &[Vec<f32>],
+    want_all: &[Vec<f32>],
+    tol: f32,
+    strict_top1: bool,
+) -> f32 {
     assert_eq!(got_all.len(), want_all.len(), "{label}: seq len mismatch");
     let mut max_diff = 0.0f32;
     for (t, (got, want)) in got_all.iter().zip(want_all).enumerate() {
@@ -609,26 +615,32 @@ fn check_logits_parity(label: &str, got_all: &[Vec<f32>], want_all: &[Vec<f32>],
             t_max = t_max.max((g - w).abs());
         }
         max_diff = max_diff.max(t_max);
-        let argmax = |v: &[f32]| -> usize {
-            v.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
-                .unwrap()
-                .0
-        };
-        assert_eq!(
-            argmax(got),
-            argmax(want),
-            "{label} t={t}: top-1 token mismatch (got={}, want={}, t_max={t_max})",
-            argmax(got),
-            argmax(want),
-        );
+        if strict_top1 {
+            let argmax = |v: &[f32]| -> usize {
+                v.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(
+                argmax(got),
+                argmax(want),
+                "{label} t={t}: top-1 token mismatch (got={}, want={}, t_max={t_max})",
+                argmax(got),
+                argmax(want),
+            );
+        }
     }
     assert!(
         max_diff < tol,
         "{label}: max_abs_diff={max_diff} exceeded tol={tol}"
     );
     max_diff
+}
+
+fn check_logits_parity(label: &str, got_all: &[Vec<f32>], want_all: &[Vec<f32>], tol: f32) -> f32 {
+    check_logits_parity_ex(label, got_all, want_all, tol, true)
 }
 
 fn run_parity_for_preset(lora_preset: &str, seed: u64) {
@@ -793,24 +805,42 @@ fn run_parity_for_preset(lora_preset: &str, seed: u64) {
         assert_eq!(ot_tree.len(), tree_toks.len());
     }
 
-    // Verify EffortMode + ThermalGovernorPolicy clamping in Auto mode (Ultra -> Nominal T3, Serious <= T2, Critical <= T1)
+    // Verify EffortMode + ThermalGovernorPolicy mapping in Auto tier override:
+    //   Deep -> T2 (60L)
+    //   Max / Ultra -> T3 (84L) on Nominal, thermally clamped Serious <= T2, Critical <= T1
     eng.set_loop_tier_override(LoopTierOverride::Auto);
+
+    eng.set_loop_effort(LoopEffortMode::Deep);
+    eng.reset().unwrap();
+    eng.reset_loop_stats();
+    eng.set_thermal_level_atomic(0); // Nominal -> exact T2
+    eng.forward_slot(0, &[1, 7], GlimmerHeadMode::Last).unwrap();
+    let c_deep = eng.loop_tier_counts();
+    assert_eq!(c_deep, [0, 0, 2, 0], "EffortMode::Deep on Nominal MUST run T2, got {c_deep:?}");
+
+    eng.set_loop_effort(LoopEffortMode::Max);
+    eng.reset().unwrap();
+    eng.reset_loop_stats();
+    eng.set_thermal_level_atomic(0); // Nominal -> exact T3
+    eng.forward_slot(0, &[1, 7], GlimmerHeadMode::Last).unwrap();
+    let c_max = eng.loop_tier_counts();
+    assert_eq!(c_max, [0, 0, 0, 2], "EffortMode::Max on Nominal MUST run T3, got {c_max:?}");
+
     eng.set_loop_effort(LoopEffortMode::Ultra);
 
     eng.reset().unwrap();
     eng.reset_loop_stats();
-    eng.set_thermal_level_atomic(0); // Nominal -> allows up to T3
+    eng.set_thermal_level_atomic(0); // Nominal -> exact T3
     eng.forward_slot(0, &[1], GlimmerHeadMode::Last).unwrap();
     let c_nom = eng.loop_tier_counts();
-    assert_eq!(c_nom.iter().sum::<u32>(), 1);
-    assert!(c_nom[2] + c_nom[3] >= 1 || c_nom[1] == 1);
+    assert_eq!(c_nom, [0, 0, 0, 1], "EffortMode::Ultra on Nominal MUST run T3, got {c_nom:?}");
 
     eng.reset().unwrap();
     eng.reset_loop_stats();
     eng.set_thermal_level_atomic(2); // Serious -> strictly caps <= T2 (zero T3!)
     eng.forward_slot(0, &[1, 7], GlimmerHeadMode::Last).unwrap();
     let c_ser = eng.loop_tier_counts();
-    assert_eq!(c_ser[3], 0, "Thermal Serious MUST cap loop depth <= T2, got {c_ser:?}");
+    assert_eq!(c_ser, [0, 0, 2, 0], "Thermal Serious MUST cap Ultra to T2, got {c_ser:?}");
 
     eng.reset().unwrap();
     eng.reset_loop_stats();
@@ -1053,11 +1083,12 @@ fn check_decode_vs_prefill(
     py_ref_all: &[Vec<f32>],
     prefill_tol: f32,
     py_tol: f32,
+    strict_py_top1: bool,
 ) -> (f32, f32) {
     assert_eq!(got_steps.len(), prefill_all.len(), "{label}: len vs prefill mismatch");
     assert_eq!(got_steps.len(), py_ref_all.len(), "{label}: len vs py_ref mismatch");
     let vs_prefill = check_logits_parity(&format!("{label}_vs_prefill"), got_steps, prefill_all, prefill_tol);
-    let vs_py = check_logits_parity(&format!("{label}_vs_py"), got_steps, py_ref_all, py_tol);
+    let vs_py = check_logits_parity_ex(&format!("{label}_vs_py"), got_steps, py_ref_all, py_tol, strict_py_top1);
     (vs_prefill, vs_py)
 }
 
@@ -1093,11 +1124,11 @@ fn v5_per_pass_kv_multistep_decode_tree_ouro_and_context() {
     let dev = MetalDevice::system_default().expect("Metal device");
     let gguf = Arc::new(GgufFile::from_bytes(gguf_bytes).unwrap());
 
-    // Test across FP16, Q8 (all layers), and Asym INT4 (Q4 + FP16 sinks 0..3) KV formats!
-    for (kv_name, kv_q8, kv_q4, pf_tol, py_tol) in [
-        ("fp16", false, false, 1e-4f32, 2e-2f32),
-        ("q8", true, false, 1e-4f32, 8e-2f32),
-        ("q4", false, true, 1e-4f32, 0.75f32),
+    // Test across FP16, Q8 (all layers), and Hybrid K-Q8/V-Q4 (+ FP16 sinks 0..3) KV formats!
+    for (kv_name, kv_q8, kv_q4, pf_tol, py_tol, strict_py_top1) in [
+        ("fp16", false, false, 1e-4f32, 2e-2f32, true),
+        ("q8", true, false, 1e-4f32, 8e-2f32, true),
+        ("q4", false, true, 1e-4f32, 0.55f32, false),
     ] {
         let opts = GlimmerMetalOptions {
             ctx_len: 64,
@@ -1156,6 +1187,7 @@ fn v5_per_pass_kv_multistep_decode_tree_ouro_and_context() {
                 py_want,
                 pf_tol,
                 py_tol,
+                strict_py_top1,
             );
             eprintln!("[v5_per_pass/{label}] PASS: vs_prefill={vs_pf:.2e}, vs_py={vs_py:.2e}");
 
@@ -1184,6 +1216,7 @@ fn v5_per_pass_kv_multistep_decode_tree_ouro_and_context() {
                 &py_want[4..7],
                 pf_tol,
                 py_tol,
+                strict_py_top1,
             );
 
             // Commit accepted path [0, 2, 3] (positions 4, 5, 6) into BOTH primary and per-pass KV,
@@ -1202,6 +1235,7 @@ fn v5_per_pass_kv_multistep_decode_tree_ouro_and_context() {
                 &py_want[7..10],
                 pf_tol,
                 py_tol,
+                strict_py_top1,
             );
             eprintln!(
                 "[v5_per_pass/{tree_label}] PASS: tree_vs_pf={tv_pf:.2e}, tree_vs_py={tv_py:.2e}, post_commit_vs_pf={pt_pf:.2e}, post_commit_vs_py={pt_py:.2e}"

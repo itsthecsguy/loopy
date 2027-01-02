@@ -2097,6 +2097,7 @@ kernel void glm_tree_commit_q8(
 // ===========================================================================
 
 #define GLM_KV_Q4_SINKS 4u
+#define GLM_KV_Q4_GROUP 32u
 #define GLM_LOOP_MAX_TOK 32u
 
 struct GlmQkRopeKvQ4Params {
@@ -2108,8 +2109,8 @@ struct GlmQkRopeKvQ4Params {
     uint q_stride;
     uint k_stride;
     uint v_stride;
-    uint kv_dim;            // n_kv_heads * hd (elements; packed bytes = kv_dim / 2)
-    uint kv_slot_stride;    // elements per slot (kv_cap * kv_dim; packed byte stride = kv_slot_stride / 2)
+    uint kv_dim;            // n_kv_heads * hd (K bytes = kv_dim, V packed bytes = kv_dim / 2)
+    uint kv_slot_stride;    // elements per slot (kv_cap * kv_dim; K byte stride = kv_slot_stride, V = /2, scale groups = /32)
     uint pos0;
     uint slot0;
     uint mode;              // 0 = contiguous, 1 = batch, 2 = tree
@@ -2131,7 +2132,7 @@ struct GlmAttnQ4Params {
     uint gate_stride;
     uint out_stride;
     uint kv_dim;
-    uint kv_slot_stride;    // elements per slot (packed byte stride = kv_slot_stride / 2)
+    uint kv_slot_stride;    // elements per slot (K byte stride = kv_slot_stride, V = /2, scale groups = /32)
     uint pos0;
     uint slot0;
     uint sliding_window;
@@ -2145,9 +2146,9 @@ struct GlmAttnQ4Params {
     uint _pad1;
 };
 
-// Asymmetric INT4 KV write: per-head min/max -> half2(scale, zp) + packed 4-bit nibbles (2/byte)
-// = 153.0 MiB @ 4K for 36L x 8 KV x hd=128 (144 MiB nibbles + 9 MiB half2 scales), PLUS exact
-// FP16 storage for sink positions `pos < n_sinks` (0..3)!
+// Hybrid K-Q8 / V-Q4 per-32-dim group KV write (+ exact FP16 sinks 0..n_sinks):
+// - K: symmetric INT8 per 32-dim group (`char` + `half` scale) -> immune to Qwen3 RoPE channel outliers!
+// - V: asymmetric INT4 per 32-dim group (packed nibbles + `half2(scale, zp)`) -> compact & outlier-safe!
 // Grid: [n_heads + n_kv_heads, n_tok, 1], Threads: [32, 1, 1].
 kernel void glm_qk_norm_rope_kv_q4(
     device float* q [[buffer(0)]],
@@ -2156,15 +2157,15 @@ kernel void glm_qk_norm_rope_kv_q4(
     device const float* q_norm [[buffer(3)]],
     device const float* k_norm [[buffer(4)]],
     device const float* rope_freq [[buffer(5)]],
-    device uchar* kv_k [[buffer(6)]],
+    device char* kv_k [[buffer(6)]],
     device uchar* kv_v [[buffer(7)]],
-    device half2* kv_ks [[buffer(8)]],
+    device half* kv_ks [[buffer(8)]],
     device half2* kv_vs [[buffer(9)]],
     device half* kv_sink_k [[buffer(10)]],
     device half* kv_sink_v [[buffer(11)]],
-    device uchar* node_k [[buffer(12)]],
+    device char* node_k [[buffer(12)]],
     device uchar* node_v [[buffer(13)]],
-    device half2* node_ks [[buffer(14)]],
+    device half* node_ks [[buffer(14)]],
     device half2* node_vs [[buffer(15)]],
     device const uint* meta [[buffer(16)]],
     constant GlmQkRopeKvQ4Params& p [[buffer(17)]],
@@ -2216,44 +2217,6 @@ kernel void glm_qk_norm_rope_kv_q4(
     }
 
     device const float* vr = v + ulong(t) * p.v_stride + h * p.hd;
-    float vvals[8];
-    float k_lo = INFINITY, k_hi = -INFINITY;
-    float v_lo = INFINITY, v_hi = -INFINITY;
-    for (uint r = 0u; r < 8u; ++r) {
-        uint i = lane + r * 32u;
-        if (i < p.hd) {
-            float kv = vals[r];
-            float vv = vr[i];
-            vvals[r] = vv;
-            k_lo = min(k_lo, kv);
-            k_hi = max(k_hi, kv);
-            v_lo = min(v_lo, vv);
-            v_hi = max(v_hi, vv);
-        }
-    }
-    k_lo = simd_min(k_lo);
-    k_hi = simd_max(k_hi);
-    v_lo = simd_min(v_lo);
-    v_hi = simd_max(v_hi);
-
-    half k_zp = half(k_lo);
-    half v_zp = half(v_lo);
-    half k_sc = half(max((k_hi - float(k_zp)) / 15.0f, 1e-7f));
-    half v_sc = half(max((v_hi - float(v_zp)) / 15.0f, 1e-7f));
-    float inv_ks = 1.0f / max(float(k_sc), 1e-7f);
-    float inv_vs = 1.0f / max(float(v_sc), 1e-7f);
-
-    // Stage into rope_smem (256 floats) to pack adjacent (2*j, 2*j+1) nibbles cleanly for any hd.
-    threadgroup float k_smem[GLM_MAX_HD];
-    threadgroup float v_smem[GLM_MAX_HD];
-    for (uint r = 0u; r < 8u; ++r) {
-        uint i = lane + r * 32u;
-        if (i < p.hd) {
-            k_smem[i] = vals[r];
-            v_smem[i] = vvals[r];
-        }
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 
     // Write exact FP16 sinks for positions 0..n_sinks when writing committed KV (not tree nodes).
     uint eff_slot = slot;
@@ -2271,49 +2234,68 @@ kernel void glm_qk_norm_rope_kv_q4(
         for (uint r = 0u; r < 8u; ++r) {
             uint i = lane + r * 32u;
             if (i < p.hd) {
-                kv_sink_k[sink_off + i] = half(k_smem[i]);
-                kv_sink_v[sink_off + i] = half(v_smem[i]);
+                kv_sink_k[sink_off + i] = half(vals[r]);
+                kv_sink_v[sink_off + i] = half(vr[i]);
             }
         }
     }
 
-    uint kv_dim_bytes = p.kv_dim >> 1;
-    uint hd_bytes = p.hd >> 1;
-    device uchar* dst_k;
+    uint n_grp = p.hd >> 5;
+    uint n_kv_groups = p.kv_dim >> 5;
+    uint v_dim_bytes = p.kv_dim >> 1;
+    uint v_hd_bytes = p.hd >> 1;
+    device char* dst_k;
     device uchar* dst_v;
-    device half2* dst_ks;
+    device half* dst_ks;
     device half2* dst_vs;
     if (p.mode == 2u) {
-        ulong off = ulong(t) * kv_dim_bytes + ulong(h) * hd_bytes;
-        ulong soff = ulong(t) * p.n_kv_heads + h;
-        dst_k = node_k + off;
-        dst_v = node_v + off;
+        ulong koff = ulong(t) * p.kv_dim + ulong(h) * p.hd;
+        ulong voff = ulong(t) * v_dim_bytes + ulong(h) * v_hd_bytes;
+        ulong soff = ulong(t) * n_kv_groups + ulong(h) * n_grp;
+        dst_k = node_k + koff;
+        dst_v = node_v + voff;
         dst_ks = node_ks + soff;
         dst_vs = node_vs + soff;
     } else {
         uint kv_cap = p.kv_slot_stride / p.kv_dim;
         uint kpos = glm_kv_pos(eff_pos, kv_cap, p.is_swa);
-        ulong slot_bytes = ulong(p.kv_slot_stride) >> 1;
-        ulong off = ulong(eff_slot) * slot_bytes + ulong(kpos) * kv_dim_bytes + ulong(h) * hd_bytes;
-        ulong scale_slot_stride = ulong(p.kv_slot_stride) / ulong(p.hd);
-        ulong soff = ulong(eff_slot) * scale_slot_stride + ulong(kpos) * p.n_kv_heads + h;
-        dst_k = kv_k + off;
-        dst_v = kv_v + off;
+        ulong k_slot_bytes = ulong(p.kv_slot_stride);
+        ulong v_slot_bytes = ulong(p.kv_slot_stride) >> 1;
+        ulong scale_slot_stride = ulong(p.kv_slot_stride) >> 5;
+        ulong koff = ulong(eff_slot) * k_slot_bytes + ulong(kpos) * p.kv_dim + ulong(h) * p.hd;
+        ulong voff = ulong(eff_slot) * v_slot_bytes + ulong(kpos) * v_dim_bytes + ulong(h) * v_hd_bytes;
+        ulong soff = ulong(eff_slot) * scale_slot_stride + ulong(kpos) * n_kv_groups + ulong(h) * n_grp;
+        dst_k = kv_k + koff;
+        dst_v = kv_v + voff;
         dst_ks = kv_ks + soff;
         dst_vs = kv_vs + soff;
     }
-    if (lane == 0u) {
-        dst_ks[0] = half2(k_sc, k_zp);
-        dst_vs[0] = half2(v_sc, v_zp);
-    }
-    for (uint j = lane; j < hd_bytes; j += 32u) {
-        uint i0 = j * 2u;
-        uint kq0 = uint(clamp(rint((k_smem[i0] - float(k_zp)) * inv_ks), 0.0f, 15.0f));
-        uint kq1 = uint(clamp(rint((k_smem[i0 + 1u] - float(k_zp)) * inv_ks), 0.0f, 15.0f));
-        uint vq0 = uint(clamp(rint((v_smem[i0] - float(v_zp)) * inv_vs), 0.0f, 15.0f));
-        uint vq1 = uint(clamp(rint((v_smem[i0 + 1u] - float(v_zp)) * inv_vs), 0.0f, 15.0f));
-        dst_k[j] = uchar((kq0 & 0xFu) | ((kq1 & 0xFu) << 4));
-        dst_v[j] = uchar((vq0 & 0xFu) | ((vq1 & 0xFu) << 4));
+
+    for (uint g = 0u; g < n_grp; ++g) {
+        uint i = g * 32u + lane;
+        float kv = vals[g];
+        float vv = vr[i];
+
+        float ka = simd_max(fabs(kv));
+        half k_sc = half(max(ka / 127.0f, 1e-7f));
+        float inv_ks = 1.0f / max(float(k_sc), 1e-7f);
+        dst_k[i] = char(clamp(rint(kv * inv_ks), -127.0f, 127.0f));
+
+        float v_lo = simd_min(vv);
+        float v_hi = simd_max(vv);
+        half v_zp = half(v_lo);
+        half v_sc = half(max((v_hi - float(v_zp)) / 15.0f, 1e-7f));
+        float inv_vs = 1.0f / max(float(v_sc), 1e-7f);
+        uint vq = uint(clamp(rint((vv - float(v_zp)) * inv_vs), 0.0f, 15.0f));
+        uint vq_hi = simd_shuffle_down(vq, 1u);
+        if ((lane & 1u) == 0u) {
+            dst_v[g * 16u + (lane >> 1)] = uchar((vq & 0xFu) | ((vq_hi & 0xFu) << 4));
+        }
+
+        if (lane == 0u) {
+            dst_ks[g] = k_sc;
+            dst_vs[g] = half2(v_sc, v_zp);
+        }
     }
 }
 
@@ -2346,18 +2328,18 @@ inline half4 glm_unpack_q4_4(uchar b0, uchar b1, half2 sz) {
     return fma(q, half4(sz.x), half4(sz.y));
 }
 
-// Split-KV exact reference attention kernel for Asymmetric INT4 KV + FP16 sinks 0..3 + Shared-Prefix B=3.
+// Split-KV exact reference attention kernel for Hybrid K-Q8 / V-Q4 (per-32-dim group) + FP16 sinks 0..3 + Shared-Prefix B=3.
 kernel void glm_attn_split_q4(
     device const float* q [[buffer(0)]],
-    device const uchar* kv_k [[buffer(1)]],
+    device const char* kv_k [[buffer(1)]],
     device const uchar* kv_v [[buffer(2)]],
-    device const half2* kv_ks [[buffer(3)]],
+    device const half* kv_ks [[buffer(3)]],
     device const half2* kv_vs [[buffer(4)]],
     device const half* kv_sink_k [[buffer(5)]],
     device const half* kv_sink_v [[buffer(6)]],
-    device const uchar* node_k [[buffer(7)]],
+    device const char* node_k [[buffer(7)]],
     device const uchar* node_v [[buffer(8)]],
-    device const half2* node_ks [[buffer(9)]],
+    device const half* node_ks [[buffer(9)]],
     device const half2* node_vs [[buffer(10)]],
     device const uint* meta [[buffer(11)]],
     device float* partials [[buffer(12)]],
@@ -2421,10 +2403,13 @@ kernel void glm_attn_split_q4(
     }
 
     uint kv_cap = p.kv_slot_stride / p.kv_dim;
-    ulong slot_bytes = ulong(p.kv_slot_stride) >> 1;
-    uint kv_dim_bytes = p.kv_dim >> 1;
-    uint hd_bytes = p.hd >> 1;
-    ulong scale_slot_stride = ulong(p.kv_slot_stride) / ulong(p.hd);
+    ulong k_slot_bytes = ulong(p.kv_slot_stride);
+    ulong v_slot_bytes = ulong(p.kv_slot_stride) >> 1;
+    uint v_dim_bytes = p.kv_dim >> 1;
+    uint v_hd_bytes = p.hd >> 1;
+    uint n_grp = p.hd >> 5;
+    uint n_kv_groups = p.kv_dim >> 5;
+    ulong scale_slot_stride = ulong(p.kv_slot_stride) >> 5;
     ulong sink_slot_stride = ulong(p.n_sinks) * ulong(p.kv_dim);
     float m = -INFINITY;
     float l = 0.0f;
@@ -2449,22 +2434,22 @@ kernel void glm_attn_split_q4(
                 }
             } else {
                 uint kpos = glm_kv_pos(r_pos, kv_cap, p.is_swa);
-                ulong off = ulong(r_slot) * slot_bytes + ulong(kpos) * kv_dim_bytes + ulong(kvh) * hd_bytes;
-                ulong soff = ulong(r_slot) * scale_slot_stride + ulong(kpos) * p.n_kv_heads + kvh;
-                device const uchar* kp = kv_k + off;
-                device const uchar* vp = kv_v + off;
-                half2 ksz = kv_ks[soff];
-                half2 vsz = kv_vs[soff];
-                float ks = float(ksz.x), kz = float(ksz.y);
-                float vs = float(vsz.x), vz = float(vsz.y);
+                ulong koff = ulong(r_slot) * k_slot_bytes + ulong(kpos) * p.kv_dim + ulong(kvh) * p.hd;
+                ulong voff = ulong(r_slot) * v_slot_bytes + ulong(kpos) * v_dim_bytes + ulong(kvh) * v_hd_bytes;
+                ulong soff = ulong(r_slot) * scale_slot_stride + ulong(kpos) * n_kv_groups + ulong(kvh) * n_grp;
+                device const char* kp = kv_k + koff;
+                device const uchar* vp = kv_v + voff;
+                device const half* ksp = kv_ks + soff;
+                device const half2* vsp = kv_vs + soff;
                 for (uint r = 0u; r < 8u; ++r) {
                     uint i = lane + r * 32u;
                     if (i < p.hd) {
-                        uchar kb = kp[i >> 1];
+                        float ks = float(ksp[r]);
+                        half2 vsz = vsp[r];
+                        float vs = float(vsz.x), vz = float(vsz.y);
                         uchar vb = vp[i >> 1];
-                        uint kq = ((i & 1u) == 0u) ? (kb & 0xFu) : ((kb >> 4) & 0xFu);
                         uint vq = ((i & 1u) == 0u) ? (vb & 0xFu) : ((vb >> 4) & 0xFu);
-                        dot += qreg[r] * (float(kq) * ks + kz);
+                        dot += qreg[r] * (float(kp[i]) * ks);
                         v_deq[r] = float(vq) * vs + vz;
                     }
                 }
@@ -2472,22 +2457,22 @@ kernel void glm_attn_split_q4(
         } else {
             uint anc_idx = ki - n_committed;
             uint node = meta[64u + t * GLM_TREE_DEPTH + anc_idx];
-            ulong off = ulong(node) * kv_dim_bytes + ulong(kvh) * hd_bytes;
-            ulong soff = ulong(node) * p.n_kv_heads + kvh;
-            device const uchar* kp = node_k + off;
-            device const uchar* vp = node_v + off;
-            half2 ksz = node_ks[soff];
-            half2 vsz = node_vs[soff];
-            float ks = float(ksz.x), kz = float(ksz.y);
-            float vs = float(vsz.x), vz = float(vsz.y);
+            ulong koff = ulong(node) * p.kv_dim + ulong(kvh) * p.hd;
+            ulong voff = ulong(node) * v_dim_bytes + ulong(kvh) * v_hd_bytes;
+            ulong soff = ulong(node) * n_kv_groups + ulong(kvh) * n_grp;
+            device const char* kp = node_k + koff;
+            device const uchar* vp = node_v + voff;
+            device const half* ksp = node_ks + soff;
+            device const half2* vsp = node_vs + soff;
             for (uint r = 0u; r < 8u; ++r) {
                 uint i = lane + r * 32u;
                 if (i < p.hd) {
-                    uchar kb = kp[i >> 1];
+                    float ks = float(ksp[r]);
+                    half2 vsz = vsp[r];
+                    float vs = float(vsz.x), vz = float(vsz.y);
                     uchar vb = vp[i >> 1];
-                    uint kq = ((i & 1u) == 0u) ? (kb & 0xFu) : ((kb >> 4) & 0xFu);
                     uint vq = ((i & 1u) == 0u) ? (vb & 0xFu) : ((vb >> 4) & 0xFu);
-                    dot += qreg[r] * (float(kq) * ks + kz);
+                    dot += qreg[r] * (float(kp[i]) * ks);
                     v_deq[r] = float(vq) * vs + vz;
                 }
             }
@@ -2515,20 +2500,20 @@ kernel void glm_attn_split_q4(
     }
 }
 
-// Generalized GQA-{2,4,8,16} FlashAttention-2 with Asymmetric INT4 KV + FP16 Sinks 0..3 +
+// Generalized GQA-{2,4,8,16} FlashAttention-2 with Hybrid K-Q8 / V-Q4 (per-32-dim) + FP16 Sinks 0..3 +
 // Shared-Prefix B=3 zero-copy prompt pointer!
 template <uint GQA, uint N_SG>
 inline void glm_attn_gqa_flash_q4_impl(
     device const float* q,
-    device const uchar* kv_k,
+    device const char* kv_k,
     device const uchar* kv_v,
-    device const half2* kv_ks,
+    device const half* kv_ks,
     device const half2* kv_vs,
     device const half* kv_sink_k,
     device const half* kv_sink_v,
-    device const uchar* node_k,
+    device const char* node_k,
     device const uchar* node_v,
-    device const half2* node_ks,
+    device const half* node_ks,
     device const half2* node_vs,
     device const uint* meta,
     device float* partials,
@@ -2699,9 +2684,11 @@ inline void glm_attn_gqa_flash_q4_impl(
     }
 
     const uint kv_cap = p.kv_slot_stride / p.kv_dim;
-    const ulong slot_bytes = ulong(p.kv_slot_stride) >> 1;
-    const uint kv_dim_bytes = p.kv_dim >> 1;
-    const ulong scale_slot_stride = ulong(p.kv_slot_stride) >> 7;
+    const ulong k_slot_bytes = ulong(p.kv_slot_stride);
+    const ulong v_slot_bytes = ulong(p.kv_slot_stride) >> 1;
+    const uint v_dim_bytes = p.kv_dim >> 1;
+    const uint n_kv_groups = p.kv_dim >> 5;
+    const ulong scale_slot_stride = ulong(p.kv_slot_stride) >> 5;
     const ulong sink_slot_stride = ulong(p.n_sinks) * ulong(p.kv_dim);
     const uint fm = glm_mma_fm(lane);
     threadgroup float* sg_s = s_buf + sgid * 256u;
@@ -2709,19 +2696,21 @@ inline void glm_attn_gqa_flash_q4_impl(
     threadgroup float* sg_alpha = alpha_buf + sgid * 8u;
 
     for (uint k0 = k_beg; k0 < k_end; k0 += 32u) {
-        // 1. Load 32 x 128 K tile (FP16 sinks for k_idx < n_sinks, else Asym INT4 on-the-fly!).
+        // 1. Load 32 x 128 K tile (FP16 sinks for k_idx < n_sinks, else per-32-dim INT8 on-the-fly!).
         _Pragma("clang loop unroll(full)") for (uint r = 0u; r < R_LOAD; ++r) {
             uint idx = tid + r * N_THR;
             uint kr = idx >> 5;
             uint kc = (idx & 31u) * 4u;
+            uint grp = kc >> 5;
             uint k_idx = k0 + kr;
             half4 kv = half4(0.0h);
             if (k_idx < k_end) {
                 if (p.mode == 2u && k_idx >= p.pos0) {
                     uint node = k_idx - p.pos0;
-                    ulong boff = ulong(node) * kv_dim_bytes + ulong(kvh) * 64u + (kc >> 1);
-                    half2 sz = node_ks[ulong(node) * p.n_kv_heads + kvh];
-                    kv = glm_unpack_q4_4(node_k[boff], node_k[boff + 1u], sz);
+                    ulong koff = ulong(node) * p.kv_dim + ulong(kvh) * 128u + kc;
+                    ulong soff = ulong(node) * n_kv_groups + ulong(kvh) * 4u + grp;
+                    char4 kq = *(device const char4*)(node_k + koff);
+                    kv = half4(kq) * node_ks[soff];
                 } else {
                     uint r_slot, r_pos;
                     glm_q4_resolve_slot_pos(slot, k_idx, p.shared_prefix_len, p.mode, r_slot, r_pos);
@@ -2730,9 +2719,10 @@ inline void glm_attn_gqa_flash_q4_impl(
                         kv = *(device const half4*)(kv_sink_k + soff);
                     } else {
                         uint kpos = glm_kv_pos(r_pos, kv_cap, p.is_swa);
-                        ulong boff = ulong(r_slot) * slot_bytes + ulong(kpos) * kv_dim_bytes + ulong(kvh) * 64u + (kc >> 1);
-                        half2 sz = kv_ks[ulong(r_slot) * scale_slot_stride + ulong(kpos) * p.n_kv_heads + kvh];
-                        kv = glm_unpack_q4_4(kv_k[boff], kv_k[boff + 1u], sz);
+                        ulong koff = ulong(r_slot) * k_slot_bytes + ulong(kpos) * p.kv_dim + ulong(kvh) * 128u + kc;
+                        ulong soff = ulong(r_slot) * scale_slot_stride + ulong(kpos) * n_kv_groups + ulong(kvh) * 4u + grp;
+                        char4 kq = *(device const char4*)(kv_k + koff);
+                        kv = half4(kq) * kv_ks[soff];
                     }
                 }
             }
@@ -2822,18 +2812,19 @@ inline void glm_attn_gqa_flash_q4_impl(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Load 32 x 128 V tile (FP16 sinks for k_idx < n_sinks, else Asym INT4 on-the-fly!).
+        // 3. Load 32 x 128 V tile (FP16 sinks for k_idx < n_sinks, else per-32-dim Asym INT4 on-the-fly!).
         _Pragma("clang loop unroll(full)") for (uint r = 0u; r < R_LOAD; ++r) {
             uint idx = tid + r * N_THR;
             uint kr = idx >> 5;
             uint kc = (idx & 31u) * 4u;
+            uint grp = kc >> 5;
             uint k_idx = k0 + kr;
             half4 vv = half4(0.0h);
             if (k_idx < k_end) {
                 if (p.mode == 2u && k_idx >= p.pos0) {
                     uint node = k_idx - p.pos0;
-                    ulong boff = ulong(node) * kv_dim_bytes + ulong(kvh) * 64u + (kc >> 1);
-                    half2 sz = node_vs[ulong(node) * p.n_kv_heads + kvh];
+                    ulong boff = ulong(node) * v_dim_bytes + ulong(kvh) * 64u + (kc >> 1);
+                    half2 sz = node_vs[ulong(node) * n_kv_groups + ulong(kvh) * 4u + grp];
                     vv = glm_unpack_q4_4(node_v[boff], node_v[boff + 1u], sz);
                 } else {
                     uint r_slot, r_pos;
@@ -2843,8 +2834,8 @@ inline void glm_attn_gqa_flash_q4_impl(
                         vv = *(device const half4*)(kv_sink_v + soff);
                     } else {
                         uint kpos = glm_kv_pos(r_pos, kv_cap, p.is_swa);
-                        ulong boff = ulong(r_slot) * slot_bytes + ulong(kpos) * kv_dim_bytes + ulong(kvh) * 64u + (kc >> 1);
-                        half2 sz = kv_vs[ulong(r_slot) * scale_slot_stride + ulong(kpos) * p.n_kv_heads + kvh];
+                        ulong boff = ulong(r_slot) * v_slot_bytes + ulong(kpos) * v_dim_bytes + ulong(kvh) * 64u + (kc >> 1);
+                        half2 sz = kv_vs[ulong(r_slot) * scale_slot_stride + ulong(kpos) * n_kv_groups + ulong(kvh) * 4u + grp];
                         vv = glm_unpack_q4_4(kv_v[boff], kv_v[boff + 1u], sz);
                     }
                 }
@@ -2912,15 +2903,15 @@ inline void glm_attn_gqa_flash_q4_impl(
 #define GLM_DEFINE_FLASH_Q4_KERNEL(NAME, GQA_VAL, NSG_VAL) \
 kernel void NAME( \
     device const float* q [[buffer(0)]], \
-    device const uchar* kv_k [[buffer(1)]], \
+    device const char* kv_k [[buffer(1)]], \
     device const uchar* kv_v [[buffer(2)]], \
-    device const half2* kv_ks [[buffer(3)]], \
+    device const half* kv_ks [[buffer(3)]], \
     device const half2* kv_vs [[buffer(4)]], \
     device const half* kv_sink_k [[buffer(5)]], \
     device const half* kv_sink_v [[buffer(6)]], \
-    device const uchar* node_k [[buffer(7)]], \
+    device const char* node_k [[buffer(7)]], \
     device const uchar* node_v [[buffer(8)]], \
-    device const half2* node_ks [[buffer(9)]], \
+    device const half* node_ks [[buffer(9)]], \
     device const half2* node_vs [[buffer(10)]], \
     device const uint* meta [[buffer(11)]], \
     device float* partials [[buffer(12)]], \
@@ -2953,13 +2944,13 @@ GLM_DEFINE_FLASH_Q4_KERNEL(glm_attn_gqa16_flash_q4_4t, 16u, 8u)
 #undef GLM_DEFINE_FLASH_Q4_KERNEL
 
 kernel void glm_tree_commit_q4(
-    device const uchar* node_k [[buffer(0)]],
+    device const char* node_k [[buffer(0)]],
     device const uchar* node_v [[buffer(1)]],
-    device const half2* node_ks [[buffer(2)]],
+    device const half* node_ks [[buffer(2)]],
     device const half2* node_vs [[buffer(3)]],
-    device uchar* kv_k [[buffer(4)]],
+    device char* kv_k [[buffer(4)]],
     device uchar* kv_v [[buffer(5)]],
-    device half2* kv_ks [[buffer(6)]],
+    device half* kv_ks [[buffer(6)]],
     device half2* kv_vs [[buffer(7)]],
     device half* kv_sink_k [[buffer(8)]],
     device half* kv_sink_v [[buffer(9)]],
@@ -2967,38 +2958,42 @@ kernel void glm_tree_commit_q4(
     constant GlmTreeCommitParams& p [[buffer(11)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    uint b = gid.x;
+    uint elem = gid.x;
     uint j = gid.y;
-    uint kv_dim_bytes = p.kv_dim >> 1;
-    if (b >= kv_dim_bytes || j >= p.n_keep) return;
+    if (elem >= p.kv_dim || j >= p.n_keep) return;
     uint node = keep[j];
     uint abs_pos = p.pos0 + j;
     uint dpos = glm_kv_pos(abs_pos, p.kv_cap, p.kv_cap != 0u ? 1u : 0u);
-    ulong src = ulong(node) * kv_dim_bytes + b;
-    ulong dst = ulong(dpos) * kv_dim_bytes + b;
-    uchar kb = node_k[src];
-    uchar vb = node_v[src];
-    kv_k[dst] = kb;
-    kv_v[dst] = vb;
-    uint n_kv_heads = p._pad0;
+    ulong ksrc = ulong(node) * p.kv_dim + elem;
+    ulong kdst = ulong(dpos) * p.kv_dim + elem;
+    char kq = node_k[ksrc];
+    kv_k[kdst] = kq;
+
+    uint v_dim_bytes = p.kv_dim >> 1;
+    uint n_kv_groups = p.kv_dim >> 5;
     uint n_sinks = p._pad1;
-    uint hd = p.kv_dim / max(n_kv_heads, 1u);
-    if (b < n_kv_heads) {
-        ulong ssrc = ulong(node) * n_kv_heads + b;
-        ulong sdst = ulong(dpos) * n_kv_heads + b;
+    if (elem < v_dim_bytes) {
+        ulong vsrc = ulong(node) * v_dim_bytes + elem;
+        ulong vdst = ulong(dpos) * v_dim_bytes + elem;
+        kv_v[vdst] = node_v[vsrc];
+    }
+    if (elem < n_kv_groups) {
+        ulong ssrc = ulong(node) * n_kv_groups + elem;
+        ulong sdst = ulong(dpos) * n_kv_groups + elem;
         kv_ks[sdst] = node_ks[ssrc];
         kv_vs[sdst] = node_vs[ssrc];
     }
     if (abs_pos < n_sinks) {
-        uint elem = b * 2u;
-        uint kvh = elem / max(hd, 1u);
-        half2 ksz = node_ks[ulong(node) * n_kv_heads + kvh];
-        half2 vsz = node_vs[ulong(node) * n_kv_heads + kvh];
-        ulong sink_off = ulong(abs_pos) * p.kv_dim + elem;
-        kv_sink_k[sink_off]      = fma(half(kb & 0xFu), ksz.x, ksz.y);
-        kv_sink_k[sink_off + 1u] = fma(half((kb >> 4) & 0xFu), ksz.x, ksz.y);
-        kv_sink_v[sink_off]      = fma(half(vb & 0xFu), vsz.x, vsz.y);
-        kv_sink_v[sink_off + 1u] = fma(half((vb >> 4) & 0xFu), vsz.x, vsz.y);
+        ulong sink_base = ulong(abs_pos) * p.kv_dim;
+        uint grp = elem >> 5;
+        kv_sink_k[sink_base + elem] = half(kq) * node_ks[ulong(node) * n_kv_groups + grp];
+        if (elem < v_dim_bytes) {
+            uchar vb = node_v[ulong(node) * v_dim_bytes + elem];
+            uint v_elem = elem * 2u;
+            half2 vsz = node_vs[ulong(node) * n_kv_groups + (v_elem >> 5)];
+            kv_sink_v[sink_base + v_elem]      = fma(half(vb & 0xFu), vsz.x, vsz.y);
+            kv_sink_v[sink_base + v_elem + 1u] = fma(half((vb >> 4) & 0xFu), vsz.x, vsz.y);
+        }
     }
 }
 
@@ -3265,52 +3260,47 @@ kernel void glm_kv_express_write(
             }
         }
     } else {
-        // Asym INT4 + exact FP16 sinks 0..n_sinks.
-        float kl = INFINITY, kh = -INFINITY, vl = INFINITY, vh = -INFINITY;
-        threadgroup float k_smem[GLM_MAX_HD];
-        threadgroup float v_smem[GLM_MAX_HD];
-        for (uint r = 0u; r < 8u; ++r) {
-            uint i = lane + r * 32u;
-            if (i < p.hd) {
-                k_smem[i] = kvals[r];
-                v_smem[i] = vvals[r];
-                kl = min(kl, kvals[r]); kh = max(kh, kvals[r]);
-                vl = min(vl, vvals[r]); vh = max(vh, vvals[r]);
-            }
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        half kz = half(simd_min(kl));
-        half vz = half(simd_min(vl));
-        half ks = half(max((simd_max(kh) - float(kz)) / 15.0f, 1e-7f));
-        half vs = half(max((simd_max(vh) - float(vz)) / 15.0f, 1e-7f));
-        float ik = 1.0f / max(float(ks), 1e-7f);
-        float iv = 1.0f / max(float(vs), 1e-7f);
+        // Hybrid K-Q8 / V-Q4 (per-32-dim group) + exact FP16 sinks 0..n_sinks.
         if (pos < p.n_sinks) {
             ulong sink_off = ulong(p.slot0) * ulong(p.n_sinks) * p.kv_dim + ulong(pos) * p.kv_dim + h * p.hd;
             for (uint r = 0u; r < 8u; ++r) {
                 uint i = lane + r * 32u;
                 if (i < p.hd) {
-                    kv_sink_k[sink_off + i] = half(k_smem[i]);
-                    kv_sink_v[sink_off + i] = half(v_smem[i]);
+                    kv_sink_k[sink_off + i] = half(kvals[r]);
+                    kv_sink_v[sink_off + i] = half(vvals[r]);
                 }
             }
         }
-        uint kv_dim_bytes = p.kv_dim >> 1;
-        uint hd_bytes = p.hd >> 1;
-        ulong off = ulong(p.slot0) * (ulong(p.kv_slot_stride) >> 1) + ulong(kpos) * kv_dim_bytes + ulong(h) * hd_bytes;
-        ulong soff = ulong(p.slot0) * (ulong(p.kv_slot_stride) / ulong(p.hd)) + ulong(kpos) * p.n_kv_heads + h;
-        if (lane == 0u) {
-            ((device half2*)kv_ks_raw)[soff] = half2(ks, kz);
-            ((device half2*)kv_vs_raw)[soff] = half2(vs, vz);
-        }
-        for (uint j = lane; j < hd_bytes; j += 32u) {
-            uint i0 = j * 2u;
-            uint kq0 = uint(clamp(rint((k_smem[i0] - float(kz)) * ik), 0.0f, 15.0f));
-            uint kq1 = uint(clamp(rint((k_smem[i0 + 1u] - float(kz)) * ik), 0.0f, 15.0f));
-            uint vq0 = uint(clamp(rint((v_smem[i0] - float(vz)) * iv), 0.0f, 15.0f));
-            uint vq1 = uint(clamp(rint((v_smem[i0 + 1u] - float(vz)) * iv), 0.0f, 15.0f));
-            kv_k_raw[off + j] = uchar((kq0 & 0xFu) | ((kq1 & 0xFu) << 4));
-            kv_v_raw[off + j] = uchar((vq0 & 0xFu) | ((vq1 & 0xFu) << 4));
+        uint n_grp = p.hd >> 5;
+        uint n_kv_groups = p.kv_dim >> 5;
+        uint v_dim_bytes = p.kv_dim >> 1;
+        uint v_hd_bytes = p.hd >> 1;
+        ulong koff = ulong(p.slot0) * ulong(p.kv_slot_stride) + ulong(kpos) * p.kv_dim + ulong(h) * p.hd;
+        ulong voff = ulong(p.slot0) * (ulong(p.kv_slot_stride) >> 1) + ulong(kpos) * v_dim_bytes + ulong(h) * v_hd_bytes;
+        ulong soff = ulong(p.slot0) * (ulong(p.kv_slot_stride) >> 5) + ulong(kpos) * n_kv_groups + ulong(h) * n_grp;
+        device char* dst_k = (device char*)kv_k_raw + koff;
+        device uchar* dst_v = kv_v_raw + voff;
+        device half* dst_ks = (device half*)kv_ks_raw + soff;
+        device half2* dst_vs = (device half2*)kv_vs_raw + soff;
+        for (uint g = 0u; g < n_grp; ++g) {
+            uint i = g * 32u + lane;
+            float kv = kvals[g];
+            float vv = vvals[g];
+            half ks = half(max(simd_max(fabs(kv)) / 127.0f, 1e-7f));
+            float ik = 1.0f / max(float(ks), 1e-7f);
+            dst_k[i] = char(clamp(rint(kv * ik), -127.0f, 127.0f));
+            half vz = half(simd_min(vv));
+            half vs = half(max((simd_max(vv) - float(vz)) / 15.0f, 1e-7f));
+            float iv = 1.0f / max(float(vs), 1e-7f);
+            uint vq = uint(clamp(rint((vv - float(vz)) * iv), 0.0f, 15.0f));
+            uint vq_hi = simd_shuffle_down(vq, 1u);
+            if ((lane & 1u) == 0u) {
+                dst_v[g * 16u + (lane >> 1)] = uchar((vq & 0xFu) | ((vq_hi & 0xFu) << 4));
+            }
+            if (lane == 0u) {
+                dst_ks[g] = ks;
+                dst_vs[g] = half2(vs, vz);
+            }
         }
     }
 }
@@ -4168,68 +4158,60 @@ kernel void glm_kv_express_write_mode(
             }
         }
     } else {
-        float kl = INFINITY, kh = -INFINITY, vl = INFINITY, vh = -INFINITY;
-        threadgroup float k_smem[GLM_MAX_HD];
-        threadgroup float v_smem[GLM_MAX_HD];
-        for (uint r = 0u; r < 8u; ++r) {
-            uint i = lane + r * 32u;
-            if (i < p.hd) {
-                k_smem[i] = kvals[r];
-                v_smem[i] = vvals[r];
-                kl = min(kl, kvals[r]); kh = max(kh, kvals[r]);
-                vl = min(vl, vvals[r]); vh = max(vh, vvals[r]);
-            }
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        half kz = half(simd_min(kl));
-        half vz = half(simd_min(vl));
-        half ks = half(max((simd_max(kh) - float(kz)) / 15.0f, 1e-7f));
-        half vs = half(max((simd_max(vh) - float(vz)) / 15.0f, 1e-7f));
-        float ik = 1.0f / max(float(ks), 1e-7f);
-        float iv = 1.0f / max(float(vs), 1e-7f);
         if (p.mode != 2u && pos < p.n_sinks) {
             ulong sink_off = ulong(eff_slot) * ulong(p.n_sinks) * p.kv_dim + ulong(pos) * p.kv_dim + h * p.hd;
             for (uint r = 0u; r < 8u; ++r) {
                 uint i = lane + r * 32u;
                 if (i < p.hd) {
-                    kv_sink_k[sink_off + i] = half(k_smem[i]);
-                    kv_sink_v[sink_off + i] = half(v_smem[i]);
+                    kv_sink_k[sink_off + i] = half(kvals[r]);
+                    kv_sink_v[sink_off + i] = half(vvals[r]);
                 }
             }
         }
-        uint kv_dim_bytes = p.kv_dim >> 1;
-        uint hd_bytes = p.hd >> 1;
-        device uchar* dst_k;
+        uint n_grp = p.hd >> 5;
+        uint n_kv_groups = p.kv_dim >> 5;
+        uint v_dim_bytes = p.kv_dim >> 1;
+        uint v_hd_bytes = p.hd >> 1;
+        device char* dst_k;
         device uchar* dst_v;
-        device half2* dst_ks;
+        device half* dst_ks;
         device half2* dst_vs;
         if (p.mode == 2u) {
-            ulong off = ulong(t) * kv_dim_bytes + ulong(h) * hd_bytes;
-            ulong soff = ulong(t) * p.n_kv_heads + h;
-            dst_k = node_k_raw + off;
-            dst_v = node_v_raw + off;
-            dst_ks = (device half2*)node_ks_raw + soff;
+            ulong koff = ulong(t) * p.kv_dim + ulong(h) * p.hd;
+            ulong voff = ulong(t) * v_dim_bytes + ulong(h) * v_hd_bytes;
+            ulong soff = ulong(t) * n_kv_groups + ulong(h) * n_grp;
+            dst_k = (device char*)node_k_raw + koff;
+            dst_v = node_v_raw + voff;
+            dst_ks = (device half*)node_ks_raw + soff;
             dst_vs = (device half2*)node_vs_raw + soff;
         } else {
-            ulong off = ulong(eff_slot) * (ulong(p.kv_slot_stride) >> 1) + ulong(kpos) * kv_dim_bytes + ulong(h) * hd_bytes;
-            ulong soff = ulong(eff_slot) * (ulong(p.kv_slot_stride) / ulong(p.hd)) + ulong(kpos) * p.n_kv_heads + h;
-            dst_k = kv_k_raw + off;
-            dst_v = kv_v_raw + off;
-            dst_ks = (device half2*)kv_ks_raw + soff;
+            ulong koff = ulong(eff_slot) * ulong(p.kv_slot_stride) + ulong(kpos) * p.kv_dim + ulong(h) * p.hd;
+            ulong voff = ulong(eff_slot) * (ulong(p.kv_slot_stride) >> 1) + ulong(kpos) * v_dim_bytes + ulong(h) * v_hd_bytes;
+            ulong soff = ulong(eff_slot) * (ulong(p.kv_slot_stride) >> 5) + ulong(kpos) * n_kv_groups + ulong(h) * n_grp;
+            dst_k = (device char*)kv_k_raw + koff;
+            dst_v = kv_v_raw + voff;
+            dst_ks = (device half*)kv_ks_raw + soff;
             dst_vs = (device half2*)kv_vs_raw + soff;
         }
-        if (lane == 0u) {
-            dst_ks[0] = half2(ks, kz);
-            dst_vs[0] = half2(vs, vz);
-        }
-        for (uint j = lane; j < hd_bytes; j += 32u) {
-            uint i0 = j * 2u;
-            uint kq0 = uint(clamp(rint((k_smem[i0] - float(kz)) * ik), 0.0f, 15.0f));
-            uint kq1 = uint(clamp(rint((k_smem[i0 + 1u] - float(kz)) * ik), 0.0f, 15.0f));
-            uint vq0 = uint(clamp(rint((v_smem[i0] - float(vz)) * iv), 0.0f, 15.0f));
-            uint vq1 = uint(clamp(rint((v_smem[i0 + 1u] - float(vz)) * iv), 0.0f, 15.0f));
-            dst_k[j] = uchar((kq0 & 0xFu) | ((kq1 & 0xFu) << 4));
-            dst_v[j] = uchar((vq0 & 0xFu) | ((vq1 & 0xFu) << 4));
+        for (uint g = 0u; g < n_grp; ++g) {
+            uint i = g * 32u + lane;
+            float kv = kvals[g];
+            float vv = vvals[g];
+            half ks = half(max(simd_max(fabs(kv)) / 127.0f, 1e-7f));
+            float ik = 1.0f / max(float(ks), 1e-7f);
+            dst_k[i] = char(clamp(rint(kv * ik), -127.0f, 127.0f));
+            half vz = half(simd_min(vv));
+            half vs = half(max((simd_max(vv) - float(vz)) / 15.0f, 1e-7f));
+            float iv = 1.0f / max(float(vs), 1e-7f);
+            uint vq = uint(clamp(rint((vv - float(vz)) * iv), 0.0f, 15.0f));
+            uint vq_hi = simd_shuffle_down(vq, 1u);
+            if ((lane & 1u) == 0u) {
+                dst_v[g * 16u + (lane >> 1)] = uchar((vq & 0xFu) | ((vq_hi & 0xFu) << 4));
+            }
+            if (lane == 0u) {
+                dst_ks[g] = ks;
+                dst_vs[g] = half2(vs, vz);
+            }
         }
     }
 }
@@ -4293,39 +4275,61 @@ kernel void glm_v5_copy_kv_pass(
     uint kv_cap = p.kv_slot_stride / p.kv_dim;
     uint kpos = glm_kv_pos(eff_pos, kv_cap, p.is_swa);
 
-    uint row_bytes;
-    ulong base_bytes;
     if (p.kv_format == 0u) {
-        row_bytes = p.kv_dim * 2u;
-        base_bytes = (p.mode == 2u)
+        uint row_bytes = p.kv_dim * 2u;
+        ulong base_bytes = (p.mode == 2u)
             ? (ulong(tok) * row_bytes)
             : ((ulong(eff_slot) * p.kv_slot_stride + ulong(kpos) * p.kv_dim) * 2u);
+        for (uint i = tid; i < row_bytes; i += 256u) {
+            dst_k[base_bytes + i] = src_k[base_bytes + i];
+            dst_v[base_bytes + i] = src_v[base_bytes + i];
+        }
     } else if (p.kv_format == 1u) {
-        row_bytes = p.kv_dim;
-        base_bytes = (p.mode == 2u)
+        uint row_bytes = p.kv_dim;
+        ulong base_bytes = (p.mode == 2u)
             ? (ulong(tok) * row_bytes)
             : (ulong(eff_slot) * p.kv_slot_stride + ulong(kpos) * p.kv_dim);
-    } else {
-        row_bytes = p.kv_dim >> 1;
-        base_bytes = (p.mode == 2u)
-            ? (ulong(tok) * row_bytes)
-            : (ulong(eff_slot) * (ulong(p.kv_slot_stride) >> 1) + ulong(kpos) * row_bytes);
-    }
-
-    for (uint i = tid; i < row_bytes; i += 256u) {
-        dst_k[base_bytes + i] = src_k[base_bytes + i];
-        dst_v[base_bytes + i] = src_v[base_bytes + i];
-    }
-
-    if (p.kv_format != 0u) {
-        uint scale_elem_bytes = (p.kv_format == 2u) ? 4u : 2u;
-        uint scale_row_bytes = p.n_kv_heads * scale_elem_bytes;
+        for (uint i = tid; i < row_bytes; i += 256u) {
+            dst_k[base_bytes + i] = src_k[base_bytes + i];
+            dst_v[base_bytes + i] = src_v[base_bytes + i];
+        }
+        uint scale_row_bytes = p.n_kv_heads * 2u;
         ulong scale_base_bytes = (p.mode == 2u)
             ? (ulong(tok) * scale_row_bytes)
-            : ((ulong(eff_slot) * (ulong(p.kv_slot_stride) / ulong(p.hd)) + ulong(kpos) * p.n_kv_heads) * scale_elem_bytes);
+            : ((ulong(eff_slot) * (ulong(p.kv_slot_stride) / ulong(p.hd)) + ulong(kpos) * p.n_kv_heads) * 2u);
         for (uint i = tid; i < scale_row_bytes; i += 256u) {
             dst_ks[scale_base_bytes + i] = src_ks[scale_base_bytes + i];
             dst_vs[scale_base_bytes + i] = src_vs[scale_base_bytes + i];
+        }
+    } else {
+        // Hybrid K-Q8 / V-Q4 (per-32-dim group): K = kv_dim B, V = kv_dim/2 B, ks = half/32, vs = half2/32.
+        uint k_row_bytes = p.kv_dim;
+        uint v_row_bytes = p.kv_dim >> 1;
+        ulong k_base = (p.mode == 2u)
+            ? (ulong(tok) * k_row_bytes)
+            : (ulong(eff_slot) * ulong(p.kv_slot_stride) + ulong(kpos) * k_row_bytes);
+        ulong v_base = (p.mode == 2u)
+            ? (ulong(tok) * v_row_bytes)
+            : (ulong(eff_slot) * (ulong(p.kv_slot_stride) >> 1) + ulong(kpos) * v_row_bytes);
+        for (uint i = tid; i < k_row_bytes; i += 256u) {
+            dst_k[k_base + i] = src_k[k_base + i];
+        }
+        for (uint i = tid; i < v_row_bytes; i += 256u) {
+            dst_v[v_base + i] = src_v[v_base + i];
+        }
+        uint n_kv_groups = p.kv_dim >> 5;
+        ulong s_base_elems = (p.mode == 2u)
+            ? (ulong(tok) * n_kv_groups)
+            : (ulong(eff_slot) * (ulong(p.kv_slot_stride) >> 5) + ulong(kpos) * n_kv_groups);
+        uint ks_row_bytes = n_kv_groups * 2u;
+        uint vs_row_bytes = n_kv_groups * 4u;
+        ulong ks_base = s_base_elems * 2ul;
+        ulong vs_base = s_base_elems * 4ul;
+        for (uint i = tid; i < ks_row_bytes; i += 256u) {
+            dst_ks[ks_base + i] = src_ks[ks_base + i];
+        }
+        for (uint i = tid; i < vs_row_bytes; i += 256u) {
+            dst_vs[vs_base + i] = src_vs[vs_base + i];
         }
     }
 

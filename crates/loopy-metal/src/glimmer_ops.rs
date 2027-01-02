@@ -14,6 +14,7 @@ pub const GLM_METAL_SPLIT_KEYS: u32 = 128;
 pub const GLM_METAL_MAX_SPLITS: u32 = 16;
 pub const GLM_METAL_ARGMAX_TGS: u32 = 256;
 pub const GLM_KV_Q4_SINKS: u32 = 4;
+pub const GLM_KV_Q4_GROUP: usize = 32;
 pub const GLM_LOOP_MAX_TOK: usize = 32;
 
 /// Byte offsets of the 4 `MTLDispatchThreadgroupsIndirectArguments` slots written by
@@ -506,9 +507,13 @@ impl GlimmerOps {
         }
     }
 
-    /// Exact byte size of Asymmetric INT4 KV (packed nibbles + per-head `half2(scale, zp)`):
-    /// For 36L x 8 KV x hd=128 @ 4K B=1: `144.0 MiB + 9.0 MiB = 153.0 MiB` (`160,432,128 B`).
-    /// For Shared-Prefix `B > 1`, slots `1..B` allocate only `suffix_cap` tokens each!
+    /// Exact byte size of Hybrid K-Q8 / V-Q4 (per-32-dim group) KV cache:
+    /// - K: `1 B/elem` symmetric INT8 + `half` scale per 32 dims (`136 B` / 128-dim head)
+    /// - V: `0.5 B/elem` asymmetric INT4 + `half2(scale, zp)` per 32 dims (`80 B` / 128-dim head)
+    ///
+    /// For 36L x 8 KV x hd=128 @ 4K B=1: `153.0 MiB + 90.0 MiB = 243.0 MiB` (`254,803,968 B`),
+    /// immune to Qwen3 RoPE channel outliers while saving ~58% vs FP16 and ~17% vs Q8.
+    /// For Shared-Prefix `B > 1`, slots `1..B` allocate only `suffix_cap` tokens each.
     pub fn asym_int4_kv_bytes(
         n_layers: usize,
         n_kv_heads: usize,
@@ -518,8 +523,10 @@ impl GlimmerOps {
         extra_slot_cap: usize,
     ) -> usize {
         let total_positions = slot0_cap + extra_slots * extra_slot_cap;
-        let bytes_per_pos_per_kv = (n_kv_heads * head_dim) / 2 + n_kv_heads * 4;
-        n_layers * 2 * total_positions * bytes_per_pos_per_kv
+        let kv_dim = n_kv_heads * head_dim;
+        let n_groups = kv_dim / GLM_KV_Q4_GROUP;
+        let bytes_per_pos = kv_dim + kv_dim / 2 + n_groups * 6;
+        n_layers * total_positions * bytes_per_pos
     }
 
     pub fn choose_splits_gqa(
@@ -1243,7 +1250,7 @@ impl GlimmerOps {
         cmd.set_view(9, kv_sink_v);
         cmd.set_view(10, keep);
         cmd.set_bytes(11, &p);
-        cmd.dispatch_threadgroups([(p.kv_dim / 2).div_ceil(256), p.n_keep, 1], [256, 1, 1]);
+        cmd.dispatch_threadgroups([p.kv_dim.div_ceil(256), p.n_keep, 1], [256, 1, 1]);
         Ok(())
     }
 
@@ -2527,7 +2534,7 @@ mod tests {
     fn v5_asym_int4_kv_sinks_and_shared_prefix_b3_match_cpu() {
         // Verify exact 153.0 MiB @ 4K B=1 byte budget for 36L x 8 KV x hd=128.
         let b1_4k = GlimmerOps::asym_int4_kv_bytes(36, 8, 128, 4096, 0, 0);
-        assert_eq!(b1_4k, 153 * 1024 * 1024, "36L x 8KV x 128 @ 4K must be exact 153.0 MiB");
+        assert_eq!(b1_4k, 243 * 1024 * 1024, "36L x 8KV x 128 @ 4K Hybrid K-Q8/V-Q4 must be exact 243.0 MiB");
         // Shared-Prefix B=3 (e.g. 3072 shared prompt + 1024 suffix per extra slot) saves ~50% vs 3x full!
         let b3_shared = GlimmerOps::asym_int4_kv_bytes(36, 8, 128, 4096, 2, 1024);
         assert!(b3_shared < 2 * b1_4k, "Shared-Prefix B=3 must cut prompt duplication");
@@ -2540,6 +2547,7 @@ mod tests {
         let n_kv_heads = 2usize; // GQA=4
         let hd = 128usize;
         let kv_dim = n_kv_heads * hd;
+        let n_kv_groups = kv_dim / GLM_KV_Q4_GROUP;
         let q_dim = n_heads * hd;
         let prompt_len = 16usize;
         let cap = 32usize;
@@ -2551,8 +2559,15 @@ mod tests {
         let rope_freq: Vec<f32> = (0..hd / 2).map(|i| 10000.0f32.powf(-(2.0 * i as f32) / hd as f32)).collect();
 
         // Prefill prompt into slot 0 (positions 0..16, with exact FP16 sinks on 0..4).
+        // Inject realistic Qwen3 RoPE channel outliers (±35.0) in K to prove K-Q8/V-Q4 resilience!
         let q_pf = rng.vec(prompt_len * q_dim, 0.5);
-        let k_pf = rng.vec(prompt_len * kv_dim, 0.5);
+        let mut k_pf = rng.vec(prompt_len * kv_dim, 0.5);
+        for t in 0..prompt_len {
+            for h in 0..n_kv_heads {
+                k_pf[t * kv_dim + h * hd + 3] = if (t & 1) == 0 { 35.0 } else { -32.0 };
+                k_pf[t * kv_dim + h * hd + 67] = -28.0;
+            }
+        }
         let v_pf = rng.vec(prompt_len * kv_dim, 0.5);
 
         let q_buf = dev.alloc_shared_init(&q_pf, None).unwrap();
@@ -2562,16 +2577,16 @@ mod tests {
         let kn_buf = dev.alloc_shared_init(&k_norm, None).unwrap();
         let rf_buf = dev.alloc_shared_init(&rope_freq, None).unwrap();
 
-        let kv_k = dev.alloc_shared_zeroed(max_batch * cap * (kv_dim / 2), None).unwrap();
+        let kv_k = dev.alloc_shared_zeroed(max_batch * cap * kv_dim, None).unwrap();
         let kv_v = dev.alloc_shared_zeroed(max_batch * cap * (kv_dim / 2), None).unwrap();
-        let kv_ks = dev.alloc_shared_zeroed(max_batch * cap * n_kv_heads * 4, None).unwrap();
-        let kv_vs = dev.alloc_shared_zeroed(max_batch * cap * n_kv_heads * 4, None).unwrap();
+        let kv_ks = dev.alloc_shared_zeroed(max_batch * cap * n_kv_groups * 2, None).unwrap();
+        let kv_vs = dev.alloc_shared_zeroed(max_batch * cap * n_kv_groups * 4, None).unwrap();
         let kv_sink_k = dev.alloc_shared_zeroed(max_batch * (GLM_KV_Q4_SINKS as usize) * kv_dim * 2, None).unwrap();
         let kv_sink_v = dev.alloc_shared_zeroed(max_batch * (GLM_KV_Q4_SINKS as usize) * kv_dim * 2, None).unwrap();
-        let node_k = dev.alloc_shared_zeroed(4 * (kv_dim / 2), None).unwrap();
+        let node_k = dev.alloc_shared_zeroed(4 * kv_dim, None).unwrap();
         let node_v = dev.alloc_shared_zeroed(4 * (kv_dim / 2), None).unwrap();
-        let node_ks = dev.alloc_shared_zeroed(4 * n_kv_heads * 4, None).unwrap();
-        let node_vs = dev.alloc_shared_zeroed(4 * n_kv_heads * 4, None).unwrap();
+        let node_ks = dev.alloc_shared_zeroed(4 * n_kv_groups * 2, None).unwrap();
+        let node_vs = dev.alloc_shared_zeroed(4 * n_kv_groups * 4, None).unwrap();
         let meta = dev.alloc_shared_zeroed(128 * 4, None).unwrap();
         let partials = dev.alloc_shared_zeroed(prompt_len * n_heads * 16 * (hd + 2) * 4, None).unwrap();
         let gate_dummy = dev.alloc_shared_zeroed(16, None).unwrap();
@@ -2698,6 +2713,103 @@ mod tests {
             assert_eq!(got_b3[i], got_b3[q_dim + i], "B=3 slot 1 shared-prefix mismatch at {i}");
             assert_eq!(got_b3[i], got_b3[2 * q_dim + i], "B=3 slot 2 shared-prefix mismatch at {i}");
         }
+
+        // Verify Flash vs Split-KV parity AND accuracy vs exact FP16 reference under ±35 RoPE K outliers!
+        let q_ref_buf = dev.alloc_shared_init(&q_pf, None).unwrap();
+        let k_ref_buf = dev.alloc_shared_init(&k_pf, None).unwrap();
+        let kv_k_f16 = dev.alloc_shared_zeroed(cap * kv_dim * 2, None).unwrap();
+        let kv_v_f16 = dev.alloc_shared_zeroed(cap * kv_dim * 2, None).unwrap();
+        let node_k_f16 = dev.alloc_shared_zeroed(4 * kv_dim * 2, None).unwrap();
+        let node_v_f16 = dev.alloc_shared_zeroed(4 * kv_dim * 2, None).unwrap();
+        let out_f16 = dev.alloc_shared_zeroed(prompt_len * q_dim * 4, None).unwrap();
+        let qk_f16_p = GlmQkRopeKvParams {
+            n_tok: prompt_len as u32,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            hd: hd as u32,
+            rope_dim: hd as u32,
+            q_stride: q_dim as u32,
+            k_stride: kv_dim as u32,
+            v_stride: kv_dim as u32,
+            kv_dim: kv_dim as u32,
+            kv_slot_stride: (cap * kv_dim) as u32,
+            pos0: 0,
+            slot0: 0,
+            mode: 0,
+            is_swa: 0,
+            eps: 1e-6,
+            _pad0: GLM_ROPE_NONE,
+        };
+        let attn_f16_p = GlmAttnParams {
+            n_tok: prompt_len as u32,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            hd: hd as u32,
+            q_stride: q_dim as u32,
+            gate_stride: 0,
+            out_stride: q_dim as u32,
+            kv_dim: kv_dim as u32,
+            kv_slot_stride: (cap * kv_dim) as u32,
+            pos0: 0,
+            slot0: 0,
+            sliding_window: 0,
+            is_swa: 0,
+            mode: 0,
+            n_splits: 1,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_q4_f16_ref")).unwrap();
+        ops.qk_norm_rope_kv(
+            &cmd, &q_ref_buf.full_view(), &k_ref_buf.full_view(), &v_buf.full_view(),
+            &qn_buf.full_view(), &kn_buf.full_view(), &rf_buf.full_view(),
+            &kv_k_f16.full_view(), &kv_v_f16.full_view(), &node_k_f16.full_view(), &node_v_f16.full_view(),
+            &meta.full_view(), qk_f16_p,
+        ).unwrap();
+        cmd.memory_barrier_buffers();
+        ops.attn_gated(
+            &cmd, &q_ref_buf.full_view(), &kv_k_f16.full_view(), &kv_v_f16.full_view(),
+            &node_k_f16.full_view(), &node_v_f16.full_view(), &meta.full_view(),
+            &partials.full_view(), &gate_dummy.full_view(), &out_f16.full_view(), attn_f16_p,
+        ).unwrap();
+        cmd.commit_and_wait().unwrap();
+
+        // Also run explicit non-flash `glm_attn_split_q4` + `glm_attn_merge` directly!
+        let out_split = dev.alloc_shared_zeroed(prompt_len * q_dim * 4, None).unwrap();
+        let cmd = CommandBatch::begin(&dev, None, Some("v5_q4_split")).unwrap();
+        let pso_sp = ops.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_split_q4")).unwrap();
+        cmd.set_pipeline(&pso_sp);
+        cmd.set_view(0, &q_buf.full_view());
+        cmd.set_view(1, &kv_k.full_view());
+        cmd.set_view(2, &kv_v.full_view());
+        cmd.set_view(3, &kv_ks.full_view());
+        cmd.set_view(4, &kv_vs.full_view());
+        cmd.set_view(5, &kv_sink_k.full_view());
+        cmd.set_view(6, &kv_sink_v.full_view());
+        cmd.set_view(7, &node_k.full_view());
+        cmd.set_view(8, &node_v.full_view());
+        cmd.set_view(9, &node_ks.full_view());
+        cmd.set_view(10, &node_vs.full_view());
+        cmd.set_view(11, &meta.full_view());
+        cmd.set_view(12, &partials.full_view());
+        cmd.set_bytes(13, &attn_p);
+        cmd.dispatch_threadgroups([n_heads as u32, prompt_len as u32, 1], [32, 1, 1]);
+        cmd.memory_barrier_buffers();
+        let pso_mg = ops.cache.get_pipeline(PipelineKey::simple(ShaderSuite::GlimmerOps, "glm_attn_merge")).unwrap();
+        cmd.set_pipeline(&pso_mg);
+        cmd.set_view(0, &partials.full_view());
+        cmd.set_view(1, &gate_dummy.full_view());
+        cmd.set_view(2, &out_split.full_view());
+        cmd.set_bytes(3, &attn_f16_p);
+        cmd.dispatch_threadgroups([n_heads as u32, prompt_len as u32, 1], [32, 1, 1]);
+        cmd.commit_and_wait().unwrap();
+
+        let got_flash = out_pf.read_vec::<f32>(prompt_len * q_dim);
+        let got_split = out_split.read_vec::<f32>(prompt_len * q_dim);
+        let want_f16 = out_f16.read_vec::<f32>(prompt_len * q_dim);
+        let max_flash_vs_split = got_flash.iter().zip(&got_split).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_vs_f16 = got_flash.iter().zip(&want_f16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_flash_vs_split < 2e-3, "KV_Q4 flash vs split mismatch: {max_flash_vs_split}");
+        assert!(max_vs_f16 < 3e-2, "KV_Q4 under ±35 K outliers drifted vs FP16: {max_vs_f16}");
     }
 
     #[test]
@@ -2908,10 +3020,11 @@ mod tests {
             }
         }
 
-        // 3. KV-Express write (Asym INT4 + FP16 sink on pos 0..2).
+        // 3. KV-Express write (Hybrid K-Q8 / V-Q4 per-32-dim + FP16 sink on pos 0..2).
         let n_kv = 2usize;
         let hd = 128usize;
         let kv_dim = n_kv * hd;
+        let n_kv_groups = kv_dim / GLM_KV_Q4_GROUP;
         let k_in = rng.vec(2 * kv_dim, 0.5);
         let v_in = rng.vec(2 * kv_dim, 0.5);
         let kn = vec![1.0f32; hd];
@@ -2920,10 +3033,10 @@ mod tests {
         let vi_b = dev.alloc_shared_init(&v_in, None).unwrap();
         let kn_b = dev.alloc_shared_init(&kn, None).unwrap();
         let rf_b = dev.alloc_shared_init(&rf, None).unwrap();
-        let kv_k = dev.alloc_shared_zeroed(8 * (kv_dim / 2), None).unwrap();
+        let kv_k = dev.alloc_shared_zeroed(8 * kv_dim, None).unwrap();
         let kv_v = dev.alloc_shared_zeroed(8 * (kv_dim / 2), None).unwrap();
-        let kv_ks = dev.alloc_shared_zeroed(8 * n_kv * 4, None).unwrap();
-        let kv_vs = dev.alloc_shared_zeroed(8 * n_kv * 4, None).unwrap();
+        let kv_ks = dev.alloc_shared_zeroed(8 * n_kv_groups * 2, None).unwrap();
+        let kv_vs = dev.alloc_shared_zeroed(8 * n_kv_groups * 4, None).unwrap();
         let sink_k = dev.alloc_shared_zeroed(4 * kv_dim * 2, None).unwrap();
         let sink_v = dev.alloc_shared_zeroed(4 * kv_dim * 2, None).unwrap();
 

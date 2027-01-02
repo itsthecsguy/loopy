@@ -12,7 +12,7 @@ use loopy_metal::glimmer_ops::{
     GlmPostNormResParams, GlmQ8LoraDirectParams, GlmQkRopeKvParams, GlmQkRopeKvQ4Params,
     GlmRmsParams, GlmSwigluParams, GlmV5AttnResParams, GlmV5BoundaryParams,
     GlmV5CopyKvPassParams, GlmV5CopyParams, GlmV5MhcParams, GlmV5OuroGateParams, GlmV5PrmParams,
-    GLM_KV_Q4_SINKS,
+    GLM_KV_Q4_GROUP, GLM_KV_Q4_SINKS,
 };
 use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice};
 
@@ -207,19 +207,24 @@ impl LoopScratch {
                 let cap = scratch.kv_cap_layer[il];
                 let kv_scale_elems = max_batch * cap * cfg.n_kv_heads;
                 if scratch.kv_q4_layer[il] {
-                    let kv_layer_bytes = max_batch * cap * (kv_dim / 2);
-                    let node_layer_bytes = if max_batch == 1 { GLM_MAX_TREE * (kv_dim / 2) } else { 1 };
+                    let k_layer_bytes = max_batch * cap * kv_dim;
+                    let v_layer_bytes = max_batch * cap * (kv_dim / 2);
+                    let node_k_bytes = if max_batch == 1 { GLM_MAX_TREE * kv_dim } else { 1 };
+                    let node_v_bytes = if max_batch == 1 { GLM_MAX_TREE * (kv_dim / 2) } else { 1 };
+                    let n_kv_groups = kv_dim / GLM_KV_Q4_GROUP;
+                    let kv_q4_scale_elems = max_batch * cap * n_kv_groups;
+                    let node_q4_scale_elems = if max_batch == 1 { GLM_MAX_TREE * n_kv_groups } else { 1 };
                     let sink_elems = max_batch * (GLM_KV_Q4_SINKS as usize) * kv_dim;
-                    kv_k.push(kv_buf(kv_layer_bytes, 1, &format!("glm_v5_r{pass_r}_kv_k_q4_{il}"))?);
-                    kv_v.push(kv_buf(kv_layer_bytes, 1, &format!("glm_v5_r{pass_r}_kv_v_q4_{il}"))?);
-                    node_k.push(alloc_priv(node_layer_bytes, 1, &format!("glm_v5_r{pass_r}_node_k_q4_{il}"))?);
-                    node_v.push(alloc_priv(node_layer_bytes, 1, &format!("glm_v5_r{pass_r}_node_v_q4_{il}"))?);
-                    kv_ks.push(Some(kv_buf(kv_scale_elems, 4, &format!("glm_v5_r{pass_r}_kv_ks_q4_{il}"))?));
-                    kv_vs.push(Some(kv_buf(kv_scale_elems, 4, &format!("glm_v5_r{pass_r}_kv_vs_q4_{il}"))?));
+                    kv_k.push(kv_buf(k_layer_bytes, 1, &format!("glm_v5_r{pass_r}_kv_k_q4_{il}"))?);
+                    kv_v.push(kv_buf(v_layer_bytes, 1, &format!("glm_v5_r{pass_r}_kv_v_q4_{il}"))?);
+                    node_k.push(alloc_priv(node_k_bytes, 1, &format!("glm_v5_r{pass_r}_node_k_q4_{il}"))?);
+                    node_v.push(alloc_priv(node_v_bytes, 1, &format!("glm_v5_r{pass_r}_node_v_q4_{il}"))?);
+                    kv_ks.push(Some(kv_buf(kv_q4_scale_elems, 2, &format!("glm_v5_r{pass_r}_kv_ks_q4_{il}"))?));
+                    kv_vs.push(Some(kv_buf(kv_q4_scale_elems, 4, &format!("glm_v5_r{pass_r}_kv_vs_q4_{il}"))?));
                     kv_sink_k.push(Some(kv_buf(sink_elems, 2, &format!("glm_v5_r{pass_r}_kv_sink_k_{il}"))?));
                     kv_sink_v.push(Some(kv_buf(sink_elems, 2, &format!("glm_v5_r{pass_r}_kv_sink_v_{il}"))?));
-                    node_ks.push(Some(alloc_priv(node_scale_elems, 4, &format!("glm_v5_r{pass_r}_node_ks_q4_{il}"))?));
-                    node_vs.push(Some(alloc_priv(node_scale_elems, 4, &format!("glm_v5_r{pass_r}_node_vs_q4_{il}"))?));
+                    node_ks.push(Some(alloc_priv(node_q4_scale_elems, 2, &format!("glm_v5_r{pass_r}_node_ks_q4_{il}"))?));
+                    node_vs.push(Some(alloc_priv(node_q4_scale_elems, 4, &format!("glm_v5_r{pass_r}_node_vs_q4_{il}"))?));
                 } else {
                     let eb = if scratch.kv_q8_layer[il] { 1 } else { 2 };
                     let kv_layer_elems = max_batch * cap * kv_dim;
@@ -439,24 +444,58 @@ impl MetalGlimmerEngine {
             LoopTierOverride::T3 => ResolvedLoopPlan::FixedLoops(3.min(max_cfg)),
             LoopTierOverride::Auto => {
                 let thermal = self.thermal_governor_policy();
-                let (effort_max, mut allow_t0, t0_thresh, gate1_thresh) = match self.loop_effort {
-                    LoopEffortMode::Auto => (2usize, true, 0.50f32, 0.50f32),
-                    LoopEffortMode::Deep => (2usize, false, 1.0f32, 0.75f32),
-                    LoopEffortMode::Max => (3usize, false, 1.0f32, 0.80f32),
-                    LoopEffortMode::Ultra => (3usize, false, 1.0f32, 0.95f32),
-                };
-                if thermal.force_express_r1 {
-                    allow_t0 = v5.kv_express_enabled;
-                }
-                let max_passes = effort_max.min(thermal.max_loop_passes).min(max_cfg).max(1);
-                if sidecar.ouro.is_none() || !v5.has_ouro_gate {
-                    ResolvedLoopPlan::FixedLoops(max_passes)
-                } else {
-                    ResolvedLoopPlan::DynamicOuro {
-                        max_passes,
-                        allow_t0: allow_t0 && v5.kv_express_enabled && !v5.effective_kv_express_layers().is_empty(),
-                        t0_thresh,
-                        gate1_thresh,
+                let has_ouro = sidecar.ouro.is_some() && v5.has_ouro_gate;
+                let has_t0 = v5.kv_express_enabled && !v5.effective_kv_express_layers().is_empty();
+                match self.loop_effort {
+                    LoopEffortMode::Auto => {
+                        let max_passes = 2usize.min(thermal.max_loop_passes).min(max_cfg).max(1);
+                        if !has_ouro {
+                            ResolvedLoopPlan::FixedLoops(max_passes)
+                        } else {
+                            // Stage 3 calibrated Ouro exit probabilities average p_t0=0.071,
+                            // p_t1=0.621, p_t2=0.911: threshold 0.60 keeps ~80% of easy tokens
+                            // at fast T1 while escalating genuinely uncertain tokens to T2
+                            // (live M6: easy 1.15 -> math 1.22 -> hard 1.27 avg passes).
+                            let gate1_thresh = std::env::var("LOOPY_OURO_GATE1_THRESH")
+                                .ok()
+                                .and_then(|v| v.trim().parse::<f32>().ok())
+                                .unwrap_or(0.60)
+                                .clamp(0.0, 1.0);
+                            ResolvedLoopPlan::DynamicOuro {
+                                max_passes,
+                                allow_t0: has_t0,
+                                t0_thresh: 0.50,
+                                gate1_thresh,
+                            }
+                        }
+                    }
+                    LoopEffortMode::Deep => {
+                        // Deep -> T2 (60L), thermally clamped to T1 under Critical.
+                        let max_passes = 2usize.min(thermal.max_loop_passes).min(max_cfg).max(1);
+                        if thermal.force_express_r1 && has_ouro && has_t0 {
+                            ResolvedLoopPlan::DynamicOuro {
+                                max_passes,
+                                allow_t0: true,
+                                t0_thresh: 0.50,
+                                gate1_thresh: 1.0,
+                            }
+                        } else {
+                            ResolvedLoopPlan::FixedLoops(max_passes)
+                        }
+                    }
+                    LoopEffortMode::Max | LoopEffortMode::Ultra => {
+                        // Max / Ultra -> T3 (84L), thermally clamped Serious<=T2, Critical<=T1.
+                        let max_passes = 3usize.min(thermal.max_loop_passes).min(max_cfg).max(1);
+                        if thermal.force_express_r1 && has_ouro && has_t0 {
+                            ResolvedLoopPlan::DynamicOuro {
+                                max_passes,
+                                allow_t0: true,
+                                t0_thresh: 0.50,
+                                gate1_thresh: 1.0,
+                            }
+                        } else {
+                            ResolvedLoopPlan::FixedLoops(max_passes)
+                        }
                     }
                 }
             }

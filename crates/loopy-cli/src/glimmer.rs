@@ -182,7 +182,9 @@ pub(crate) mod backend {
             engine.n_resident_layers(),
             engine.n_streamed_layers(),
             engine.device_bytes()? as f64 / (1u64 << 30) as f64,
-            if !engine.kv_q8_enabled() {
+            if engine.kv_q4_enabled() {
+                "k8v4"
+            } else if !engine.kv_q8_enabled() {
                 "f16"
             } else if engine.options().kv_q8_hybrid {
                 "q8-hybrid"

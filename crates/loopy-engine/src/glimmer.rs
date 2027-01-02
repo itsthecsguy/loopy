@@ -23,7 +23,8 @@ use loopy_metal::glimmer_dflash2::{
 use loopy_metal::glimmer_ops::{
     GlimmerOps, GlmArgmaxParams, GlmAttnParams, GlmAttnQ4Params, GlmCopyTapParams,
     GlmPostNormResParams, GlmQkRopeKvParams, GlmQkRopeKvQ4Params, GlmRmsParams, GlmSwigluParams,
-    GlmTreeCommitParams, GLM_KV_Q4_SINKS, GLM_METAL_ARGMAX_TGS, GLM_METAL_TREE_DEPTH,
+    GlmTreeCommitParams, GLM_KV_Q4_GROUP, GLM_KV_Q4_SINKS, GLM_METAL_ARGMAX_TGS,
+    GLM_METAL_TREE_DEPTH,
 };
 use loopy_metal::inkling2_quant::Inkling2QuantKernels;
 use loopy_metal::q4q_nax::NaxQuant;
@@ -1559,19 +1560,25 @@ impl MetalGlimmerEngine {
             let cap = kv_cap_layer[il];
             let kv_scale_elems = max_batch * cap * cfg.n_kv_heads;
             if kv_q4_layer[il] {
-                let kv_layer_bytes = max_batch * cap * (kv_dim / 2);
-                let node_layer_bytes = if max_batch == 1 { GLM_MAX_TREE * (kv_dim / 2) } else { 1 };
+                // Hybrid K-Q8 / V-Q4 (per-32-dim group) + exact FP16 sinks 0..3.
+                let k_layer_bytes = max_batch * cap * kv_dim;
+                let v_layer_bytes = max_batch * cap * (kv_dim / 2);
+                let node_k_bytes = if max_batch == 1 { GLM_MAX_TREE * kv_dim } else { 1 };
+                let node_v_bytes = if max_batch == 1 { GLM_MAX_TREE * (kv_dim / 2) } else { 1 };
+                let n_kv_groups = kv_dim / GLM_KV_Q4_GROUP;
+                let kv_q4_scale_elems = max_batch * cap * n_kv_groups;
+                let node_q4_scale_elems = if max_batch == 1 { GLM_MAX_TREE * n_kv_groups } else { 1 };
                 let sink_elems = max_batch * (GLM_KV_Q4_SINKS as usize) * kv_dim;
-                kv_k.push(kv_buf(kv_layer_bytes, 1, &format!("glm_kv_k_q4_{il}"))?);
-                kv_v.push(kv_buf(kv_layer_bytes, 1, &format!("glm_kv_v_q4_{il}"))?);
-                node_k.push(alloc_priv(node_layer_bytes, 1, &format!("glm_node_k_q4_{il}"))?);
-                node_v.push(alloc_priv(node_layer_bytes, 1, &format!("glm_node_v_q4_{il}"))?);
-                kv_ks.push(Some(kv_buf(kv_scale_elems, 4, &format!("glm_kv_ks_q4_{il}"))?));
-                kv_vs.push(Some(kv_buf(kv_scale_elems, 4, &format!("glm_kv_vs_q4_{il}"))?));
+                kv_k.push(kv_buf(k_layer_bytes, 1, &format!("glm_kv_k_q4_{il}"))?);
+                kv_v.push(kv_buf(v_layer_bytes, 1, &format!("glm_kv_v_q4_{il}"))?);
+                node_k.push(alloc_priv(node_k_bytes, 1, &format!("glm_node_k_q4_{il}"))?);
+                node_v.push(alloc_priv(node_v_bytes, 1, &format!("glm_node_v_q4_{il}"))?);
+                kv_ks.push(Some(kv_buf(kv_q4_scale_elems, 2, &format!("glm_kv_ks_q4_{il}"))?));
+                kv_vs.push(Some(kv_buf(kv_q4_scale_elems, 4, &format!("glm_kv_vs_q4_{il}"))?));
                 kv_sink_k.push(Some(kv_buf(sink_elems, 2, &format!("glm_kv_sink_k_{il}"))?));
                 kv_sink_v.push(Some(kv_buf(sink_elems, 2, &format!("glm_kv_sink_v_{il}"))?));
-                node_ks.push(Some(alloc_priv(node_scale_elems, 4, &format!("glm_node_ks_q4_{il}"))?));
-                node_vs.push(Some(alloc_priv(node_scale_elems, 4, &format!("glm_node_vs_q4_{il}"))?));
+                node_ks.push(Some(alloc_priv(node_q4_scale_elems, 2, &format!("glm_node_ks_q4_{il}"))?));
+                node_vs.push(Some(alloc_priv(node_q4_scale_elems, 4, &format!("glm_node_vs_q4_{il}"))?));
             } else {
                 let eb = if kv_q8_layer[il] { 1 } else { 2 };
                 let kv_layer_elems = max_batch * cap * kv_dim;
@@ -2560,6 +2567,10 @@ impl MetalGlimmerEngine {
         self.scratch.kv_q8
     }
 
+    pub fn kv_q4_enabled(&self) -> bool {
+        self.scratch.kv_q4
+    }
+
     pub fn head_disk_refine_enabled(&self) -> bool {
         self.weights.output_disk_backed
     }
@@ -2790,6 +2801,28 @@ impl MetalGlimmerEngine {
     #[inline]
     pub fn thermal_governor_policy(&self) -> ThermalGovernorPolicy {
         thermal_governor_policy(self.thermal_level())
+    }
+
+    /// Decides whether the EXL3 LM head should run the 2-stage coarse 1-bit `top_m=64` shortlist.
+    /// On Qwen3, auto-H1B is disabled by default (only enabled when `LOOPY_GLIMMER_HEAD_2STAGE=1`
+    /// is explicitly set); on Muse-Glimmer (non-Qwen3), preserves auto-H1B for plain `hn < 8`.
+    #[inline]
+    pub(crate) fn exl3_use_h1b_shortlist(
+        is_qwen3: bool,
+        force_full_logits: bool,
+        hn: usize,
+        has_drafter: bool,
+        env_val: Option<&str>,
+    ) -> bool {
+        if force_full_logits || hn >= 8 {
+            return false;
+        }
+        let h1b_forced = matches!(env_val.map(str::trim), Some("1" | "true" | "on"));
+        if is_qwen3 {
+            h1b_forced
+        } else {
+            !has_drafter || h1b_forced
+        }
     }
 
     /// Live speculative tree-node cap respecting BOTH `set_thermal_level` and lock-free
@@ -4472,17 +4505,19 @@ impl MetalGlimmerEngine {
             let mut pending_disk_head = false;
             let exl3_x_rot_v = full_view(&self.scratch.exl3_x_rot);
             if let Some(head_exl3) = self.weights.output.to_exl3_mat(full_view(&self.scratch.logits), vocab) {
-                let h1b_forced = matches!(
-                    std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok().as_deref().map(str::trim),
-                    Some("1" | "true" | "on")
+                let env_2s = std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok();
+                // On Qwen3, disable auto-H1B `top_m=64` shortlist by default (only enable when
+                // `LOOPY_GLIMMER_HEAD_2STAGE=1` is explicitly set): full EXL3 `lm_head` gives
+                // 100% bit-exact parity vs DFlash-2, avoids missing `</think>`, is faster, and
+                // saves ~50 MiB GPU RAM. Keep Glimmer 30B default behavior untouched.
+                let use_h1b = Self::exl3_use_h1b_shortlist(
+                    cfg.is_qwen3(),
+                    force_full_logits,
+                    hn,
+                    self.drafter.is_some(),
+                    env_2s.as_deref(),
                 );
-                // Auto-enable `<= 60 MiB` H1B top_m=64 + rb-dedup shortlist for T < 8 plain decode
-                // (`drafter.is_none()`), and use exact full NAX head at T >= 8 (and whenever a
-                // drafter is attached unless forced) so plain vs DFlash-2 maintain 100% bitwise parity!
-                let h1b_exl3 = if !force_full_logits
-                    && hn < 8
-                    && (self.drafter.is_none() || h1b_forced)
-                {
+                let h1b_exl3 = if use_h1b {
                     self.weights.output_1b.as_ref()
                 } else {
                     None
@@ -5314,7 +5349,8 @@ impl MetalGlimmerEngine {
     fn kv_row_bytes(&self, il: usize) -> usize {
         let cfg = self.weights.config();
         let base = if self.scratch.kv_q4_layer[il] {
-            cfg.kv_dim() + 8 * cfg.n_kv_heads
+            let n_groups = cfg.kv_dim() / GLM_KV_Q4_GROUP;
+            cfg.kv_dim() + cfg.kv_dim() / 2 + n_groups * 6
         } else if self.scratch.kv_q8_layer[il] {
             2 * cfg.kv_dim() + 4 * cfg.n_kv_heads
         } else {
@@ -5333,17 +5369,18 @@ impl MetalGlimmerEngine {
         let end = self.slot_seq_len[0];
         let low = if is_swa { self.kv_low } else { 0 };
         let sc = &mut self.scratch;
-        let (kv_row, scale_row) = if sc.kv_q4_layer[il] {
-            (kv_dim / 2, heads * 4)
+        let (k_row, v_row, ks_row, vs_row) = if sc.kv_q4_layer[il] {
+            let n_groups = kv_dim / GLM_KV_Q4_GROUP;
+            (kv_dim, kv_dim / 2, n_groups * 2, n_groups * 4)
         } else if sc.kv_q8_layer[il] {
-            (kv_dim, heads * 2)
+            (kv_dim, kv_dim, heads * 2, heads * 2)
         } else {
-            (kv_dim * 2, 0)
+            (kv_dim * 2, kv_dim * 2, 0, 0)
         };
-        let mut bufs: Vec<(&mut Arc<MetalBuffer>, usize)> = vec![(&mut sc.kv_k[il], kv_row), (&mut sc.kv_v[il], kv_row)];
-        if scale_row > 0 {
-            bufs.extend(sc.kv_ks[il].as_mut().map(|b| (b, scale_row)));
-            bufs.extend(sc.kv_vs[il].as_mut().map(|b| (b, scale_row)));
+        let mut bufs: Vec<(&mut Arc<MetalBuffer>, usize)> = vec![(&mut sc.kv_k[il], k_row), (&mut sc.kv_v[il], v_row)];
+        if ks_row > 0 {
+            bufs.extend(sc.kv_ks[il].as_mut().map(|b| (b, ks_row)));
+            bufs.extend(sc.kv_vs[il].as_mut().map(|b| (b, vs_row)));
         }
         let sc_old: usize = bufs.iter().map(|(b, _)| b.len()).sum();
         let mut lsc_old = 0usize;
@@ -5351,16 +5388,16 @@ impl MetalGlimmerEngine {
             if let Some(c) = lsc.core_offset(il) {
                 for pass_kv in &mut lsc.per_pass_kv {
                     lsc_old += pass_kv.kv_k[c].len() + pass_kv.kv_v[c].len();
-                    bufs.push((&mut pass_kv.kv_k[c], kv_row));
-                    bufs.push((&mut pass_kv.kv_v[c], kv_row));
-                    if scale_row > 0 {
+                    bufs.push((&mut pass_kv.kv_k[c], k_row));
+                    bufs.push((&mut pass_kv.kv_v[c], v_row));
+                    if ks_row > 0 {
                         if let Some(b) = pass_kv.kv_ks[c].as_mut() {
                             lsc_old += b.len();
-                            bufs.push((b, scale_row));
+                            bufs.push((b, ks_row));
                         }
                         if let Some(b) = pass_kv.kv_vs[c].as_mut() {
                             lsc_old += b.len();
-                            bufs.push((b, scale_row));
+                            bufs.push((b, vs_row));
                         }
                     }
                 }
@@ -6938,7 +6975,12 @@ impl MetalGlimmerEngine {
         };
 
         if let Some(head_exl3) = self.weights.output.to_exl3_mat(full_view(&dfl.logits), vocab) {
-            if let Some(h1b) = self.weights.output_1b.as_ref().filter(|_| n_slots < 8) {
+            let h1b_forced = matches!(
+                std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok().as_deref().map(str::trim),
+                Some("1" | "true" | "on")
+            );
+            let allow_h1b = n_slots < 8 && (!self.weights.config().is_qwen3() || h1b_forced);
+            if let Some(h1b) = self.weights.output_1b.as_ref().filter(|_| allow_h1b) {
                 let cand_ids_v = full_view(&dfl.cand_ids);
                 let cand_logits_v = full_view(&dfl.cand_logits);
                 let m_cand = h1b.n_tg * h1b.k_tg;
@@ -9066,5 +9108,36 @@ mod tests {
             assert_eq!(tok2_orig, tok2_rest, "restored FORMAT=2 Q4 KV must match bit-for-bit!");
         }
         remove_saved_context(&ctx_path);
+    }
+
+    #[test]
+    fn qwen3_disables_auto_h1b_head_2stage_unless_explicitly_requested() {
+        use crate::glimmer_weights::exl3_head_2stage_enabled;
+
+        // Real Qwen3-4B dimensions: vocab=151936, d=2560, 4-bit EXL3 lm_head (~194 MiB).
+        let vocab = 151_936usize;
+        let cols = 2560usize;
+        let full_bytes = (vocab.next_multiple_of(128) * cols) / 2;
+        let shortlist_64_bytes = 64 * (128 * cols) / 2;
+
+        // Qwen3 MUST default to false when env is unset or explicitly 0, and true ONLY on explicit opt-in.
+        assert!(!exl3_head_2stage_enabled(true, vocab, cols, full_bytes, shortlist_64_bytes, None));
+        assert!(!exl3_head_2stage_enabled(true, vocab, cols, full_bytes, shortlist_64_bytes, Some("0")));
+        assert!(exl3_head_2stage_enabled(true, vocab, cols, full_bytes, shortlist_64_bytes, Some("1")));
+        assert!(exl3_head_2stage_enabled(true, vocab, cols, full_bytes, shortlist_64_bytes, Some("true")));
+
+        // Runtime dispatch helper also defaults to false on Qwen3 unless explicitly forced.
+        assert!(!MetalGlimmerEngine::exl3_use_h1b_shortlist(true, false, 1, false, None));
+        assert!(!MetalGlimmerEngine::exl3_use_h1b_shortlist(true, false, 1, false, Some("0")));
+        assert!(MetalGlimmerEngine::exl3_use_h1b_shortlist(true, false, 1, false, Some("1")));
+        assert!(!MetalGlimmerEngine::exl3_use_h1b_shortlist(true, false, 8, false, Some("1")));
+        assert!(!MetalGlimmerEngine::exl3_use_h1b_shortlist(true, true, 1, false, Some("1")));
+
+        // Muse-Glimmer (non-Qwen3) preserves its default auto-enable behavior untouched.
+        assert!(exl3_head_2stage_enabled(false, vocab, cols, full_bytes, shortlist_64_bytes, None));
+        assert!(!exl3_head_2stage_enabled(false, vocab, cols, full_bytes, shortlist_64_bytes, Some("0")));
+        assert!(MetalGlimmerEngine::exl3_use_h1b_shortlist(false, false, 1, false, None));
+        assert!(!MetalGlimmerEngine::exl3_use_h1b_shortlist(false, false, 1, true, None));
+        assert!(MetalGlimmerEngine::exl3_use_h1b_shortlist(false, false, 1, true, Some("1")));
     }
 }

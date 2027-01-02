@@ -1984,16 +1984,44 @@ fn exl3_layer_mat_bytes(ckpt: &Exl3Checkpoint, pack: Option<&LoopyPack>, il: usi
     sum
 }
 
+/// Decides whether to build/load the 1-bit coarse `H1B2` sidecar for an EXL3 `lm_head`.
+/// On Qwen3 (`is_qwen3 == true`), auto-H1B is disabled by default (full `lm_head` is faster,
+/// uses ~50 MiB less GPU RAM, and avoids `top_m=64` shortlist misses on `</think>` / special tokens);
+/// only enable when `LOOPY_GLIMMER_HEAD_2STAGE=1` is explicitly requested.
+/// On Muse-Glimmer (non-Qwen3), preserves the existing auto-enable heuristic for large vocabs.
+pub(crate) fn exl3_head_2stage_enabled(
+    is_qwen3: bool,
+    vocab: usize,
+    cols: usize,
+    full_bytes: usize,
+    shortlist_64_bytes: usize,
+    env_val: Option<&str>,
+) -> bool {
+    match env_val.map(str::trim) {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => {
+            if is_qwen3 || vocab < 32768 {
+                false
+            } else {
+                let h1b_bytes = (vocab * cols) / 8 + vocab * 4;
+                (h1b_bytes + shortlist_64_bytes) * 4 < full_bytes * 3
+            }
+        }
+    }
+}
+
 /// 1-bit coarse `H1B2` sidecar for an EXL3 `lm_head`, enabling
 /// `head_coarse_1b` -> `exl3_shortlist_filter_dedup` (`top_m=64` + `rb` dedup) ->
 /// `exl3_lm_head_shortlist_dedup` -> `exl3_topk_candidates` (<= 60 MiB DRAM read at T=1!).
-/// Auto-enabled for real LLM vocabs (`vocab >= 32768`) when 2-stage DRAM traffic is < 75% of the
-/// full EXL3 head; override with `LOOPY_GLIMMER_HEAD_2STAGE=0` or `1`.
+/// Disabled by default on Qwen3 (require explicit `LOOPY_GLIMMER_HEAD_2STAGE=1`); auto-enabled
+/// for non-Qwen3 large vocabs (`vocab >= 32768`) when 2-stage DRAM traffic is < 75% of full head.
 fn build_or_load_head_1b_exl3(
     device: &MetalDevice,
     ckpt: &Exl3Checkpoint,
     pack: Option<&LoopyPack>,
     output: &GlimmerMat,
+    is_qwen3: bool,
     extra: &mut Vec<Arc<MetalBuffer>>,
 ) -> Result<Option<Head1bWeights>> {
     let vocab = output.rows as usize;
@@ -2005,20 +2033,16 @@ fn build_or_load_head_1b_exl3(
         return Ok(None);
     }
     let env_opt = std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok();
-    let enabled = match env_opt.as_deref().map(str::trim) {
-        Some("1" | "true" | "on") => true,
-        Some("0" | "false" | "off") => false,
-        _ => {
-            if vocab < 32768 {
-                false
-            } else {
-                let full_bytes = exl3_meta.rate.wire_bytes(exl3_meta.padded_rows, cols as u32);
-                let h1b_bytes = (vocab * cols) / 8 + vocab * 4;
-                let shortlist_64_bytes = 64 * exl3_meta.rate.wire_bytes(EXL3_ROWS as u32, cols as u32);
-                (h1b_bytes + shortlist_64_bytes) * 4 < full_bytes * 3
-            }
-        }
-    };
+    let full_bytes = exl3_meta.rate.wire_bytes(exl3_meta.padded_rows, cols as u32);
+    let shortlist_64_bytes = 64 * exl3_meta.rate.wire_bytes(EXL3_ROWS as u32, cols as u32);
+    let enabled = exl3_head_2stage_enabled(
+        is_qwen3,
+        vocab,
+        cols,
+        full_bytes,
+        shortlist_64_bytes,
+        env_opt.as_deref(),
+    );
     if !enabled {
         return Ok(None);
     }
@@ -2434,6 +2458,7 @@ fn build_or_load_head_1b_forced(
     gguf: &GgufFile,
     output: &GlimmerMat,
     force_enable: bool,
+    is_qwen3: bool,
     extra: &mut Vec<Arc<MetalBuffer>>,
 ) -> Result<Option<Head1bWeights>> {
     let env = std::env::var("LOOPY_GLIMMER_HEAD_2STAGE").ok();
@@ -2444,7 +2469,7 @@ fn build_or_load_head_1b_forced(
     if force_off
         || !cols.is_multiple_of(256)
         || !supports_glimmer_head(output.ty, force_enable)
-        || (!force_on && vocab < 4096)
+        || (!force_on && (is_qwen3 || vocab < 4096))
     {
         return Ok(None);
     }
@@ -3386,7 +3411,14 @@ impl GlimmerWeights {
         } else {
             token_embd.clone()
         };
-        let output_1b = build_or_load_head_1b_forced(&device, &gguf, &output, disk_head_eligible, &mut l.extra)?;
+        let output_1b = build_or_load_head_1b_forced(
+            &device,
+            &gguf,
+            &output,
+            disk_head_eligible,
+            config.is_qwen3(),
+            &mut l.extra,
+        )?;
         let output_disk_backed = disk_head_eligible && output_1b.is_some();
         if let Some(ref h1b) = output_1b {
             gpu_bytes += h1b.bytes;
@@ -4213,8 +4245,14 @@ impl GlimmerWeights {
                 reason: "EXL3 checkpoint missing lm_head (and tie_word_embeddings is false)".into(),
             });
         };
-        let output_1b =
-            build_or_load_head_1b_exl3(&device, &ckpt, pack.as_deref(), &output, &mut extra)?;
+        let output_1b = build_or_load_head_1b_exl3(
+            &device,
+            &ckpt,
+            pack.as_deref(),
+            &output,
+            config.is_qwen3(),
+            &mut extra,
+        )?;
         if let Some(ref h1b) = output_1b {
             gpu_bytes += h1b.bytes;
         }

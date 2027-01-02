@@ -81,7 +81,7 @@ impl Section<'_> {
     }
 }
 
-/// The buffers of one layer: K, V and optional scales (`f16` for INT8, `half2` for Asym INT4).
+/// The buffers of one layer: K, V and optional scales (`f16` for INT8, per-32-dim `half`/`half2` for Hybrid K-Q8/V-Q4).
 fn layer_sections(
     bufs: [Option<&Arc<MetalBuffer>>; 4],
     kv_dim: usize,
@@ -90,14 +90,14 @@ fn layer_sections(
     keep: Range<usize>,
     is_q4: bool,
 ) -> impl Iterator<Item = Section<'_>> {
-    let (kv_row, scale_row) = if is_q4 {
-        (kv_dim / 2, 4 * heads)
+    let rows = if is_q4 {
+        let n_groups = kv_dim / GLM_KV_Q4_GROUP;
+        [kv_dim, kv_dim / 2, n_groups * 2, n_groups * 4]
     } else if bufs[2].is_some() {
-        (kv_dim, 2 * heads)
+        [kv_dim, kv_dim, 2 * heads, 2 * heads]
     } else {
-        (2 * kv_dim, 0)
+        [2 * kv_dim, 2 * kv_dim, 0, 0]
     };
-    let rows = [kv_row, kv_row, scale_row, scale_row];
     bufs.into_iter().zip(rows).filter_map(move |(buf, row)| Some(Section { buf: buf?, row, cap, keep: keep.clone() }))
 }
 
@@ -271,7 +271,8 @@ impl MetalGlimmerEngine {
                 .zip(&cfg.layer_is_swa)
                 .map(|((&q8, &q4), &swa)| {
                     if q4 {
-                        4u8 + 2 * swa as u8
+                        // Tag 8 = Hybrid K-Q8 / V-Q4 per-32-dim layout (distinct from legacy tag 4).
+                        8u8 + 2 * swa as u8
                     } else {
                         q8 as u8 + 2 * swa as u8
                     }
