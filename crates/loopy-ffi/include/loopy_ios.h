@@ -395,6 +395,12 @@ void loopy_glimmer_signal_memory_warning(void);
  */
 void loopy_glimmer_set_thermal_state(LoopyGlimmerHandle* handle, uint32_t thermal_state);
 
+/**
+ * Thread-safe: call when the user or thermal governor changes reasoning effort, even while a reply is running:
+ * 0 or 8 = Auto (low), 32 = Deep (medium), 256 = Max (high), 512 = Ultra (xhigh).
+ */
+void loopy_glimmer_set_reasoning_strength(LoopyGlimmerHandle* handle, uint32_t reasoning_strength);
+
 #ifdef __cplusplus
 }
 #endif

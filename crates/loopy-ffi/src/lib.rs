@@ -110,8 +110,21 @@ pub struct LoopyGlimmerHandle {
     thermal_level: Arc<std::sync::atomic::AtomicU32>,
     /// Last thermal state synced into `engine.set_thermal_level(...)`.
     applied_thermal_level: u32,
+    /// Lock-free reasoning strength (0 = low / 8, 32 = deep, 256 = max, 512 = ultra), updated
+    /// concurrently from iOS UI / thermal state without blocking inference.
+    reasoning_strength: Arc<std::sync::atomic::AtomicU32>,
+    /// Last resolved reasoning strength synced into `engine.set_loop_effort(...)` and `prompt`.
+    last_reasoning_strength: u32,
     /// Memory state just before the model was loaded, for the test report.
     before_load: MemSnapshot,
+}
+
+fn resolve_reasoning_strength(reasoning_strength: u32) -> u32 {
+    if reasoning_strength > 0 {
+        reasoning_strength
+    } else {
+        glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
+    }
 }
 
 impl LoopyGlimmerHandle {
@@ -123,6 +136,20 @@ impl LoopyGlimmerHandle {
             self.applied_thermal_level = level;
         }
         level
+    }
+
+    /// Applies any lock-free reasoning-strength update posted via `loopy_glimmer_set_reasoning_strength`.
+    fn sync_reasoning_strength(&mut self) -> u32 {
+        let effective_rs = resolve_reasoning_strength(
+            self.reasoning_strength.load(std::sync::atomic::Ordering::Acquire),
+        );
+        if effective_rs != self.last_reasoning_strength {
+            self.engine
+                .set_loop_effort(LoopEffortMode::from_reasoning_strength(effective_rs));
+            self.prompt.set_reasoning_strength(effective_rs);
+            self.last_reasoning_strength = effective_rs;
+        }
+        effective_rs
     }
     /// The start that all conversations share.
     fn start_ids(&self) -> Result<Vec<u32>, (i32, String)> {
@@ -137,6 +164,7 @@ impl LoopyGlimmerHandle {
 
     fn warm_up(&mut self, ids: &[u32]) -> Result<(), loopy_engine::EngineError> {
         self.sync_thermal_level();
+        self.sync_reasoning_strength();
         let engine = &mut self.engine;
         let run = engine.reset().and_then(|()| {
             let tok = engine.prefill(ids)?;
@@ -161,6 +189,7 @@ impl LoopyGlimmerHandle {
     /// Empties the context except for the system prompt, which starts the next conversation too. After a
     /// long chat it is only kept if the sliding-window layers still hold all of it.
     fn new_chat(&mut self) {
+        self.sync_reasoning_strength();
         self.prompt.new_chat();
         if let Ok(mut ids) = self.start_ids() {
             // `reuse_prefix` always leaves the last token to be read.
@@ -262,6 +291,7 @@ impl LoopyGlimmerHandle {
 
         self.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         self.sync_thermal_level();
+        self.sync_reasoning_strength();
         self.engine.set_active(true);
         self.unsaved = None;
         let cached = self.engine.reuse_prefix(ids)?;
@@ -273,6 +303,7 @@ impl LoopyGlimmerHandle {
             || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
         while !cancelled && rest.len() > chunk {
             self.sync_thermal_level();
+            self.sync_reasoning_strength();
             match self.engine.feed(&rest[..chunk]) {
                 Ok(()) => {}
                 Err(loopy_engine::EngineError::Cancelled) => {
@@ -287,8 +318,9 @@ impl LoopyGlimmerHandle {
         }
         let feed_secs = t0.elapsed().as_secs_f64();
 
-        // Apply any mid-prefill thermal escalation before choosing the speculative draft width.
+        // Apply any mid-prefill thermal escalation or effort change before choosing the speculative draft width.
         self.sync_thermal_level();
+        self.sync_reasoning_strength();
         // On iOS with active Metal 4 NAX (`q4q_nax_reg`, `NAX_M=16`), draft the full 15-token
         // DFlash-2 block (`T=16`); without NAX `reg`, cap at 7 (`T=8`) for RT=1 `q4q_mma`.
         let draft_len = self.engine.recommended_draft_len();
@@ -1141,11 +1173,7 @@ impl GlimmerFiles {
         stop_ids.extend(tokenizer.token_to_id("<|eot|>").filter(|id| !stop_ids.contains(id)));
         stop_ids.retain(|&id| Some(id) != eom);
 
-        let reasoning_strength = if self.cfg.reasoning_strength > 0 {
-            self.cfg.reasoning_strength
-        } else {
-            glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH)
-        };
+        let reasoning_strength = resolve_reasoning_strength(self.cfg.reasoning_strength);
         engine.set_loop_effort(LoopEffortMode::from_reasoning_strength(reasoning_strength));
         let mut prompt = ChatPrompt::new_for_arch(tokenizer, reasoning_strength, engine.config().is_qwen3());
         prompt.shorten_long = self.cfg.shorten_long_messages != 0;
@@ -1162,6 +1190,8 @@ impl GlimmerFiles {
             cancel,
             thermal_level,
             applied_thermal_level: 0,
+            reasoning_strength: Arc::new(std::sync::atomic::AtomicU32::new(reasoning_strength)),
+            last_reasoning_strength: reasoning_strength,
             before_load: self.before_load,
         })
     }
@@ -1449,6 +1479,7 @@ pub unsafe extern "C" fn loopy_glimmer_generate(
         return -2;
     };
     let h = &mut *handle;
+    h.sync_reasoning_strength();
     let ids = if h.raw_prompt {
         h.prompt.encode(prompt_str)
     } else {
@@ -1484,6 +1515,7 @@ pub unsafe extern "C" fn loopy_glimmer_warm_up(
         return -1;
     }
     let h = &mut *handle;
+    h.sync_reasoning_strength();
     h.unsaved = None;
     h.autotune();
     let res = h.start_ids().and_then(|ids| {
@@ -1537,6 +1569,7 @@ pub unsafe extern "C" fn loopy_glimmer_chat_with_restore_check(
         chat.push((role, text));
     }
     let h = &mut *handle;
+    h.sync_reasoning_strength();
     let check = || keep_restoring.is_none_or(|cb| cb(user_data));
     let res = h.chat_prompt(&chat, check).and_then(|ids| {
         h.run(&ids, max_new_tokens, on_token, user_data, out_stats)?;
@@ -1685,6 +1718,19 @@ pub unsafe extern "C" fn loopy_glimmer_set_thermal_state(
         (*handle)
             .thermal_level
             .store(thermal_state, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn loopy_glimmer_set_reasoning_strength(
+    handle: *mut LoopyGlimmerHandle,
+    reasoning_strength: u32,
+) {
+    if !handle.is_null() {
+        (*handle).reasoning_strength.store(
+            resolve_reasoning_strength(reasoning_strength),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 }
 
@@ -3903,6 +3949,48 @@ mod tests {
             assert_eq!(out_slim, out, "slim looped EXL3 output must match full looped EXL3 bit-for-bit");
             assert_eq!(st_slim.loop_tier_counts, st.loop_tier_counts);
             assert!((st_slim.loop_avg_passes - st.loop_avg_passes).abs() < 1e-6);
+
+            // Live effort switching on the same looped v5 handle must change loop depth immediately
+            // without recreating the handle (Max 3.00 -> Deep 2.00 -> Ultra 3.00).
+            loopy_glimmer_set_reasoning_strength(h_slim, 32);
+            let mut out_deep = String::new();
+            let mut st_deep = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_slim,
+                    prompt.as_ptr(),
+                    3,
+                    Some(collect_tok),
+                    (&mut out_deep as *mut String).cast::<c_void>(),
+                    &mut st_deep,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!((*h_slim).engine.loop_effort(), LoopEffortMode::Deep);
+            assert!(st_deep.loop_tier_counts[2] > 0 && st_deep.loop_tier_counts[3] == 0, "Deep must run T2 (2.00 passes), got {:?}", st_deep.loop_tier_counts);
+            assert!((st_deep.loop_avg_passes - 2.0).abs() < 1e-6);
+
+            loopy_glimmer_set_reasoning_strength(h_slim, 512);
+            let mut out_ultra = String::new();
+            let mut st_ultra = LoopyGlimmerStats::default();
+            assert_eq!(
+                loopy_glimmer_generate(
+                    h_slim,
+                    prompt.as_ptr(),
+                    3,
+                    Some(collect_tok),
+                    (&mut out_ultra as *mut String).cast::<c_void>(),
+                    &mut st_ultra,
+                    err.as_mut_ptr(),
+                    err.len(),
+                ),
+                0
+            );
+            assert_eq!((*h_slim).engine.loop_effort(), LoopEffortMode::Ultra);
+            assert!(st_ultra.loop_tier_counts[3] > 0, "Ultra must run T3 (3.00 passes), got {:?}", st_ultra.loop_tier_counts);
+            assert!((st_ultra.loop_avg_passes - 3.0).abs() < 1e-6);
             loopy_glimmer_destroy(h_slim);
         }
 
@@ -4041,6 +4129,108 @@ mod tests {
             assert!(decoded.contains(rt_str), "start_ids missing runtime_context: {decoded:?}");
             loopy_glimmer_reset(h);
             assert_eq!((*h).prompt.runtime_context.as_deref(), Some(rt_str));
+            loopy_glimmer_destroy(h);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_reasoning_strength_updates_loop_effort_prompt_and_digest_without_recreate() {
+        let _pack_rd = lock_pack_dir_shared();
+        let path = std::env::temp_dir().join(format!("loopy_ffi_effort_live_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_glimmer_gguf(&MiniGlimmerSpec::default())).unwrap();
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut cfg = loopy_glimmer_default_config();
+        cfg.ctx_len = 2048;
+        cfg.resident_layers_override = 4;
+        // 0 must resolve to low (8 -> LoopEffortMode::Auto).
+        cfg.reasoning_strength = 0;
+        let mut err = [0 as c_char; 512];
+        let chat = [(ChatRole::User, "Solve 2 + 2.")];
+        let user_msg = CString::new("Solve 2 + 2.").unwrap();
+
+        unsafe {
+            // Null handle is a safe no-op.
+            loopy_glimmer_set_reasoning_strength(std::ptr::null_mut(), 32);
+
+            let h = loopy_glimmer_create(path_c.as_ptr(), std::ptr::null(), &cfg, err.as_mut_ptr(), err.len());
+            assert!(!h.is_null(), "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+
+            let default_low = glimmer_reasoning_strength("low").unwrap_or(GLIMMER_DEFAULT_REASONING_STRENGTH);
+            assert_eq!(default_low, 8);
+            assert_eq!((*h).engine.loop_effort(), LoopEffortMode::Auto);
+            assert_eq!((*h).prompt.reasoning_strength(), 8);
+            let auto_digest = (*h).prompt.chat_digest(&chat);
+            let auto_note = (*h).prompt.context_note(&chat);
+
+            let mut seen_digests = vec![auto_digest];
+            for (raw_rs, expected_rs, expected_effort) in [
+                (32u32, 32u32, LoopEffortMode::Deep),
+                (256u32, 256u32, LoopEffortMode::Max),
+                (512u32, 512u32, LoopEffortMode::Ultra),
+            ] {
+                // Concurrent cross-thread lock-free store mirrors iOS MainActor calls.
+                let h_addr = h as usize;
+                std::thread::spawn(move || {
+                    loopy_glimmer_set_reasoning_strength(h_addr as *mut LoopyGlimmerHandle, raw_rs);
+                })
+                .join()
+                .unwrap();
+
+                // Running a chat turn automatically syncs effort + prompt before tokenizing & decoding.
+                let msg = LoopyChatMessage { from_user: true, text: user_msg.as_ptr() };
+                let mut st = LoopyGlimmerStats::default();
+                let rc = loopy_glimmer_chat(
+                    h,
+                    &msg,
+                    1,
+                    2,
+                    None,
+                    std::ptr::null_mut(),
+                    &mut st,
+                    err.as_mut_ptr(),
+                    err.len(),
+                );
+                assert_eq!(rc, 0, "{}", CStr::from_ptr(err.as_ptr()).to_string_lossy());
+                assert_eq!((*h).engine.loop_effort(), expected_effort);
+                assert_eq!((*h).prompt.reasoning_strength(), expected_rs);
+                assert_eq!((*h).last_reasoning_strength, expected_rs);
+
+                let digest = (*h).prompt.chat_digest(&chat);
+                assert!(
+                    !seen_digests.contains(&digest),
+                    "chat_digest must change for reasoning_strength={expected_rs}"
+                );
+                seen_digests.push(digest);
+                assert!(
+                    !(*h).prompt.restore_note(&auto_note, &chat),
+                    "saved context note from Auto must not restore under reasoning_strength={expected_rs}"
+                );
+                let start_text = (*h)
+                    .prompt
+                    .tokenizer
+                    .decode(&(*h).start_ids().unwrap(), false)
+                    .unwrap();
+                assert!(
+                    start_text.contains(&format!("Reasoning strength: {expected_rs}.")),
+                    "prompt missing updated reasoning strength {expected_rs}: {start_text:?}"
+                );
+            }
+
+            // Switching back to Auto via 0 must resolve identically to 8 and restore the Auto digest.
+            loopy_glimmer_set_reasoning_strength(h, 0);
+            assert_eq!((*h).sync_reasoning_strength(), 8);
+            assert_eq!((*h).engine.loop_effort(), LoopEffortMode::Auto);
+            assert_eq!((*h).prompt.reasoning_strength(), 8);
+            assert_eq!((*h).prompt.chat_digest(&chat), auto_digest);
+            assert!((*h).prompt.restore_note(&auto_note, &chat));
+
+            // Explicit 8 also keeps Auto.
+            loopy_glimmer_set_reasoning_strength(h, 8);
+            assert_eq!((*h).sync_reasoning_strength(), 8);
+            assert_eq!((*h).engine.loop_effort(), LoopEffortMode::Auto);
+            assert_eq!((*h).prompt.chat_digest(&chat), auto_digest);
+
             loopy_glimmer_destroy(h);
         }
         let _ = std::fs::remove_file(&path);

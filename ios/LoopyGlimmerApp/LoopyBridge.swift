@@ -192,18 +192,25 @@ final class LoopyGlimmerBridge: ObservableObject {
         didSet { UserDefaults.standard.set(drafterEnabled, forKey: "drafterEnabled") }
     }
     @Published var effortMode: EffortMode {
-        didSet { UserDefaults.standard.set(effortMode.rawValue, forKey: "effortMode") }
+        didSet {
+            UserDefaults.standard.set(effortMode.rawValue, forKey: "effortMode")
+            syncEffortMode(mode: effortMode)
+        }
     }
     @Published private(set) var telemetry = GlimmerTelemetry()
 
-    var thermalLevel: Int {
-        switch thermalState {
+    private static func thermalLevel(for state: ProcessInfo.ThermalState) -> Int {
+        switch state {
         case .nominal: return 0
         case .fair: return 1
         case .serious: return 2
         case .critical: return 3
         @unknown default: return 1
         }
+    }
+
+    var thermalLevel: Int {
+        Self.thermalLevel(for: thermalState)
     }
 
     var effectiveEffortMode: EffortMode {
@@ -245,6 +252,7 @@ final class LoopyGlimmerBridge: ObservableObject {
 
     private let handleLock = NSLock()
     private var handle: OpaquePointer?
+    private var requestedEffort: EffortMode = .auto
     private var current: CallbackBox?
     /// Set while the one-off measurements for the test report are queued or running.
     private var probing = false
@@ -270,7 +278,9 @@ final class LoopyGlimmerBridge: ObservableObject {
             UserDefaults.standard.set(true, forKey: "drafterEnabled")
         }
         drafterEnabled = UserDefaults.standard.bool(forKey: "drafterEnabled")
-        effortMode = EffortMode(rawValue: UserDefaults.standard.string(forKey: "effortMode") ?? "") ?? .auto
+        let initialEffort = EffortMode(rawValue: UserDefaults.standard.string(forKey: "effortMode") ?? "") ?? .auto
+        requestedEffort = initialEffort
+        effortMode = initialEffort
         thermalState = ProcessInfo.processInfo.thermalState
         observePhoneState()
     }
@@ -423,7 +433,9 @@ final class LoopyGlimmerBridge: ObservableObject {
         cfg.ctx_len = target.defaultContextLength
         cfg.shorten_long_messages = 1
         cfg.resident_layers_override = layers
-        cfg.reasoning_strength = effectiveEffortMode.reasoningStrength
+        let liveThermal = Self.thermalLevel(for: ProcessInfo.processInfo.thermalState)
+        let initialEffort = handleLock.withLock { requestedEffort }.effective(thermalLevel: liveThermal)
+        cfg.reasoning_strength = initialEffort.reasoningStrength
         let residency: String
         switch target {
         case .muse4bLoop, .muse4b, .muse4bMini, .muse17b:
@@ -514,8 +526,10 @@ final class LoopyGlimmerBridge: ObservableObject {
         let box = CallbackBox(onPiece)
         if !protectedDataAvailable || !useContext { box.context.stop() }
         current = box
+        syncEffortMode(mode: effortMode)
 
         queue.async { [self] in
+            syncEffortMode()
             if !box.context.isStopped, let path = ContextFile.path() {
                 loopy_glimmer_set_context_file(handle, path, Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
             } else {
@@ -753,23 +767,32 @@ final class LoopyGlimmerBridge: ObservableObject {
         DispatchQueue.main.async { [self] in telemetry.ringReport = report }
     }
 
+    private func syncEffortMode(mode: EffortMode? = nil, thermalLevel overrideLevel: Int? = nil) {
+        let level = overrideLevel ?? Self.thermalLevel(for: ProcessInfo.processInfo.thermalState)
+        // Lock-free atomic update inside loopy-ffi: safe to invoke concurrently from MainActor
+        // or thermal notifications while a reply is running.
+        handleLock.withLock {
+            if let mode {
+                requestedEffort = mode
+            }
+            if let h = handle {
+                let effective = requestedEffort.effective(thermalLevel: level)
+                loopy_glimmer_set_reasoning_strength(h, effective.reasoningStrength)
+            }
+        }
+    }
+
     private func syncThermalState() {
         let currentThermal = ProcessInfo.processInfo.thermalState
-        let level: UInt32
-        switch currentThermal {
-        case .nominal: level = 0
-        case .fair: level = 1
-        case .serious: level = 2
-        case .critical: level = 3
-        @unknown default: level = 1
-        }
+        let level = Self.thermalLevel(for: currentThermal)
         // Lock-free atomic update inside loopy-ffi: safe to invoke concurrently with an active reply
         // instead of queuing behind the serial inference queue.
         handleLock.withLock {
             if let h = handle {
-                loopy_glimmer_set_thermal_state(h, level)
+                loopy_glimmer_set_thermal_state(h, UInt32(level))
             }
         }
+        syncEffortMode(thermalLevel: level)
         DispatchQueue.main.async { [weak self] in
             self?.thermalState = currentThermal
         }

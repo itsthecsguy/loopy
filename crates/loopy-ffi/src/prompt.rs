@@ -94,6 +94,15 @@ impl ChatPrompt {
         }
     }
 
+    pub(crate) fn set_reasoning_strength(&mut self, reasoning_strength: u32) {
+        self.reasoning_strength = reasoning_strength;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reasoning_strength(&self) -> u32 {
+        self.reasoning_strength
+    }
+
     pub(crate) fn set_runtime_context(&mut self, ctx: Option<String>) {
         self.runtime_context = ctx.and_then(|s| {
             let trimmed = s.trim();
@@ -110,7 +119,7 @@ impl ChatPrompt {
 
     /// Bind the decisions in `state` to all the original messages, even the parts that no longer
     /// fit in the prompt. A new turn may append messages but cannot change any of these.
-    fn chat_digest(&self, messages: &[(ChatRole, &str)]) -> [u8; 32] {
+    pub(crate) fn chat_digest(&self, messages: &[(ChatRole, &str)]) -> [u8; 32] {
         let mut digest = Sha256::new();
         digest.update(self.reasoning_strength.to_le_bytes());
         if let Some(ctx) = self.runtime_context.as_deref().filter(|s| !s.is_empty()) {
