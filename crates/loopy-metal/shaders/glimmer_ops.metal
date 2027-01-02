@@ -4233,3 +4233,107 @@ kernel void glm_kv_express_write_mode(
         }
     }
 }
+
+struct GlmV5CopyKvPassParams {
+    uint n_tok;
+    uint n_kv_heads;
+    uint hd;
+    uint kv_dim;
+    uint kv_slot_stride;
+    uint pos0;
+    uint slot0;
+    uint mode; // 0 = contiguous, 1 = batch, 2 = tree
+    uint is_swa;
+    uint kv_format; // 0 = FP16, 1 = Q8, 2 = Asym INT4
+    uint n_sinks;
+    uint shared_prefix_len;
+};
+
+// Copies newly written KV entries for `n_tok` tokens from one pass's KV buffers into another
+// pass's KV buffers (propagating r=0/r=1 KV into unexecuted higher-pass KV buffers on T0/T1/T2
+// or DynamicOuro early exit so later deeper-pass tokens never attend to uninitialized KV).
+// Grid: [n_tok, 1, 1], Threads: [256, 1, 1].
+kernel void glm_v5_copy_kv_pass(
+    device const uchar* src_k [[buffer(0)]],
+    device const uchar* src_v [[buffer(1)]],
+    device const uchar* src_ks [[buffer(2)]],
+    device const uchar* src_vs [[buffer(3)]],
+    device const half* src_sink_k [[buffer(4)]],
+    device const half* src_sink_v [[buffer(5)]],
+    device uchar* dst_k [[buffer(6)]],
+    device uchar* dst_v [[buffer(7)]],
+    device uchar* dst_ks [[buffer(8)]],
+    device uchar* dst_vs [[buffer(9)]],
+    device half* dst_sink_k [[buffer(10)]],
+    device half* dst_sink_v [[buffer(11)]],
+    device const uint* meta [[buffer(12)]],
+    constant GlmV5CopyKvPassParams& p [[buffer(13)]],
+    uint tok [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tok >= p.n_tok) return;
+
+    uint pos = p.pos0 + tok;
+    uint slot = p.slot0;
+    if (p.mode == 1u) {
+        slot = meta[tok];
+        pos = meta[64u + tok];
+    }
+
+    uint eff_slot = slot;
+    uint eff_pos = pos;
+    if (p.mode == 1u && p.shared_prefix_len > 0u && slot > 0u) {
+        if (pos < p.shared_prefix_len) {
+            eff_slot = 0u;
+        } else {
+            eff_pos = pos - p.shared_prefix_len;
+        }
+    }
+
+    uint kv_cap = p.kv_slot_stride / p.kv_dim;
+    uint kpos = glm_kv_pos(eff_pos, kv_cap, p.is_swa);
+
+    uint row_bytes;
+    ulong base_bytes;
+    if (p.kv_format == 0u) {
+        row_bytes = p.kv_dim * 2u;
+        base_bytes = (p.mode == 2u)
+            ? (ulong(tok) * row_bytes)
+            : ((ulong(eff_slot) * p.kv_slot_stride + ulong(kpos) * p.kv_dim) * 2u);
+    } else if (p.kv_format == 1u) {
+        row_bytes = p.kv_dim;
+        base_bytes = (p.mode == 2u)
+            ? (ulong(tok) * row_bytes)
+            : (ulong(eff_slot) * p.kv_slot_stride + ulong(kpos) * p.kv_dim);
+    } else {
+        row_bytes = p.kv_dim >> 1;
+        base_bytes = (p.mode == 2u)
+            ? (ulong(tok) * row_bytes)
+            : (ulong(eff_slot) * (ulong(p.kv_slot_stride) >> 1) + ulong(kpos) * row_bytes);
+    }
+
+    for (uint i = tid; i < row_bytes; i += 256u) {
+        dst_k[base_bytes + i] = src_k[base_bytes + i];
+        dst_v[base_bytes + i] = src_v[base_bytes + i];
+    }
+
+    if (p.kv_format != 0u) {
+        uint scale_elem_bytes = (p.kv_format == 2u) ? 4u : 2u;
+        uint scale_row_bytes = p.n_kv_heads * scale_elem_bytes;
+        ulong scale_base_bytes = (p.mode == 2u)
+            ? (ulong(tok) * scale_row_bytes)
+            : ((ulong(eff_slot) * (ulong(p.kv_slot_stride) / ulong(p.hd)) + ulong(kpos) * p.n_kv_heads) * scale_elem_bytes);
+        for (uint i = tid; i < scale_row_bytes; i += 256u) {
+            dst_ks[scale_base_bytes + i] = src_ks[scale_base_bytes + i];
+            dst_vs[scale_base_bytes + i] = src_vs[scale_base_bytes + i];
+        }
+    }
+
+    if (p.kv_format == 2u && p.mode != 2u && pos < p.n_sinks) {
+        ulong sink_off = ulong(eff_slot) * ulong(p.n_sinks) * ulong(p.kv_dim) + ulong(pos) * ulong(p.kv_dim);
+        for (uint i = tid; i < p.kv_dim; i += 256u) {
+            dst_sink_k[sink_off + i] = src_sink_k[sink_off + i];
+            dst_sink_v[sink_off + i] = src_sink_v[sink_off + i];
+        }
+    }
+}

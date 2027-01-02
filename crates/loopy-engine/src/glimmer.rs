@@ -2003,7 +2003,7 @@ impl MetalGlimmerEngine {
         nax_check_ms.1 = t_wait.elapsed().as_secs_f64() * 1e3;
 
         let loop_scratch = if let Some(sc) = weights.loop_sidecar() {
-            Some(LoopScratch::alloc(&device, &cfg, sc, mt)?)
+            Some(LoopScratch::alloc(&device, &cfg, sc, &scratch, opts.shared_kv, max_batch, mt)?)
         } else {
             None
         };
@@ -5309,16 +5309,22 @@ impl MetalGlimmerEngine {
             && self.drafter.as_ref().is_none_or(|d| first(d.weights.config().sliding_window) >= d.ctx_low)
     }
 
-    /// Bytes per position of target layer `il`: K, V and their quantization scales.
+    /// Bytes per position of target layer `il`: K, V and their quantization scales
+    /// (including extra per-pass Core KV buffers when a v5 loop sidecar is loaded).
     fn kv_row_bytes(&self, il: usize) -> usize {
         let cfg = self.weights.config();
-        if self.scratch.kv_q4_layer[il] {
+        let base = if self.scratch.kv_q4_layer[il] {
             cfg.kv_dim() + 8 * cfg.n_kv_heads
         } else if self.scratch.kv_q8_layer[il] {
             2 * cfg.kv_dim() + 4 * cfg.n_kv_heads
         } else {
             4 * cfg.kv_dim()
-        }
+        };
+        let mult = match self.loop_scratch.as_ref() {
+            Some(lsc) if lsc.core_offset(il).is_some() => 1 + lsc.extra_passes(),
+            _ => 1,
+        };
+        base * mult
     }
 
     fn resize_target_ring(&mut self, il: usize, cap: usize) -> Result<()> {
@@ -5334,14 +5340,54 @@ impl MetalGlimmerEngine {
         } else {
             (kv_dim * 2, 0)
         };
-        let mut bufs = vec![(&mut sc.kv_k[il], kv_row), (&mut sc.kv_v[il], kv_row)];
+        let mut bufs: Vec<(&mut Arc<MetalBuffer>, usize)> = vec![(&mut sc.kv_k[il], kv_row), (&mut sc.kv_v[il], kv_row)];
         if scale_row > 0 {
             bufs.extend(sc.kv_ks[il].as_mut().map(|b| (b, scale_row)));
             bufs.extend(sc.kv_vs[il].as_mut().map(|b| (b, scale_row)));
         }
+        let sc_old: usize = bufs.iter().map(|(b, _)| b.len()).sum();
+        let mut lsc_old = 0usize;
+        if let Some(lsc) = self.loop_scratch.as_mut() {
+            if let Some(c) = lsc.core_offset(il) {
+                for pass_kv in &mut lsc.per_pass_kv {
+                    lsc_old += pass_kv.kv_k[c].len() + pass_kv.kv_v[c].len();
+                    bufs.push((&mut pass_kv.kv_k[c], kv_row));
+                    bufs.push((&mut pass_kv.kv_v[c], kv_row));
+                    if scale_row > 0 {
+                        if let Some(b) = pass_kv.kv_ks[c].as_mut() {
+                            lsc_old += b.len();
+                            bufs.push((b, scale_row));
+                        }
+                        if let Some(b) = pass_kv.kv_vs[c].as_mut() {
+                            lsc_old += b.len();
+                            bufs.push((b, scale_row));
+                        }
+                    }
+                }
+            }
+        }
         let keep = low.max(end.saturating_sub(cap))..end;
-        let (old, new) = resize_ring(self.weights.device(), self.opts.shared_kv, &format!("glm_kv_{il}"), bufs, sc.kv_cap_layer[il], cap, keep)?;
-        sc.total_bytes = sc.total_bytes + new - old;
+        let _ = resize_ring(self.weights.device(), self.opts.shared_kv, &format!("glm_kv_{il}"), bufs, sc.kv_cap_layer[il], cap, keep)?;
+        let sc_new = sc.kv_k[il].len()
+            + sc.kv_v[il].len()
+            + sc.kv_ks[il].as_ref().map_or(0, |b| b.len())
+            + sc.kv_vs[il].as_ref().map_or(0, |b| b.len());
+        sc.total_bytes = sc.total_bytes + sc_new - sc_old;
+        if let Some(lsc) = self.loop_scratch.as_mut() {
+            if let Some(c) = lsc.core_offset(il) {
+                let lsc_new: usize = lsc
+                    .per_pass_kv
+                    .iter()
+                    .map(|p| {
+                        p.kv_k[c].len()
+                            + p.kv_v[c].len()
+                            + p.kv_ks[c].as_ref().map_or(0, |b| b.len())
+                            + p.kv_vs[c].as_ref().map_or(0, |b| b.len())
+                    })
+                    .sum();
+                lsc.total_bytes = lsc.total_bytes + lsc_new - lsc_old;
+            }
+        }
         sc.kv_cap_layer[il] = cap;
         sc.kv_slot_stride[il] = (cap * kv_dim) as u32;
         if is_swa {
@@ -5370,11 +5416,36 @@ impl MetalGlimmerEngine {
     /// Sizes of the K and V buffers of layer `i` of `context_layers`, and of their scales.
     fn layer_buffer_bytes(&self, i: usize) -> Vec<usize> {
         let sc = &self.scratch;
-        let (k, v, ks, vs, il) = match (i.checked_sub(sc.kv_k.len()), &self.drafter) {
-            (Some(il), Some(d)) => (&d.ctx_k, &d.ctx_v, &d.ctx_ks, &d.ctx_vs, il),
-            _ => (&sc.kv_k, &sc.kv_v, &sc.kv_ks, &sc.kv_vs, i),
-        };
-        [Some(&k[il]), Some(&v[il]), ks[il].as_ref(), vs[il].as_ref()].into_iter().flatten().map(|b| b.len()).collect()
+        if let (Some(il), Some(d)) = (i.checked_sub(sc.kv_k.len()), &self.drafter) {
+            return [Some(&d.ctx_k[il]), Some(&d.ctx_v[il]), d.ctx_ks[il].as_ref(), d.ctx_vs[il].as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|b| b.len())
+                .collect();
+        }
+        let mut out: Vec<usize> = [Some(&sc.kv_k[i]), Some(&sc.kv_v[i]), sc.kv_ks[i].as_ref(), sc.kv_vs[i].as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|b| b.len())
+            .collect();
+        if let Some(lsc) = &self.loop_scratch {
+            if let Some(c) = lsc.core_offset(i) {
+                for pass_kv in &lsc.per_pass_kv {
+                    out.extend(
+                        [
+                            Some(&pass_kv.kv_k[c]),
+                            Some(&pass_kv.kv_v[c]),
+                            pass_kv.kv_ks[c].as_ref(),
+                            pass_kv.kv_vs[c].as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(|b| b.len()),
+                    );
+                }
+            }
+        }
+        out
     }
 
     /// Size of the K and V buffers of the target and the drafter.
@@ -5639,6 +5710,70 @@ impl MetalGlimmerEngine {
                     &keep_v,
                     p,
                 )?;
+            }
+        }
+        if let Some(lsc) = &self.loop_scratch {
+            for pass_kv in &lsc.per_pass_kv {
+                for il in lsc.core_start..lsc.core_end {
+                    let c = il - lsc.core_start;
+                    let kv_cap = if cfg.layer_is_swa[il] {
+                        self.scratch.kv_cap_layer[il] as u32
+                    } else {
+                        0
+                    };
+                    let p = GlmTreeCommitParams {
+                        n_keep: n_keep as u32,
+                        kv_dim,
+                        pos0,
+                        _pad0: 0,
+                        kv_cap,
+                        ..Default::default()
+                    };
+                    if self.scratch.kv_q4_layer[il] {
+                        self.ops.tree_commit_q4(
+                            cmd,
+                            &full_view(&pass_kv.node_k[c]),
+                            &full_view(&pass_kv.node_v[c]),
+                            &full_view(pass_kv.node_ks[c].as_ref().unwrap()),
+                            &full_view(pass_kv.node_vs[c].as_ref().unwrap()),
+                            &full_view(&pass_kv.kv_k[c]),
+                            &full_view(&pass_kv.kv_v[c]),
+                            &full_view(pass_kv.kv_ks[c].as_ref().unwrap()),
+                            &full_view(pass_kv.kv_vs[c].as_ref().unwrap()),
+                            &full_view(pass_kv.kv_sink_k[c].as_ref().unwrap()),
+                            &full_view(pass_kv.kv_sink_v[c].as_ref().unwrap()),
+                            &keep_v,
+                            cfg.n_kv_heads as u32,
+                            GLM_KV_Q4_SINKS,
+                            p,
+                        )?;
+                    } else if self.scratch.kv_q8_layer[il] {
+                        self.ops.tree_commit_q8(
+                            cmd,
+                            &full_view(&pass_kv.node_k[c]),
+                            &full_view(&pass_kv.node_v[c]),
+                            &full_view(pass_kv.node_ks[c].as_ref().unwrap()),
+                            &full_view(pass_kv.node_vs[c].as_ref().unwrap()),
+                            &full_view(&pass_kv.kv_k[c]),
+                            &full_view(&pass_kv.kv_v[c]),
+                            &full_view(pass_kv.kv_ks[c].as_ref().unwrap()),
+                            &full_view(pass_kv.kv_vs[c].as_ref().unwrap()),
+                            &keep_v,
+                            cfg.n_kv_heads as u32,
+                            p,
+                        )?;
+                    } else {
+                        self.ops.tree_commit(
+                            cmd,
+                            &full_view(&pass_kv.node_k[c]),
+                            &full_view(&pass_kv.node_v[c]),
+                            &full_view(&pass_kv.kv_k[c]),
+                            &full_view(&pass_kv.kv_v[c]),
+                            &keep_v,
+                            p,
+                        )?;
+                    }
+                }
             }
         }
         Ok(())

@@ -277,6 +277,12 @@ impl MetalGlimmerEngine {
                     }
                 }),
         );
+        if let Some(lsc) = &self.loop_scratch {
+            put(&mut id, b"loop_v5_per_pass_kv");
+            for n in [lsc.core_start, lsc.core_end, lsc.extra_passes()] {
+                id.extend((n as u64).to_le_bytes());
+            }
+        }
         id
     }
 
@@ -305,6 +311,35 @@ impl MetalGlimmerEngine {
                 if let (Some(sk), Some(sv)) = (sc.kv_sink_k[il].as_ref(), sc.kv_sink_v[il].as_ref()) {
                     out.push(Section { buf: sk, row: 2 * cfg.kv_dim(), cap: GLM_KV_Q4_SINKS as usize, keep: sink_keep.clone() });
                     out.push(Section { buf: sv, row: 2 * cfg.kv_dim(), cap: GLM_KV_Q4_SINKS as usize, keep: sink_keep });
+                }
+            }
+        }
+        if let Some(lsc) = &self.loop_scratch {
+            for pass_kv in &lsc.per_pass_kv {
+                for il in lsc.core_start..lsc.core_end {
+                    let c = il - lsc.core_start;
+                    let start = if cfg.layer_is_swa[il] { swa_start } else { 0 };
+                    let bufs = [
+                        Some(&pass_kv.kv_k[c]),
+                        Some(&pass_kv.kv_v[c]),
+                        pass_kv.kv_ks[c].as_ref(),
+                        pass_kv.kv_vs[c].as_ref(),
+                    ];
+                    out.extend(layer_sections(
+                        bufs,
+                        cfg.kv_dim(),
+                        cfg.n_kv_heads,
+                        sc.kv_cap_layer[il],
+                        start..n,
+                        sc.kv_q4_layer[il],
+                    ));
+                    if sc.kv_q4_layer[il] {
+                        let sink_keep = 0..n.min(GLM_KV_Q4_SINKS as usize);
+                        if let (Some(sk), Some(sv)) = (pass_kv.kv_sink_k[c].as_ref(), pass_kv.kv_sink_v[c].as_ref()) {
+                            out.push(Section { buf: sk, row: 2 * cfg.kv_dim(), cap: GLM_KV_Q4_SINKS as usize, keep: sink_keep.clone() });
+                            out.push(Section { buf: sv, row: 2 * cfg.kv_dim(), cap: GLM_KV_Q4_SINKS as usize, keep: sink_keep });
+                        }
+                    }
                 }
             }
         }

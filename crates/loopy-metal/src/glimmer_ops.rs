@@ -393,6 +393,23 @@ pub struct GlmKvExpressModeParams {
     pub _pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlmV5CopyKvPassParams {
+    pub n_tok: u32,
+    pub n_kv_heads: u32,
+    pub hd: u32,
+    pub kv_dim: u32,
+    pub kv_slot_stride: u32,
+    pub pos0: u32,
+    pub slot0: u32,
+    pub mode: u32,
+    pub is_swa: u32,
+    pub kv_format: u32,
+    pub n_sinks: u32,
+    pub shared_prefix_len: u32,
+}
+
 #[derive(Clone)]
 pub struct GlimmerOps {
     cache: Arc<PipelineCache>,
@@ -1639,6 +1656,51 @@ impl GlimmerOps {
         cmd.set_view(14, meta);
         cmd.set_bytes(15, &p);
         cmd.dispatch_threadgroups([p.n_kv_heads, p.n_tok, 1], [32, 1, 1]);
+        Ok(())
+    }
+
+    /// Copies newly written KV entries for `n_tok` tokens from one loop pass's KV buffers
+    /// into another loop pass's KV buffers (`mode=0` contiguous, `mode=1` batch, `mode=2` tree)
+    /// across FP16, Q8, and Asym INT4 (+ FP16 sinks 0..3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn v5_copy_kv_pass(
+        &self,
+        cmd: &CommandBatch<'_>,
+        src_k: &BufferView,
+        src_v: &BufferView,
+        src_ks: &BufferView,
+        src_vs: &BufferView,
+        src_sink_k: &BufferView,
+        src_sink_v: &BufferView,
+        dst_k: &BufferView,
+        dst_v: &BufferView,
+        dst_ks: &BufferView,
+        dst_vs: &BufferView,
+        dst_sink_k: &BufferView,
+        dst_sink_v: &BufferView,
+        meta: &BufferView,
+        p: GlmV5CopyKvPassParams,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(PipelineKey::simple(
+            ShaderSuite::GlimmerOps,
+            "glm_v5_copy_kv_pass",
+        ))?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, src_k);
+        cmd.set_view(1, src_v);
+        cmd.set_view(2, src_ks);
+        cmd.set_view(3, src_vs);
+        cmd.set_view(4, src_sink_k);
+        cmd.set_view(5, src_sink_v);
+        cmd.set_view(6, dst_k);
+        cmd.set_view(7, dst_v);
+        cmd.set_view(8, dst_ks);
+        cmd.set_view(9, dst_vs);
+        cmd.set_view(10, dst_sink_k);
+        cmd.set_view(11, dst_sink_v);
+        cmd.set_view(12, meta);
+        cmd.set_bytes(13, &p);
+        cmd.dispatch_threadgroups([p.n_tok, 1, 1], [256, 1, 1]);
         Ok(())
     }
 }

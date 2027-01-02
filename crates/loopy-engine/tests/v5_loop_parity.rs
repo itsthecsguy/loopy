@@ -102,7 +102,7 @@ fn build_qwen3_f16_gguf_and_weights(
         .kv_str("general.architecture", "qwen3")
         .kv_str("general.name", "muse-v5-parity-qwen3")
         .kv_u32("qwen3.block_count", n_layers as u32)
-        .kv_u32("qwen3.context_length", 128)
+        .kv_u32("qwen3.context_length", 1024)
         .kv_u32("qwen3.embedding_length", d as u32)
         .kv_u32("qwen3.feed_forward_length", ff as u32)
         .kv_u32("qwen3.attention.head_count", n_heads as u32)
@@ -1042,6 +1042,302 @@ la.write_safetensors_pure(out_p, ts, metadata={
     let d12: f32 = t1_logits.iter().zip(&tier_logits[1]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     let d23: f32 = tier_logits[1].iter().zip(&tier_logits[2]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     assert!(d12 > 1e-3 && d23 > 1e-3, "EXL3 T2/T3 LoRA + AttnRes + Boundary must change logits (d12={d12}, d23={d23})");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn check_decode_vs_prefill(
+    label: &str,
+    got_steps: &[Vec<f32>],
+    prefill_all: &[Vec<f32>],
+    py_ref_all: &[Vec<f32>],
+    prefill_tol: f32,
+    py_tol: f32,
+) -> (f32, f32) {
+    assert_eq!(got_steps.len(), prefill_all.len(), "{label}: len vs prefill mismatch");
+    assert_eq!(got_steps.len(), py_ref_all.len(), "{label}: len vs py_ref mismatch");
+    let vs_prefill = check_logits_parity(&format!("{label}_vs_prefill"), got_steps, prefill_all, prefill_tol);
+    let vs_py = check_logits_parity(&format!("{label}_vs_py"), got_steps, py_ref_all, py_tol);
+    (vs_prefill, vs_py)
+}
+
+#[test]
+fn v5_per_pass_kv_multistep_decode_tree_ouro_and_context() {
+    let seed = 0x5050_AA55u64;
+    let dir = std::env::temp_dir().join(format!(
+        "loopy_v5_per_pass_kv_{}_{}",
+        std::process::id(),
+        seed
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 10-token sequence: 4-token prompt + 6 autoregressive decode steps
+    let full_seq: [u32; 10] = [1, 7, 13, 29, 5, 19, 3, 42, 11, 27];
+    let prompt_len = 4usize;
+
+    let (gguf_bytes, weights_json) = build_qwen3_f16_gguf_and_weights(&dir, seed);
+    let sidecar_path = dir.join(LOOP_SIDECAR_FILENAME);
+    let ref_path = dir.join("ref_10tok.json");
+
+    // Exact loop_arch.py (kv_mode="per_pass") reference logits for all 10 tokens across T0, T1, T2, T3!
+    let py_ref = run_python_loop_arch_reference(
+        &weights_json,
+        &sidecar_path,
+        &ref_path,
+        "r32_qkvod",
+        &full_seq,
+        seed + 77,
+    );
+
+    let dev = MetalDevice::system_default().expect("Metal device");
+    let gguf = Arc::new(GgufFile::from_bytes(gguf_bytes).unwrap());
+
+    // Test across FP16, Q8 (all layers), and Asym INT4 (Q4 + FP16 sinks 0..3) KV formats!
+    for (kv_name, kv_q8, kv_q4, pf_tol, py_tol) in [
+        ("fp16", false, false, 1e-4f32, 2e-2f32),
+        ("q8", true, false, 1e-4f32, 8e-2f32),
+        ("q4", false, true, 1e-4f32, 0.75f32),
+    ] {
+        let opts = GlimmerMetalOptions {
+            ctx_len: 64,
+            max_tok: 16,
+            act: GlimmerActQuant::None,
+            nax: GlimmerNax::Off,
+            head_disk_refine: false,
+            kv_q8,
+            kv_q8_hybrid: false,
+            kv_q4,
+            shared_kv: true,
+            ..Default::default()
+        };
+
+        // Confirm zero extra GPU bytes when loop_sidecar is absent
+        let eng_plain = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), opts.clone(), &[]).unwrap();
+        assert!(!eng_plain.is_looped_v5());
+        let plain_bytes = eng_plain.device_bytes().unwrap();
+
+        let mut eng = MetalGlimmerEngine::load(dev.clone(), gguf.clone(), opts.clone(), &[]).unwrap();
+        assert_eq!(eng.device_bytes().unwrap(), plain_bytes);
+        eng.attach_loop_sidecar(&sidecar_path).unwrap();
+        assert!(eng.is_looped_v5());
+        assert!(eng.device_bytes().unwrap() > plain_bytes);
+
+        // 1. Multi-step autoregressive decode parity across T0, T1, T2, T3!
+        for (tier_name, tier, py_want) in [
+            ("T0", LoopTierOverride::T0, &py_ref.t0_logits),
+            ("T1", LoopTierOverride::T1, &py_ref.t1_logits),
+            ("T2", LoopTierOverride::T2, &py_ref.t2_logits),
+            ("T3", LoopTierOverride::T3, &py_ref.t3_logits),
+        ] {
+            // (a) Single-shot full-sequence prefill on all 10 tokens
+            eng.reset().unwrap();
+            eng.set_loop_tier_override(tier);
+            eng.score_window(&full_seq).unwrap();
+            let prefill_all: Vec<Vec<f32>> =
+                (0..full_seq.len()).map(|t| eng.last_logits(t).unwrap()).collect();
+
+            // (b) Autoregressive decode: prefill 4 prompt tokens, then decode 6 tokens at T=1
+            eng.reset().unwrap();
+            eng.set_loop_tier_override(tier);
+            eng.forward_slot(0, &full_seq[..prompt_len], GlimmerHeadMode::All).unwrap();
+            let mut dec_all: Vec<Vec<f32>> =
+                (0..prompt_len).map(|t| eng.last_logits(t).unwrap()).collect();
+            for &tok in &full_seq[prompt_len..] {
+                eng.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+                dec_all.push(eng.last_logits(0).unwrap());
+            }
+
+            let label = format!("{kv_name}/{tier_name}/ar_decode");
+            let (vs_pf, vs_py) = check_decode_vs_prefill(
+                &label,
+                &dec_all,
+                &prefill_all,
+                py_want,
+                pf_tol,
+                py_tol,
+            );
+            eprintln!("[v5_per_pass/{label}] PASS: vs_prefill={vs_pf:.2e}, vs_py={vs_py:.2e}");
+
+            // (c) T=4 DFlash-2 tree verify (mode=2) + tree_commit + 2 more T=1 decode steps!
+            // Build a 4-node tree at pos=4:
+            //   node 0: full_seq[4] (parent 0 -> root, pos 4)
+            //   node 1: 63          (parent 0 -> alternate branch at pos 5, rejected)
+            //   node 2: full_seq[5] (parent 0 -> accepted pos 5)
+            //   node 3: full_seq[6] (parent 2 -> accepted pos 6)
+            eng.reset().unwrap();
+            eng.set_loop_tier_override(tier);
+            eng.forward_slot(0, &full_seq[..prompt_len], GlimmerHeadMode::All).unwrap();
+            let tree_toks = [full_seq[4], 63u32, full_seq[5], full_seq[6]];
+            let tree_parents = [0u8, 0, 0, 2];
+            eng.forward_tree(&tree_toks, &tree_parents).unwrap();
+            let tree_node_logits = [
+                eng.last_logits(0).unwrap(),
+                eng.last_logits(2).unwrap(),
+                eng.last_logits(3).unwrap(),
+            ];
+            let tree_label = format!("{kv_name}/{tier_name}/tree_verify");
+            let (tv_pf, tv_py) = check_decode_vs_prefill(
+                &tree_label,
+                &tree_node_logits,
+                &prefill_all[4..7],
+                &py_want[4..7],
+                pf_tol,
+                py_tol,
+            );
+
+            // Commit accepted path [0, 2, 3] (positions 4, 5, 6) into BOTH primary and per-pass KV,
+            // then decode remaining tokens [7, 8, 9] at T=1 and check exact parity!
+            eng.tree_commit(&[0, 2, 3], &full_seq[4..7]).unwrap();
+            assert_eq!(eng.seq_len(), 7);
+            let mut post_tree = Vec::new();
+            for &tok in &full_seq[7..] {
+                eng.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+                post_tree.push(eng.last_logits(0).unwrap());
+            }
+            let (pt_pf, pt_py) = check_decode_vs_prefill(
+                &format!("{kv_name}/{tier_name}/post_tree_commit"),
+                &post_tree,
+                &prefill_all[7..10],
+                &py_want[7..10],
+                pf_tol,
+                py_tol,
+            );
+            eprintln!(
+                "[v5_per_pass/{tree_label}] PASS: tree_vs_pf={tv_pf:.2e}, tree_vs_py={tv_py:.2e}, post_commit_vs_pf={pt_pf:.2e}, post_commit_vs_py={pt_py:.2e}"
+            );
+        }
+
+        // 2. DynamicOuro multi-step decode + early-exit KV propagation across Auto/Deep/Max/Ultra
+        //    AND explicit mixed-tier transition (T0 -> T1 -> T2 -> T3 -> DynamicOuro) proving
+        //    exited positions propagate valid KV to r=1,2 and NEVER produce NaN/garbage!
+        eng.reset().unwrap();
+        eng.set_loop_tier_override(LoopTierOverride::T0);
+        eng.forward_slot(0, &full_seq[0..2], GlimmerHeadMode::All).unwrap();
+        eng.set_loop_tier_override(LoopTierOverride::T1);
+        eng.forward_slot(0, &full_seq[2..4], GlimmerHeadMode::All).unwrap();
+        eng.set_loop_tier_override(LoopTierOverride::T2);
+        eng.forward_slot(0, &full_seq[4..6], GlimmerHeadMode::All).unwrap();
+        eng.set_loop_tier_override(LoopTierOverride::T3);
+        eng.forward_slot(0, &[full_seq[6]], GlimmerHeadMode::All).unwrap();
+        let mixed_t3_logits = eng.last_logits(0).unwrap();
+        assert!(
+            mixed_t3_logits.iter().all(|v| v.is_finite()),
+            "[{kv_name}] mixed T0->T1->T2->T3 produced non-finite logits"
+        );
+        // Verify T3 after propagated T0/T1/T2 prefix is well-conditioned (not NaN/zero)
+        let norm_sq: f32 = mixed_t3_logits.iter().map(|v| v * v).sum();
+        assert!(norm_sq > 1e-3, "[{kv_name}] mixed T0->T1->T2->T3 collapsed to zero");
+
+        // DynamicOuro across all 4 effort modes (prefill + T=1 decode + T=4 tree verify + commit)
+        for effort in [
+            LoopEffortMode::Auto,
+            LoopEffortMode::Deep,
+            LoopEffortMode::Max,
+            LoopEffortMode::Ultra,
+        ] {
+            eng.reset().unwrap();
+            eng.reset_loop_stats();
+            eng.set_loop_tier_override(LoopTierOverride::Auto);
+            eng.set_loop_effort(effort);
+            eng.forward_slot(0, &full_seq[..prompt_len], GlimmerHeadMode::All).unwrap();
+            for t in 0..prompt_len {
+                let l = eng.last_logits(t).unwrap();
+                assert!(l.iter().all(|v| v.is_finite()), "[{kv_name}] Ouro {effort:?} prefill t={t} non-finite");
+            }
+            for &tok in &full_seq[prompt_len..7] {
+                eng.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+                let l = eng.last_logits(0).unwrap();
+                assert!(l.iter().all(|v| v.is_finite()), "[{kv_name}] Ouro {effort:?} decode non-finite");
+            }
+            let tree_toks = [full_seq[7], 62, full_seq[8], full_seq[9]];
+            let tree_parents = [0u8, 0, 0, 2];
+            eng.forward_tree(&tree_toks, &tree_parents).unwrap();
+            for n_i in 0..tree_toks.len() {
+                let l = eng.last_logits(n_i).unwrap();
+                assert!(l.iter().all(|v| v.is_finite()), "[{kv_name}] Ouro {effort:?} tree node={n_i} non-finite");
+            }
+            eng.tree_commit(&[0, 2, 3], &full_seq[7..10]).unwrap();
+            eng.forward_slot(0, &[1], GlimmerHeadMode::All).unwrap();
+            let l = eng.last_logits(0).unwrap();
+            assert!(l.iter().all(|v| v.is_finite()), "[{kv_name}] Ouro {effort:?} post-commit non-finite");
+            assert_eq!(eng.loop_tier_counts().iter().sum::<u32>(), 12);
+        }
+
+        // 3. truncate() + SavedContext round-trip exact parity for T3 (exercises all 3 passes!)
+        eng.reset().unwrap();
+        eng.set_loop_tier_override(LoopTierOverride::T3);
+        eng.forward_slot(0, &full_seq[..prompt_len], GlimmerHeadMode::All).unwrap();
+        let ctx_path = dir.join(format!("v5_ctx_{kv_name}.lctx"));
+        let saved_bytes = eng
+            .save_context(&ctx_path, prompt_len, "test-v5", b"per-pass", |_, _| true)
+            .unwrap()
+            .expect("save_context must succeed for shared_kv looped engine");
+        assert!(saved_bytes > 0);
+
+        // Decode tokens 4..10 continuously
+        let mut orig_tail = Vec::new();
+        for &tok in &full_seq[prompt_len..] {
+            eng.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+            orig_tail.push(eng.last_logits(0).unwrap());
+        }
+
+        // Truncate back to prompt_len and re-decode -> must be bit-for-bit identical!
+        eng.truncate(prompt_len).unwrap();
+        assert_eq!(eng.seq_len(), prompt_len);
+        for (i, &tok) in full_seq[prompt_len..].iter().enumerate() {
+            eng.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+            let got = eng.last_logits(0).unwrap();
+            assert_eq!(got, orig_tail[i], "[{kv_name}] T3 truncate + re-decode step {i} mismatch");
+        }
+
+        // Unlooped engine MUST refuse a looped v5 SavedContext!
+        assert!(
+            eng_plain.open_context(&ctx_path, "test-v5").is_err(),
+            "[{kv_name}] unlooped engine must reject looped per-pass SavedContext"
+        );
+
+        // Reset + restore SavedContext on looped engine -> decode must be bit-for-bit identical!
+        eng.reset().unwrap();
+        let opened = eng
+            .open_context(&ctx_path, "test-v5")
+            .unwrap()
+            .expect("open_context must succeed on matching looped engine");
+        eng.restore_context(opened).unwrap();
+        assert_eq!(eng.seq_len(), prompt_len);
+        for (i, &tok) in full_seq[prompt_len..].iter().enumerate() {
+            eng.forward_slot(0, &[tok], GlimmerHeadMode::All).unwrap();
+            let got = eng.last_logits(0).unwrap();
+            assert_eq!(got, orig_tail[i], "[{kv_name}] T3 restore_context + decode step {i} mismatch");
+        }
+    }
+
+    // 4. Lazy KV growth (`resize_target_ring`: 512 -> 600) on looped v5 T3 engine!
+    {
+        let opts_grow = GlimmerMetalOptions {
+            ctx_len: 600,
+            max_tok: 64,
+            act: GlimmerActQuant::None,
+            nax: GlimmerNax::Off,
+            head_disk_refine: false,
+            kv_q8: false,
+            kv_q4: true,
+            ..Default::default()
+        };
+        let mut eng = MetalGlimmerEngine::load(dev, gguf, opts_grow, &[]).unwrap();
+        eng.attach_loop_sidecar(&sidecar_path).unwrap();
+        eng.set_loop_tier_override(LoopTierOverride::T3);
+        let bytes_init = eng.device_bytes().unwrap();
+        let long_prompt: Vec<u32> = (0..520).map(|i| ((i * 17 + 3) % 64) as u32).collect();
+        for chunk in long_prompt.chunks(64) {
+            eng.forward_slot(0, chunk, GlimmerHeadMode::None).unwrap();
+        }
+        eng.forward_slot(0, &[7], GlimmerHeadMode::All).unwrap();
+        let bytes_grown = eng.device_bytes().unwrap();
+        assert!(bytes_grown > bytes_init, "lazy KV growth must grow primary + per-pass KV buffers");
+        let l = eng.last_logits(0).unwrap();
+        assert!(l.iter().all(|v| v.is_finite()), "post-resize T3 logits must be finite");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

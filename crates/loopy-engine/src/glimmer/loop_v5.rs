@@ -10,12 +10,13 @@ use loopy_core::GlimmerConfig;
 use loopy_metal::glimmer_ops::{
     GlmAttnParams, GlmAttnQ4Params, GlmCopyTapParams, GlmKvExpressModeParams,
     GlmPostNormResParams, GlmQ8LoraDirectParams, GlmQkRopeKvParams, GlmQkRopeKvQ4Params,
-    GlmRmsParams, GlmSwigluParams, GlmV5AttnResParams, GlmV5BoundaryParams, GlmV5CopyParams,
-    GlmV5MhcParams, GlmV5OuroGateParams, GlmV5PrmParams, GLM_KV_Q4_SINKS,
+    GlmRmsParams, GlmSwigluParams, GlmV5AttnResParams, GlmV5BoundaryParams,
+    GlmV5CopyKvPassParams, GlmV5CopyParams, GlmV5MhcParams, GlmV5OuroGateParams, GlmV5PrmParams,
+    GLM_KV_Q4_SINKS,
 };
 use loopy_metal::{BufferView, CommandBatch, MetalBuffer, MetalDevice};
 
-use super::{full_view, sub_view, MetalGlimmerEngine};
+use super::{alloc_kv, full_view, sub_view, MetalGlimmerEngine, TargetScratch, GLM_MAX_TREE};
 use crate::error::{EngineError, Result};
 use crate::glimmer_weights::{GlimmerLayerWeights, LoopLayerLoras, LoopLoraAdapter, LoopSidecarWeights};
 
@@ -87,6 +88,35 @@ enum ResolvedLoopPlan {
     },
 }
 
+/// Dedicated per-pass Core KV cache buffers for one extra loop pass (`r >= 1`), allocated ONLY
+/// for Core layers (`core_start..core_end`) and matching the engine's active KV format (FP16, Q8,
+/// or Asym INT4 + FP16 sinks 0..3) plus tree node buffers (`GLM_MAX_TREE`).
+pub(super) struct PerPassCoreKv {
+    pub(super) kv_k: Vec<Arc<MetalBuffer>>,
+    pub(super) kv_v: Vec<Arc<MetalBuffer>>,
+    pub(super) kv_ks: Vec<Option<Arc<MetalBuffer>>>,
+    pub(super) kv_vs: Vec<Option<Arc<MetalBuffer>>>,
+    pub(super) kv_sink_k: Vec<Option<Arc<MetalBuffer>>>,
+    pub(super) kv_sink_v: Vec<Option<Arc<MetalBuffer>>>,
+    pub(super) node_k: Vec<Arc<MetalBuffer>>,
+    pub(super) node_v: Vec<Arc<MetalBuffer>>,
+    pub(super) node_ks: Vec<Option<Arc<MetalBuffer>>>,
+    pub(super) node_vs: Vec<Option<Arc<MetalBuffer>>>,
+}
+
+struct LayerKvViews {
+    kv_k: BufferView,
+    kv_v: BufferView,
+    kv_ks: Option<BufferView>,
+    kv_vs: Option<BufferView>,
+    kv_sink_k: Option<BufferView>,
+    kv_sink_v: Option<BufferView>,
+    node_k: BufferView,
+    node_v: BufferView,
+    node_ks: Option<BufferView>,
+    node_vs: Option<BufferView>,
+}
+
 /// Dedicated GPU scratch buffers for v5 looped execution (allocated ONLY when `loop_sidecar` is loaded).
 pub(super) struct LoopScratch {
     pub(super) sources: Arc<MetalBuffer>, // [4][mt][d] f32 (slots: h_pre, h_core_0, h_core_1, h_core_2)
@@ -98,6 +128,11 @@ pub(super) struct LoopScratch {
     pub(super) gate_probs: Arc<MetalBuffer>, // [mt] f32 (shared)
     pub(super) tok_mask: Arc<MetalBuffer>, // [mt] u32 (shared)
     pub(super) slot_elems: usize,          // mt * d
+    pub(super) core_start: usize,
+    pub(super) core_end: usize,
+    /// Per-pass Core KV buffers for passes `r = 1 .. max_loop_passes` (index `r - 1`).
+    /// Pass `r = 0` continues using `TargetScratch`'s primary `kv_*` / `node_*` buffers.
+    pub(super) per_pass_kv: Vec<PerPassCoreKv>,
     pub(super) total_bytes: usize,
 }
 
@@ -106,21 +141,33 @@ impl LoopScratch {
         device: &MetalDevice,
         cfg: &GlimmerConfig,
         sidecar: &LoopSidecarWeights,
+        scratch: &TargetScratch,
+        shared_kv: bool,
+        max_batch: usize,
         max_tok: usize,
     ) -> Result<Self> {
         let d = cfg.hidden_size;
+        let kv_dim = cfg.kv_dim();
         let slot_elems = max_tok * d;
         let rank = sidecar.config.lora_rank.max(64);
         let total_bytes = std::cell::Cell::new(0usize);
         let alloc_priv = |elems: usize, eb: usize, label: &str| -> Result<Arc<MetalBuffer>> {
             let bytes = (elems.max(1) * eb).next_multiple_of(16);
-            total_bytes.set(total_bytes.get() + bytes);
-            Ok(device.alloc_private(bytes, Some(label))?)
+            let buf = device.alloc_private(bytes, Some(label))?;
+            total_bytes.set(total_bytes.get() + buf.len());
+            Ok(buf)
         };
         let alloc_shared = |elems: usize, eb: usize, label: &str| -> Result<Arc<MetalBuffer>> {
             let bytes = (elems.max(1) * eb).next_multiple_of(16);
-            total_bytes.set(total_bytes.get() + bytes);
-            Ok(device.alloc_shared_zeroed(bytes, Some(label))?)
+            let buf = device.alloc_shared_zeroed(bytes, Some(label))?;
+            total_bytes.set(total_bytes.get() + buf.len());
+            Ok(buf)
+        };
+        let kv_buf = |elems: usize, eb: usize, label: &str| -> Result<Arc<MetalBuffer>> {
+            let bytes = (elems.max(1) * eb).next_multiple_of(16);
+            let buf = alloc_kv(device, shared_kv, bytes, label)?;
+            total_bytes.set(total_bytes.get() + buf.len());
+            Ok(buf)
         };
 
         let sources = alloc_priv(4 * slot_elems, 4, "glm_v5_sources")?;
@@ -136,6 +183,79 @@ impl LoopScratch {
         let gate_probs = alloc_shared(max_tok, 4, "glm_v5_gate_probs")?;
         let tok_mask = alloc_shared(max_tok, 4, "glm_v5_tok_mask")?;
 
+        let core_start = sidecar.config.core_start;
+        let core_end = sidecar.config.core_end;
+        let n_core = core_end.saturating_sub(core_start);
+        let extra_passes = sidecar.config.max_loop_passes.clamp(1, 3).saturating_sub(1);
+        let node_layer_elems = if max_batch == 1 { GLM_MAX_TREE * kv_dim } else { 1 };
+        let node_scale_elems = if max_batch == 1 { GLM_MAX_TREE * cfg.n_kv_heads } else { 1 };
+
+        let mut per_pass_kv = Vec::with_capacity(extra_passes);
+        for p in 0..extra_passes {
+            let pass_r = p + 1;
+            let mut kv_k = Vec::with_capacity(n_core);
+            let mut kv_v = Vec::with_capacity(n_core);
+            let mut kv_ks = Vec::with_capacity(n_core);
+            let mut kv_vs = Vec::with_capacity(n_core);
+            let mut kv_sink_k = Vec::with_capacity(n_core);
+            let mut kv_sink_v = Vec::with_capacity(n_core);
+            let mut node_k = Vec::with_capacity(n_core);
+            let mut node_v = Vec::with_capacity(n_core);
+            let mut node_ks = Vec::with_capacity(n_core);
+            let mut node_vs = Vec::with_capacity(n_core);
+            for il in core_start..core_end {
+                let cap = scratch.kv_cap_layer[il];
+                let kv_scale_elems = max_batch * cap * cfg.n_kv_heads;
+                if scratch.kv_q4_layer[il] {
+                    let kv_layer_bytes = max_batch * cap * (kv_dim / 2);
+                    let node_layer_bytes = if max_batch == 1 { GLM_MAX_TREE * (kv_dim / 2) } else { 1 };
+                    let sink_elems = max_batch * (GLM_KV_Q4_SINKS as usize) * kv_dim;
+                    kv_k.push(kv_buf(kv_layer_bytes, 1, &format!("glm_v5_r{pass_r}_kv_k_q4_{il}"))?);
+                    kv_v.push(kv_buf(kv_layer_bytes, 1, &format!("glm_v5_r{pass_r}_kv_v_q4_{il}"))?);
+                    node_k.push(alloc_priv(node_layer_bytes, 1, &format!("glm_v5_r{pass_r}_node_k_q4_{il}"))?);
+                    node_v.push(alloc_priv(node_layer_bytes, 1, &format!("glm_v5_r{pass_r}_node_v_q4_{il}"))?);
+                    kv_ks.push(Some(kv_buf(kv_scale_elems, 4, &format!("glm_v5_r{pass_r}_kv_ks_q4_{il}"))?));
+                    kv_vs.push(Some(kv_buf(kv_scale_elems, 4, &format!("glm_v5_r{pass_r}_kv_vs_q4_{il}"))?));
+                    kv_sink_k.push(Some(kv_buf(sink_elems, 2, &format!("glm_v5_r{pass_r}_kv_sink_k_{il}"))?));
+                    kv_sink_v.push(Some(kv_buf(sink_elems, 2, &format!("glm_v5_r{pass_r}_kv_sink_v_{il}"))?));
+                    node_ks.push(Some(alloc_priv(node_scale_elems, 4, &format!("glm_v5_r{pass_r}_node_ks_q4_{il}"))?));
+                    node_vs.push(Some(alloc_priv(node_scale_elems, 4, &format!("glm_v5_r{pass_r}_node_vs_q4_{il}"))?));
+                } else {
+                    let eb = if scratch.kv_q8_layer[il] { 1 } else { 2 };
+                    let kv_layer_elems = max_batch * cap * kv_dim;
+                    kv_k.push(kv_buf(kv_layer_elems, eb, &format!("glm_v5_r{pass_r}_kv_k_{il}"))?);
+                    kv_v.push(kv_buf(kv_layer_elems, eb, &format!("glm_v5_r{pass_r}_kv_v_{il}"))?);
+                    node_k.push(alloc_priv(node_layer_elems, eb, &format!("glm_v5_r{pass_r}_node_k_{il}"))?);
+                    node_v.push(alloc_priv(node_layer_elems, eb, &format!("glm_v5_r{pass_r}_node_v_{il}"))?);
+                    kv_sink_k.push(None);
+                    kv_sink_v.push(None);
+                    if scratch.kv_q8_layer[il] {
+                        kv_ks.push(Some(kv_buf(kv_scale_elems, 2, &format!("glm_v5_r{pass_r}_kv_ks_{il}"))?));
+                        kv_vs.push(Some(kv_buf(kv_scale_elems, 2, &format!("glm_v5_r{pass_r}_kv_vs_{il}"))?));
+                        node_ks.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_v5_r{pass_r}_node_ks_{il}"))?));
+                        node_vs.push(Some(alloc_priv(node_scale_elems, 2, &format!("glm_v5_r{pass_r}_node_vs_{il}"))?));
+                    } else {
+                        kv_ks.push(None);
+                        kv_vs.push(None);
+                        node_ks.push(None);
+                        node_vs.push(None);
+                    }
+                }
+            }
+            per_pass_kv.push(PerPassCoreKv {
+                kv_k,
+                kv_v,
+                kv_ks,
+                kv_vs,
+                kv_sink_k,
+                kv_sink_v,
+                node_k,
+                node_v,
+                node_ks,
+                node_vs,
+            });
+        }
+
         Ok(Self {
             sources,
             ar_tmp,
@@ -146,6 +266,9 @@ impl LoopScratch {
             gate_probs,
             tok_mask,
             slot_elems,
+            core_start,
+            core_end,
+            per_pass_kv,
             total_bytes: total_bytes.get(),
         })
     }
@@ -153,6 +276,16 @@ impl LoopScratch {
     #[inline]
     pub(super) fn source_slot_view(&self, slot_idx: usize) -> BufferView {
         sub_view(&self.sources, slot_idx * self.slot_elems * 4, self.slot_elems * 4)
+    }
+
+    #[inline]
+    pub(super) fn core_offset(&self, il: usize) -> Option<usize> {
+        (il >= self.core_start && il < self.core_end).then(|| il - self.core_start)
+    }
+
+    #[inline]
+    pub(super) fn extra_passes(&self) -> usize {
+        self.per_pass_kv.len()
     }
 }
 
@@ -229,9 +362,13 @@ impl MetalGlimmerEngine {
             self.weights.device(),
             self.weights.config(),
             sidecar,
+            &self.scratch,
+            self.opts.shared_kv,
+            self.max_batch,
             self.opts.max_tok,
         )?;
         self.loop_scratch = Some(lsc);
+        self.reset_all_slots();
         Ok(())
     }
 
@@ -365,12 +502,144 @@ impl MetalGlimmerEngine {
         Ok(())
     }
 
+    fn layer_kv_views(&self, il: usize, pass_idx: usize) -> LayerKvViews {
+        if pass_idx > 0 {
+            let lsc = self.loop_scratch.as_ref().expect("loop scratch");
+            let c = lsc
+                .core_offset(il)
+                .expect("per-pass KV requested for non-Core layer");
+            let pk = &lsc.per_pass_kv[pass_idx - 1];
+            LayerKvViews {
+                kv_k: full_view(&pk.kv_k[c]),
+                kv_v: full_view(&pk.kv_v[c]),
+                kv_ks: pk.kv_ks[c].as_ref().map(full_view),
+                kv_vs: pk.kv_vs[c].as_ref().map(full_view),
+                kv_sink_k: pk.kv_sink_k[c].as_ref().map(full_view),
+                kv_sink_v: pk.kv_sink_v[c].as_ref().map(full_view),
+                node_k: full_view(&pk.node_k[c]),
+                node_v: full_view(&pk.node_v[c]),
+                node_ks: pk.node_ks[c].as_ref().map(full_view),
+                node_vs: pk.node_vs[c].as_ref().map(full_view),
+            }
+        } else {
+            LayerKvViews {
+                kv_k: full_view(&self.scratch.kv_k[il]),
+                kv_v: full_view(&self.scratch.kv_v[il]),
+                kv_ks: self.scratch.kv_ks[il].as_ref().map(full_view),
+                kv_vs: self.scratch.kv_vs[il].as_ref().map(full_view),
+                kv_sink_k: self.scratch.kv_sink_k[il].as_ref().map(full_view),
+                kv_sink_v: self.scratch.kv_sink_v[il].as_ref().map(full_view),
+                node_k: full_view(&self.scratch.node_k[il]),
+                node_v: full_view(&self.scratch.node_v[il]),
+                node_ks: self.scratch.node_ks[il].as_ref().map(full_view),
+                node_vs: self.scratch.node_vs[il].as_ref().map(full_view),
+            }
+        }
+    }
+
+    /// Propagates newly written KV entries from `last_executed_r` into any unexecuted higher-pass
+    /// Core KV buffers (`dst_pass in (last_executed_r + 1)..=extra_passes`), guaranteeing that
+    /// `DynamicOuro` early exits or mid-stream tier switches NEVER read uninitialized zero KV.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_propagate_unexecuted_kv(
+        &self,
+        cmd: &CommandBatch<'_>,
+        last_executed_r: usize,
+        cfg: &GlimmerConfig,
+        n_u32: u32,
+        pos0: u32,
+        slot: usize,
+        mode: u32,
+    ) -> Result<()> {
+        let lsc = self.loop_scratch.as_ref().expect("loop scratch");
+        let extra_passes = lsc.extra_passes();
+        if last_executed_r >= extra_passes {
+            return Ok(());
+        }
+        let kv_dim = cfg.kv_dim() as u32;
+        let meta_v = full_view(&self.scratch.meta);
+        for dst_pass in (last_executed_r + 1)..=extra_passes {
+            for il in lsc.core_start..lsc.core_end {
+                let src = self.layer_kv_views(il, last_executed_r);
+                let dst = self.layer_kv_views(il, dst_pass);
+                let kv_format = if self.scratch.kv_q4_layer[il] {
+                    2u32
+                } else if self.scratch.kv_q8_layer[il] {
+                    1u32
+                } else {
+                    0u32
+                };
+                let (sk, sv, sks, svs, dk, dv, dks, dvs) = if mode == 2 {
+                    (
+                        &src.node_k,
+                        &src.node_v,
+                        src.node_ks.as_ref().unwrap_or(&src.node_k),
+                        src.node_vs.as_ref().unwrap_or(&src.node_v),
+                        &dst.node_k,
+                        &dst.node_v,
+                        dst.node_ks.as_ref().unwrap_or(&dst.node_k),
+                        dst.node_vs.as_ref().unwrap_or(&dst.node_v),
+                    )
+                } else {
+                    (
+                        &src.kv_k,
+                        &src.kv_v,
+                        src.kv_ks.as_ref().unwrap_or(&src.kv_k),
+                        src.kv_vs.as_ref().unwrap_or(&src.kv_v),
+                        &dst.kv_k,
+                        &dst.kv_v,
+                        dst.kv_ks.as_ref().unwrap_or(&dst.kv_k),
+                        dst.kv_vs.as_ref().unwrap_or(&dst.kv_v),
+                    )
+                };
+                let src_sink_k = src.kv_sink_k.as_ref().unwrap_or(sk);
+                let src_sink_v = src.kv_sink_v.as_ref().unwrap_or(sv);
+                let dst_sink_k = dst.kv_sink_k.as_ref().unwrap_or(dk);
+                let dst_sink_v = dst.kv_sink_v.as_ref().unwrap_or(dv);
+
+                self.ops.v5_copy_kv_pass(
+                    cmd,
+                    sk,
+                    sv,
+                    sks,
+                    svs,
+                    src_sink_k,
+                    src_sink_v,
+                    dk,
+                    dv,
+                    dks,
+                    dvs,
+                    dst_sink_k,
+                    dst_sink_v,
+                    &meta_v,
+                    GlmV5CopyKvPassParams {
+                        n_tok: n_u32,
+                        n_kv_heads: cfg.n_kv_heads as u32,
+                        hd: cfg.head_dim as u32,
+                        kv_dim,
+                        kv_slot_stride: self.scratch.kv_slot_stride[il],
+                        pos0,
+                        slot0: slot as u32,
+                        mode,
+                        is_swa: u32::from(cfg.layer_is_swa[il]),
+                        kv_format,
+                        n_sinks: GLM_KV_Q4_SINKS,
+                        shared_prefix_len: self.shared_prefix_len as u32,
+                    },
+                )?;
+            }
+        }
+        cmd.memory_barrier_buffers();
+        Ok(())
+    }
+
     /// Encodes one transformer layer with optional pre-norm and optional Q8_0 recursive LoRA adapters.
     #[allow(clippy::too_many_arguments)]
     fn encode_target_layer_looped(
         &self,
         cmd: &CommandBatch<'_>,
         il: usize,
+        pass_idx: usize,
         layer: &GlimmerLayerWeights,
         next_attn_norm: Option<&BufferView>,
         need_pre_norm: bool,
@@ -504,10 +773,11 @@ impl MetalGlimmerEngine {
         }
 
         // 3. Per-head Q/K norm + RoPE + KV cache write + 4. Causal GQA attention
-        let kv_k_v = full_view(&self.scratch.kv_k[il]);
-        let kv_v_v = full_view(&self.scratch.kv_v[il]);
-        let node_k_v = full_view(&self.scratch.node_k[il]);
-        let node_v_v = full_view(&self.scratch.node_v[il]);
+        let kv_views = self.layer_kv_views(il, pass_idx);
+        let kv_k_v = kv_views.kv_k;
+        let kv_v_v = kv_views.kv_v;
+        let node_k_v = kv_views.node_k;
+        let node_v_v = kv_views.node_v;
         let rope_mode = if cfg.rope_neox {
             if cfg.layer_has_rope(il) { 2 } else { 3 }
         } else if cfg.rope_on_global {
@@ -553,12 +823,12 @@ impl MetalGlimmerEngine {
             scale: attn_scale,
         };
         if self.scratch.kv_q4_layer[il] {
-            let kv_ks_v = full_view(self.scratch.kv_ks[il].as_ref().unwrap());
-            let kv_vs_v = full_view(self.scratch.kv_vs[il].as_ref().unwrap());
-            let kv_sink_k_v = full_view(self.scratch.kv_sink_k[il].as_ref().unwrap());
-            let kv_sink_v_v = full_view(self.scratch.kv_sink_v[il].as_ref().unwrap());
-            let node_ks_v = full_view(self.scratch.node_ks[il].as_ref().unwrap());
-            let node_vs_v = full_view(self.scratch.node_vs[il].as_ref().unwrap());
+            let kv_ks_v = kv_views.kv_ks.unwrap();
+            let kv_vs_v = kv_views.kv_vs.unwrap();
+            let kv_sink_k_v = kv_views.kv_sink_k.unwrap();
+            let kv_sink_v_v = kv_views.kv_sink_v.unwrap();
+            let node_ks_v = kv_views.node_ks.unwrap();
+            let node_vs_v = kv_views.node_vs.unwrap();
             let qk_q4 = GlmQkRopeKvQ4Params {
                 n_tok: qk_params.n_tok,
                 n_heads: qk_params.n_heads,
@@ -645,10 +915,10 @@ impl MetalGlimmerEngine {
                 attn_q4,
             )?;
         } else if self.scratch.kv_q8_layer[il] {
-            let kv_ks_v = full_view(self.scratch.kv_ks[il].as_ref().unwrap());
-            let kv_vs_v = full_view(self.scratch.kv_vs[il].as_ref().unwrap());
-            let node_ks_v = full_view(self.scratch.node_ks[il].as_ref().unwrap());
-            let node_vs_v = full_view(self.scratch.node_vs[il].as_ref().unwrap());
+            let kv_ks_v = kv_views.kv_ks.unwrap();
+            let kv_vs_v = kv_views.kv_vs.unwrap();
+            let node_ks_v = kv_views.node_ks.unwrap();
+            let node_vs_v = kv_views.node_vs.unwrap();
             self.ops.qk_norm_rope_kv_q8(
                 cmd,
                 &q_v,
@@ -1204,6 +1474,7 @@ impl MetalGlimmerEngine {
                 self.encode_target_layer_looped(
                     cmd,
                     il,
+                    pass_idx,
                     &self.weights.layers[il],
                     next_norm,
                     need_pre_norm,
@@ -1237,6 +1508,7 @@ impl MetalGlimmerEngine {
                 self.encode_target_layer_looped(
                     cmd,
                     il,
+                    pass_idx,
                     &lv,
                     next_norm,
                     need_pre_norm,
@@ -1499,6 +1771,7 @@ impl MetalGlimmerEngine {
         let mut step_tier_counts = [0u32; 4];
         let mut recorded_g0: Option<Vec<f32>> = None;
         let mut recorded_g1: Vec<Vec<f32>> = Vec::new();
+        let mut last_executed_r = 0usize;
 
         match plan {
             ResolvedLoopPlan::FixedT0 => {
@@ -1697,6 +1970,7 @@ impl MetalGlimmerEngine {
                         eps,
                     )?;
                 }
+                last_executed_r = num_loops.saturating_sub(1);
                 step_tier_counts[num_loops.min(3)] += n_u32;
             }
             ResolvedLoopPlan::DynamicOuro {
@@ -1849,6 +2123,7 @@ impl MetalGlimmerEngine {
                                 let dst = lsc.source_slot_view(r + 1);
                                 self.ops.v5_copy_rows(cmd, &x_v, &dst, copy_p)?;
                                 cmd.memory_barrier_buffers();
+                                last_executed_r = r;
                             }
 
                             let is_last = r + 1 >= max_passes;
@@ -1964,6 +2239,10 @@ impl MetalGlimmerEngine {
                 }
             }
         }
+
+        // Populate any unexecuted higher-pass Core KV buffers from `last_executed_r` so later
+        // tokens taking deeper passes (DynamicOuro / tier switch) never attend to uninitialized KV.
+        self.encode_propagate_unexecuted_kv(cmd, last_executed_r, &cfg, n_u32, pos0, slot, mode)?;
 
         // 3. Coda (`core_end .. n_layers`)
         self.run_layer_span_looped(
