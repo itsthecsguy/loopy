@@ -1884,14 +1884,15 @@ def generate_looped_batch_torch(
     top_p: float = 0.95,
     system_prompt: str = "",
     device: Any = None,
-    kv_mode: str = "shared_overwrite",
+    kv_mode: str = "per_pass",
     return_details: bool = False,
 ) -> Any:
     """Fast KV-cached batched generation on `MuseV5LoopedCausalLM` grouped by tier.
 
     Splits rollouts by tier (e.g., 4x `T2` + 4x `T3`), prefills the shared prompt ONCE at `B=1`,
-    repeats the KV cache to `B_sub`, and runs O(N) KV-cached batched decode with exact
-    `loop_v5.rs` Core KV-overwrite semantics (or `kv_mode="per_pass"` for exact parallel parity).
+    repeats the KV cache to `B_sub`, and runs O(N) KV-cached batched decode. Defaults to
+    `kv_mode="per_pass"` for 100% token-for-token parity with parallel `forward_hidden` across
+    `T1/T2/T3` (each Core loop pass maintains its own KV buffer).
     """
     dev = device or next(model.parameters()).device
     if tiers is not None:
@@ -2041,6 +2042,7 @@ def _greedy_generate_looped_torch(
         temperatures=[float(temperature)],
         system_prompt=system_prompt,
         device=device,
+        kv_mode="per_pass",
     )
     return replies[0] if replies else ""
 
@@ -2913,6 +2915,7 @@ def run_stage3_drgrpo_prm_ouro(args: argparse.Namespace) -> Dict[str, Any]:
                     top_p=rollout_top_p,
                     system_prompt=sys_p,
                     device=device,
+                    kv_mode="per_pass",
                     return_details=True,
                 )
 
@@ -4003,6 +4006,11 @@ def run_smoke_test() -> Dict[str, Any]:
         torch_checked = True
 
     # 9. Pure-Python Stage 3 & Stage 4 verification (ALWAYS runs even without PyTorch!)
+    # 9.0 Verify generate_looped_batch_torch defaults to kv_mode="per_pass" (exact T1/T2/T3 parity)
+    import inspect as _inspect
+    assert _inspect.signature(generate_looped_batch_torch).parameters["kv_mode"].default == "per_pass", (
+        "generate_looped_batch_torch must default to kv_mode='per_pass'!"
+    )
     # 9a. _load_loop_sidecar_bf16 roundtrip fidelity & strict key/config checks (pure-Python mock)
     class _MockTensorParam:
         def __init__(self, vals: List[float]) -> None:
