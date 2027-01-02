@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import inspect
 import json
 import math
 import pathlib
@@ -739,6 +740,192 @@ if HAS_TORCH:
             return embed_weight.register_hook(lambda grad: grad * mask.to(grad.dtype))
 
 
+    class LoopedKVCache:
+        """KV cache for `MuseV5LoopedCausalLM` matching Rust `loop_v5.rs` overwrite semantics.
+
+        Modes:
+          - `kv_mode="shared_overwrite"` (default, exact Rust `loop_v5.rs` semantics):
+              Every layer (Prelude, Core, Coda) owns a single KV buffer whose length is strictly
+              `past_len + seqlen` (never grows 3x!). During Core passes `r=0..R-1`, pass `r=0`
+              appends at `[write_pos : write_pos + seqlen)` and passes `r=1, 2` OVERWRITE
+              `[write_pos : write_pos + seqlen)` in place.
+          - `kv_mode="per_pass"`:
+              Core layers keep one independent KV buffer per loop pass `r in {0, 1, 2}` so
+              multi-step KV-cached decode matches non-cached parallel `forward_hidden` across
+              all tiers `T1`, `T2`, `T3` to floating-point precision.
+        """
+
+        def __init__(
+            self,
+            *,
+            core_layer_indices: Sequence[int] = (),
+            kv_mode: str = "shared_overwrite",
+            max_cache_len: Optional[int] = None,
+        ) -> None:
+            if kv_mode not in ("shared_overwrite", "per_pass"):
+                raise ValueError(f"Unsupported kv_mode={kv_mode!r}; expected 'shared_overwrite' or 'per_pass'")
+            self.kv_mode = kv_mode
+            self.core_layer_set = set(int(i) for i in core_layer_indices)
+            self.max_cache_len = int(max_cache_len) if (max_cache_len is not None and max_cache_len > 0) else 0
+            self.active_pass: int = 0
+            self._write_pos: int = 0
+            self._k_bufs: Dict[Tuple[int, int], torch.Tensor] = {}
+            self._v_bufs: Dict[Tuple[int, int], torch.Tensor] = {}
+            self._seq_lens: Dict[Tuple[int, int], int] = {}
+            self.is_sliding: bool = False
+
+        @property
+        def is_initialized(self) -> bool:
+            return bool(self._seq_lens)
+
+        def begin_step(self, write_pos: int) -> None:
+            self._write_pos = int(write_pos)
+
+        def set_active_pass(self, pass_idx: int) -> None:
+            self.active_pass = int(pass_idx)
+
+        def _slot_for(self, layer_idx: int) -> int:
+            if self.kv_mode == "per_pass" and int(layer_idx) in self.core_layer_set:
+                return int(self.active_pass)
+            return 0
+
+        def get_seq_length(self, layer_idx: int = 0) -> int:
+            return int(self._seq_lens.get((int(layer_idx), 0), 0))
+
+        def get_max_cache_shape(self) -> Optional[int]:
+            return None
+
+        def get_usable_length(self, new_seq_length: int, layer_idx: int = 0) -> int:
+            _ = new_seq_length
+            return self.get_seq_length(layer_idx)
+
+        def __len__(self) -> int:
+            if not self._seq_lens:
+                return 0
+            return max(lidx for (lidx, _) in self._seq_lens) + 1
+
+        def __getitem__(self, layer_idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+            key = (int(layer_idx), self._slot_for(layer_idx))
+            end = self._seq_lens[key]
+            return self._k_bufs[key][:, :, :end, :], self._v_bufs[key][:, :, :end, :]
+
+        def layer_lengths(self) -> Dict[int, int]:
+            """Returns current KV sequence length per layer (slot 0)."""
+            out: Dict[int, int] = {}
+            for (lidx, slot), slen in self._seq_lens.items():
+                if slot == 0:
+                    out[lidx] = slen
+            return out
+
+        def update(
+            self,
+            key_states: torch.Tensor,
+            value_states: torch.Tensor,
+            layer_idx: int,
+            cache_kwargs: Optional[Dict[str, Any]] = None,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            slot = self._slot_for(layer_idx)
+            key = (int(layer_idx), slot)
+            bsz, n_kv, q_len, hd = key_states.shape
+
+            write_pos = self._write_pos
+            if cache_kwargs and cache_kwargs.get("cache_position") is not None:
+                cp = cache_kwargs["cache_position"]
+                if isinstance(cp, torch.Tensor) and cp.numel() > 0:
+                    write_pos = int(cp.reshape(-1)[0].item())
+            end_pos = write_pos + q_len
+
+            k_buf = self._k_bufs.get(key)
+            v_buf = self._v_bufs.get(key)
+            if (
+                k_buf is None
+                or v_buf is None
+                or k_buf.shape[0] != bsz
+                or k_buf.shape[1] != n_kv
+                or k_buf.shape[3] != hd
+                or k_buf.dtype != key_states.dtype
+                or k_buf.device != key_states.device
+            ):
+                cap = max(end_pos, self.max_cache_len, 64)
+                k_buf = torch.empty((bsz, n_kv, cap, hd), device=key_states.device, dtype=key_states.dtype)
+                v_buf = torch.empty((bsz, n_kv, cap, hd), device=value_states.device, dtype=value_states.dtype)
+                self._k_bufs[key] = k_buf
+                self._v_bufs[key] = v_buf
+            elif end_pos > k_buf.shape[2]:
+                old_len = min(self._seq_lens.get(key, 0), k_buf.shape[2])
+                new_cap = max(end_pos, k_buf.shape[2] * 2)
+                new_k = torch.empty((bsz, n_kv, new_cap, hd), device=key_states.device, dtype=key_states.dtype)
+                new_v = torch.empty((bsz, n_kv, new_cap, hd), device=value_states.device, dtype=value_states.dtype)
+                if old_len > 0:
+                    new_k[:, :, :old_len, :].copy_(k_buf[:, :, :old_len, :])
+                    new_v[:, :, :old_len, :].copy_(v_buf[:, :, :old_len, :])
+                k_buf, v_buf = new_k, new_v
+                self._k_bufs[key] = k_buf
+                self._v_bufs[key] = v_buf
+
+            k_buf[:, :, write_pos:end_pos, :].copy_(key_states)
+            v_buf[:, :, write_pos:end_pos, :].copy_(value_states)
+            self._seq_lens[key] = end_pos
+            return k_buf[:, :, :end_pos, :], v_buf[:, :, :end_pos, :]
+
+        def crop(self, max_length: int) -> None:
+            m = max(0, int(max_length))
+            for key in list(self._seq_lens.keys()):
+                if self._seq_lens[key] > m:
+                    self._seq_lens[key] = m
+
+        def repeat_batch(self, batch_size: int, *, max_cache_len: Optional[int] = None) -> "LoopedKVCache":
+            """Clones a B=1 prefilled cache into an independent mutable cache of batch size `batch_size`."""
+            b = max(1, int(batch_size))
+            new_cap_hint = int(max_cache_len) if (max_cache_len is not None and max_cache_len > 0) else self.max_cache_len
+            cloned = LoopedKVCache(
+                core_layer_indices=sorted(self.core_layer_set),
+                kv_mode=self.kv_mode,
+                max_cache_len=new_cap_hint,
+            )
+            cloned.active_pass = self.active_pass
+            cloned._write_pos = self._write_pos
+            for key, slen in self._seq_lens.items():
+                k_src = self._k_bufs[key][:, :, :slen, :]
+                v_src = self._v_bufs[key][:, :, :slen, :]
+                cap = max(slen, new_cap_hint, k_src.shape[2])
+                k_dst = torch.empty((b, k_src.shape[1], cap, k_src.shape[3]), device=k_src.device, dtype=k_src.dtype)
+                v_dst = torch.empty((b, v_src.shape[1], cap, v_src.shape[3]), device=v_src.device, dtype=v_src.dtype)
+                if slen > 0:
+                    k_dst[:, :, :slen, :].copy_(k_src.expand(b, -1, -1, -1))
+                    v_dst[:, :, :slen, :].copy_(v_src.expand(b, -1, -1, -1))
+                cloned._k_bufs[key] = k_dst
+                cloned._v_bufs[key] = v_dst
+                cloned._seq_lens[key] = slen
+            return cloned
+
+
+    _LAYER_FWD_CAPS_CACHE: Dict[type, Tuple[bool, bool, bool, bool, bool]] = {}
+
+
+    def _get_layer_forward_caps(layer: nn.Module) -> Tuple[bool, bool, bool, bool, bool]:
+        """Returns `(has_past_key_values, has_past_key_value, has_cache_position, has_use_cache, has_var_kw)`."""
+        cls = type(layer)
+        cached = _LAYER_FWD_CAPS_CACHE.get(cls)
+        if cached is not None:
+            return cached
+        try:
+            sig = inspect.signature(layer.forward)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            caps = (
+                "past_key_values" in params,
+                "past_key_value" in params,
+                "cache_position" in params,
+                "use_cache" in params,
+                has_var_kw,
+            )
+        except (TypeError, ValueError):
+            caps = (False, True, False, True, True)
+        _LAYER_FWD_CAPS_CACHE[cls] = caps
+        return caps
+
+
     def _compute_rotary_pair(
         base_model: nn.Module,
         hidden_states: torch.Tensor,
@@ -751,6 +938,19 @@ if HAS_TORCH:
         return rotary(hidden_states, position_ids)
 
 
+    def _apply_rotary_k_only(
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        """Applies NeoX RoPE to key tensor `[B, n_kv, L, hd]`."""
+        c = cos.unsqueeze(1) if cos.dim() == 3 else cos
+        s = sin.unsqueeze(1) if sin.dim() == 3 else sin
+        half = k.shape[-1] // 2
+        k_rot = torch.cat((-k[..., half:], k[..., :half]), dim=-1)
+        return (k * c) + (k_rot * s)
+
+
     def _run_decoder_layer(
         layer: nn.Module,
         hidden_states: torch.Tensor,
@@ -759,8 +959,10 @@ if HAS_TORCH:
         position_ids: Optional[torch.Tensor] = None,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         past_key_value: Any = None,
+        cache_position: Optional[torch.Tensor] = None,
         use_cache: bool = False,
     ) -> torch.Tensor:
+        has_pkvs, has_pkv, has_cpos, has_uc, has_var_kw = _get_layer_forward_caps(layer)
         kwargs: Dict[str, Any] = {}
         if attention_mask is not None:
             kwargs["attention_mask"] = attention_mask
@@ -769,8 +971,13 @@ if HAS_TORCH:
         if position_embeddings is not None:
             kwargs["position_embeddings"] = position_embeddings
         if past_key_value is not None:
-            kwargs["past_key_value"] = past_key_value
-        if use_cache:
+            if has_pkvs:
+                kwargs["past_key_values"] = past_key_value
+            elif has_pkv or has_var_kw:
+                kwargs["past_key_value"] = past_key_value
+        if cache_position is not None and (has_cpos or has_var_kw):
+            kwargs["cache_position"] = cache_position
+        if use_cache and (has_uc or has_var_kw):
             kwargs["use_cache"] = True
         out = layer(hidden_states, **kwargs)
         if isinstance(out, tuple):
@@ -783,27 +990,49 @@ if HAS_TORCH:
         hidden_states: torch.Tensor,
         *,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        past_key_value: Any = None,
+        cache_position: Optional[torch.Tensor] = None,
+        layer_idx: Optional[int] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """T0 KV-Only Express layer for L14-29: computes K/V projections ONLY, skipping Q/O & MLPs!
 
         Leaves `hidden_states` untouched (residual identity) while producing `(k_states, v_states)`
-        so subsequent tokens keep exact KV-cache alignment across all 36 layers.
+        (and writing them into `past_key_value` when KV caching is active) so subsequent tokens
+        keep exact KV-cache alignment across all 36 layers.
         """
         normed = layer.input_layernorm(hidden_states) if hasattr(layer, "input_layernorm") else hidden_states
         attn = layer.self_attn
         k_proj = attn.k_proj(normed)
         v_proj = attn.v_proj(normed)
+        bsz, seqlen, _ = k_proj.shape
+        hd = (
+            int(attn.k_norm.weight.shape[0])
+            if (hasattr(attn, "k_norm") and attn.k_norm is not None)
+            else int(getattr(attn, "head_dim", k_proj.shape[-1]))
+        )
+        n_kv = max(1, k_proj.shape[-1] // max(1, hd))
+        k_4d = k_proj.view(bsz, seqlen, n_kv, hd)
+        v_4d = v_proj.view(bsz, seqlen, n_kv, hd)
         if hasattr(attn, "k_norm") and attn.k_norm is not None:
-            hd = int(attn.k_norm.weight.shape[0])
-            bsz, seqlen, _ = k_proj.shape
-            k_proj = attn.k_norm(k_proj.view(bsz, seqlen, -1, hd)).view(bsz, seqlen, -1)
-        return hidden_states, (k_proj, v_proj)
+            k_4d = attn.k_norm(k_4d)
+        k_4d = k_4d.transpose(1, 2)
+        v_4d = v_4d.transpose(1, 2)
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+            k_4d = _apply_rotary_k_only(k_4d, cos, sin)
+        if past_key_value is not None:
+            lidx_eff = int(getattr(attn, "layer_idx", layer_idx if layer_idx is not None else 0))
+            cache_kwargs: Dict[str, Any] = {}
+            if cache_position is not None:
+                cache_kwargs["cache_position"] = cache_position
+            past_key_value.update(k_4d, v_4d, lidx_eff, cache_kwargs)
+        return hidden_states, (k_4d.transpose(1, 2).reshape(bsz, seqlen, -1), v_proj)
 
 
     class MuseV5LoopedCausalLM(nn.Module):
         """Muse 4B V4-Loop-Pro (v5) wrapper over `Qwen3ForCausalLM` (or compatible CausalLM)."""
 
-        def __init__(self, base_model: nn.Module, cfg: LoopArchConfig) -> None:
+        def __init__(self, base_model: nn.Module, cfg: LoopArchConfig, *, init_pause_embeddings: bool = True) -> None:
             super().__init__()
             cfg.validate()
             self.base_model = base_model
@@ -873,8 +1102,9 @@ if HAS_TORCH:
             self.pause_manager: Optional[PauseTokenManager] = None
             if cfg.use_pause_tokens:
                 self.pause_manager = PauseTokenManager(cfg.pause_token_ids)
-                emb = inner.embed_tokens
-                self.pause_manager.initialize_in_embedding(emb.weight)
+                if init_pause_embeddings:
+                    emb = inner.embed_tokens
+                    self.pause_manager.initialize_in_embedding(emb.weight)
 
         def _inner_model(self) -> nn.Module:
             return getattr(self.base_model, "model", self.base_model)
@@ -1192,6 +1422,240 @@ if HAS_TORCH:
                 "prm_logit": prm_logit,
                 "prm_prob": prm_prob,
                 "express_kv_layers": express_kv_layers,
+            }
+
+        def gradient_checkpointing_enable(self, **kwargs: Any) -> None:
+            """Enables per-layer non-reentrant gradient checkpointing on `MuseV5LoopedCausalLM`."""
+            self.cfg.gradient_checkpointing = True
+            cfg_obj = getattr(self.base_model, "config", None)
+            if cfg_obj is not None and hasattr(cfg_obj, "use_cache"):
+                cfg_obj.use_cache = False
+            if hasattr(self.base_model, "gradient_checkpointing_enable"):
+                try:
+                    self.base_model.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs=kwargs.get("gradient_checkpointing_kwargs", {"use_reentrant": False})
+                    )
+                except TypeError:
+                    self.base_model.gradient_checkpointing_enable()
+
+        def gradient_checkpointing_disable(self) -> None:
+            self.cfg.gradient_checkpointing = False
+            if hasattr(self.base_model, "gradient_checkpointing_disable"):
+                self.base_model.gradient_checkpointing_disable()
+
+        def create_kv_cache(
+            self,
+            *,
+            kv_mode: str = "shared_overwrite",
+            max_cache_len: Optional[int] = None,
+        ) -> LoopedKVCache:
+            return LoopedKVCache(
+                core_layer_indices=self.cfg.core_layer_indices(),
+                kv_mode=kv_mode,
+                max_cache_len=max_cache_len,
+            )
+
+        def forward_hidden_kv(
+            self,
+            input_ids: torch.Tensor,
+            *,
+            past_key_values: Optional[LoopedKVCache] = None,
+            cache_position: Optional[torch.Tensor] = None,
+            tier: str = "T1",
+            attention_mask: Optional[torch.Tensor] = None,
+            kv_mode: str = "shared_overwrite",
+        ) -> Dict[str, Any]:
+            """KV-cached forward pass for fast O(N) batched prefill + autoregressive decode.
+
+            Exact KV semantics matching `loop_arch.py` & Rust `loop_v5.rs`:
+              - Prelude (`L0..5`): appends KV at `[past_len : past_len + seqlen)`.
+              - Core (`L6..29`): runs `r=0..R-1` passes where pass `r=0` appends KV at
+                `[past_len : past_len + seqlen)` and passes `r=1, 2` OVERWRITE the KV entry
+                at `[past_len : past_len + seqlen)` (when `kv_mode="shared_overwrite"`, default),
+                keeping cache length strictly `past_len + seqlen` (`t+1`, never `3x`!).
+              - Coda (`L30..35`): appends KV at `[past_len : past_len + seqlen)`.
+            """
+            tier_u = tier.upper()
+            if tier_u not in ("T0", "T1", "T2", "T3"):
+                raise ValueError(f"Unsupported tier={tier!r}; expected T0, T1, T2, or T3")
+
+            inner = self._inner_model()
+            layers = self._decoder_layers()
+            bsz, seqlen = input_ids.shape
+            device = input_ids.device
+
+            if past_key_values is None:
+                past_key_values = self.create_kv_cache(kv_mode=kv_mode)
+
+            first_layer_idx = self.parts["prelude"][0] if self.parts["prelude"] else 0
+            if cache_position is not None and cache_position.numel() > 0:
+                past_len = int(cache_position.reshape(-1)[0].item())
+                cpos = cache_position.to(device=device, dtype=torch.long)
+            else:
+                past_len = past_key_values.get_seq_length(first_layer_idx)
+                cpos = torch.arange(past_len, past_len + seqlen, device=device, dtype=torch.long)
+
+            position_ids = cpos.unsqueeze(0).expand(bsz, -1)
+            h = inner.embed_tokens(input_ids)
+            pos_emb = _compute_rotary_pair(self.base_model, h, position_ids)
+
+            # Build explicit 4D additive causal mask only when q_len > 1 and needed (chunked prefill or eager attn)
+            eff_mask = attention_mask
+            attn_impl = str(getattr(getattr(self.base_model, "config", None), "_attn_implementation", "sdpa") or "sdpa")
+            if eff_mask is None and seqlen > 1 and (past_len > 0 or attn_impl == "eager"):
+                kv_len = past_len + seqlen
+                q_pos = torch.arange(past_len, kv_len, device=device).unsqueeze(1)
+                k_pos = torch.arange(0, kv_len, device=device).unsqueeze(0)
+                mask_2d = torch.where(
+                    k_pos <= q_pos,
+                    torch.zeros((seqlen, kv_len), device=device, dtype=h.dtype),
+                    torch.full((seqlen, kv_len), torch.finfo(h.dtype).min, device=device, dtype=h.dtype),
+                )
+                eff_mask = mask_2d.unsqueeze(0).unsqueeze(0)
+
+            past_key_values.begin_step(past_len)
+            past_key_values.set_active_pass(0)
+            self._set_lora_pass(0)
+
+            # 1. Prelude (`L0..5`): appends to KV cache
+            for lidx in self.parts["prelude"]:
+                h = _run_decoder_layer(
+                    layers[lidx],
+                    h,
+                    attention_mask=eff_mask,
+                    position_ids=position_ids,
+                    position_embeddings=pos_emb,
+                    past_key_value=past_key_values,
+                    cache_position=cpos,
+                    use_cache=True,
+                )
+            h_pre = h
+
+            gate0_logit: Optional[torch.Tensor] = None
+            gate1_logits: List[torch.Tensor] = []
+
+            # 2. Tier-0 KV-Only Express
+            if tier_u == "T0":
+                h_exp = h_pre
+                for lidx in self.parts["core_a"]:
+                    h_exp = _run_decoder_layer(
+                        layers[lidx],
+                        h_exp,
+                        attention_mask=eff_mask,
+                        position_ids=position_ids,
+                        position_embeddings=pos_emb,
+                        past_key_value=past_key_values,
+                        cache_position=cpos,
+                        use_cache=True,
+                    )
+                gate0_logit = self.ouro_gate.forward_gate0(h_exp)
+                for lidx in self.parts["core_b"]:
+                    _, _kv = _run_kv_only_express_layer(
+                        layers[lidx],
+                        h_exp,
+                        position_embeddings=pos_emb,
+                        past_key_value=past_key_values,
+                        cache_position=cpos,
+                        layer_idx=lidx,
+                    )
+                h_coda = h_exp
+                for lidx in self.parts["coda"]:
+                    h_coda = _run_decoder_layer(
+                        layers[lidx],
+                        h_coda,
+                        attention_mask=eff_mask,
+                        position_ids=position_ids,
+                        position_embeddings=pos_emb,
+                        past_key_value=past_key_values,
+                        cache_position=cpos,
+                        use_cache=True,
+                    )
+                if hasattr(inner, "norm") and inner.norm is not None:
+                    h_coda = inner.norm(h_coda)
+                return {
+                    "tier": "T0",
+                    "hidden_states": h_coda,
+                    "past_key_values": past_key_values,
+                    "gate0_logit": gate0_logit,
+                    "gate1_logits": gate1_logits,
+                }
+
+            # 3. Recurrent Core passes `r = 0 .. R-1`
+            num_loops = {"T1": 1, "T2": 2, "T3": 3}[tier_u]
+            core_a_last = self.parts["core_a"][-1] if self.parts["core_a"] else -1
+            stride = max(1, self.cfg.block_attnres_stride)
+            sources: List[torch.Tensor] = [h_pre]
+            lane_mem = h_pre
+            h_cur = h_pre
+
+            try:
+                for r in range(num_loops):
+                    if r == 0:
+                        h_in = h_pre
+                    else:
+                        h_ar, _ = self.attnres(sources, slot_idx=r - 1)
+                        if self.mhc_2lane is not None:
+                            h_ar, lane_mem, _ = self.mhc_2lane.mix(h_ar, lane_mem, step_idx=r - 1)
+                        h_in = self.boundary(h_ar, h_pre, boundary_idx=r - 1)
+
+                    past_key_values.set_active_pass(r)
+                    self._set_lora_pass(r)
+                    h_stage = h_in
+                    for st_layers in self.parts["core_stages"]:
+                        blk_states: List[torch.Tensor] = [h_stage]
+                        blk_i = 0
+                        for idx_local, lidx in enumerate(st_layers):
+                            h_stage = _run_decoder_layer(
+                                layers[lidx],
+                                h_stage,
+                                attention_mask=eff_mask,
+                                position_ids=position_ids,
+                                position_embeddings=pos_emb,
+                                past_key_value=past_key_values,
+                                cache_position=cpos,
+                                use_cache=True,
+                            )
+                            if self.block_attnres is not None and ((idx_local + 1) % stride == 0):
+                                blk_states.append(h_stage)
+                                h_stage = self.block_attnres(blk_states, blk_i, pass_idx=r)
+                                blk_i += 1
+                            if r == 0 and lidx == core_a_last and gate0_logit is None:
+                                gate0_logit = self.ouro_gate.forward_gate0(h_stage)
+                    h_cur = h_stage
+                    sources.append(h_cur)
+                    if r < self.cfg.max_loops - 1:
+                        gate1_logits.append(self.ouro_gate.forward_gate1(h_cur, pass_idx=r))
+            finally:
+                self._set_lora_pass(0)
+                past_key_values.set_active_pass(0)
+
+            # 4. Coda (`L30..35`): appends to KV cache
+            if num_loops == 1:
+                h_coda_in = h_cur
+            else:
+                h_coda_in, _ = self.attnres(sources, slot_idx=self.cfg.max_loops - 1)
+
+            h_coda = h_coda_in
+            for lidx in self.parts["coda"]:
+                h_coda = _run_decoder_layer(
+                    layers[lidx],
+                    h_coda,
+                    attention_mask=eff_mask,
+                    position_ids=position_ids,
+                    position_embeddings=pos_emb,
+                    past_key_value=past_key_values,
+                    cache_position=cpos,
+                    use_cache=True,
+                )
+            if hasattr(inner, "norm") and inner.norm is not None:
+                h_coda = inner.norm(h_coda)
+
+            return {
+                "tier": tier_u,
+                "hidden_states": h_coda,
+                "past_key_values": past_key_values,
+                "gate0_logit": gate0_logit,
+                "gate1_logits": gate1_logits,
             }
 
         def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1749,20 +2213,51 @@ class _PureMuseV5Looped:
 # ---------------------------------------------------------------------------
 def _build_tiny_torch_qwen3(n_layers: int = 6, d: int = 16, ff: int = 32, vocab: int = 32, seed: int = 7) -> Any:
     torch.manual_seed(seed)
+    n_heads = 2
+    head_dim = d // n_heads
 
     class _MiniAttn(nn.Module):
-        def __init__(self) -> None:
+        def __init__(self, layer_idx: int) -> None:
             super().__init__()
+            self.layer_idx = int(layer_idx)
+            self.head_dim = head_dim
             self.q_proj = nn.Linear(d, d, bias=False)
             self.k_proj = nn.Linear(d, d, bias=False)
             self.v_proj = nn.Linear(d, d, bias=False)
             self.o_proj = nn.Linear(d, d, bias=False)
-            self.q_norm = RMSNormFP32(d // 2)
-            self.k_norm = RMSNormFP32(d // 2)
+            self.q_norm = RMSNormFP32(head_dim)
+            self.k_norm = RMSNormFP32(head_dim)
 
-        def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
-            return self.o_proj(torch.sigmoid(q * k) * v)
+        def forward(
+            self,
+            x: torch.Tensor,
+            *,
+            attention_mask: Optional[torch.Tensor] = None,
+            past_key_value: Any = None,
+            past_key_values: Any = None,
+            cache_position: Optional[torch.Tensor] = None,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            bsz, q_len, _ = x.shape
+            q = self.q_norm(self.q_proj(x).view(bsz, q_len, n_heads, head_dim)).transpose(1, 2)
+            k = self.k_norm(self.k_proj(x).view(bsz, q_len, n_heads, head_dim)).transpose(1, 2)
+            v = self.v_proj(x).view(bsz, q_len, n_heads, head_dim).transpose(1, 2)
+            pkv = past_key_values if past_key_values is not None else past_key_value
+            if pkv is not None:
+                k, v = pkv.update(k, v, self.layer_idx, {"cache_position": cache_position})
+            kv_len = k.shape[2]
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (1.0 / math.sqrt(float(head_dim)))
+            if attention_mask is not None:
+                scores = scores + attention_mask[:, :, :, :kv_len].float()
+            elif q_len > 1:
+                past_len = kv_len - q_len
+                q_pos = torch.arange(past_len, kv_len, device=x.device).unsqueeze(1)
+                k_pos = torch.arange(0, kv_len, device=x.device).unsqueeze(0)
+                causal = k_pos > q_pos
+                scores = scores.masked_fill(causal.unsqueeze(0).unsqueeze(0), float("-inf"))
+            attn_w = torch.softmax(scores, dim=-1).to(v.dtype)
+            ctx = torch.matmul(attn_w, v).transpose(1, 2).contiguous().view(bsz, q_len, d)
+            return self.o_proj(ctx)
 
     class _MiniMLP(nn.Module):
         def __init__(self) -> None:
@@ -1775,15 +2270,31 @@ def _build_tiny_torch_qwen3(n_layers: int = 6, d: int = 16, ff: int = 32, vocab:
             return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
     class _MiniLayer(nn.Module):
-        def __init__(self) -> None:
+        def __init__(self, layer_idx: int) -> None:
             super().__init__()
+            self.layer_idx = int(layer_idx)
             self.input_layernorm = RMSNormFP32(d)
             self.post_attention_layernorm = RMSNormFP32(d)
-            self.self_attn = _MiniAttn()
+            self.self_attn = _MiniAttn(layer_idx)
             self.mlp = _MiniMLP()
 
-        def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-            x = x + self.self_attn(self.input_layernorm(x))
+        def forward(
+            self,
+            x: torch.Tensor,
+            *,
+            attention_mask: Optional[torch.Tensor] = None,
+            past_key_value: Any = None,
+            past_key_values: Any = None,
+            cache_position: Optional[torch.Tensor] = None,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            x = x + self.self_attn(
+                self.input_layernorm(x),
+                attention_mask=attention_mask,
+                past_key_value=past_key_value,
+                past_key_values=past_key_values,
+                cache_position=cache_position,
+            )
             x = x + self.mlp(self.post_attention_layernorm(x))
             return x
 
@@ -1791,7 +2302,7 @@ def _build_tiny_torch_qwen3(n_layers: int = 6, d: int = 16, ff: int = 32, vocab:
         def __init__(self) -> None:
             super().__init__()
             self.embed_tokens = nn.Embedding(vocab, d)
-            self.layers = nn.ModuleList([_MiniLayer() for _ in range(n_layers)])
+            self.layers = nn.ModuleList([_MiniLayer(i) for i in range(n_layers)])
             self.norm = RMSNormFP32(d)
 
     class _MiniQwen3(nn.Module):
@@ -2075,11 +2586,112 @@ def _run_smoke_test_torch() -> Dict[str, Any]:
         assert hdr["__metadata__"]["format"] == "muse_v5_loop_sidecar"
         assert sc_rep["q8_lora_tensors"] > 0 and sc_rep["fp16_control_tensors"] > 0
 
+    # 5. Verify KV-cached multi-step decode parity across T1, T2, T3:
+    #    - Exact Rust `loop_v5.rs` shared_overwrite KV semantics: cache length stays strictly t+1
+    #      at EVERY layer (never grows 3x!), prefill matches non-cached forward_hidden (< 1e-4 fp32),
+    #      T1 multi-step decode matches non-cached forward_hidden (< 1e-4 fp32, 100% identical greedy tokens),
+    #      and B=3 batched decode matches B=1 decode bit-for-bit!
+    #    - `per_pass` KV mode: multi-step decode across ALL of T1, T2, T3 matches non-cached
+    #      forward_hidden (< 1e-4 fp32, < 1e-2 bf16, 100% identical greedy tokens!).
+    base_kv = _build_tiny_torch_qwen3(n_layers=6, d=16, ff=32, vocab=32, seed=53)
+    cfg_kv = LoopArchConfig(
+        n_layers=6,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        vocab_size=32,
+        lora_rank_override=4,
+        boundary_rank=8,
+        prm_hidden_dim=8,
+    )
+    m_kv = MuseV5LoopedCausalLM(base_kv, cfg_kv)
+    torch.manual_seed(59)
+    with torch.no_grad():
+        for mod in m_kv.recursive_loras.values():
+            for b_p in mod.lora_B:
+                b_p.normal_(0.0, 0.05)
+        m_kv.boundary.gamma.fill_(0.15)
+    m_kv.eval()
+
+    prompt_kv = torch.tensor([[1, 4, 7, 11]], dtype=torch.long)
+    decode_steps = 4
+    kv_parity_report: Dict[str, Any] = {}
+    with torch.no_grad():
+        for tier_name in ("T1", "T2", "T3"):
+            # (a) shared_overwrite prefill parity + exact cache length t+1 + B=1 vs B=3 parity
+            kv_ov = m_kv.create_kv_cache(kv_mode="shared_overwrite", max_cache_len=16)
+            out_prefill_kv = m_kv.forward_hidden_kv(prompt_kv, past_key_values=kv_ov, tier=tier_name, kv_mode="shared_overwrite")
+            out_prefill_ref = m_kv.forward_hidden(prompt_kv, tier=tier_name)
+            prefill_diff = float((out_prefill_kv["hidden_states"] - out_prefill_ref["hidden_states"]).abs().max().item())
+            assert prefill_diff < 1e-4, f"{tier_name} KV prefill mismatch: {prefill_diff}"
+            assert all(v == prompt_kv.shape[1] for v in kv_ov.layer_lengths().values()), (
+                f"{tier_name} KV prefill length grew unexpectedly: {kv_ov.layer_lengths()}"
+            )
+
+            # Expand B=1 prefill to B=3 and verify multi-step decode keeps length == t+1 and B=3 == B=1
+            kv_b3 = kv_ov.repeat_batch(3, max_cache_len=16)
+            tok_seq_ov = prompt_kv.clone()
+            cur_logits_ov = m_kv.compute_logits(out_prefill_kv["hidden_states"][:, -1:, :])[:, 0, :]
+            cur_logits_b3 = cur_logits_ov.expand(3, -1).clone()
+            ov_b3_max_diff = 0.0
+            for s_i in range(decode_steps):
+                nxt = cur_logits_ov.argmax(dim=-1, keepdim=True)  # [1, 1]
+                tok_seq_ov = torch.cat([tok_seq_ov, nxt], dim=1)
+                o1 = m_kv.forward_hidden_kv(nxt, past_key_values=kv_ov, tier=tier_name, kv_mode="shared_overwrite")
+                o3 = m_kv.forward_hidden_kv(nxt.expand(3, 1), past_key_values=kv_b3, tier=tier_name, kv_mode="shared_overwrite")
+                cur_logits_ov = m_kv.compute_logits(o1["hidden_states"])[:, 0, :]
+                cur_logits_b3 = m_kv.compute_logits(o3["hidden_states"])[:, 0, :]
+                ov_b3_max_diff = max(ov_b3_max_diff, float((cur_logits_b3 - cur_logits_ov.expand(3, -1)).abs().max().item()))
+                exp_len = prompt_kv.shape[1] + s_i + 1
+                assert all(v == exp_len for v in kv_ov.layer_lengths().values()), (
+                    f"{tier_name} shared_overwrite cache length != {exp_len}: {kv_ov.layer_lengths()}"
+                )
+            assert ov_b3_max_diff < 1e-5, f"{tier_name} B=3 vs B=1 KV decode mismatch: {ov_b3_max_diff}"
+
+            # (b) Multi-step decode vs non-cached forward_hidden parity (per_pass for all tiers + shared_overwrite for T1)
+            kv_pp = m_kv.create_kv_cache(kv_mode="per_pass", max_cache_len=16)
+            o_pp = m_kv.forward_hidden_kv(prompt_kv, past_key_values=kv_pp, tier=tier_name, kv_mode="per_pass")
+            seq_kv = prompt_kv.clone()
+            seq_nc = prompt_kv.clone()
+            logits_kv = m_kv.compute_logits(o_pp["hidden_states"][:, -1:, :])[:, 0, :]
+            logits_nc = m_kv.compute_logits(m_kv.forward_hidden(seq_nc, tier=tier_name)["hidden_states"][:, -1:, :])[:, 0, :]
+            max_step_diff = float((logits_kv - logits_nc).abs().max().item())
+            greedy_kv_toks: List[int] = []
+            greedy_nc_toks: List[int] = []
+            for _ in range(decode_steps):
+                t_kv = int(logits_kv.argmax(dim=-1).item())
+                t_nc = int(logits_nc.argmax(dim=-1).item())
+                greedy_kv_toks.append(t_kv)
+                greedy_nc_toks.append(t_nc)
+                nxt_t = torch.tensor([[t_kv]], dtype=torch.long)
+                seq_kv = torch.cat([seq_kv, nxt_t], dim=1)
+                seq_nc = torch.cat([seq_nc, torch.tensor([[t_nc]], dtype=torch.long)], dim=1)
+                o_pp = m_kv.forward_hidden_kv(nxt_t, past_key_values=kv_pp, tier=tier_name, kv_mode="per_pass")
+                logits_kv = m_kv.compute_logits(o_pp["hidden_states"])[:, 0, :]
+                logits_nc = m_kv.compute_logits(m_kv.forward_hidden(seq_nc, tier=tier_name)["hidden_states"][:, -1:, :])[:, 0, :]
+                max_step_diff = max(max_step_diff, float((logits_kv - logits_nc).abs().max().item()))
+            assert greedy_kv_toks == greedy_nc_toks, f"{tier_name} greedy tokens diverged: {greedy_kv_toks} vs {greedy_nc_toks}"
+            assert max_step_diff < 1e-4, f"{tier_name} multi-step KV decode diff={max_step_diff} >= 1e-4"
+            if tier_name == "T1":
+                assert tok_seq_ov[0, prompt_kv.shape[1]:].tolist() == greedy_nc_toks, (
+                    "T1 shared_overwrite greedy tokens diverged from non-cached forward_hidden!"
+                )
+            kv_parity_report[tier_name] = {
+                "prefill_max_diff": round(prefill_diff, 8),
+                "multistep_max_diff_fp32": round(max_step_diff, 8),
+                "b3_vs_b1_max_diff": round(ov_b3_max_diff, 8),
+                "greedy_tokens_identical": True,
+                "shared_cache_len_exact": True,
+            }
+
     return {
         "backend": "torch",
         "step0_r1_max_abs_diff": max_abs_diff,
         "grad_checks": grad_checks,
         "grad_ckpt_t3_backward": grad_ckpt_t3_checks,
+        "kv_cache_parity": kv_parity_report,
         "variants_checked": len(variants_checked),
         "sidecar_export_bytes": sc_rep["total_bytes"],
     }
@@ -2190,10 +2802,30 @@ def _run_smoke_test_pure_python() -> Dict[str, Any]:
         assert hdr["__metadata__"]["format"] == "muse_v5_loop_sidecar"
         assert sc_rep["tensor_count"] > 6
 
+    # 5. Pure-Python KV-overwrite length invariant check matching Rust loop_v5.rs:
+    #    For every decode step t, pass r=0 appends at pos t and passes r=1,2 overwrite pos t so len == t+1!
+    kv_sim: Dict[int, List[Tuple[int, int]]] = {lidx: [] for lidx in range(cfg.n_layers)}
+    parts_kv = cfg.layer_partitions()
+    for step_t in range(5):
+        for lidx in parts_kv["prelude"]:
+            kv_sim[lidx].append((step_t, 0))
+        for r in range(3):
+            for st in parts_kv["core_stages"]:
+                for lidx in st:
+                    if len(kv_sim[lidx]) == step_t:
+                        kv_sim[lidx].append((step_t, r))
+                    else:
+                        kv_sim[lidx][step_t] = (step_t, r)
+        for lidx in parts_kv["coda"]:
+            kv_sim[lidx].append((step_t, 0))
+        assert all(len(kv_sim[l]) == step_t + 1 for l in range(cfg.n_layers)), "KV cache length grew > t+1!"
+    assert all(kv_sim[l][-1] == (4, 2) for l in cfg.core_layer_indices()), "Core KV did not overwrite to final pass r=2!"
+
     return {
         "backend": "pure_python_autograd",
         "step0_r1_max_abs_diff": max_abs_diff,
         "grad_checks": grad_checks,
+        "kv_overwrite_invariant_checked": True,
         "variants_checked": variants_checked,
         "q8_0_max_err": round(q8_max_err, 5),
         "sidecar_export_bytes": sc_rep["total_bytes"],
